@@ -141,6 +141,8 @@ pub struct WalReplicatorMutantHooks {
     pub in_checkpoint_window: Option<fn(&Path)>,
     /// Called with the database path if our checkpoint hasn't copied everything, before the read-mark is taken again.
     pub after_a_part: Option<fn(&Path)>,
+    /// Called with the database path right before the read-mark moves on.
+    pub before_another_mark: Option<fn(&Path)>,
     /// Called with the database path right after our connection has opened the `-wal` and the `-shm`, before we look which ones they were.
     pub after_opening: Option<fn(&Path)>,
     /// Remember the modification time of the main file without waiting until the next write is
@@ -1755,7 +1757,13 @@ impl WalReplicator {
             self.release_read_mark();
             return;
         }
-        self.release_read_mark();
+        if self.read_mark_active && self.read_mark_conn.is_some() {
+            if let Some(conn) = self.another_mark() {
+                self.read_mark_conn = Some(conn);
+                return;
+            }
+            self.release_read_mark();
+        }
         if self.read_mark_conn.is_none() {
             self.read_mark_conn = open_local_sqlite_ro(&self.db_path).ok();
             self.side_files = None;
@@ -1771,8 +1779,9 @@ impl WalReplicator {
         }
         // Touching `sqlite_master` acquires the SHARED WAL read-mark immediately.
         if conn.execute_batch("SELECT 1 FROM sqlite_master LIMIT 1;").is_err() {
-            // Too few files, for example. Then we have none, and the next pass tries again.
-            let _ = conn.execute_batch("ROLLBACK;");
+            // Too few files, for example. Then we have none, and the next pass tries again, with another connection: this one could keep a database
+            // that is replaced until then.
+            self.read_mark_conn = None;
             return;
         }
         if let Some(hook) = self.mutants.after_opening {
@@ -1787,6 +1796,18 @@ impl WalReplicator {
             self.side_files = Some(SideFiles::of(&self.db_path));
         }
         self.read_mark_active = true;
+    }
+
+    /// A mark further on, while we still have the old one. Without that, the app's checkpoint could copy everything in between, and the next commit
+    /// would start the WAL over. `None`: too few files, for example.
+    fn another_mark(&self) -> Option<rusqlite::Connection> {
+        if let Some(hook) = self.mutants.before_another_mark {
+            hook(&self.db_path);
+        }
+        let conn = open_local_sqlite_ro(&self.db_path).ok()?;
+        // Beside a `-wal` that isn't the one from before any more, this fails.
+        conn.execute_batch("BEGIN; SELECT 1 FROM sqlite_master LIMIT 1;").ok()?;
+        Some(conn)
     }
 
     /// Whether somebody has deleted or replaced the `-wal` or the `-shm` since our connection opened them. All of our connections go on with
@@ -1823,6 +1844,49 @@ impl WalReplicator {
         self.release_read_mark();
         self.pin_or_advance_read_mark();
         self.marked = self.place().filter(|_| self.read_mark_active);
+    }
+
+    /// Mark 0 since our own checkpoint: the next commit starts the WAL over, or already has.
+    fn has_mark_0(&self) -> bool {
+        self.cleanly_truncated && self.read_mark_active && self.marked.is_some() && self.marked == self.place()
+    }
+
+    /// Never hold mark 0 for long, least of all during an upload: nobody can copy anything then, and from 1,000 pages on, SQLite in the app lists
+    /// the whole WAL after each commit before it notices. With 5 pages a commit, 4,100 commits a second became 1,000 within five seconds. A later
+    /// mark costs the app nothing. So take one as soon as there is something in the new WAL that isn't uploaded.
+    ///
+    /// As long as we have mark 0, all of that is there, whoever has started the WAL over and how often. From then on, the main file may change.
+    fn take_a_later_mark(&mut self) {
+        if !self.has_mark_0() {
+            return;
+        }
+        if self.side_files_were_exchanged() {
+            // The app goes on in files that nobody else can open. With mark 0, it could never copy its commits into the database, and would lose
+            // them once it ends.
+            self.release_read_mark();
+            return;
+        }
+        let is_new = |hdr: WalHeader| committed_wal_frames(&self.db_path).is_ok_and(|frames| frames > self.uploaded_of(&hdr));
+        if !self.wal_with_room_for_more().is_some_and(is_new) {
+            return;
+        }
+        let Some(conn) = self.another_mark() else { return };
+        // The header first, and then whether it belongs to the database that we know: somebody could replace it at any moment.
+        let Some(hdr) = self.wal_with_room_for_more() else { return };
+        let main = file_stamp(&self.db_path);
+        let is_another = self.side_files.is_some_and(|files| files.are_of_another_database(&self.db_path));
+        if is_another || main.is_none() || main != self.last_main_mtime_and_len {
+            return;
+        }
+        if self.uploaded_of(&hdr) == 0 {
+            self.synced_wal_frames = 0;
+            self.running_wal_cksum = (hdr.cksum1, hdr.cksum2);
+            self.last_wal_header = Some(hdr);
+        }
+        self.cleanly_truncated = false;
+        self.restarted_wal = None;
+        self.read_mark_conn = Some(conn);
+        self.marked = None;
     }
 
     /// A database with more pages goes up in pieces.
@@ -1976,14 +2040,14 @@ impl WalReplicator {
             }
             self.mark_this_place();
             copied = ckpt_conn.as_ref().and_then(|conn| frames_and_copied(conn, "PRAGMA wal_checkpoint(NOOP);"));
-            // If everything is copied, it can be mark 0. Never hold that one, least of all during an upload: nobody can copy anything then, and from
-            // 1,000 pages on, SQLite in the app lists the whole WAL after each commit before it notices. With 5 pages a commit, 4,100 commits a
-            // second became 1,000 within five seconds. Any later mark costs the app nothing.
+            // If everything is copied, it can be mark 0, and we don't know since when: see [`Self::take_a_later_mark`]. After a clean checkpoint, we take
+            // it anew below.
             if copied.is_none_or(|(frames, copied)| copied >= frames) {
                 self.release_read_mark();
             }
         }
-        // Nobody can start the WAL over while we have the write lock, not even with RESTART or TRUNCATE. But somebody could exchange the files.
+        // Both before and after: nobody can start the WAL over while we have the write lock, not even with RESTART or TRUNCATE. But somebody could
+        // exchange the files, and a test takes the lock away.
         let salt_after_ok = read_wal_header_and_len(&wal_path).is_some_and(|(h, _)| {
             h.salt1 == expected_salt.0 && h.salt2 == expected_salt.1 && h.checkpoint_seq == expected_ckpt_seq
         });
@@ -2014,6 +2078,8 @@ impl WalReplicator {
                 }
                 self.last_synced_change_counter = read_change_counter(&self.db_path);
                 self.save_position();
+                // Otherwise the app could write more than a thousand pages before our next look, and its own checkpoint would copy them.
+                self.mark_this_place();
                 drop(write_guard);
                 Ok((true, tail_pages_shipped, tail_bytes_uploaded))
             }
@@ -2026,7 +2092,8 @@ impl WalReplicator {
                 self.restarted_wal = None;
                 self.last_main_mtime_and_len = None;
                 drop(write_guard);
-                self.say_whole_upload(&format!("a checkpoint found something else in its WAL than was uploaded ({copied:?} instead of {synced_before} frames)"));
+                let frames = copied.map_or(0, |(frames, _)| frames.max(0));
+                self.say_whole_upload(&format!("something else has changed its WAL during our checkpoint: it has {frames} pages, and {synced_before} are uploaded"));
                 Ok((true, tail_pages_shipped, tail_bytes_uploaded))
             }
             CkptResult::DeferredBusy => {
@@ -2310,14 +2377,24 @@ impl WalReplicator {
         {
             return Err(VfsError::S3(S3Error::Config(why.clone())));
         }
-        let before = self.look_before_a_pass();
+        self.take_a_later_mark();
+        let (before, flushes) = (self.look_before_a_pass(), self.checkpoint_tail_flushes);
         let mut result = self.sync_until_settled();
         if let (Some((hdr, counted)), Ok(report)) = (before, &result) {
             let report = report.clone();
             result = self.look_after_a_pass(&hdr, counted, report);
         }
         match &result {
-            Ok(_) => self.look_if_due(),
+            Ok(_) => {
+                // The app has committed while we were at it, so it goes on in a moment. SQLite lets it try again after 100 ms at the latest.
+                let until = Instant::now() + std::time::Duration::from_millis(if self.checkpoint_tail_flushes > flushes { 120 } else { 0 });
+                self.take_a_later_mark();
+                while self.has_mark_0() && Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    self.take_a_later_mark();
+                }
+                self.look_if_due();
+            }
             // Also without a standstill, for example the very first upload. In the packages, nobody would see the error.
             Err(e) => {
                 if let Some(why) = Standstill::refusal(e) {
@@ -2349,6 +2426,13 @@ impl WalReplicator {
         if is_ours { self.synced_wal_frames } else { 0 }
     }
 
+    /// The WAL, if there can be more in it than we have uploaded.
+    fn wal_with_room_for_more(&self) -> Option<WalHeader> {
+        let (hdr, len) = read_wal_header_and_len(&wal_path_for(&self.db_path))?;
+        let one_more = WAL_HEADER_SIZE + (self.uploaded_of(&hdr) + 1) * (WAL_FRAME_HEADER_SIZE + hdr.page_size);
+        (len >= one_more as u64).then_some(hdr)
+    }
+
     /// What SQLite counts in the WAL. Only every few seconds, and only if there is room for more than we have uploaded.
     fn look_before_a_pass(&mut self) -> Option<(WalHeader, usize)> {
         let every = self.config.look_every.unwrap_or(Standstill::LOOK_EVERY);
@@ -2357,10 +2441,7 @@ impl WalReplicator {
             return None;
         }
         self.standstill.looked = Some(Instant::now());
-        let has_room = |(hdr, len): &(WalHeader, u64)| {
-            *len >= (WAL_HEADER_SIZE + (self.uploaded_of(hdr) + 1) * (WAL_FRAME_HEADER_SIZE + hdr.page_size)) as u64
-        };
-        let Some((hdr, _)) = read_wal_header_and_len(&wal_path_for(&self.db_path)).filter(has_room) else {
+        let Some(hdr) = self.wal_with_room_for_more() else {
             self.standstill.looks = 0;
             return None;
         };
@@ -2598,6 +2679,23 @@ impl WalReplicator {
                 .as_ref()
                 .map(|prev| prev.salt1 == hdr.salt1 && prev.salt2 == hdr.salt2)
                 .unwrap_or(false);
+
+            // The app has started the WAL over, but nobody has committed anything since: a transaction is still open, or it was
+            // `PRAGMA wal_checkpoint(RESTART)`. We keep mark 0, so nothing can get lost until somebody does.
+            if self.has_mark_0() && self.wal_with_room_for_more().is_some() && committed_wal_frames(&self.db_path)? == 0 {
+                let compacted = self.reap_bg_compaction();
+                return Ok(WalSyncReport {
+                    prefix: self.prefix.clone(),
+                    mode: "noop".into(),
+                    txid: self.current_txid,
+                    pages_shipped: 0,
+                    commit_pages: self.last_commit_pages,
+                    bytes_uploaded: 0,
+                    wal_frames_synced: self.synced_wal_frames,
+                    checkpointed: false,
+                    compacted,
+                });
+            }
 
             // Fast path A: Continuing on the exact same WAL salt!
             if same_salt {
@@ -4793,6 +4891,8 @@ mod tests {
         takes_no_commits: AtomicBool,
         /// The same for one database only.
         takes_none_of: RwLock<Option<String>>,
+        /// What the app does while the next commit is on its way.
+        during_an_upload: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl MemStore {
@@ -4834,6 +4934,8 @@ mod tests {
             if self.no_credentials.load(Ordering::Relaxed) {
                 return Err(S3Error::Config("credential fetch failed".into()));
             }
+            let during = self.during_an_upload.lock().unwrap().take_if(|_| key.contains("/ltx/"));
+            during.into_iter().for_each(|app| app());
             if key.contains("/ltx/") && self.no_answer.swap(false, Ordering::Relaxed) {
                 self.on_its_way.write().insert(key.into(), (body, "\"late\"".into()));
                 return Err(S3Error::Config("no answer".into()));
@@ -5583,6 +5685,7 @@ mod tests {
                 serde_json::from_slice(&std::fs::read(&bookmark).unwrap()).unwrap();
             json.as_object_mut().unwrap().remove("stamp_is_settled").unwrap();
             if wal_is_gone {
+                rig.rep.as_mut().unwrap().release_read_mark(); // the older release had none after its checkpoint
                 rig.app(COMMIT_AND_TRUNCATE);
                 // The older release would have saved the bookmark in the same tick.
                 let (mtime, _) = file_stamp(&rig.db).unwrap();
@@ -8527,6 +8630,7 @@ mod tests {
             let mut before = std::fs::read(wal_path_for(&db)).unwrap();
             before.extend(vec![0; 5000]);
             if app_died {
+                rep.release_read_mark(); // with it, nobody could bring the commit into the main file
                 commit(&app); // Only in the main file from here on.
             }
             app.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
@@ -9549,35 +9653,39 @@ mod tests {
         fn checkpoint(app: &Connection, how: &str) {
             let _: i64 = app.query_row(&format!("PRAGMA wal_checkpoint({how})"), [], |r| r.get(0)).unwrap();
         }
-        // Whether that can cost a whole upload if our checkpoint was the last thing before: then we have no mark, so the app can copy new commits into the
-        // main file, or start the WAL over twice.
-        let next: [(&str, bool, Then); 9] = [
-            ("nothing", false, |_| {}),
-            ("a row", false, a_row),
-            ("many rows and its own checkpoint", true, |app| (0..3).for_each(|_| many_rows(app))),
-            ("TRUNCATE", false, |app| checkpoint(app, "TRUNCATE")),
-            ("TRUNCATE twice and a row", true, |app| {
+        let next: [(&str, Then); 10] = [
+            ("nothing", |_| {}),
+            ("a row", a_row),
+            ("many rows and its own checkpoint", |app| (0..3).for_each(|_| many_rows(app))),
+            ("TRUNCATE", |app| checkpoint(app, "TRUNCATE")),
+            ("TRUNCATE twice and a row", |app| {
                 checkpoint(app, "TRUNCATE");
                 checkpoint(app, "TRUNCATE");
                 a_row(app);
             }),
-            ("RESTART", false, |app| checkpoint(app, "RESTART")),
-            ("RESTART twice and a row", false, |app| {
+            ("RESTART", |app| checkpoint(app, "RESTART")),
+            ("RESTART twice and a row", |app| {
                 checkpoint(app, "RESTART");
                 checkpoint(app, "RESTART");
                 a_row(app);
             }),
-            ("a row, TRUNCATE, a row", true, |app| {
+            ("a row, TRUNCATE, a row", |app| {
                 a_row(app);
                 checkpoint(app, "TRUNCATE");
                 a_row(app);
             }),
-            ("VACUUM", true, |app| app.execute_batch("DELETE FROM t WHERE id % 2; VACUUM").unwrap()),
+            ("TRUNCATE and a row by another connection", |app| {
+                checkpoint(app, "TRUNCATE");
+                // It chooses its salts by chance.
+                let other = Connection::open(app.path().unwrap()).unwrap();
+                a_row(&other);
+            }),
+            ("VACUUM", |app| app.execute_batch("DELETE FROM t WHERE id % 2; VACUUM").unwrap()),
         ];
         for (when, ends_before_our_mark, ends_after_our_mark) in
             [("before our mark", true, false), ("after our mark", false, true), ("after the pass", false, false), ("before the pass takes a mark again", false, false)]
         {
-            for (what, can_cost_one, then) in next {
+            for (what, then) in next {
                 let dir = std::env::temp_dir().join(format!("lb-two-ckpt-{}", uuid::Uuid::new_v4()));
                 std::fs::create_dir_all(&dir).unwrap();
                 let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
@@ -9610,7 +9718,7 @@ mod tests {
                 it_ends(&db);
                 let app = app.join().unwrap();
                 assert_eq!(report.checkpointed, ends_before_our_mark || ends_after_our_mark, "{when}");
-                assert_eq!(rep.read_mark_active, !report.checkpointed, "{when}: it could be mark 0");
+                assert!(rep.read_mark_active, "{when}");
                 assert_eq!(rep.full_sync_count(), first, "it ends {when}: everything was uploaded again");
                 if when.ends_with("again") {
                     rep.pin_or_advance_read_mark(); // the end of each pass
@@ -9623,9 +9731,7 @@ mod tests {
                     pull_sqlite_file_with_store_opts(store.clone(), "t", &copy, None, None).unwrap();
                     let rows = |db: &Connection| db.query_row("SELECT count(*) || ' ' || total(length(v)) || ' ' || max(id || v) FROM t", [], |r| r.get::<_, String>(0)).unwrap();
                     assert_eq!(rows(&Connection::open(&copy).unwrap()), rows(&app), "it ends {when}, then {what}, round {round}");
-                    if !(can_cost_one && (report.checkpointed || round > 0)) {
-                        assert_eq!(rep.full_sync_count(), first, "it ends {when}, then {what}, round {round}: everything was uploaded again");
-                    }
+                    assert_eq!(rep.full_sync_count(), first, "it ends {when}, then {what}, round {round}: everything was uploaded again");
                 }
                 let _ = std::fs::remove_dir_all(&dir);
             }
@@ -9640,7 +9746,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
         let (app, reader) = (rows(&db, 20), rows(&db, 0));
-        app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+        app.execute_batch("PRAGMA wal_autocheckpoint = 0; CREATE TABLE only_there (x)").unwrap();
         let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 10, ..Default::default() };
         let mut rep = WalReplicator::with_config(store.clone(), &db, "t", None, cfg);
         rep.sync_once().unwrap();
@@ -9648,18 +9754,153 @@ mod tests {
         reader.execute_batch("BEGIN; SELECT count(*) FROM t").unwrap();
         rep.sync_once().unwrap();
         assert!(rep.cleanly_truncated);
+        rep.release_read_mark(); // there may be too few files for one
         let salt = || read_wal_header_and_len(&wal_path_for(&db)).unwrap().0.salt1;
         let before = salt();
-        app.execute("INSERT INTO t VALUES ('only in the main file')", []).unwrap();
+        app.execute("INSERT INTO only_there VALUES (1)", []).unwrap(); // not on the same page as the next one
         assert_eq!(salt(), before);
         reader.execute_batch("COMMIT").unwrap();
         app.execute_batch("PRAGMA wal_checkpoint(PASSIVE); INSERT INTO t VALUES ('in the new WAL')").unwrap();
         assert_eq!(salt(), before.wrapping_add(1));
         rep.sync_once().unwrap();
         pull_sqlite_file_with_store_opts(store, "t", &dir.join("copy"), None, None).unwrap();
-        let count = |db: &Connection| db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
-        assert_eq!((count(&Connection::open(dir.join("copy")).unwrap()), count(&app)), (42, 42));
+        let count = |db: &Connection| db.query_row("SELECT count(*) + 100 * (SELECT count(*) FROM only_there) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((count(&Connection::open(dir.join("copy")).unwrap()), count(&app)), (141, 141));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// At the end of each pass, our mark moves on, and a checkpoint of the app can end at any moment. If it copied everything in between, we would
+    /// get mark 0, and the next commit would start the WAL over.
+    #[test]
+    fn while_our_mark_moves_on_nobody_can_copy_everything() {
+        let dir = std::env::temp_dir().join(format!("lb-moves-on-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+        let app = rows(&db, 20);
+        app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+        let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 0, ..Default::default() };
+        let mut rep = WalReplicator::with_config(store.clone(), &db, "t", None, cfg);
+        rep.sync_once().unwrap();
+        for round in 0..3 {
+            app.execute("INSERT INTO t VALUES (hex(randomblob(1500)))", []).unwrap();
+            // Whoever gives the old mark away, does that with a ROLLBACK, or by closing the connection.
+            let checkpoint = rows(&db, 0);
+            let the_old_one_goes = move || checkpoint.execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+            rep.read_mark_conn.as_mut().unwrap().rollback_hook(Some(the_old_one_goes)).unwrap();
+            assert_eq!(rep.sync_once().unwrap().mode, "incremental_wal");
+            app.execute("INSERT INTO t VALUES (hex(randomblob(1500)))", []).unwrap();
+            assert_eq!((rep.sync_once().unwrap().mode.as_str(), rep.full_sync_count()), ("incremental_wal", 1), "round {round}");
+        }
+        pull_sqlite_file_with_store_opts(store, "t", &dir.join("copy"), None, None).unwrap();
+        let all = |db: &Connection| db.query_row("SELECT count(*) || ' ' || max(x) FROM t", [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(all(&Connection::open(dir.join("copy")).unwrap()), all(&app));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Somebody has deleted the `-wal` and the `-shm`, and the app still writes into them. A new connection would use others, and keep nothing.
+    #[cfg(unix)]
+    #[test]
+    fn our_mark_stays_in_the_files_that_the_app_uses() {
+        let dir = std::env::temp_dir().join(format!("lb-old-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.db");
+        let app = rows(&db, 20);
+        let mut rep = WalReplicator::with_config(Arc::new(MemStore::default()), &db, "t", None, WalReplicatorConfig::default());
+        rep.sync_once().unwrap();
+        // In one process, SQLite goes on with the old `-shm`, also for a new connection. But that one takes the `-wal` that lies there now.
+        std::fs::copy(dir.join("app.db-wal"), dir.join("another")).unwrap();
+        for file in ["app.db-wal", "app.db-shm"] {
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        std::fs::rename(dir.join("another"), dir.join("app.db-wal")).unwrap();
+        app.execute("INSERT INTO t VALUES (hex(randomblob(1500)))", []).unwrap();
+        rep.read_mark_conn.as_ref().unwrap().execute_batch("PRAGMA cache_size = 777").unwrap();
+        rep.pin_or_advance_read_mark();
+        let is_the_old_one = rep.read_mark_conn.as_ref().unwrap().query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0)).unwrap() == 777;
+        assert!(is_the_old_one, "the app doesn't know the new one");
+        let seen = rep.read_mark_conn.as_ref().unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((seen, rep.read_mark_active, rep.side_files_were_exchanged()), (21, true, true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The app is quiet after our checkpoint, and somebody deletes its files. Nobody can open them any more, so what the app commits from now on is
+    /// only safe once its own checkpoint has copied it into the database. While we have mark 0, it can't.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_whose_wal_was_deleted_can_still_copy_its_commits() {
+        for files in [&["app.db-wal"][..], &["app.db-wal", "app.db-shm"]] {
+            let dir = std::env::temp_dir().join(format!("lb-wal-gone-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+            let app = rows(&db, 20);
+            let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 10, ..Default::default() };
+            let mut rep = WalReplicator::with_config(store.clone(), &db, "t", None, cfg);
+            rep.sync_once().unwrap();
+            drop(rows(&db, 20));
+            rep.sync_once().unwrap();
+            assert!(rep.has_mark_0());
+            for file in files {
+                std::fs::remove_file(dir.join(file)).unwrap();
+            }
+            rep.sync_once().unwrap();
+            app.execute_batch("PRAGMA wal_autocheckpoint = 1; INSERT INTO t VALUES (hex(randomblob(1500))); INSERT INTO t VALUES (1)").unwrap();
+            rep.sync_once().unwrap();
+            pull_sqlite_file_with_store_opts(store, "t", &dir.join("backup"), None, None).unwrap();
+            // What a new start of the app would find.
+            std::fs::copy(&db, dir.join("alone")).unwrap();
+            for copy in ["alone", "backup"] {
+                let there = Connection::open(dir.join(copy)).unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
+                assert_eq!(there, 42, "{copy}, without {files:?}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The new one has a WAL of its own. Its commits don't belong to what we have uploaded of the old one, and not one of its pages may be taken for that.
+    #[cfg(unix)]
+    #[test]
+    fn a_later_mark_is_never_one_in_another_database() {
+        for when in ["before we look at its time after our checkpoint", "before we take the later mark"] {
+            let dir = std::env::temp_dir().join(format!("lb-later-another-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+            let app = rows(&db, 20);
+            let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 10, ..Default::default() };
+            let mut rep = WalReplicator::with_config(store.clone(), &db, "t", None, cfg);
+            rep.sync_once().unwrap();
+            drop(rows(&db, 20));
+            rep.sync_once().unwrap();
+            assert!(rep.has_mark_0());
+            let is_replaced = when.contains("its time");
+            let another = if is_replaced {
+                drop(app);
+                drop(rows(&dir.join("another"), 7));
+                for file in ["app.db-wal", "app.db-shm"] {
+                    let _ = std::fs::remove_file(dir.join(file));
+                }
+                std::fs::rename(dir.join("another"), &db).unwrap();
+                rep.last_main_mtime_and_len = file_stamp(&db);
+                rows(&db, 1)
+            } else {
+                app.execute("INSERT INTO t VALUES (hex(randomblob(1500)))", []).unwrap();
+                // Without SQLite, for example with `cp`.
+                rep.mutants.before_another_mark = Some(|db| {
+                    use std::os::unix::fs::FileExt;
+                    let file = std::fs::OpenOptions::new().append(true).open(db).unwrap();
+                    file.write_all_at(&[0; 4096], file.metadata().unwrap().len()).unwrap();
+                });
+                app
+            };
+            rep.take_a_later_mark();
+            rep.mutants.before_another_mark = None;
+            assert!(rep.cleanly_truncated && rep.has_mark_0(), "{when}: this isn't what our mark 0 was for");
+            rep.sync_once().unwrap();
+            assert_eq!(rep.full_sync_count(), 2, "{when}");
+            pull_sqlite_file_with_store_opts(store, "t", &dir.join("copy"), None, None).unwrap();
+            let all = |db: &Connection| db.query_row("SELECT count(*) || ' ' || max(x) FROM t", [], |r| r.get::<_, String>(0)).unwrap();
+            assert_eq!(all(&Connection::open(dir.join("copy")).unwrap()), all(&another), "{when}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Too few files, or somebody has locked the database: then nothing keeps the WAL, and we have to know that.
@@ -9674,9 +9915,155 @@ mod tests {
         rep.mark_this_place();
         assert!(!rep.read_mark_active && rep.marked.is_none());
         drop(app);
-        drop(rows(&db, 1));
+        // Until we try again, the database can be another one.
+        drop(rows(&dir.join("another"), 7));
+        std::fs::rename(dir.join("another"), &db).unwrap();
         rep.pin_or_advance_read_mark();
         assert!(rep.read_mark_active);
+        let seen = rep.read_mark_conn.as_ref().unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(seen, 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As long as we have mark 0, each commit makes SQLite in the app list the whole WAL, and an upload can take long. So a later mark comes first.
+    /// From then on, the app may copy into the main file. Whatever becomes of the upload, not one row may be missing.
+    #[test]
+    fn before_an_upload_comes_a_later_mark() {
+        let many_rows = |app: &Connection| {
+            app.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO t SELECT hex(randomblob(1500)) FROM n").unwrap();
+        };
+        for how in ["PASSIVE", "FULL", "RESTART", "TRUNCATE"] {
+            for upload in ["arrives", "is refused", "arrives, but nobody says so", "is refused, and we die", "arrives after our death"] {
+                let dir = std::env::temp_dir().join(format!("lb-later-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+                let app = rows(&db, 20);
+                app.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
+                app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+                let start = || {
+                    let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 10, persist_position: true, ..Default::default() };
+                    WalReplicator::with_config(store.clone(), &db, "t", None, cfg)
+                };
+                let mut rep = start();
+                rep.sync_once().unwrap();
+                drop(rows(&db, 20));
+                rep.sync_once().unwrap();
+                assert!(rep.has_mark_0(), "nothing is in the new WAL yet");
+                app.execute("INSERT INTO t VALUES ('the first in the new WAL')", []).unwrap();
+                let app = Arc::new(std::sync::Mutex::new(app));
+                let (its_app, copied) = (Arc::clone(&app), Arc::new(std::sync::Mutex::new((0, 0))));
+                let its_copied = Arc::clone(&copied);
+                *store.during_an_upload.lock().unwrap() = Some(Box::new(move || {
+                    let app = its_app.lock().unwrap();
+                    let checkpoint = || app.query_row(&format!("PRAGMA wal_checkpoint({how})"), [], |r| Ok((r.get(1)?, r.get(2)?))).unwrap();
+                    *its_copied.lock().unwrap() = checkpoint();
+                    app.execute_batch("PRAGMA wal_autocheckpoint = 100").unwrap();
+                    (0..3).for_each(|_| many_rows(&app));
+                    let _: (i64, i64) = checkpoint();
+                }));
+                store.takes_no_commits.store(upload.contains("refused"), Ordering::Relaxed);
+                store.no_answer.store(upload.contains("nobody") || upload.contains("after our death"), Ordering::Relaxed);
+                assert_eq!(rep.sync_once().is_ok(), upload == "arrives", "{how}, {upload}");
+                store.takes_no_commits.store(false, Ordering::Relaxed);
+                let (frames, copied) = *copied.lock().unwrap();
+                assert!(frames > 0 && copied == frames, "{how}, {upload}: the app could copy {copied} of {frames} frames");
+                let has_died = upload.contains("death") || upload.contains("die");
+                if has_died {
+                    drop(rep);
+                    many_rows(&app.lock().unwrap());
+                    if upload.starts_with("arrives") {
+                        store.arrives();
+                    }
+                    rep = start();
+                }
+                for round in 0..3 {
+                    many_rows(&app.lock().unwrap());
+                    rep.sync_once().unwrap();
+                    let copy = dir.join(format!("copy-{round}"));
+                    pull_sqlite_file_with_store_opts(store.clone(), "t", &copy, None, None).unwrap();
+                    let all = |db: &Connection| db.query_row("SELECT count(*) || ' ' || max(x) || ' ' || min(x) FROM t", [], |r| r.get::<_, String>(0)).unwrap();
+                    assert_eq!(all(&Connection::open(&copy).unwrap()), all(&app.lock().unwrap()), "{how}, {upload}, round {round}");
+                    assert!(has_died || rep.full_sync_count() == 1, "{how}, {upload}, round {round}: everything was uploaded again");
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// An app that commits all the time can write a lot until our next pass.
+    #[test]
+    fn beside_a_busy_app_the_later_mark_comes_at_once() {
+        let dir = std::env::temp_dir().join(format!("lb-busy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+        let mut app = rows(&db, 20);
+        app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+        let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 10, ..Default::default() };
+        let mut rep = WalReplicator::with_config(store.clone(), &db, "t", None, cfg);
+        rep.sync_once().unwrap();
+        drop(rows(&db, 20));
+        let ends = Arc::new(AtomicBool::new(false));
+        let (goes_on, (is_there, there)) = (Arc::clone(&ends), channel());
+        // SQLite's own waiting tries again only every 100 ms. On a slow machine that's too close to the 120 ms that we wait.
+        app.busy_handler(Some(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            true
+        }))
+        .unwrap();
+        *store.during_an_upload.lock().unwrap() = Some(Box::new(move || {
+            app.execute("INSERT INTO t VALUES ('during the upload')", []).unwrap();
+            let _ = is_there.send(std::thread::spawn(move || {
+                while !goes_on.load(Ordering::Relaxed) {
+                    app.execute("INSERT INTO t VALUES ('one after the other')", []).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                app
+            }));
+        }));
+        // Beside an app that always writes, we don't get the write lock in every pass. This is about one with a checkpoint, and with a commit just before it.
+        let before = (rep.checkpoint_count(), rep.checkpoint_tail_flushes());
+        for _ in 0..1000 {
+            let before = (rep.checkpoint_count(), rep.checkpoint_tail_flushes());
+            rep.sync_once().unwrap();
+            if rep.checkpoint_count() > before.0 && rep.checkpoint_tail_flushes() > before.1 {
+                break;
+            }
+        }
+        assert!(rep.checkpoint_count() > before.0 && rep.checkpoint_tail_flushes() > before.1);
+        assert!(!rep.has_mark_0() && rep.read_mark_active, "mark 0 is still there");
+        assert!(!rep.cleanly_truncated, "from now on, the main file may change");
+        ends.store(true, Ordering::Relaxed);
+        let app = there.recv().unwrap().join().unwrap();
+
+        // Nobody can change the main file as long as we have mark 0. If somebody does without SQLite, everything is uploaded.
+        #[cfg(unix)]
+        {
+            drop(rows(&db, 20));
+            rep.sync_once().unwrap();
+            assert!(rep.has_mark_0());
+            let whole = rep.full_sync_count();
+            assert!(std::process::Command::new("touch").args(["-d", "2001-01-01"]).arg(&db).status().unwrap().success());
+            app.execute("INSERT INTO t VALUES ('after it was touched')", []).unwrap();
+            rep.sync_once().unwrap();
+            assert_eq!(rep.full_sync_count(), whole + 1);
+        }
+
+        // Without a commit in the new WAL there is no later mark, also if a transaction has begun to write into it.
+        rep.sync_once().unwrap();
+        drop(rows(&db, 20));
+        rep.sync_once().unwrap();
+        assert!(rep.has_mark_0());
+        app.execute_batch("PRAGMA cache_size = 1; BEGIN").unwrap();
+        app.execute_batch("INSERT INTO t SELECT hex(randomblob(1500)) FROM t").unwrap();
+        let whole = rep.full_sync_count();
+        rep.sync_once().unwrap();
+        assert!(rep.has_mark_0() && rep.wal_with_room_for_more().is_some());
+        app.execute_batch("ROLLBACK; PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES ('the last')").unwrap();
+        rep.sync_once().unwrap();
+        assert_eq!(rep.full_sync_count(), whole);
+        pull_sqlite_file_with_store_opts(store, "t", &dir.join("copy"), None, None).unwrap();
+        let all = |db: &Connection| db.query_row("SELECT count(*) || ' ' || max(x) FROM t", [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(all(&Connection::open(dir.join("copy")).unwrap()), all(&app));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9710,7 +10097,8 @@ mod tests {
             rep.sync_once().unwrap();
             assert!(rep.checkpoint_count() > 0, "{what}");
             if what.starts_with("started") {
-                assert_eq!((rep.full_sync_count(), rep.read_mark_active), (1, false), "{what}");
+                assert_eq!(rep.full_sync_count(), 1, "{what}");
+                rep.release_read_mark();
                 (0..times).for_each(|_| assert_eq!(app.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)).unwrap(), 0));
                 // A new connection would choose its salts by chance.
                 app.execute("INSERT INTO t VALUES ('in between')", []).unwrap();
