@@ -9509,6 +9509,25 @@ pub fn say_on_stderr(line: &str, until: Instant) -> bool {
     stderr_takes_a_line(until) && std::io::stderr().write_all(format!("[litebucket] {line}\n").as_bytes()).is_ok()
 }
 
+/// Why a replicator refuses to upload. Nothing changes by itself then, and every pass fails with the same line, about once a second.
+/// So each line is said at once, and then every five minutes.
+#[derive(Default)]
+pub struct Refusals(HashMap<String, Instant>);
+
+impl Refusals {
+    pub fn is_one(line: &str) -> bool {
+        ["refusing to overwrite populated remote DB", "NOTHING IS UPLOADED"].iter().any(|why| line.contains(why))
+    }
+
+    pub fn is_due(&mut self, line: &str, now: Instant) -> bool {
+        let due = self.0.get(line).is_none_or(|said| now.duration_since(*said) >= Duration::from_secs(300));
+        if due {
+            self.0.insert(line.into(), now);
+        }
+        due
+    }
+}
+
 #[cfg(unix)]
 fn stderr_takes_a_line(until: Instant) -> bool {
     loop {
@@ -17655,6 +17674,15 @@ mod tests {
             self.ranges.store(0, Ordering::Relaxed);
             self.puts.store(0, Ordering::Relaxed);
             self.deletes.store(0, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_said_at_once_and_then_every_five_minutes() {
+        let (mut refusals, now) = (Refusals::default(), Instant::now());
+        let after = |secs: u64| now + Duration::from_secs(secs);
+        for (line, secs, due) in [("a: why", 0, true), ("a: why", 1, false), ("b: why", 1, true), ("a: another reason", 2, true), ("a: why", 299, false), ("a: why", 300, true), ("a: why", 301, false)] {
+            assert_eq!(refusals.is_due(line, after(secs)), due, "{line} after {secs} s");
         }
     }
 

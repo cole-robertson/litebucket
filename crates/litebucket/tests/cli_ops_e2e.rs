@@ -1069,6 +1069,42 @@ async fn cli_replicate_is_ready_again_once_a_failing_tenant_is_deleted() {
     }
 }
 
+/// Every pass fails the same way, about once a second, and nobody would find anything else between those lines.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_replicate_says_why_it_refuses_without_repeating_it() {
+    let (s3, tmp) = (MockS3::default(), TempDirGuard::new("replicate-refused"));
+    let db = tmp.path().join("db0.sqlite3");
+    let new_file = |rows: u32| {
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", db.display()));
+        }
+        let rows = format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) INSERT INTO t SELECT zeroblob(2000) FROM n");
+        rusqlite::Connection::open(&db).unwrap().execute_batch(&format!("CREATE TABLE t (v); {rows}")).unwrap();
+    };
+    let why = "refusing to overwrite populated remote DB 'e2e/db0'";
+    let (addr, _srv) = s3.clone().start().await;
+    let once = || {
+        let target = format!("{}=e2e/db0", db.display());
+        cli_cmd(&format!("http://{addr}")).args(["replicate", "--once", "--db", &target]).env("RUST_LOG", "error").output().unwrap()
+    };
+    new_file(100);
+    assert!(once().status.success());
+    new_file(1);
+    let refused = once();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains(why), "it says nothing: {refused:?}");
+    *s3.refused.lock().unwrap() = Some("/");
+    let failed = once();
+    *s3.refused.lock().unwrap() = None;
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("e2e/db0"), "it says nothing: {failed:?}");
+
+    let app = Replicate::start(&s3, &tmp, 1, &[]).await;
+    app.until_metrics("litebucket_wal_errors_total 5").await;
+    assert_eq!(std::fs::read_to_string(&app.stderr).unwrap().matches(why).count(), 1);
+}
+
 /// A `shred` that could not delete everything must not look finished, and the next one finishes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_shred_says_when_it_is_not_finished() {

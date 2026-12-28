@@ -34,7 +34,7 @@ use litebucket_vfs::{
     import_litestream_s3_with_store, inspect_prefix_with_store, list_ltx_history,
     parse_litebucket_url, parse_pitr_timestamp, poll_cdc_events_with_store,
     pull_sqlite_file_with_store_opts, push_sqlite_file_with_options, read_redact_sql,
-    rekey_prefix_with_store, repair_prefix_with_store_opts, resolve_txid_at_timestamp,
+    vfs::Refusals, rekey_prefix_with_store, repair_prefix_with_store_opts, resolve_txid_at_timestamp,
     restore_in_place_with_store, shred_prefix_with_store, verify_prefix_streaming_with_store,
 };
 use std::sync::Arc;
@@ -3602,7 +3602,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     }
 
     let run_pool_pass = {
-        let (pool, status) = (Arc::clone(&pool), Arc::clone(&status));
+        let (pool, status, refusals) = (Arc::clone(&pool), Arc::clone(&status), Arc::new(std::sync::Mutex::new(Refusals::default())));
         move |emit_noop: bool| -> Result<bool, VfsError> {
             let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
             let outcomes = guard.sync_pass();
@@ -3627,9 +3627,19 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                             single_fenced = true;
                         }
                     }
+                    // With `--once`, this is the only thing it says.
+                    Err((pfx, e)) if once => {
+                        had_error = true;
+                        error!(prefix = %pfx, error = %e, "WAL replication pass failed");
+                    }
                     Err((pfx, e)) => {
                         had_error = true;
-                        warn!(prefix = %pfx, error = %e, "WAL replication pass failed; will retry");
+                        let line = format!("{pfx}: {e}");
+                        if !Refusals::is_one(&line) {
+                            warn!(prefix = %pfx, error = %e, "WAL replication pass failed; will retry");
+                        } else if refusals.lock().unwrap_or_else(|e| e.into_inner()).is_due(&line, Instant::now()) {
+                            error!(prefix = %pfx, error = %e, "WAL replication pass failed; will retry");
+                        }
                     }
                 }
             }
