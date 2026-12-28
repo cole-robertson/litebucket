@@ -179,8 +179,23 @@ fn child() {
         "no old lists" => compacts(&bucket, NO_OLD_LISTS, 60),
         "no old lists, in the background" => compacts(&bucket, NO_OLD_LISTS_LATER, 60),
         "snapshots stay" => compacts(&bucket, SNAPSHOTS_STAY, 60),
+        "asks for a WAL" => asks_for_a_wal(&bucket),
         _ => ends_with_commits_that_wait(&bucket, &what),
     }
+}
+
+/// Twice for each database, on two connections. Only with exclusive locking, SQLite would really use one.
+fn asks_for_a_wal(bucket: &Arc<Folder>) {
+    for (name, locking) in [("app", "EXCLUSIVE"), ("more", "EXCLUSIVE"), ("quiet", "NORMAL")] {
+        let db = open(bucket, name, 0);
+        let conns = [(); 2].map(|_| db.open_pooled_conn().unwrap());
+        for (id, conn) in conns.into_iter().enumerate() {
+            conn.execute_batch(&format!("PRAGMA locking_mode = {locking}; PRAGMA journal_mode = WAL; INSERT INTO t VALUES({id})")).unwrap();
+        }
+        db.flush().unwrap();
+    }
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
 }
 
 fn ends_with_commits_that_wait(bucket: &Arc<Folder>, what: &str) {
@@ -422,6 +437,21 @@ fn nothing_is_reported_if_everything_is_saved() {
         assert_eq!(ends(what), (String::new(), 2), "{what}");
     }
     assert_eq!(ends("nothing waits"), (String::new(), 0));
+}
+
+#[test]
+fn a_wal_is_refused_once_per_database() {
+    let mut process = Process::start("asks for a WAL", Pipe::IsRead);
+    let line = |db| {
+        format!(
+            "[litebucket] {db}: PRAGMA journal_mode = WAL is refused, because commits would only be in this process's memory. \
+             The old journal mode stays. Better take PRAGMA locking_mode = EXCLUSIVE out: it brings nothing for a database in a \
+             bucket, because other processes don't see that lock.\n"
+        )
+    };
+    assert_eq!(process.said(), ["app", "more"].map(line).concat());
+    process.ends();
+    assert!(["app", "more", "quiet"].iter().all(|db| process.rows(db) == [0, 1]));
 }
 
 #[test]
