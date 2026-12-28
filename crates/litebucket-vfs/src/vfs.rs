@@ -1528,6 +1528,9 @@ struct PreloadedRemoteSnapshot {
     page_index: PageIndex,
     object_tags: HashMap<Arc<str>, u64>,
     warm_pages: Vec<(u32, Vec<u8>)>,
+    has_manifest: bool,
+    /// It counts whatever its number is, see [`DbInner::starts_over`].
+    starts_over: bool,
 }
 
 enum PendingRemoteRefresh {
@@ -1866,6 +1869,13 @@ struct DbInner {
     /// From the last look of a load, a refresh or an upload.
     seen_snapshot: Option<SeenSnapshot>,
     fenced_events: u64,
+    /// After so many of them, we have said last that the database was deleted.
+    said_deleted: u64,
+    /// The database has had a `manifest.json`. A healthy one never loses it.
+    had_manifest: bool,
+    /// When the next look may begin that starts over, and how many in a row have brought nothing.
+    next_start: Instant,
+    empty_starts: u32,
     stale_pcache_blocks: u64,
     lease_handoffs: u64,
     batched_fences: u64,
@@ -2189,16 +2199,36 @@ impl DbInner {
         }
     }
 
-    /// A look into the bucket after a refused commit: we have the newest version. So the next one may be made on it. With the
-    /// lease, the next transaction looks itself.
-    fn nobody_has_written(&mut self) {
-        if !self.write_lease_enabled && self.pending_refresh.is_none() && !self.has_staged() && self.flushing_pages.is_empty() {
-            self.fenced = false;
+    /// After a refused commit, such an app starts over: it loads everything again in the background, and goes on from there. What it
+    /// has proves nothing any more: others may have written, or even deleted or replaced the database. With the lease, or in
+    /// strict mode, the next transaction looks itself.
+    fn starts_over(&self) -> bool {
+        self.fenced && !self.write_lease_enabled && self.sync_mode == SyncMode::Batched
+    }
+
+    /// Every 100 ms at first, and once a second in a long outage: a process can have hundreds of databases.
+    fn may_start_over_now(&mut self) -> bool {
+        let now = Instant::now();
+        let may = self.starts_over() && now >= self.next_start;
+        if may {
+            self.next_start = now + Duration::from_millis((100 << self.empty_starts.min(4)).min(1_000));
+            self.empty_starts += 1;
         }
+        may
+    }
+
+    /// Whether the database is still there. If it's empty, or its manifest is gone, it was deleted, or somebody is deleting it right
+    /// now. Going on would write the old rows back, or create a new one under its name.
+    fn was_deleted(&self, now: &PreloadedRemoteSnapshot) -> bool {
+        self.current_txid > 0 && (now.current_txid == 0 || self.had_manifest && !now.has_manifest)
     }
 
     fn apply_preloaded_snapshot(&mut self, snap: PreloadedRemoteSnapshot) -> bool {
-        if snap.current_txid <= self.current_txid && self.current_txid > 0 {
+        if snap.starts_over {
+            self.empty_starts = 0;
+            // It can be another database, so nothing that we know about the old one counts.
+            (self.last_compacted_txid, self.seen_snapshot, self.last_manifest_etag) = (0, None, None);
+        } else if snap.current_txid <= self.current_txid && self.current_txid > 0 {
             self.last_refresh = Some(Instant::now());
             return false;
         }
@@ -2209,6 +2239,7 @@ impl DbInner {
         self.current_txid = snap.current_txid;
         self.last_compacted_txid = self.last_compacted_txid.max(snap.last_compacted_txid);
         self.object_tags = snap.object_tags;
+        self.had_manifest = snap.has_manifest;
         self.shift_schema();
         if !self.mutant_hooks.skip_cache_invalidation {
             self.cache.clear();
@@ -2280,6 +2311,7 @@ impl DbInner {
             (None, _) => {
                 self.pending_refresh = Some(incoming);
             }
+            (_, PendingRemoteRefresh::Snapshot(new)) if new.starts_over => self.pending_refresh = Some(incoming),
             (_, PendingRemoteRefresh::NeedsReload) => {
                 self.pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
             }
@@ -2539,6 +2571,7 @@ impl DbInner {
                     self.last_manifest_etag = Some((obj.etag.clone(), parsed.snapshot_txid));
                 }
                 live_txid = parsed.snapshot_txid;
+                self.had_manifest = true;
                 self.seen_snapshot = Some(SeenSnapshot { etag: obj.etag.clone(), txid: parsed.snapshot_txid, last_ltx: parsed.last_ltx });
                 Some(parsed)
                     .filter(|m| self.pin_txid.map(|pin| m.snapshot_txid <= pin).unwrap_or(true))
@@ -7979,6 +8012,7 @@ fn compact_and_gc_detached(
             g.page_index.retain_up_to(cp);
             g.last_compacted_txid = g.last_compacted_txid.max(txid);
             g.compactions += 1;
+            g.had_manifest = true;
             if hotlist_enabled {
                 g.structural_pages = discovered_structural;
                 g.manifest_hot_ranges = applied_manifest.hot_page_ranges.clone();
@@ -10831,6 +10865,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.writer_base_commits = Some(g.commits);
                 g.flushes += 1;
                 g.fenced = false;
+                g.had_manifest |= seen.is_some();
                 g.seen_snapshot = seen;
                 g.last_write_at = Some(Instant::now());
                 g.standby_unchanged_polls = 0;
@@ -11938,6 +11973,8 @@ fn fetch_full_index_off_lock(
         page_index,
         object_tags,
         warm_pages,
+        has_manifest: used_manifest.is_some(),
+        starts_over: false,
     })
 }
 
@@ -11957,6 +11994,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 allow_plaintext_read,
                 force_full_reload,
                 failed_commits,
+                starts_over,
             ) = {
                 let g = inner.lock();
                 if g.has_staged() || !g.flushing_pages.is_empty() {
@@ -11978,9 +12016,10 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     g.allow_plaintext_read,
                     force_reload,
                     g.failed_commits,
+                    g.starts_over(),
                 )
             };
-            let mut has_gap = force_full_reload;
+            let mut has_gap = force_full_reload || starts_over;
             let mut items = Vec::new();
             let mut listed = Vec::new();
             let mut fetched = Vec::new();
@@ -12003,15 +12042,6 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                         Ok(None) => has_gap = true,
                         Err(_) => return,
                     }
-                } else if !has_gap && inner.lock().fenced {
-                    // A snapshot can still be newer: a slow writer deletes its own file if it finds no proof in there that it
-                    // counts, and v0.8.0 writes none.
-                    let looked = SeenSnapshot::look(&mut seen, s3.as_ref(), &manifest_key);
-                    has_gap = seen.as_ref().is_some_and(|seen| seen.txid > base_txid);
-                    inner.lock().seen_snapshot = seen;
-                    if looked.is_err() {
-                        return;
-                    }
                 }
             }
             if has_gap || !items.is_empty() {
@@ -12026,7 +12056,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 // Fetch the full compacted snapshot + tail LTX OFF-LOCK, then apply immediately
                 // ONLY if no SQLite connection currently holds `SHARED`; otherwise defer until
                 // `shared_readers` drops to 0 so active B-tree scans NEVER see torn pages!
-                let Ok(snap) = fetch_full_index_off_lock(
+                let Ok(mut snap) = fetch_full_index_off_lock(
                     &s3,
                     &prefix_slash,
                     &manifest_key,
@@ -12042,6 +12072,32 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 if g.has_staged() || !g.flushing_pages.is_empty() {
                     return;
                 }
+                if starts_over {
+                    // Refused again meanwhile: the next look starts over once more.
+                    if !g.starts_over() || g.failed_commits != failed_commits {
+                        return;
+                    }
+                    if g.was_deleted(&snap) {
+                        let line = format!(
+                            "{}: this app can't write any more. Its last COMMIT failed, and the database has been deleted since, or \
+                             somebody is deleting it. If there is a new one under this name, restart the app, or close all its connections.",
+                            g.prefix.trim_matches('/')
+                        );
+                        // Once for each refused commit: it looks again up to ten times a second.
+                        let refusal = g.fenced_events;
+                        let said = std::mem::replace(&mut g.said_deleted, refusal) == refusal;
+                        drop(g);
+                        if !said {
+                            say_on_stderr(&line, Instant::now());
+                        }
+                        return;
+                    }
+                    if snap.current_txid == 0 {
+                        g.fenced = false; // it was never written
+                        return;
+                    }
+                    snap.starts_over = true;
+                }
                 // After a gap, it can't have seen the number. But it also comes here for `NeedsReload`.
                 if g.failed_commits != failed_commits {
                     return g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
@@ -12055,7 +12111,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     } else {
                         g.standby_unchanged_polls = g.standby_unchanged_polls.saturating_add(1).min(3);
                     }
-                } else if snap.current_txid > g.current_txid {
+                } else if starts_over || snap.current_txid > g.current_txid {
                     g.standby_unchanged_polls = 0;
                     g.stash_pending_refresh(PendingRemoteRefresh::Snapshot(Box::new(snap)));
                 } else {
@@ -12066,9 +12122,6 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             if items.is_empty() {
                 let mut g = inner.lock();
                 g.standby_unchanged_polls = g.standby_unchanged_polls.saturating_add(1).min(3);
-                if g.current_txid == base_txid && g.failed_commits == failed_commits {
-                    g.nobody_has_written();
-                }
                 return;
             }
             // Pre-fetch any `LTX_FLAG_CHUNK_COMMIT` manifests OFF-LOCK so we never block readers
@@ -14189,6 +14242,10 @@ impl DbInner {
             fenced: false,
             may_be_behind: false,
             seen_snapshot: None,
+            said_deleted: 0,
+            had_manifest: false,
+            next_start: Instant::now(),
+            empty_starts: 0,
             fenced_events: 0,
             stale_pcache_blocks: 0,
             lease_handoffs: 0,
@@ -16037,7 +16094,9 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     if g.apply_pending_refresh_if_idle() {
                         needs_reload_sync = true;
                     }
-                    if needs_reload_sync && g.pin_txid.is_none() {
+                    // After a refused commit it does that in the background, unless only this way brings the key, too.
+                    let new_key = g.starts_over() && g.has_unsaved_key();
+                    if needs_reload_sync && g.pin_txid.is_none() && (new_key || !g.starts_over()) {
                         g.pending_refresh = None;
                         if let Err(e) = g.load_initial_index() {
                             set_last_vfs_error(format!("refresh before read failed: {e}"));
@@ -16045,14 +16104,15 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                             g.sync_fast_read();
                             return ffi::SQLITE_BUSY;
                         }
+                        g.fenced &= !new_key;
                     }
                 }
                 let force_fence_catchup = g.fenced
                     && ((g.sync_mode == SyncMode::Strict && g.auto_refresh_on_lock)
                         || g.write_lease_enabled);
                 // Without the lease, batched mode looks in the background: during an outage, reads must not wait for an answer.
-                let look_after_a_refusal = g.fenced && !g.write_lease_enabled && g.sync_mode == SyncMode::Batched;
-                let bg = if (g.auto_refresh_on_lock || force_fence_catchup || look_after_a_refusal)
+                let start_over = g.may_start_over_now();
+                let bg = if (g.auto_refresh_on_lock || force_fence_catchup || start_over)
                     && g.pin_txid.is_none()
                     && !g.has_staged()
                     && g.flushing_pages.is_empty()
@@ -16060,21 +16120,20 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     let at_once = force_fence_catchup || (g.auto_refresh_on_lock && g.refresh_interval_ms == 0);
                     if at_once && idle_for_swap {
                         if !needs_reload_sync
-                            && let Err(e) = g.catch_up_inner_opts(force_fence_catchup || look_after_a_refusal)
+                            && let Err(e) = g.catch_up_inner_opts(force_fence_catchup)
                             && g.pending_refresh.is_some()
                         {
                             set_last_vfs_error(format!("refresh before read failed: {e}"));
                             return ffi::SQLITE_BUSY;
                         }
-                        None
+                        start_over.then(|| Arc::clone(&state.inner))
                     } else if at_once {
                         // Another reader currently holds SHARED: fetch off-lock and defer swap
                         // until all readers unlock!
                         Some(Arc::clone(&state.inner))
                     } else {
-                        let every = if look_after_a_refusal { 100.min(g.refresh_interval_ms.max(1)) } else { g.refresh_interval_ms };
-                        let due = g.last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_millis(every));
-                        if due {
+                        let due = g.last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_millis(g.refresh_interval_ms));
+                        if start_over || due && !g.starts_over() {
                             g.last_refresh = Some(Instant::now());
                             Some(Arc::clone(&state.inner))
                         } else {
@@ -17560,6 +17619,10 @@ fn open_dynamic_uri_state(
         fenced: false,
         may_be_behind: false,
         seen_snapshot: None,
+        said_deleted: 0,
+        had_manifest: false,
+        next_start: Instant::now(),
+        empty_starts: 0,
         fenced_events: 0,
         stale_pcache_blocks: 0,
         lease_handoffs: 0,
