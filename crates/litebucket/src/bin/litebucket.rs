@@ -1795,7 +1795,9 @@ async fn cmd_push(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
         )
         .map_err(|e| match e {
             VfsError::Fenced => format!(
-                "prefix '{prefix}' already exists in S3 (412 Precondition Failed; pass --force to overwrite)"
+                "prefix '{prefix}' already exists in S3 (412 Precondition Failed). It can have your rows already, and newer \
+                 ones. Look at what is there first: `litebucket pull --prefix {prefix} -o <a new file>`. --force replaces all \
+                 of it with this file"
             ),
             other => other.to_string(),
         })
