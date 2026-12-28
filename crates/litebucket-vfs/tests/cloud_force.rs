@@ -217,6 +217,21 @@ fn a_copy_of_an_envelope_encrypted_database_can_be_read() {
     }
 }
 
+/// The database has a key of its own, and this isn't the one for it. The clone says so before it copies anything, so the next try with the
+/// right key needs no `--force`.
+#[test]
+fn a_clone_with_the_wrong_key_leaves_nothing_behind() {
+    let b = envelope_copy(clone);
+    // It comes after the snapshot, and those are copied first.
+    open(&b, MAIN, key(2)).unwrap().conn().execute("INSERT INTO t VALUES (3, 'main', NULL)", []).unwrap();
+    let copy = |k| clone_sqlite_prefix_with_store_keys(b.clone(), MAIN, "app/new", None, None, false, key(k), key(k), true);
+    copy(1).unwrap_err();
+    let left: Vec<String> = b.objects.lock().keys().filter(|key| key.starts_with("app/new/")).cloned().collect();
+    assert_eq!(left, [""; 0]);
+    assert!(copy(2).unwrap().zero_copy);
+    assert_eq!(state(&b, "app/new", key(2)), "ok 1main,2main,3main");
+}
+
 /// A clone over a database keeps the note of what the branch was forked from. The key stays the one of the
 /// database that was there, and it starts a new life.
 #[test]
