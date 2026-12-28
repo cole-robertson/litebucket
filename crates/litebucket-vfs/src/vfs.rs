@@ -34,7 +34,7 @@ use crate::ops::{list_own_files, list_own_files_after, name_in_bucket, own_files
 use crate::restore_base::{self, Runs};
 use crate::wal_replicator::normalize_page1_for_vfs;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
-use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 #[path = "overlay.rs"]
 pub mod overlay;
@@ -1536,6 +1536,9 @@ struct PreloadedRemoteSnapshot {
     page_index: PageIndex,
     object_tags: HashMap<Arc<str>, u64>,
     warm_pages: Vec<(u32, Vec<u8>)>,
+    has_manifest: bool,
+    /// It counts whatever its number is, see [`DbInner::starts_over`].
+    starts_over: bool,
 }
 
 enum PendingRemoteRefresh {
@@ -1596,7 +1599,7 @@ impl PageFlight {
     fn wait(&self) {
         let mut done = self.done.lock();
         while !*done {
-            self.cvar.wait(&mut done);
+            done = self.cvar.wait(done);
         }
     }
 
@@ -1814,7 +1817,8 @@ struct DbInner {
     ra_streams: [RaStream; 4],
     ra_seq: u64,
     compacting_in_flight: Arc<AtomicBool>,
-    flush_gate: Arc<FlushGate>,
+    /// Held during an upload. Whoever waits for it gets its turn, also while new commits keep the background busy.
+    flush_gate: Arc<Mutex<()>>,
     bg_flush_queued: Arc<AtomicBool>,
     lease_poll_in_flight: Arc<AtomicBool>,
     refresh_in_flight: Arc<AtomicBool>,
@@ -1875,6 +1879,13 @@ struct DbInner {
     /// From the last look of a load, a refresh or an upload.
     seen_snapshot: Option<SeenSnapshot>,
     fenced_events: u64,
+    /// After so many of them, we have said last that the database was deleted.
+    said_deleted: u64,
+    /// The database has had a `manifest.json`. A healthy one never loses it.
+    had_manifest: bool,
+    /// When the next look may begin that starts over, and how many in a row have brought nothing.
+    next_start: Instant,
+    empty_starts: u32,
     stale_pcache_blocks: u64,
     lease_handoffs: u64,
     batched_fences: u64,
@@ -2198,8 +2209,36 @@ impl DbInner {
         }
     }
 
+    /// After a refused commit, such an app starts over: it loads everything again in the background, and goes on from there. What it
+    /// has proves nothing any more: others may have written, or even deleted or replaced the database. With the lease, or in
+    /// strict mode, the next transaction looks itself.
+    fn starts_over(&self) -> bool {
+        self.fenced && !self.write_lease_enabled && self.sync_mode == SyncMode::Batched
+    }
+
+    /// Every 100 ms at first, and once a second in a long outage: a process can have hundreds of databases.
+    fn may_start_over_now(&mut self) -> bool {
+        let now = Instant::now();
+        let may = self.starts_over() && now >= self.next_start;
+        if may {
+            self.next_start = now + Duration::from_millis((100 << self.empty_starts.min(4)).min(1_000));
+            self.empty_starts += 1;
+        }
+        may
+    }
+
+    /// Whether the database is still there. If it's empty, or its manifest is gone, it was deleted, or somebody is deleting it right
+    /// now. Going on would write the old rows back, or create a new one under its name.
+    fn was_deleted(&self, now: &PreloadedRemoteSnapshot) -> bool {
+        self.current_txid > 0 && (now.current_txid == 0 || self.had_manifest && !now.has_manifest)
+    }
+
     fn apply_preloaded_snapshot(&mut self, snap: PreloadedRemoteSnapshot) -> bool {
-        if snap.current_txid <= self.current_txid && self.current_txid > 0 {
+        if snap.starts_over {
+            self.empty_starts = 0;
+            // It can be another database, so nothing that we know about the old one counts.
+            (self.last_compacted_txid, self.seen_snapshot, self.last_manifest_etag) = (0, None, None);
+        } else if snap.current_txid <= self.current_txid && self.current_txid > 0 {
             self.last_refresh = Some(Instant::now());
             return false;
         }
@@ -2210,6 +2249,7 @@ impl DbInner {
         self.current_txid = snap.current_txid;
         self.last_compacted_txid = self.last_compacted_txid.max(snap.last_compacted_txid);
         self.object_tags = snap.object_tags;
+        self.had_manifest = snap.has_manifest;
         self.shift_schema();
         if !self.mutant_hooks.skip_cache_invalidation {
             self.cache.clear();
@@ -2281,6 +2321,7 @@ impl DbInner {
             (None, _) => {
                 self.pending_refresh = Some(incoming);
             }
+            (_, PendingRemoteRefresh::Snapshot(new)) if new.starts_over => self.pending_refresh = Some(incoming),
             (_, PendingRemoteRefresh::NeedsReload) => {
                 self.pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
             }
@@ -2425,8 +2466,8 @@ impl DbInner {
     /// Pages in L1 belong to the version before until the new index is complete.
     ///
     /// The manifest and the listing are fetched at the same time, so the manifest can be the older one. Then a cleanup may
-    /// have freed numbers in between, and the listing has a rejected upload under one of them. Whoever deletes commits has
-    /// published a manifest with them first: so one from after the listing tells which of the listed ones still count.
+    /// have freed numbers in between, and the listing has a rejected upload under one of them. A cleanup publishes a manifest
+    /// with the commits before it deletes them: so one from after the listing tells which of the listed ones still count.
     /// If there is a newer one, this fails and leaves it in `newer`, with the listing. That is all the next try needs.
     ///
     /// `true`: this is the first load, v0.8.3 or older has written the newest commit, and others lie below. See [`Self::stop_if_mixed`].
@@ -2545,6 +2586,7 @@ impl DbInner {
                     self.last_manifest_etag = Some((obj.etag.clone(), parsed.snapshot_txid));
                 }
                 live_txid = parsed.snapshot_txid;
+                self.had_manifest = true;
                 self.seen_snapshot = Some(SeenSnapshot { etag: obj.etag.clone(), txid: parsed.snapshot_txid, last_ltx: parsed.last_ltx });
                 Some(parsed)
                     .filter(|m| self.pin_txid.map(|pin| m.snapshot_txid <= pin).unwrap_or(true))
@@ -7428,13 +7470,9 @@ struct CompactionJob {
 }
 
 /// Jobs for a pool of worker threads.
-///
-/// With `std` locks, because `parking_lot` lists every waiting thread of the process in one table. In a
-/// forked child that table points to the stacks of our idle workers, which don't exist there, and
-/// starting enough threads walks it and crashes.
 struct JobQueue<T> {
-    jobs: std::sync::Mutex<VecDeque<T>>,
-    added: std::sync::Condvar,
+    jobs: Mutex<VecDeque<T>>,
+    added: Condvar,
 }
 
 impl<T> JobQueue<T> {
@@ -7443,18 +7481,18 @@ impl<T> JobQueue<T> {
     }
 
     fn push(&self, job: T) {
-        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+        self.jobs.lock().push_back(job);
         self.added.notify_one();
     }
 
     /// Waits for a job.
     fn pop(&self) -> T {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jobs = self.jobs.lock();
         loop {
             if let Some(job) = jobs.pop_front() {
                 return job;
             }
-            jobs = self.added.wait(jobs).unwrap_or_else(|e| e.into_inner());
+            jobs = self.added.wait(jobs);
         }
     }
 }
@@ -7548,7 +7586,7 @@ impl PrefetchPermitGuard {
         let pool = prefetch_permit_pool();
         let mut avail = pool.avail.lock();
         while *avail == 0 {
-            pool.cvar.wait(&mut avail);
+            avail = pool.cvar.wait(avail);
         }
         *avail -= 1;
         Self
@@ -8043,6 +8081,7 @@ fn compact_and_gc_detached(
             g.page_index.retain_up_to(cp);
             g.last_compacted_txid = g.last_compacted_txid.max(txid);
             g.compactions += 1;
+            g.had_manifest = true;
             if hotlist_enabled {
                 g.structural_pages = discovered_structural;
                 g.manifest_hot_ranges = applied_manifest.hot_page_ranges.clone();
@@ -9300,7 +9339,7 @@ fn pull_file(
     let out_file = Mutex::new(out_file);
 
     let process_span = |span: &PullSpan| -> Result<u64, VfsError> {
-        let raw_bytes = s3.get_range(&span.key, span.fetch_start, span.fetch_end)?;
+        let raw_bytes = span.fetch(s3.as_ref())?;
         let mut span_cs = 0u64;
         // Coalesce contiguous page writes into ~1 MB positional write buffers so a 16 MB chunk
         // completes in ~16 pwrite syscalls instead of 4,096.
@@ -9796,7 +9835,7 @@ impl OpenFlight {
     fn wait(&self) {
         let mut done = self.done.lock();
         while !*done {
-            self.cvar.wait(&mut done);
+            done = self.cvar.wait(done);
         }
     }
 
@@ -9912,11 +9951,15 @@ fn let_go_if_saved(inner: &Arc<Mutex<DbInner>>) {
     };
     // Only now that it is off the list: somebody may open it, commit and close it again at any time, and
     // relies on the list if it is on it.
-    let (waiting, lost, place) = {
+    let waiting = {
         let mut g = inner.lock();
         let waiting = !g.unsettled_commits.is_empty();
-        let lost = !waiting && std::mem::take(&mut g.loss_unreported);
-        (waiting, lost, place(&g))
+        if !waiting && g.loss_unreported {
+            // Still with the lock: a flush in between would find the report in neither place, and say OK.
+            lost_while_closed().lock().insert(place(&g));
+            g.loss_unreported = false;
+        }
+        waiting
     };
     if waiting {
         // Nobody has it open, and the upload doesn't need its page cache. A shared cache has one limit for
@@ -9929,9 +9972,6 @@ fn let_go_if_saved(inner: &Arc<Mutex<DbInner>>) {
         hold_unsaved(inner);
         return;
     }
-    if lost {
-        lost_while_closed().lock().insert(place);
-    }
     drop(db);
     if Arc::strong_count(inner) == 1 {
         release_write_lease_unlocked(inner);
@@ -9942,43 +9982,6 @@ struct AtomicClearGuard(Arc<AtomicBool>);
 impl Drop for AtomicClearGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
-    }
-}
-
-struct FlushGate {
-    active: Mutex<bool>,
-    cvar: Condvar,
-}
-
-impl FlushGate {
-    fn new() -> Self {
-        Self {
-            active: Mutex::new(false),
-            cvar: Condvar::new(),
-        }
-    }
-
-    fn acquire(self: &Arc<Self>) -> FlushGateGuard {
-        let mut active = self.active.lock();
-        while *active {
-            self.cvar.wait(&mut active);
-        }
-        *active = true;
-        FlushGateGuard(Arc::clone(self))
-    }
-
-    #[cfg(test)]
-    fn is_active(&self) -> bool {
-        *self.active.lock()
-    }
-}
-
-struct FlushGateGuard(Arc<FlushGate>);
-impl Drop for FlushGateGuard {
-    fn drop(&mut self) {
-        let mut active = self.0.active.lock();
-        *active = false;
-        self.0.cvar.notify_all();
     }
 }
 
@@ -10596,7 +10599,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             let cvar = Arc::clone(&g.readers_drained);
             let writer = g.writer_owner;
             while g.shared_readers.iter().any(|&id| Some(id) != writer) {
-                cvar.wait_for(&mut g, Duration::from_millis(50));
+                g = cvar.wait_for(g, Duration::from_millis(50));
             }
             g.publishing_commit = false;
         }
@@ -10674,7 +10677,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 let cvar = Arc::clone(&g.readers_drained);
                 let writer = g.writer_owner;
                 while g.shared_readers.iter().any(|&id| Some(id) != writer) {
-                    cvar.wait_for(&mut g, Duration::from_millis(50));
+                    g = cvar.wait_for(g, Duration::from_millis(50));
                 }
                 g.publishing_commit = false;
             }
@@ -10901,6 +10904,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.writer_base_commits = Some(g.commits);
                 g.flushes += 1;
                 g.fenced = false;
+                g.had_manifest |= seen.is_some();
                 g.seen_snapshot = seen;
                 g.last_write_at = Some(Instant::now());
                 g.standby_unchanged_polls = 0;
@@ -11151,7 +11155,7 @@ fn wait_for_readers_but(
             g.sync_fast_read();
             return None;
         }
-        cvar.wait_for(&mut g, Duration::from_millis(50));
+        g = cvar.wait_for(g, Duration::from_millis(50));
     }
 }
 
@@ -11187,7 +11191,7 @@ fn flush_staged_unlocked_impl(
     lease_already_verified: bool,
 ) -> Result<bool, VfsError> {
     let flush_gate = Arc::clone(&inner.lock().flush_gate);
-    let _guard = flush_gate.acquire();
+    let _guard = flush_gate.lock();
 
     // Lease fence guard (for `write_lease = true`):
     // Steady-state flushes pass the 50 ns in-RAM `lease_held_until > Instant::now()` check with
@@ -11672,9 +11676,11 @@ fn frames_after(
 /// Fetches the commits that a refresh has listed. `None`: not all of them are surely the ones of the history, so load it all again.
 ///
 /// Once a cleanup has deleted a commit, its number is free, and an upload that was refused can land there. In which order the files of a
-/// delete request go is up to the server, and some can stay. So which others are there proves nothing. But whoever deletes commits has
-/// published a manifest with a snapshot of them first, whichever version they have. So with a manifest from after the listing: a
-/// commit beyond its snapshot was never free. The snapshot's own last commit is known by its tag, and nothing else about those in it.
+/// delete request go is up to the server, and some can stay. So which others are there proves nothing. But a cleanup first publishes a
+/// manifest with a snapshot of the commits, whichever version it is. So with a manifest from after the listing: a commit beyond its
+/// snapshot was never free. The snapshot's own last commit is known by its tag, and nothing else about those in it.
+///
+/// That doesn't go for commands that take a whole database away, like `shred`: apps have to be stopped before those.
 ///
 /// The manifest is asked for at the same time as the files. It costs a request, mostly a `304`, but no time.
 fn fetch_the_real_ones(
@@ -12201,6 +12207,8 @@ fn fetch_full_index_off_lock(
         page_index,
         object_tags,
         warm_pages,
+        has_manifest: used_manifest.is_some(),
+        starts_over: false,
     })
 }
 
@@ -12220,6 +12228,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 allow_plaintext_read,
                 force_full_reload,
                 failed_commits,
+                starts_over,
             ) = {
                 let g = inner.lock();
                 if g.has_staged() || !g.flushing_pages.is_empty() {
@@ -12241,9 +12250,10 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     g.allow_plaintext_read,
                     force_reload,
                     g.failed_commits,
+                    g.starts_over(),
                 )
             };
-            let mut has_gap = force_full_reload;
+            let mut has_gap = force_full_reload || starts_over;
             let mut items = Vec::new();
             let mut listed = Vec::new();
             let mut fetched = Vec::new();
@@ -12280,7 +12290,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 // Fetch the full compacted snapshot + tail LTX OFF-LOCK, then apply immediately
                 // ONLY if no SQLite connection currently holds `SHARED`; otherwise defer until
                 // `shared_readers` drops to 0 so active B-tree scans NEVER see torn pages!
-                let Ok(snap) = fetch_full_index_off_lock(
+                let Ok(mut snap) = fetch_full_index_off_lock(
                     &s3,
                     &prefix_slash,
                     &manifest_key,
@@ -12296,6 +12306,32 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 if g.has_staged() || !g.flushing_pages.is_empty() {
                     return;
                 }
+                if starts_over {
+                    // Refused again meanwhile: the next look starts over once more.
+                    if !g.starts_over() || g.failed_commits != failed_commits {
+                        return;
+                    }
+                    if g.was_deleted(&snap) {
+                        let line = format!(
+                            "{}: this app can't write any more. Its last COMMIT failed, and the database has been deleted since, or \
+                             somebody is deleting it. If there is a new one under this name, restart the app, or close all its connections.",
+                            g.prefix.trim_matches('/')
+                        );
+                        // Once for each refused commit: it looks again up to ten times a second.
+                        let refusal = g.fenced_events;
+                        let said = std::mem::replace(&mut g.said_deleted, refusal) == refusal;
+                        drop(g);
+                        if !said {
+                            say_on_stderr(&line, Instant::now());
+                        }
+                        return;
+                    }
+                    if snap.current_txid == 0 {
+                        g.fenced = false; // it was never written
+                        return;
+                    }
+                    snap.starts_over = true;
+                }
                 // After a gap, it can't have seen the number. But it also comes here for `NeedsReload`.
                 if g.failed_commits != failed_commits {
                     return g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
@@ -12309,7 +12345,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     } else {
                         g.standby_unchanged_polls = g.standby_unchanged_polls.saturating_add(1).min(3);
                     }
-                } else if snap.current_txid > g.current_txid {
+                } else if starts_over || snap.current_txid > g.current_txid {
                     g.standby_unchanged_polls = 0;
                     g.stash_pending_refresh(PendingRemoteRefresh::Snapshot(Box::new(snap)));
                 } else {
@@ -13353,7 +13389,7 @@ fn ensure_global_scheduler_started() {
                     ) = {
                         // One database that keeps its lock during a slow request must not hold up
                         // the lease renewals of all others. Its own turn comes with the next pass.
-                        let Some(mut g) = arc.try_lock_for(Duration::from_millis(1)) else {
+                        let Some(mut g) = arc.try_lock_until(Instant::now() + Duration::from_millis(1)) else {
                             continue;
                         };
                         if g.paused_bg.load(Ordering::SeqCst) {
@@ -14332,6 +14368,9 @@ fn ensure_vfs_registered() {
 
 /// High-level handle to a SQLite database backed directly by S3/R2 LTX files with
 /// synchronous `If-None-Match: *` TXID fencing and lazy HTTP Range page faulting.
+///
+/// A forked child can't use a handle from before the fork. SQL on its connections returns an error there, but `flush`,
+/// `stats` and the other methods can wait forever, for a lock that a thread of the parent held. Open the database again.
 pub struct S3SqliteDb {
     reg_key: String,
     state: S3DbState,
@@ -14388,7 +14427,7 @@ impl DbInner {
             ra_streams: std::array::from_fn(|_| RaStream::default()),
             ra_seq: 0,
             compacting_in_flight: Arc::new(AtomicBool::new(false)),
-            flush_gate: Arc::new(FlushGate::new()),
+            flush_gate: Arc::default(),
             bg_flush_queued: Arc::new(AtomicBool::new(false)),
             lease_poll_in_flight: Arc::new(AtomicBool::new(false)),
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
@@ -14446,6 +14485,10 @@ impl DbInner {
             fenced: false,
             may_be_behind: false,
             seen_snapshot: None,
+            said_deleted: 0,
+            had_manifest: false,
+            next_start: Instant::now(),
+            empty_starts: 0,
             fenced_events: 0,
             stale_pcache_blocks: 0,
             lease_handoffs: 0,
@@ -16294,7 +16337,9 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     if g.apply_pending_refresh_if_idle() {
                         needs_reload_sync = true;
                     }
-                    if needs_reload_sync && g.pin_txid.is_none() {
+                    // After a refused commit it does that in the background, unless only this way brings the key, too.
+                    let new_key = g.starts_over() && g.has_unsaved_key();
+                    if needs_reload_sync && g.pin_txid.is_none() && (new_key || !g.starts_over()) {
                         g.pending_refresh = None;
                         if let Err(e) = g.load_initial_index() {
                             set_last_vfs_error(format!("refresh before read failed: {e}"));
@@ -16302,17 +16347,21 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                             g.sync_fast_read();
                             return ffi::SQLITE_BUSY;
                         }
+                        g.fenced &= !new_key;
                     }
                 }
                 let force_fence_catchup = g.fenced
                     && ((g.sync_mode == SyncMode::Strict && g.auto_refresh_on_lock)
                         || g.write_lease_enabled);
-                let bg = if (g.auto_refresh_on_lock || force_fence_catchup)
+                // Without the lease, batched mode looks in the background: during an outage, reads must not wait for an answer.
+                let start_over = g.may_start_over_now();
+                let bg = if (g.auto_refresh_on_lock || force_fence_catchup || start_over)
                     && g.pin_txid.is_none()
                     && !g.has_staged()
                     && g.flushing_pages.is_empty()
                 {
-                    if (force_fence_catchup || g.refresh_interval_ms == 0) && idle_for_swap {
+                    let at_once = force_fence_catchup || (g.auto_refresh_on_lock && g.refresh_interval_ms == 0);
+                    if at_once && idle_for_swap {
                         if !needs_reload_sync
                             && let Err(e) = g.catch_up_inner_opts(force_fence_catchup)
                             && g.pending_refresh.is_some()
@@ -16320,17 +16369,14 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                             set_last_vfs_error(format!("refresh before read failed: {e}"));
                             return ffi::SQLITE_BUSY;
                         }
-                        None
-                    } else if force_fence_catchup || g.refresh_interval_ms == 0 {
+                        start_over.then(|| Arc::clone(&state.inner))
+                    } else if at_once {
                         // Another reader currently holds SHARED: fetch off-lock and defer swap
                         // until all readers unlock!
                         Some(Arc::clone(&state.inner))
                     } else {
-                        let due = g
-                            .last_refresh
-                            .map(|t| t.elapsed() >= Duration::from_millis(g.refresh_interval_ms))
-                            .unwrap_or(true);
-                        if due {
+                        let due = g.last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_millis(g.refresh_interval_ms));
+                        if start_over || due && !g.starts_over() {
                             g.last_refresh = Some(Instant::now());
                             Some(Arc::clone(&state.inner))
                         } else {
@@ -17763,7 +17809,7 @@ fn open_dynamic_uri_state(
         ra_streams: std::array::from_fn(|_| RaStream::default()),
         ra_seq: 0,
         compacting_in_flight: Arc::new(AtomicBool::new(false)),
-        flush_gate: Arc::new(FlushGate::new()),
+        flush_gate: Arc::default(),
         bg_flush_queued: Arc::new(AtomicBool::new(false)),
         lease_poll_in_flight: Arc::new(AtomicBool::new(false)),
         refresh_in_flight: Arc::new(AtomicBool::new(false)),
@@ -17817,6 +17863,10 @@ fn open_dynamic_uri_state(
         fenced: false,
         may_be_behind: false,
         seen_snapshot: None,
+        said_deleted: 0,
+        had_manifest: false,
+        next_start: Instant::now(),
+        empty_starts: 0,
         fenced_events: 0,
         stale_pcache_blocks: 0,
         lease_handoffs: 0,
@@ -18890,7 +18940,7 @@ mod tests {
         store.reset_metrics();
         db.conn().execute("INSERT INTO ev VALUES (1, 'instant')", []).unwrap();
         until("the upload begins", &|| store.metrics_snapshot().put_requests > 0);
-        until("it is done", &|| db.stats().staged_commits == 0 && !db.state.inner.lock().flush_gate.is_active());
+        until("it is done", &|| db.stats().staged_commits == 0 && db.state.inner.lock().flush_gate.try_lock().is_some());
 
         // The upload of the first one is held back until the nine others have said OK, and then they go up together. A COMMIT that
         // waits for it takes 20 seconds. So much time is no question of how busy the machine is.
@@ -18903,7 +18953,7 @@ mod tests {
             until("the upload begins", &|| store.metrics_snapshot().put_requests > 0);
         }
         store.put_delay_ms.store(0, Ordering::Relaxed);
-        until("everything is uploaded", &|| db.stats().staged_commits == 0 && !db.state.inner.lock().flush_gate.is_active());
+        until("everything is uploaded", &|| db.stats().staged_commits == 0 && db.state.inner.lock().flush_gate.try_lock().is_some());
         assert_eq!(store.metrics_snapshot().put_requests, 2, "the nine others didn't go up together");
 
         let cold = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("pipelined-flush")).unwrap();
@@ -26289,5 +26339,39 @@ mod tests {
                 unsafe { mem_close(file) };
             }
         }
+    }
+
+    /// When a connection is closed, the report of a lost commit moves from the database to the list of the process. A flush must
+    /// find it in one of the two at any moment.
+    #[test]
+    fn the_report_of_a_loss_is_never_nowhere() {
+        let mut opts = S3VfsOptions::new("report-on-its-way");
+        opts.sync_mode = SyncMode::Batched;
+        let db = S3SqliteDb::open_with_store(Arc::new(MemStore::default()), opts).unwrap();
+        let inner = Arc::clone(&db.state.inner);
+        inner.lock().loss_unreported = true;
+        assert!(hold_unsaved(&inner));
+        // While this test has the list, the report can't get there.
+        let list = lost_while_closed().lock();
+        let (mover, begun) = (Arc::clone(&inner), Arc::new(AtomicBool::new(false)));
+        let says = Arc::clone(&begun);
+        let closes = std::thread::spawn(move || {
+            says.store(true, Ordering::SeqCst);
+            let_go_if_saved(&mover);
+        });
+        while !begun.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < until {
+            if let Some(g) = inner.try_lock_until(Instant::now() + Duration::from_millis(5)) {
+                assert!(g.loss_unreported || list.contains(&place(&g)), "a flush would say OK now");
+            }
+        }
+        drop(list);
+        closes.join().unwrap();
+        assert!(!inner.lock().loss_unreported);
+        assert!(matches!(db.flush(), Err(VfsError::Fenced)), "nobody has said it");
+        assert!(db.flush().is_ok(), "it is said once");
     }
 }

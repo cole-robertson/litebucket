@@ -9,12 +9,15 @@ pub mod local_branch;
 mod local_snapshot;
 pub mod logical;
 pub mod ltx;
+#[doc(hidden)]
+pub mod open_files;
 pub mod ops;
 pub mod overlay_logic;
 pub mod overlay_store;
 pub mod page_index;
 mod restore_base;
 pub mod runner;
+mod sync;
 pub mod vfs;
 pub mod wal_replicator;
 mod wip_copy;

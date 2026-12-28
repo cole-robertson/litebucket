@@ -30,12 +30,11 @@ use std::time::Instant;
 
 use chrono::Utc;
 use litebucket_cas::{BlockingObjectStore, S3Config, S3Error};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{EncryptionKey, sanitize_tenant_id};
 use crate::local_snapshot::{
-    LocalSnapshot, committed_wal_frames, page_size_of, read_change_counter, read_db_header,
+    LocalSnapshot, change_counter_of, committed_wal_frames, page_size_of, read_change_counter, read_db_header,
 };
 use crate::ltx::{
     BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
@@ -43,6 +42,7 @@ use crate::ltx::{
 };
 use crate::ops::{discover_remote_head_with_store, list_own_files_after};
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
+use crate::sync::Mutex;
 use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, GrowingBucket, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, encode_hot_page_ranges, hotlist_enabled_from_env,
@@ -88,6 +88,9 @@ struct PersistedWalPosition {
     /// Older releases looked for the `-wal` beside a link to the database, and so missed what was in it.
     #[serde(default)]
     follows_links: bool,
+    /// Older releases went on with SQLite's page numbers after a restore, also where the bucket counts in other pages.
+    #[serde(default)]
+    counts_our_pages: bool,
 }
 
 /// Optional mutation-testing hooks for [`WalReplicator`] (always all-false in production).
@@ -732,6 +735,7 @@ pub(crate) fn prepare_unnamed_db(
         restarted_wal: None,
         stamp_is_settled: true,
         follows_links: true,
+        counts_our_pages: true,
     };
     if let Err(e) = write_persisted_position_atomic(&wal_pos_path_for(db_path), &pos) {
         tracing::warn!(
@@ -1313,6 +1317,7 @@ impl WalReplicator {
             restarted_wal: self.restarted_wal,
             stamp_is_settled: true,
             follows_links: true,
+            counts_our_pages: true,
         };
         if let Err(e) = write_persisted_position_atomic(&pos_path, &pos) {
             tracing::warn!(
@@ -1349,6 +1354,7 @@ impl WalReplicator {
         remote_txid: u64,
         remote_commit_pages: u32,
         wal_path: &Path,
+        header: Option<[u8; 100]>,
     ) -> bool {
         if !self.config.persist_position {
             return false;
@@ -1374,7 +1380,7 @@ impl WalReplicator {
                 return false;
             }
             if pos.change_counter.is_some()
-                && read_change_counter(&self.db_path) != pos.change_counter
+                && header.map(|h| change_counter_of(&h)) != pos.change_counter
             {
                 return false;
             }
@@ -1393,6 +1399,15 @@ impl WalReplicator {
                     prefix = %self.prefix,
                     path = %self.db_path.display(),
                     "an older release wrote this bookmark, and missed the newest rows if it was given a link to the database; uploading once more"
+                );
+                return false;
+            }
+            // The position looks the same if all is well, but nearly every bucket counts in 4096 bytes.
+            if !pos.counts_our_pages && !header.is_some_and(|h| page_size_of(&h) == 4096) {
+                tracing::info!(
+                    prefix = %self.prefix,
+                    path = %self.db_path.display(),
+                    "an older release wrote this bookmark, and may have damaged the backup, as this database has another page size than 4096; uploading once more"
                 );
                 return false;
             }
@@ -1477,6 +1492,9 @@ impl WalReplicator {
         }
     }
 
+    /// The connection stays open, although that costs about four files for each database (see [`crate::open_files`]). As long as we have
+    /// one, an app that closes its database isn't the last to do so. Otherwise SQLite deletes the WAL then, and the next pass has to upload
+    /// the whole database instead of one row. If there are too few files for all databases, [`WalReplicatorPool::sync_pass`] closes it.
     fn release_read_mark(&mut self) {
         if self.read_mark_active {
             if let Some(ref conn) = self.read_mark_conn {
@@ -2051,14 +2069,20 @@ impl WalReplicator {
                             txid == 1 && local_pages <= 16 && local_pages < commit_pages;
                         if fresh_vs_populated || tx1_tiny_vs_populated {
                             return Err(VfsError::S3(S3Error::Config(format!(
-                                "refusing to overwrite populated remote DB '{}' (txid={}, {} pages) with tiny/empty local DB ({} pages). That lasts only until the local DB has grown, past 64 pages at the latest: then it replaces the backup. So stop the app at once. To get the backup back, move the local file away together with its -wal, -shm and -litebucket-pos.json: the next start restores it, unless the app creates it again first (in tenants_dir, pull it yourself). If the local DB is the right one, start once with replace_larger_backup: true (start_replicator, startReplicator) or --force-overwrite (command line), then take it out again",
+                                "refusing to overwrite populated remote DB '{}' (txid={}, {} pages) with tiny/empty local DB ({} pages). That lasts only until the local DB has grown, past 64 pages at the latest: then it replaces the backup. So stop the app at once. To get the backup back, move the local file away together with its -wal, -shm and -litebucket-pos.json: the next start restores it, unless the app creates it again first (in tenants_dir, pull it yourself). If the local DB is the right one, start once with replace_larger_backup: true (start_replicator, startReplicator) or --force-overwrite (command line), then take it out again. That counts for ALL databases and tenants of this process, so start it with only this one database (--db)",
                                 self.prefix, txid, commit_pages, local_pages
                             ))));
                         }
                     }
+                    // It can't be opened right now, for example because too many files are open. That says nothing about the position, but
+                    // it would look wrong, and the whole database would go up. The next pass looks again.
+                    let header = read_db_header(&self.db_path).map(|(header, _)| header);
+                    if header.is_none() && file_stamp(&self.db_path).is_some_and(|(_, len)| len > 0) {
+                        return Err(VfsError::S3(S3Error::Config(format!("can't read {} right now", self.db_path.display()))));
+                    }
                     self.current_txid = txid;
                     self.last_commit_pages = commit_pages;
-                    self.try_hydrate_from_persisted_position(txid, commit_pages, &wal_path);
+                    self.try_hydrate_from_persisted_position(txid, commit_pages, &wal_path, header);
                     self.try_load_page_hashes(txid, commit_pages);
                     self.begin_anew_after = cannot_be_restored.then_some(txid);
                 }
@@ -2435,33 +2459,6 @@ impl WalReplicator {
         mode: &str,
         allow_post_checkpoint: bool,
     ) -> Result<WalSyncReport, VfsError> {
-        let result = self.upload_whole_database(target_txid, parsed_wal, mode, allow_post_checkpoint);
-        if result.is_err() {
-            // The next try reads everything again anyway. Until then, the app's WAL has to be able to start over, or it
-            // grows for as long as the bucket is away.
-            self.release_read_mark();
-        }
-        result
-    }
-
-    /// Lets go of `snapshot`, but not of our place in the WAL: it takes a while until the upload is done. Without the
-    /// read-mark, the app could start the WAL over meanwhile, or SQLite deletes it when the app closes its last
-    /// connection. Then the next pass would have to upload the whole database again.
-    fn finish_and_keep_our_place(&mut self, snapshot: LocalSnapshot) -> Result<Option<(u64, u64)>, VfsError> {
-        // Without a WAL, an open read transaction would block the app's commits.
-        if snapshot.wal_mode {
-            self.pin_or_advance_read_mark();
-        }
-        snapshot.finish()
-    }
-
-    fn upload_whole_database(
-        &mut self,
-        target_txid: u64,
-        parsed_wal: Option<&CommittedWal>,
-        mode: &str,
-        allow_post_checkpoint: bool,
-    ) -> Result<WalSyncReport, VfsError> {
         self.release_read_mark();
 
         // For initial txid=1 without an active WAL overlay, reuse our streaming chunked pusher
@@ -2699,7 +2696,7 @@ impl WalReplicator {
                         .collect(),
                 );
             }
-            pre_upload_stamp = self.finish_and_keep_our_place(snapshot)?;
+            pre_upload_stamp = snapshot.finish()?;
             let ltx_bytes = encode_ltx_entries_with_key(
                 LTX_FLAG_INCREMENTAL,
                 page_size as u32,
@@ -2912,7 +2909,7 @@ impl WalReplicator {
             if compute_hashes_in_full_path {
                 built_hashes = Some(all_chunk_hashes);
             }
-            pre_upload_stamp = self.finish_and_keep_our_place(snapshot)?;
+            pre_upload_stamp = snapshot.finish()?;
 
             let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
             let hot_page_ranges = if hotlist_enabled {
@@ -3074,12 +3071,8 @@ impl WalReplicator {
                 false,
             );
         }
-        if !checkpointed {
-            if self.last_wal_header.is_some() {
-                self.pin_or_advance_read_mark();
-            } else {
-                self.release_read_mark();
-            }
+        if !checkpointed && self.last_wal_header.is_some() {
+            self.pin_or_advance_read_mark();
         }
         let compacted = self.maybe_compact();
 
@@ -3461,6 +3454,10 @@ pub struct WalReplicatorPool {
     failing: HashSet<String>,
     /// One of them is looking whether its backup can still be restored.
     looking: Arc<AtomicBool>,
+    /// How many databases may keep a connection between two passes.
+    connections: usize,
+    /// It has been said that there are too few files for all.
+    said_too_few: bool,
 }
 
 impl WalReplicatorPool {
@@ -3513,6 +3510,8 @@ impl WalReplicatorPool {
             last_good_pass: None,
             failing: HashSet::new(),
             looking: Arc::default(),
+            connections: crate::open_files::connections(),
+            said_too_few: false,
         })
     }
 
@@ -3705,6 +3704,15 @@ impl WalReplicatorPool {
         let workers = active.len().min(max_w);
         let chunk_size = active.len().div_ceil(workers);
         let mut results: Vec<Result<WalSyncReport, (String, VfsError)>> = Vec::new();
+        // If there are too few files for all, only a database with a WAL keeps its connection, and only while there is room. Nothing is
+        // lost without one: at worst, the next upload is the whole database, as after a restart.
+        let (room, too_few) = (self.connections, active.len() > self.connections);
+        // In passive mode, it keeps none anyway.
+        if too_few && !self.said_too_few && !self.config.replicator.passive_shadow && self.store.supports_parallel_io() {
+            self.said_too_few = true;
+            say_on_stderr(&crate::open_files::too_few_for(active.len()), Instant::now() + std::time::Duration::from_secs(1));
+        }
+        let open = &AtomicUsize::new(active.iter().filter(|(_, rep)| rep.read_mark_conn.is_some()).count());
 
         std::thread::scope(|s| {
             let mut handles = Vec::new();
@@ -3712,7 +3720,17 @@ impl WalReplicatorPool {
                 handles.push(s.spawn(move || {
                     let mut local_out = Vec::with_capacity(chunk.len());
                     for (pfx, rep) in chunk.iter_mut() {
-                        match rep.sync_once() {
+                        let new = usize::from(rep.read_mark_conn.is_none());
+                        let result = rep.sync_once();
+                        if too_few && rep.read_mark_conn.is_some() {
+                            let now = open.fetch_add(new, Ordering::AcqRel) + new;
+                            if rep.last_wal_header.is_none() || now > room {
+                                rep.release_read_mark();
+                                rep.read_mark_conn = None;
+                                open.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        match result {
                             Ok(r) => local_out.push(Ok(r)),
                             Err(e) => local_out.push(Err((pfx.clone(), e))),
                         }
@@ -4095,6 +4113,10 @@ mod tests {
 
         fn starts(&self, store: &Arc<MemStore>, key: Option<EncryptionKey>, force: bool) -> Result<WalSyncReport, VfsError> {
             self.app.execute("INSERT INTO t (v) VALUES ('a secret')", []).unwrap();
+            self.replicator("app.db", store, key, force).sync_once()
+        }
+
+        fn replicator(&self, file: &str, store: &Arc<MemStore>, key: Option<EncryptionKey>, force: bool) -> WalReplicator {
             let config = WalReplicatorConfig {
                 persist_position: true,
                 position_dir: Some(self.dir.join(format!("{:p}", Arc::as_ptr(store)))),
@@ -4103,7 +4125,7 @@ mod tests {
                 ..WalReplicatorConfig::default()
             };
             std::fs::create_dir_all(config.position_dir.as_ref().unwrap()).unwrap();
-            WalReplicator::with_config(Arc::clone(store) as _, self.dir.join("app.db"), "app", key, config).sync_once()
+            WalReplicator::with_config(Arc::clone(store) as _, self.dir.join(file), "app", key, config)
         }
 
         /// Whether a restore with this key brings back what the app has now.
@@ -4156,6 +4178,43 @@ mod tests {
             // A new key, and the old one as the previous one.
             server.starts(&store, Some(key_no(2).with_previous(key_no(1))), false).unwrap();
             assert!(server.is_restored_with(&store, Some(key_no(2).with_previous(key_no(1)))), "{rows} rows, {commits} commits");
+        }
+    }
+
+    /// For example because too many files are open. Its position would look wrong, and the whole database would go up.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_that_cant_be_opened_right_now_keeps_its_position() {
+        use std::os::unix::fs::PermissionsExt;
+        for noted_by_an_older_release in [false, true] {
+            let (server, store) = (Server::new(100), Arc::new(MemStore::default()));
+            server.starts(&store, None, false).unwrap();
+            server.app.execute("INSERT INTO t (v) VALUES ('one more')", []).unwrap();
+            // A copy, because SQLite takes a file again that this process still has open.
+            let (file, copy) = (server.dir.join("app.db"), server.dir.join("copy.db"));
+            std::fs::copy(&file, &copy).unwrap();
+            std::fs::copy(wal_path_for(&file), wal_path_for(&copy)).unwrap();
+            let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+            std::fs::File::options().write(true).open(&copy).unwrap().set_modified(time).unwrap();
+            let mut replicator = server.replicator("copy.db", &store, None, false);
+            let noted = std::fs::read(server.replicator("app.db", &store, None, false).position_file_path()).unwrap();
+            let mut position: serde_json::Value = serde_json::from_slice(&noted).unwrap();
+            if noted_by_an_older_release {
+                position.as_object_mut().unwrap().remove("counts_our_pages").unwrap();
+            }
+            std::fs::write(replicator.position_file_path(), position.to_string()).unwrap();
+
+            let (before, may) = (all(&store), |mode| std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(mode)).unwrap());
+            may(0o000);
+            if std::fs::File::open(&copy).is_ok() {
+                return; // root may open everything
+            }
+            replicator.sync_once().unwrap_err();
+            assert_eq!(all(&store), before);
+            may(0o600);
+            let next = replicator.sync_once().unwrap();
+            assert!(next.pages_shipped < next.commit_pages as usize / 2, "{} of {}", next.pages_shipped, next.commit_pages);
+            assert!(server.is_restored_with(&store, None));
         }
     }
 
@@ -5273,7 +5332,8 @@ mod tests {
             "move the local file away together with its -wal, -shm and -litebucket-pos.json: the next start restores it, \
              unless the app creates it again first",
             "start once with replace_larger_backup: true (start_replicator, startReplicator) or --force-overwrite \
-             (command line), then take it out again",
+             (command line), then take it out again. That counts for ALL databases and tenants of this process, so start it \
+             with only this one database (--db)",
         ] {
             assert!(err.to_string().contains(part), "{err}");
         }
@@ -5314,6 +5374,61 @@ mod tests {
 
     fn count_rows(path: &Path) -> i64 {
         Connection::open(path).unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap()
+    }
+
+    /// With 1,024 open files and 1,000 databases, most backups stood still.
+    #[test]
+    fn databases_share_the_connections_that_there_is_room_for() {
+        let dir = std::env::temp_dir().join(format!("lb-wal-share-{}", uuid::Uuid::new_v4()));
+        let (tenants, store) = (dir.join("tenants"), Arc::new(MemStore::default()));
+        std::fs::create_dir_all(&tenants).unwrap();
+        let config = ReplicatePoolConfig { tenants_dir: Some(tenants.clone()), replicator: WalReplicatorConfig::default(), ..Default::default() };
+        let mut pool = WalReplicatorPool::new(store.clone(), None, config);
+        pool.connections = 3;
+        // An app that opens database `n` and writes a row.
+        let write = |n: usize| {
+            let app = open_local_sqlite(&tenants.join(format!("t{n}.sqlite3"))).unwrap();
+            app.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
+            app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS t (x); INSERT INTO t VALUES (1)").unwrap();
+            app
+        };
+        let pass = |pool: &mut WalReplicatorPool| {
+            let modes: Vec<_> = pool.sync_pass().into_iter().map(|r| r.unwrap().mode).collect();
+            (modes, pool.replicators.values().filter(|r| r.read_mark_conn.is_some()).count())
+        };
+        // Each time that an app closes its database costs a whole upload, as in v0.8.1. SQLite deletes the WAL then, and we keep no connection.
+        for expected in ["bootstrap", "wal_reset_sync", "wal_reset_sync"] {
+            (0..3).for_each(|n| drop(write(n)));
+            assert_eq!(pass(&mut pool), (vec![expected.to_string(); 3], 0));
+        }
+        // These apps keep theirs open, and they all fit. So each pass only uploads the new rows, and each database has its connection.
+        let mut apps: Vec<_> = (0..3).map(write).collect();
+        for _ in 0..3 {
+            assert_eq!(pass(&mut pool), (vec!["incremental_wal".to_string(); 3], 3));
+            apps.iter().for_each(|app| app.execute_batch("INSERT INTO t VALUES (4)").unwrap());
+        }
+        // Too many: those without a WAL keep nothing, and pay with whole uploads.
+        for expected in ["bootstrap", "wal_reset_sync", "wal_reset_sync"] {
+            (3..7).for_each(|n| drop(write(n)));
+            let (modes, open) = pass(&mut pool);
+            assert_eq!((&modes[3..], open), ([expected; 4].map(String::from).as_slice(), 3));
+        }
+        // All are written to at the same time, and their apps keep them open. Some start their WAL over, some close.
+        apps.extend((3..7).map(write));
+        for round in 0..6 {
+            assert!(pass(&mut pool).1 <= 3);
+            apps[round].execute_batch("INSERT INTO t VALUES (2); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES (3)").unwrap(); // or it's busy
+            apps[(round + 1) % 7] = write((round + 1) % 7);
+            apps.iter().for_each(|app| app.execute_batch("INSERT INTO t VALUES (4)").unwrap());
+        }
+        drop(apps);
+        assert!(pass(&mut pool).1 <= 3);
+        for n in 0..7 {
+            let back = dir.join(format!("back{n}"));
+            crate::pull_sqlite_file_with_store(store.clone(), &format!("tenants/t{n}"), &back, None).unwrap();
+            assert_eq!(count_rows(&back), count_rows(&tenants.join(format!("t{n}.sqlite3"))), "t{n}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The app waits for the file, and opens it as soon as it has its name.

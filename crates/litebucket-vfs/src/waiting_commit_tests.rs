@@ -376,7 +376,8 @@ fn a_commit_that_another_upload_took_along_fails_with_it() {
     app.conn().execute_batch(TABLES).unwrap();
     app.flush().unwrap();
     let inner = Arc::clone(&app.state.inner);
-    let gate = inner.lock().flush_gate.acquire();
+    let gate = Arc::clone(&inner.lock().flush_gate);
+    let held = gate.lock();
     let f = upload(&inner); // has to wait, and comes first
     sleep(Duration::from_millis(100));
     let (_, other) = open(&bucket, |_| ());
@@ -386,7 +387,7 @@ fn a_commit_that_another_upload_took_along_fails_with_it() {
     inner.lock().flush_max_pages = 1;
     let x = commit(app);
     wait_until("X's pages wait", || inner.lock().has_staged());
-    drop(gate);
+    drop(held);
     let (said, app) = x.recv_timeout(Duration::from_secs(20)).expect("COMMIT hangs");
     assert!(matches!(f.join().unwrap(), Err(VfsError::Fenced)), "F didn't take X along");
     assert!(said.is_err(), "COMMIT said OK");
