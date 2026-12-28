@@ -61,7 +61,7 @@ pub(crate) struct LocalSnapshot {
     /// Holds the read transaction, and the only descriptor pages are read through.
     conn: Mutex<Connection>,
     path: PathBuf,
-    pub(crate) wal_mode: bool,
+    wal_mode: bool,
     pub(crate) page_size: usize,
     pub(crate) file_len: u64,
     main_pages: u32,

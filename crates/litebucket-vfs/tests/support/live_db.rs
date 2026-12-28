@@ -19,25 +19,17 @@ pub type Hook = Box<dyn FnMut(usize) + Send>;
 pub struct HookStore {
     /// Answer every request with a 503.
     pub down: AtomicBool,
-    /// Refuse every upload of a commit.
-    pub no_commits: AtomicBool,
     pub bytes_up: AtomicUsize,
     objects: Mutex<BTreeMap<String, (Vec<u8>, String)>>,
     puts: AtomicUsize,
     chunk_puts: AtomicUsize,
     hook: Mutex<Option<Hook>>,
-    commit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl HookStore {
     pub fn set_hook(&self, hook: impl FnMut(usize) + Send + 'static) {
         self.chunk_puts.store(0, Ordering::SeqCst);
         *self.hook.lock() = Some(Box::new(hook));
-    }
-
-    /// Runs once, when the next commit is uploaded. By then, a full upload has read the last page of the database.
-    pub fn at_the_next_commit(&self, hook: impl FnOnce() + Send + 'static) {
-        *self.commit_hook.lock() = Some(Box::new(hook));
     }
 
     pub fn clear_hook(&self) {
@@ -78,13 +70,6 @@ impl BlockingObjectStore for HookStore {
             if let Some(hook) = self.hook.lock().as_mut() {
                 hook(n);
             }
-        }
-        if key.contains("/ltx/") {
-            if self.no_commits.load(Ordering::SeqCst) {
-                return Err(S3Error::Status { status: 403, key: key.into(), body: "AccessDenied".into() });
-            }
-            let hook = self.commit_hook.lock().take();
-            hook.into_iter().for_each(|hook| hook());
         }
         self.bytes_up.fetch_add(body.len(), Ordering::SeqCst);
         let etag = format!("\"{}\"", self.puts.fetch_add(1, Ordering::SeqCst));
