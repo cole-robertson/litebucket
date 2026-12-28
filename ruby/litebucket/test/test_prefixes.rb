@@ -682,7 +682,7 @@ class PrefixesTest < Minitest::Test
       with_env({}) { assert_equal [200, meant], ask.(prefix: given), given.inspect }
     end
     ["tenants/%{tenant}/main", "/tenants//%{tenant}/main/"].each do |template|
-      with_env({}) { assert_equal [200, ["tenants/acme/main"]], ask.(prefix_template: template, tenant_resolver: ->(_) { "Acme" }) }
+      with_env({}) { assert_equal [200, ["tenants/Acme/main"]], ask.(prefix_template: template, tenant_resolver: ->(_) { "Acme" }) }
     end
     # One that is refused stops at the start.
     ["a/../b", "a\nb", "a\\b"].each do |name|

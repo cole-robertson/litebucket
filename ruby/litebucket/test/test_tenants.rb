@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
-# `shred_tenant!` and `tenant_exists?` mean the customer whose database `tenanted_database_uri` opens, and nobody else. Each
-# test opens the databases by that address first. Needs `node`, for the in-memory S3 server.
+# `shred_tenant!`, `tenant_exists?` and the middleware that forwards writes mean the customer whose database
+# `tenanted_database_uri` opens, and nobody else. Most tests open the databases by that address first. Needs `node`, for the in-memory S3 server.
 
 require "minitest/autorun"
 require "net/http"
@@ -175,6 +175,137 @@ class TenantsTest < Minitest::Test
     assert_equal [false, true], %w[Acme acme].map { |name| LiteBucket.tenant_exists?(name, template: "app/{tenant}/db") }
   end
 
+  # `WriteForwardingMiddleware`: a server that gets a write from another one uploads the customer's commit before it answers.
+  def test_a_forwarded_write_is_uploaded_before_the_answer
+    names = ["Acme", "acme", "shop.example.com"]
+    uri = LiteBucket.tenanted_database_uri(per_tenant_key: false, flush_ms: 0) # nothing is uploaded by itself
+    open = names.to_h { |name| [name, SQLite3::Database.new(format(uri, tenant: name), flags: FLAGS)] }
+    # Not with `create`: whoever has to wait for the lease of another connection uploads the next commit at once.
+    open.each_value { |db| db.execute("CREATE TABLE who (owner TEXT)") }
+    LiteBucket.flush_all!
+    commits = -> { names.to_h { |name| [name, files("tenants/#{name}/main/").grep(%r{/ltx/})] } }
+    app = lambda do |env|
+      before = commits.call
+      open.fetch(env["tenant"]).execute("INSERT INTO who VALUES ('new')")
+      assert_equal before, commits.call, "it was uploaded by itself"
+      [200, {}, []]
+    end
+    middleware = LiteBucket::WriteForwardingMiddleware.new(app, tenant_resolver: ->(env) { env["tenant"] }, forward_secret: "secret")
+    forwarded = middleware.send(:forward_loop_token)
+    names.each do |name|
+      before = commits.call
+      middleware.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/", "tenant" => name, "HTTP_X_LITEBUCKET_FORWARDED" => forwarded)
+      after = commits.call
+      assert_equal [name], names.reject { |other| before[other] == after[other] }
+    end
+  ensure
+    open&.each_value(&:close)
+  end
+
+  def test_a_write_goes_to_the_server_that_writes_this_customers_database
+    asked = []
+    replaced = %i[write_owner_addr effective_txid].to_h { |name| [name, LiteBucket.method(name)] }
+    LiteBucket.define_singleton_method(:write_owner_addr) { |prefix = nil| asked << prefix && nil }
+    LiteBucket.define_singleton_method(:effective_txid) { |_ = nil| 42 }
+    middleware = LiteBucket::WriteForwardingMiddleware.new(
+      ->(_) { [200, {}, []] }, prefix: "central", tenant_resolver: ->(env) { env["tenant"] }, forward_secret: "secret", ryw_cookie: true
+    )
+    cookies = ["Acme", "acme", "shop.example.com", "Müller", nil, "", false].map do |name|
+      _, headers, = middleware.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/", "tenant" => name)
+      headers["set-cookie"] && headers["set-cookie"][/@([^;]+)/, 1].to_s
+    end
+    databases = ["tenants/Acme/main", "tenants/acme/main", "tenants/shop.example.com/main", "tenants/Müller/main", "central", "central", "central"]
+    assert_equal databases, asked
+    # A cookie can't have every name. Then there is none, and the next page may show the write half a second later.
+    assert_equal databases.map { |name| name if name.ascii_only? }, cookies
+  ensure
+    replaced&.each { |name, original| LiteBucket.define_singleton_method(name, original) }
+  end
+
+  def test_a_template_that_mixes_up_customers_is_refused_at_the_start
+    start = ->(template, resolver) { LiteBucket::WriteForwardingMiddleware.new(->(_) { [200, {}, []] }, prefix_template: template, tenant_resolver: resolver) }
+    ["tenants/main", "%{tenant}/%{tenant}"].each do |template|
+      assert_match(/only once/, assert_raises(ArgumentError) { start.(template, ->(_) { "acme" }) }.message)
+      start.(template, nil) # nobody uses it
+    end
+    ["a/%{tenant}", "", nil].each do |template|
+      assert_equal 200, start.(template, ->(_) { "acme" }).call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/").first, template.inspect
+    end
+  end
+
+  # In Rails, `Rack::MethodOverride` has read a form before. The other server saved an empty row and said 201.
+  def test_the_whole_body_reaches_the_other_server
+    require "puma"
+    require "puma/server"
+    require "rack"
+    create("Acme")
+    written = Mutex.new
+    # What was sent, as the app sees it.
+    app = lambda do |env|
+      request = Rack::Request.new(env)
+      sent = request.media_type == "application/json" ? JSON.parse(request.body.read) : request.POST
+      file = sent.dig("file", :tempfile)&.read
+      written.synchronize { connect("Acme", DEFAULT) { |db| db.execute("INSERT INTO who VALUES (?)", [[request.request_method, sent["name"], file].join("|")]) } }
+      [201, {}, ["written"]]
+    end
+    other = Puma::Server.new(Rack::MethodOverride.new(app), nil, min_threads: 1, max_threads: 2)
+    port = other.add_tcp_listener("127.0.0.1", 0).addr[1]
+    other.run
+    ENV["LITEBUCKET_ALLOWED_PEERS"] = "127.0.0.1"
+    there = "http://127.0.0.1:#{port}"
+    rows = -> { connect("Acme", DEFAULT) { |db| db.execute("SELECT owner FROM who").flatten } }
+    long = "x" * 200_000
+    file = ["--b", 'Content-Disposition: form-data; name="name"', "", "ä", "--b", 'Content-Disposition: form-data; name="file"; filename="a.txt"', "", long, "--b--", ""].join("\r\n")
+    form = "application/x-www-form-urlencoded"
+    bodies = {
+      [form, "name=a%26b&more=1"] => "POST|a&b|",
+      ["multipart/form-data; boundary=b", file] => "POST|ä|#{long}",
+      ["application/json", '{"name":"ä"}'] => "POST|ä|",
+      [form, ""] => "POST||"
+    }
+    # Who has read it before us. `Rack::MethodOverride` only reads forms.
+    before = {
+      "nobody" => ->(ours) { ours },
+      "Rack::MethodOverride" => ->(ours) { Rack::MethodOverride.new(ours) },
+      "somebody else" => ->(ours) { ->(env) { env["rack.input"].read && ours.call(env) } }
+    }
+    without = lambda do |io, *names|
+      Object.new.tap { |input| (%i[read gets each rewind] - names).each { |name| input.define_singleton_method(name) { |*args, &block| io.send(name, *args, &block) } } }
+    end
+    # In Rack 3, an input doesn't have to be one that can be read twice.
+    inputs = {
+      "can be read again" => ->(io) { io },
+      "without rewind" => ->(io) { without.(io, :rewind) },
+      "rewind fails" => ->(io) { without.(io, :rewind).tap { |input| input.define_singleton_method(:rewind) { raise Errno::ESPIPE } } }
+    }
+    inputs = inputs.first(1).to_h if Rack.release.to_i < 3 # Rack 2 itself calls `rewind`
+    check = lambda do |address, here|
+      ours = LiteBucket::WriteForwardingMiddleware.new(here, owner_resolver: -> { address }, forward_secret: "secret")
+      before.to_a.product(inputs.to_a, bodies.to_a, [true, false]) do |(who, stack), (kind, input), ((type, body), row), has_length|
+        next if !has_length && who == "somebody else" # then nobody can know that there was something
+
+        env = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/", "CONTENT_TYPE" => type, "rack.input" => input.(StringIO.new(body.b)) }
+        env["CONTENT_LENGTH"] = body.bytesize.to_s if has_length
+        is_gone = !body.empty? && kind != "can be read again" && (who == "somebody else" || (who != "nobody" && type != "application/json"))
+        had = rows.().size
+        status, _, answer = stack.(ours).call(env)
+        assert_equal [is_gone ? 500 : 201, is_gone ? [] : [row]], [status, rows.().drop(had)], "#{who}, #{kind}, #{type}, length: #{has_length}: #{answer.join[0, 300]}"
+        assert_match(/its body was read before/, answer.join) if is_gone
+      end
+      had = rows.().size
+      body = "_method=put&name=a"
+      before["Rack::MethodOverride"].(ours).call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/", "CONTENT_TYPE" => form, "CONTENT_LENGTH" => body.bytesize.to_s, "rack.input" => StringIO.new(body))
+      assert_equal ["PUT|a|"], rows.().drop(had)
+    end
+    check.(there, ->(_) { flunk("it has to be done on the other server") })
+    # That one is gone, so it's done here, with the whole body.
+    other.stop(true)
+    check.(there, app)
+  ensure
+    ENV.delete("LITEBUCKET_ALLOWED_PEERS")
+    other&.stop(true)
+  end
+
   private
 
   # What `activerecord-tenanted` does with the address in config/database.yml.
@@ -186,6 +317,7 @@ class TenantsTest < Minitest::Test
     end
     uri += "&async_compact=0" # so that nothing changes in the bucket after the last commit
     db = SQLite3::Database.new(uri, flags: FLAGS)
+    db.busy_timeout = 5000 # the connection before this one may still be giving back the lease
     yield db
   ensure
     db&.close
