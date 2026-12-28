@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
@@ -18,10 +18,14 @@ use parking_lot::RwLock;
 struct MemStore {
     objects: RwLock<BTreeMap<String, (Vec<u8>, String)>>,
     seq: AtomicU64,
+    refuses_uploads: AtomicBool,
 }
 
 impl MemStore {
     fn put(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        if self.refuses_uploads.load(Ordering::SeqCst) {
+            return Err(S3Error::Status { status: 403, key: key.into(), body: String::new() });
+        }
         let etag = format!("\"e{}\"", self.seq.fetch_add(1, Ordering::Relaxed));
         self.objects.write().insert(key.into(), (body, etag.clone()));
         Ok(etag)
@@ -370,4 +374,39 @@ fn a_change_to_one_of_two_databases_after_a_big_rollback_says_ok() {
         }
     }
     assert!(wrong.is_empty(), "{} problems:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The safety net has a second reason: a `COMMIT` that has really failed. Over two databases, SQLite doesn't put everything back then, and
+/// an empty transaction must not take the net away. The next commit was built on pages that had never been saved, and nobody could
+/// open the database any more.
+#[test]
+fn a_failed_commit_over_two_databases_leaves_the_net_there() {
+    for journal in ["DELETE", "TRUNCATE"] {
+        let stores = [Arc::new(MemStore::default()), Arc::new(MemStore::default())];
+        let [db, other] = [0, 1].map(|n| open(&stores[n], SETUPS[0]));
+        let c = db.conn();
+        c.execute_batch(SEED).unwrap();
+        other.conn().execute_batch(SEED).unwrap();
+        c.execute("ATTACH ?1 AS o", [other.conn().path().unwrap()]).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA o.cache_size = 20; PRAGMA locking_mode = EXCLUSIVE; PRAGMA main.journal_mode = {journal}; PRAGMA o.journal_mode = {journal};
+             BEGIN IMMEDIATE; UPDATE main.t SET v = v || printf('%0300d', id); UPDATE o.t SET v = v || printf('%0300d', id)"
+        ))
+        .unwrap();
+        stores[0].refuses_uploads.store(true, Ordering::SeqCst);
+        c.execute_batch("COMMIT").unwrap_err();
+        stores[0].refuses_uploads.store(false, Ordering::SeqCst);
+        let mut said_ok = Vec::new();
+        for id in 7001..7004 {
+            for sql in ["BEGIN IMMEDIATE; COMMIT".into(), format!("BEGIN IMMEDIATE; INSERT INTO main.t VALUES ({id}, 0, 'later'); COMMIT")] {
+                match c.execute_batch(&sql) {
+                    Ok(()) if sql.contains("INSERT") => said_ok.push(id),
+                    Err(_) if !c.is_autocommit() => c.execute_batch("ROLLBACK").unwrap(),
+                    _ => {}
+                }
+            }
+        }
+        let there: Vec<i64> = rows(open(&stores[0], SETUPS[0]).conn()).iter().map(|r| r.0).filter(|id| *id > 7000).collect();
+        assert_eq!(there, said_ok, "{journal}");
+    }
 }
