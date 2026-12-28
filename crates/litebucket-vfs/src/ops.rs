@@ -13,6 +13,7 @@ use litebucket_cas::fork::PerProcess;
 use litebucket_cas::{BlockingObjectStore, BlockingS3Client, ListedObject, S3Config, S3Error};
 use serde::{Deserialize, Serialize};
 
+use crate::cache::SharedRamCache;
 use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
 pub use crate::logical::{
     LogicalDiffResult, LogicalMergeOptions, LogicalMergePlan, MergeConflict, MergeConflictPolicy,
@@ -1020,6 +1021,16 @@ pub fn clone_sqlite_prefix_with_store_keys(
     })
 }
 
+/// For `restore` and `rekey`, which check the whole database first. That follows every index and so jumps around the file: with the
+/// usual 4 MB they download the same pages again and again.
+///
+/// All of them share 256 MB, however many run at once. `promote`, `merge` and `repair` don't use it: they need a lot of memory
+/// themselves later on, and with this on top some would no longer fit into a container with 512 MB.
+fn cache_for_a_whole_check() -> SharedRamCache {
+    static CACHE: PerProcess<SharedRamCache> = PerProcess::new();
+    CACHE.get_or_init(|| SharedRamCache::new(256 << 20)).clone()
+}
+
 /// Non-destructive in-place PITR restore: reads the exact historical database state at `pin_txid`
 /// and appends it as the next monotonic `txid = head + 1` in `target_prefix` (preserving full
 /// prior history so even a restore can be undone!).
@@ -1031,6 +1042,7 @@ pub fn restore_in_place_with_store(
 ) -> Result<CloneReport, VfsError> {
     // 1. Open exact historical state at `pin_txid` and verify integrity before restoring
     let mut old_opts = S3VfsOptions::new(prefix);
+    old_opts.shared_ram_cache = Some(cache_for_a_whole_check());
     old_opts.pin_txid = Some(pin_txid);
     old_opts.encryption_key = encryption_key.clone();
     let old_db = S3SqliteDb::open_with_store(Arc::clone(&store), old_opts)?;
@@ -1332,6 +1344,7 @@ fn rekey_prefix_wrapped(
     takes_own_key(before.as_ref().is_some_and(|m| m.wrapped_dek.is_some()))?;
     let existing_chunk_pages = before.map(|m| m.chunk_pages).filter(|&cp| cp > 0);
     let mut opts = S3VfsOptions::new(prefix);
+    opts.shared_ram_cache = Some(cache_for_a_whole_check());
     opts.encryption_key = Some(reader_key);
     opts.allow_plaintext_read = migrating_from_plaintext;
     opts.mutant_hooks = mutant_hooks;
