@@ -2497,7 +2497,7 @@ impl DbInner {
     }
 
     /// Nobody has looked for ten times `refresh_ms`, or for a second if that's longer. While an app is in use, the background looks more
-    /// often than that: with the lease, at least every eight times, until it was quiet for 30 seconds. In an outage, nobody waits.
+    /// often than that: with the lease, at least every eight times, until it was quiet for 60 seconds. In an outage, nobody waits.
     ///
     /// Or a `COMMIT` was refused without an answer, and nobody has looked since. Until then, whoever has begun to read can't write.
     fn look_is_overdue(&self) -> bool {
@@ -4507,6 +4507,11 @@ impl DbInner {
     /// without a look at the lease.
     fn needs_write_lease(&self) -> bool {
         self.writer_owner.is_some() || self.has_staged() || !self.flushing_pages.is_empty()
+    }
+
+    /// Nobody has used this database for so long that the background doesn't look any more either, and nothing here needs the lease.
+    fn gives_the_lease_back(&self) -> bool {
+        standby_idle_timeout().is_some_and(|quiet| self.last_activity_at.elapsed() >= quiet) && !self.needs_write_lease() && !self.yielding
     }
 
     /// Some commit is acknowledged and not in the bucket yet.
@@ -13552,6 +13557,7 @@ enum LeaseClaim {
 }
 
 /// Who wants the write lease.
+#[derive(Clone, Copy)]
 struct Claimant<'a> {
     node_id: &'a str,
     advertise_addr: Option<&'a str>,
@@ -13764,6 +13770,13 @@ const RENEWAL_TRIES: u32 = 8;
 
 /// Renews the lease in time. `Some`: another container waits for it, and the handover has to run.
 fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
+    let g = arc.lock();
+    if g.gives_the_lease_back() {
+        // Renewing it costs more than a request a second, day and night, for each such database.
+        release_write_lease(arc, g, true);
+        return None;
+    }
+    drop(g);
     let started = Instant::now();
     let (held, epoch, prev_held_until, prev_etag, s3, lock_key, node_id, advertise_addr, ttl_ms) = {
         let g = arc.lock();
@@ -14090,7 +14103,7 @@ impl Handover {
 /// Immediately release `{prefix}/write_lock.json` if owned by this process (called on graceful
 /// shutdown / `flush_all_open_dbs`) so an overlapping container takes over without waiting for TTL.
 fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
-    release_write_lease(inner, inner.lock());
+    release_write_lease(inner, inner.lock(), false);
     let_others_give_it_back(inner);
 }
 
@@ -14143,7 +14156,7 @@ fn release_write_lease_unless_needed(inner: &Arc<Mutex<DbInner>>) {
     {
         let g = inner.lock();
         if ends || !g.needs_write_lease() {
-            release_write_lease(inner, g);
+            release_write_lease(inner, g, false);
         }
     }
     if ends {
@@ -14151,7 +14164,8 @@ fn release_write_lease_unless_needed(inner: &Arc<Mutex<DbInner>>) {
     }
 }
 
-fn release_write_lease(inner: &Arc<Mutex<DbInner>>, mut g: MutexGuard<'_, DbInner>) {
+/// `stays`: this process goes on, and can write again at any time.
+fn release_write_lease(inner: &Arc<Mutex<DbInner>>, mut g: MutexGuard<'_, DbInner>, stays: bool) {
     // A handover is under way, and still uploads commits that said OK. It gives the lease back once they are saved.
     if g.yielding && (g.has_staged() || !g.flushing_pages.is_empty()) {
         return;
@@ -14163,15 +14177,16 @@ fn release_write_lease(inner: &Arc<Mutex<DbInner>>, mut g: MutexGuard<'_, DbInne
     }
     g.giving_back += 1;
     // A transaction that is open, or in the middle of its COMMIT, can still upload.
-    let in_doubt = g.upload_in_doubt() || g.writer_owner.is_some();
+    let our_name = g.upload_in_doubt() || g.writer_owner.is_some() || stays;
     let (s3, lock_key) = (Arc::clone(&g.s3), g.write_lock_key());
     let (node_id, epoch) = (g.node_id.clone(), g.lease_epoch);
     drop(g);
-    give_lease_back(s3.as_ref(), &lock_key, &node_id, epoch, in_doubt);
+    give_lease_back(s3.as_ref(), &lock_key, &node_id, epoch, our_name);
     inner.lock().giving_back -= 1;
 }
 
-fn give_lease_back(s3: &dyn BlockingObjectStore, lock_key: &str, node_id: &str, epoch: u64, in_doubt: bool) {
+/// `our_name`: it runs out under our name instead of being free.
+fn give_lease_back(s3: &dyn BlockingObjectStore, lock_key: &str, node_id: &str, epoch: u64, our_name: bool) {
     let started = Instant::now();
     for _ in 0..RENEWAL_TRIES {
         let Ok(obj) = s3.get_object(lock_key) else { return };
@@ -14180,9 +14195,10 @@ fn give_lease_back(s3: &dyn BlockingObjectStore, lock_key: &str, node_id: &str, 
         if rec.owner != node_id || rec.epoch != epoch {
             return;
         }
-        // In doubt: let it expire under our name, so the next owner sees an unclean takeover.
-        let has_yield = rec.yield_to.is_some() && !in_doubt;
-        let next_owner = if in_doubt { node_id.to_string() } else { rec.yield_to.unwrap_or_default() };
+        // In doubt, or if we stay: let it expire under our name, so the next owner knows that it isn't alone. With a free lease, it would
+        // say OK from memory at once, and if it were cut off then, we would write over those commits.
+        let has_yield = rec.yield_to.is_some() && !our_name;
+        let next_owner = if our_name { node_id.to_string() } else { rec.yield_to.unwrap_or_default() };
         let now = Utc::now().timestamp_millis();
         let released = WriteLockRecord {
             owner: next_owner,
@@ -14410,24 +14426,34 @@ fn ensure_write_lease_unlocked(
     let claimant = Claimant { node_id: &node_id, advertise_addr: advertise_addr.as_deref(), ttl_ms, last_epoch, insist, stuck };
     let claim = match held {
         Some(epoch) => LeaseClaim::Claimed { written: None, epoch, shared: false },
-        None => try_claim_or_request_yield(&s3, &lock_key, claimant, |last| {
-            let mut g = inner.lock();
-            g.unclean_takeover = true;
-            let db = g.prefix.trim_matches('/').to_string();
-            // It has run out, and the owner itself wrote down that commits wait there. Without that, a healthy process can
-            // just have been too slow. One that ends gives the lease back, even if it isn't sure about its last upload.
-            let last = last.filter(|last| last.expires_at_ms != 0 && g.sync_mode == SyncMode::Batched);
-            drop(g);
-            if let Some((last, unsaved)) = last.and_then(|last| Some((last, last.unsaved.filter(|n| *n > 0)?))) {
-                let line = format!(
-                    "{db}: the process that had the write lease before ({}) hasn't given it back in time. It was \
-                     killed, can't reach the bucket, has had a transaction open for too long, or its clock is seconds \
-                     behind ours. Commits that said OK there and weren't uploaded may be lost. As far as we know: {unsaved}.",
-                    last.owner
-                );
-                say_on_stderr(&line, Instant::now());
+        None => {
+            let claim = || {
+                try_claim_or_request_yield(&s3, &lock_key, claimant, |last| {
+                    let mut g = inner.lock();
+                    g.unclean_takeover = true;
+                    let db = g.prefix.trim_matches('/').to_string();
+                    // It has run out, and the owner itself wrote down that commits wait there. Without that, a healthy process can
+                    // just have been too slow. One that ends gives the lease back, even if it isn't sure about its last upload.
+                    let last = last.filter(|last| last.expires_at_ms != 0 && g.sync_mode == SyncMode::Batched);
+                    drop(g);
+                    if let Some((last, unsaved)) = last.and_then(|last| Some((last, last.unsaved.filter(|n| *n > 0)?))) {
+                        let line = format!(
+                            "{db}: the process that had the write lease before ({}) hasn't given it back in time. It was \
+                             killed, can't reach the bucket, has had a transaction open for too long, or its clock is seconds \
+                             behind ours. Commits that said OK there and weren't uploaded may be lost. As far as we know: {unsaved}.",
+                            last.owner
+                        );
+                        say_on_stderr(&line, Instant::now());
+                    }
+                })
+            };
+            match claim() {
+                // It has just changed, for example because we are giving it back ourselves. SQLite only tries again by itself if the
+                // transaction hasn't read anything yet.
+                LeaseClaim::Busy { owner_id: None, .. } => claim(),
+                claim => claim,
             }
-        }),
+        }
     };
     match claim {
         LeaseClaim::Claimed { mut written, epoch, shared } => {
@@ -14667,7 +14693,7 @@ const GLOBAL_FLUSH_WORKERS: usize = 4;
 const GLOBAL_BG_WORKERS: std::ops::RangeInclusive<usize> = 4..=16;
 
 fn standby_idle_timeout() -> Option<Duration> {
-    let secs = env_parse::<u64>("LITEBUCKET_STANDBY_IDLE_SECS").unwrap_or(30);
+    let secs = env_parse::<u64>("LITEBUCKET_STANDBY_IDLE_SECS").unwrap_or(60);
     if secs == 0 {
         None
     } else {
@@ -14900,7 +14926,7 @@ fn ensure_global_scheduler_started() {
                             let held = g.lease_held_until.is_some();
                             if !held {
                                 // Activity-gated standby polling: active tenants stay fresh in
-                                // background, while dormant tenants idle > 30s stop burning R2
+                                // background, while dormant tenants idle > 60s stop burning R2
                                 // LIST/GET requests until the next query touches them!
                                 let recently_active = idle_limit
                                     .map(|lim| g.last_activity_at.elapsed() < lim)

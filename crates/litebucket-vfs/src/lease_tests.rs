@@ -452,6 +452,83 @@ fn a_lease_is_given_back_between_many_wishes() {
     }
 }
 
+fn quiet_for(inner: &Arc<Mutex<DbInner>>, secs: u64) {
+    inner.lock().last_activity_at = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+}
+
+/// Without a use for 60 seconds, it stops paying for the lease. Not while it still needs it.
+#[test]
+fn a_quiet_database_gives_its_lease_back() {
+    let (store, db, inner) = owner_with_a_waiting_commit();
+    let keeps = |why: &str, secs: u64| {
+        quiet_for(&inner, secs);
+        poll_write_lease_unlocked(&inner);
+        assert!(inner.lock().lease_held_until.is_some(), "{why}");
+    };
+    keeps("a commit waits for its upload", 61);
+    db.conn().execute_batch("PRAGMA litebucket_flush").unwrap();
+    keeps("it was used a moment ago", 59);
+    db.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+    keeps("a transaction is open", 61);
+    db.conn().execute_batch("ROLLBACK").unwrap();
+    inner.lock().yielding = true;
+    keeps("others are getting it", 61);
+    inner.lock().yielding = false;
+
+    let before = store.lease();
+    quiet_for(&inner, 61);
+    poll_write_lease_unlocked(&inner);
+    let after = store.lease();
+    assert_eq!((after.owner, after.epoch, after.expires_at_ms), (before.owner, before.epoch + 1, 0));
+    let asked = store.asked.lock().len();
+    poll_write_lease_unlocked(&inner);
+    assert_eq!(store.asked.lock().len(), asked, "now it costs nothing");
+
+    assert!(insert(&db, 2) && inner.lock().has_staged() && store.lease().expires_at_ms > now());
+    assert!(!inner.lock().lease_is_shared(), "nobody else has had it");
+}
+
+/// The quiet process goes on running, and writes next. If the new one thought that it was alone, it would say OK from memory at
+/// once. And if it were cut off then, all of that would be lost.
+#[test]
+fn whoever_takes_over_from_a_quiet_process_is_not_alone() {
+    let (store, a, inner) = owner_with_a_waiting_commit();
+    a.conn().execute_batch("PRAGMA litebucket_flush").unwrap();
+    quiet_for(&inner, 61);
+    poll_write_lease_unlocked(&inner);
+
+    let open = || {
+        let mut o = S3VfsOptions::new("app");
+        (o.sync_mode, o.write_lease, o.write_lease_ttl_ms, o.flush_interval_ms) = (SyncMode::Batched, true, TTL, 0);
+        S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap()
+    };
+    let b = open();
+    for n in 2..5 {
+        assert!(insert(&b, n));
+        let rows: i64 = open().conn().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, n, "it said OK, so it's in the bucket");
+    }
+    b.state.inner.lock().lease_shared_at = Instant::now().checked_sub(SHARED_FOR);
+    assert!(insert(&b, 5) && b.state.inner.lock().has_staged(), "after that, it's as fast as ever");
+}
+
+/// A transaction that has read already gets an error at once if the lease isn't there: SQLite doesn't try again.
+#[test]
+fn a_write_in_the_moment_of_giving_the_lease_back_gets_through() {
+    let (store, db, inner) = owner_with_a_waiting_commit();
+    db.conn().execute_batch("PRAGMA litebucket_flush; PRAGMA busy_timeout = 0; BEGIN").unwrap();
+    db.conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
+    // On its way, but not there yet.
+    inner.lock().lease_held_until = None;
+    let mut first = true;
+    *store.hook.lock() = Some(("put app/write_lock.json", Box::new(move |store| {
+        if std::mem::take(&mut first) {
+            store.change(|lease| (lease.epoch, lease.expires_at_ms) = (lease.epoch + 1, 0));
+        }
+    })));
+    db.conn().execute_batch("INSERT INTO t VALUES(2); COMMIT").unwrap();
+}
+
 /// All hooks of a process that ends share one limit, however late one of them comes. What the process has waited for before,
 /// while it was running, doesn't count.
 #[test]

@@ -1001,7 +1001,7 @@ ${table(['Variable', 'Default', 'Purpose'], [
   ['<code>LITEBUCKET_DISK_CACHE_DIR</code>', 'OS temp dir', 'Where the L2 cache lives.'],
   ['<code>LITEBUCKET_DISK_CACHE_PERSISTENT</code>', 'off', 'Keep the L2 cache across restarts.'],
   ['<code>LITEBUCKET_REFRESH_MS</code>', '<code>500</code>', 'Background catch-up interval on active standbys.'],
-  ['<code>LITEBUCKET_STANDBY_IDLE_SECS</code>', '<code>30</code>', 'Pause background standby polling after N idle seconds (<code>0</code> disables).'],
+  ['<code>LITEBUCKET_STANDBY_IDLE_SECS</code>', '<code>60</code>', 'After N seconds without use, stop polling in the background and give the write lease back (<code>0</code>: never). The first write after that takes about five requests longer.'],
   ['<code>LITEBUCKET_COMPACT_EVERY</code>', '<code>16</code>', 'Auto-compact every N transactions.'],
   ['<code>LITEBUCKET_RETAIN_TXIDS</code>', '<code>32</code>', 'Transactions that cleanup always keeps.'],
   ['<code>LITEBUCKET_RETAIN_HOURS</code>', '<code>168</code> (Disk) / off (VFS)', 'Hours that commits stay in the bucket (<code>168</code> = 7 days). Restores usually reach back only to the last compaction, see <a href="#restore">Known problem</a>.'],
