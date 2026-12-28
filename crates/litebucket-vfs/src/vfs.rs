@@ -19,7 +19,7 @@ use thiserror::Error;
 use tracing::{debug, info, warn};
 
 use crate::cache::{DbPageCache, SharedRamCache};
-use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey, WrappedDek};
+use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey, KeyTexts, WrappedDek};
 use crate::dirty_buf::{DEFAULT_DIRTY_SPILL_PAGES, DirtyPageBuffer};
 use crate::disk_cache::DiskPageCache;
 use crate::files::{ETag, FileId, Listed, Listing, manifest_if_newer, read_file};
@@ -1882,8 +1882,12 @@ struct DbInner {
     snapshot_chunk_pages: u32,
     encryption_key: Option<EncryptionKey>,
     kek_encryption_key: Option<EncryptionKey>,
+    /// [`OwnKey::id`] of the connections that share this database.
+    known_keys: Vec<u64>,
     /// Each connection has one more of these. Without any, only work in the background still holds the database.
     connections: Arc<()>,
+    /// Then somebody else has opened it, with another key. A compaction that is under way doesn't publish any more.
+    given_up: Arc<AtomicBool>,
     envelope_encryption: bool,
     manifest_wrapped_dek: Option<WrappedDek>,
     manifest_dek_persisted: bool,
@@ -4338,6 +4342,7 @@ impl DbInner {
                 object_tags_snap,
                 disk_cache,
                 db_weak,
+                given_up: Arc::clone(&self.given_up),
                 flag,
                 hotlist_enabled: self.hotlist_enabled,
                 prev_hot_ranges: self.manifest_hot_ranges.clone(),
@@ -7625,6 +7630,7 @@ struct CompactionJob {
     object_tags_snap: HashMap<Arc<str>, u64>,
     disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
     db_weak: Weak<Mutex<DbInner>>,
+    given_up: Arc<AtomicBool>,
     flag: Arc<AtomicBool>,
     hotlist_enabled: bool,
     prev_hot_ranges: Vec<[u32; 2]>,
@@ -7696,6 +7702,7 @@ fn ensure_global_compaction_workers_started() {
                             &job.object_tags_snap,
                             job.disk_cache.as_ref(),
                             Some(&job.db_weak),
+                            &job.given_up,
                             job.hotlist_enabled,
                             &job.prev_hot_ranges,
                             &job.prev_structural_pages,
@@ -8091,6 +8098,7 @@ fn compact_and_gc_detached(
     object_tags: &HashMap<Arc<str>, u64>,
     disk_cache: Option<&Arc<Mutex<DiskPageCache>>>,
     db_weak: Option<&Weak<Mutex<DbInner>>>,
+    given_up: &AtomicBool,
     hotlist_enabled: bool,
     prev_hot_ranges: &[[u32; 2]],
     prev_structural_pages: &BTreeSet<u32>,
@@ -8141,8 +8149,11 @@ fn compact_and_gc_detached(
     let mut applied_manifest = manifest.clone();
     let mut cas_committed = false;
     let mut replaced = None;
+    let still_ours = || if given_up.load(Ordering::SeqCst) { Err(VfsError::Fenced) } else { Ok(()) };
     for _ in 0..4 {
-        match s3.get_object(&mkey) {
+        let there = s3.get_object(&mkey);
+        still_ours()?;
+        match there {
             Err(S3Error::NotFound(_)) => match s3.put_if_none_match(&mkey, manifest_bytes.clone()) {
                 Ok(_) => {
                     replaced = Some(Vec::new());
@@ -8252,6 +8263,7 @@ fn compact_and_gc_detached(
         }
     }
 
+    still_ours()?;
     let gc = gc_and_rollup_ltx_history(
         &s3,
         &format!("{prefix_slash}ltx/"),
@@ -14899,7 +14911,9 @@ impl DbInner {
             snapshot_chunk_pages: opts.snapshot_chunk_pages.max(1),
             encryption_key: effective_key.clone(),
             kek_encryption_key: effective_key.clone(),
+            known_keys: Vec::new(),
             connections: Arc::default(),
+            given_up: Arc::default(),
             envelope_encryption: opts.envelope_encryption
                 || std::env::var("LITEBUCKET_ENCRYPTION_ENVELOPE")
                     .ok()
@@ -15956,6 +15970,7 @@ impl S3SqliteDb {
                 &object_tags_snap,
                 disk_cache.as_ref(),
                 Some(&db_weak),
+                &AtomicBool::new(false),
                 hotlist_enabled,
                 &prev_hot_ranges,
                 &prev_structural_pages,
@@ -18164,26 +18179,142 @@ where
     }
 }
 
-/// The first connection to a database in a process decides about the lease, also for all others that share its state. Said
-/// once for each database.
-fn say_if_nobody_has_the_lease(open: &Mutex<DbInner>, asked: &ResolvedDynamicKnobs) {
+/// To stderr, once for each database. The line begins with its prefix.
+fn say_line_once(bucket: &str, line: &str) {
     static SAID: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
-    let (prefix, database) = {
+    if SAID.get_or_init(Mutex::default).lock().insert(format!("{bucket}/{line}")) {
+        say_on_stderr(line, Instant::now() + STDERR_WAIT);
+    }
+}
+
+/// The first connection to a database in a process decides about the lease, also for all others that share its state.
+fn say_if_nobody_has_the_lease(open: &Mutex<DbInner>, asked: &ResolvedDynamicKnobs) {
+    let (prefix, bucket) = {
         let g = open.lock();
         if !asked.write_lease_enabled || g.write_lease_enabled || g.pin_txid.is_some() {
             return;
         }
-        let prefix = g.prefix.trim_matches('/').to_string();
-        let database = format!("{}/{prefix}", g.s3_bucket);
-        (prefix, database)
+        (g.prefix.trim_matches('/').to_string(), g.s3_bucket.clone())
     };
-    if SAID.get_or_init(Mutex::default).lock().insert(database) {
-        let line = format!(
-            "{prefix}: a connection asks for the write lease and doesn't get it, because this process has the database open \
-             without it. If another process writes there, commits can get lost. Write write_lease=1 in all addresses, or set \
-             LITEBUCKET_WRITE_LEASE=1."
-        );
-        say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+    let line = format!(
+        "{prefix}: a connection asks for the write lease and doesn't get it, because this process has the database open \
+         without it. If another process writes there, commits can get lost. Write write_lease=1 in all addresses, or set \
+         LITEBUCKET_WRITE_LEASE=1."
+    );
+    say_line_once(&bucket, &line);
+}
+
+/// The key that a connection brings along, from the variables and `tenant_key_id`. A passphrase takes 700,000 rounds. So it is
+/// worked out only if somebody needs it, and once for all who ask for it at the same time.
+struct OwnKey {
+    texts: KeyTexts,
+    tenant: Option<String>,
+    /// Stands for the two above in this process, and says nothing about them.
+    id: u64,
+    worked_out: Arc<OnceLock<Result<Option<EncryptionKey>, String>>>,
+}
+
+impl OwnKey {
+    fn new(texts: KeyTexts, tenant: Option<String>) -> Self {
+        type UnderWay = HashMap<u64, Weak<OnceLock<Result<Option<EncryptionKey>, String>>>>;
+        static UNDER_WAY: PerProcess<(std::hash::RandomState, Mutex<UnderWay>)> = PerProcess::new();
+        let (hash, under_way) = UNDER_WAY.get_or_init(Default::default);
+        let id = std::hash::BuildHasher::hash_one(hash, (&texts, &tenant));
+        let mut under_way = under_way.lock();
+        under_way.retain(|_, key| key.strong_count() > 0);
+        let worked_out = under_way.get(&id).and_then(Weak::upgrade).unwrap_or_default();
+        under_way.insert(id, Arc::downgrade(&worked_out));
+        Self { texts, tenant, id, worked_out }
+    }
+
+    /// Can take a second for a passphrase. So nobody may hold a lock, or a database, while they call this for the first time.
+    fn get(&self) -> Result<Option<&EncryptionKey>, VfsError> {
+        let work_out = || match (self.texts.key()?, &self.tenant) {
+            (Some(key), Some(tenant)) => key.derive_for_tenant(tenant).map(Some),
+            (key, _) => Ok(key),
+        };
+        let key = self.worked_out.get_or_init(work_out).as_ref();
+        key.map(Option::as_ref).map_err(|e| VfsError::Ltx(LtxError::Crypto(e.clone())))
+    }
+}
+
+/// The database's own key, as this connection's key opens it in the bucket. `rekey --envelope` may have wrapped it anew, and
+/// whoever has the database open doesn't know that.
+fn own_key_in_bucket(
+    s3: &dyn BlockingObjectStore,
+    manifest_key: &str,
+    prefix: &str,
+    own: &EncryptionKey,
+) -> Result<Option<EncryptionKey>, VfsError> {
+    let manifest = match s3.get_object(manifest_key) {
+        Ok(object) => object.body,
+        Err(S3Error::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let manifest = serde_json::from_slice::<SnapshotManifest>(&manifest).ok();
+    Ok(manifest.and_then(|manifest| own.unwrap_dek(&manifest.wrapped_dek?, prefix).ok()))
+}
+
+/// What somebody gets who asks for a database that this process has open.
+enum Join {
+    /// They share what is open.
+    Yes(S3DbState),
+    /// First their key has to be worked out, and nobody may hold on to the database meanwhile.
+    WorkOutTheirKey,
+    /// Their key doesn't fit, but the bucket may know more: its handle, the manifest and the prefix.
+    AskTheBucket(Arc<dyn BlockingObjectStore>, String, String),
+    /// Nobody had it open any more, and their key doesn't fit. So it's as if it weren't there.
+    WasALeftover,
+    /// Why not.
+    No(String),
+}
+
+/// In one process, a database that connections share has exactly one writer. Somebody new joins it if their key, or their previous
+/// one, opens the key that this writer writes with. Otherwise they are refused: they would be a second writer beside it, and
+/// neither of the two sees what the other one hasn't uploaded yet.
+fn join(db: Arc<Mutex<DbInner>>, own_key: &OwnKey, in_bucket: Option<&Option<EncryptionKey>>) -> Join {
+    let mut g = db.lock();
+    let own = own_key.worked_out.get();
+    let fits = match (own, &g.encryption_key) {
+        (Some(Ok(Some(own))), Some(written_with)) => {
+            own.opens(written_with, g.manifest_wrapped_dek.as_ref(), &g.prefix)
+                || in_bucket.is_some_and(|key| key.as_ref().is_some_and(|key| key.primary_key_eq(written_with)))
+        }
+        (Some(Ok(None)), None) => true,
+        _ => false,
+    };
+    let is_known = g.known_keys.contains(&own_key.id);
+    let given_up = g.given_up.load(Ordering::SeqCst);
+    if given_up {
+        Join::WasALeftover
+    } else if is_known || fits {
+        if !is_known {
+            g.known_keys.push(own_key.id);
+        }
+        let connection = Arc::clone(&g.connections); // from now on, somebody has it open
+        drop(g);
+        let state = S3DbState::from_inner(db);
+        drop(connection);
+        Join::Yes(state)
+    } else if own.is_none() {
+        Join::WorkOutTheirKey
+    } else if g.is_left_behind() {
+        // From now on, it's like a process that was closed.
+        g.given_up.store(true, Ordering::SeqCst);
+        let this = Arc::downgrade(&db);
+        drop(g);
+        shared_batched().write().retain(|_, open| !Weak::ptr_eq(open, &this));
+        release_write_lease_unlocked(&db);
+        Join::WasALeftover
+    } else if in_bucket.is_none() && matches!(own, Some(Ok(Some(_)))) && g.encryption_key.is_some() {
+        Join::AskTheBucket(Arc::clone(&g.s3), g.manifest_key(), g.prefix.clone())
+    } else {
+        let how = if g.encryption_key.is_some() { "with another encryption key" } else { "without an encryption key" };
+        Join::No(format!(
+            "{}: this process has the database open {how}. Give all of its connections the same LITEBUCKET_ENCRYPTION_KEY, \
+             LITEBUCKET_PREVIOUS_ENCRYPTION_KEY and tenant_key_id. To go on with another key, close the open connections first, or restart the process.",
+            g.prefix.trim_matches('/')
+        ))
     }
 }
 
@@ -18250,6 +18381,7 @@ fn which_database(path: &str, params: &HashMap<String, String>) -> Result<Place,
 fn open_dynamic_uri_state(
     path: &str,
     params: &HashMap<String, String>,
+    read_only: bool,
 ) -> Result<S3DbState, VfsError> {
     if is_overlay(params) {
         return overlay::uri_state(path, params);
@@ -18290,12 +18422,11 @@ fn open_dynamic_uri_state(
         &prefix,
         pin_txid,
         format!("{sync_mode:?}"),
-        &tenant_key_id,
     ))
     .unwrap_or_else(|_| {
         format!(
-            "{}\0{}\0{}\0{:?}\0{:?}\0{:?}",
-            s3_cfg.endpoint, s3_cfg.bucket, prefix, pin_txid, sync_mode, tenant_key_id
+            "{}\0{}\0{}\0{:?}\0{:?}",
+            s3_cfg.endpoint, s3_cfg.bucket, prefix, pin_txid, sync_mode
         )
     });
     let shared_strict = params
@@ -18306,30 +18437,47 @@ fn open_dynamic_uri_state(
                 .map(|v| is_truthy_flag(&v))
                 .unwrap_or(vfs_defaults.shared_pool)
         });
-    let share_pool = (sync_mode == SyncMode::Batched || shared_strict)
+    let mut share_pool = (sync_mode == SyncMode::Batched || shared_strict)
         && params.get("isolated").map(|v| v.trim() != "1").unwrap_or(true);
+    // The variables are read once, before anybody waits: they can change meanwhile.
+    let own_key = OwnKey::new(KeyTexts::in_env(), tenant_key_id);
     let _open_flight_guard = if share_pool {
+        let mut in_bucket = None;
         loop {
-            if let Some(existing) = shared_batched()
-                .read()
-                .get(&shared_key)
-                .and_then(|w| w.upgrade())
-            {
-                say_if_nobody_has_the_lease(&existing, &resolved);
-                return Ok(S3DbState::from_inner(existing));
+            let existing = shared_batched().read().get(&shared_key).and_then(Weak::upgrade);
+            if let Some(existing) = existing {
+                match join(existing, &own_key, in_bucket.as_ref()) {
+                    Join::Yes(state) => {
+                        say_if_nobody_has_the_lease(&state.inner, &resolved);
+                        return Ok(state);
+                    }
+                    Join::WorkOutTheirKey => _ = own_key.get()?,
+                    Join::AskTheBucket(s3, manifest_key, prefix) => {
+                        let own = own_key.get()?;
+                        in_bucket = Some(match own {
+                            Some(own) => own_key_in_bucket(s3.as_ref(), &manifest_key, &prefix, own)?,
+                            None => None,
+                        });
+                    }
+                    Join::WasALeftover => {}
+                    // Whoever only reads is no second writer. A wrong key then fails by itself.
+                    Join::No(_) if read_only || pin_txid.is_some() => {
+                        share_pool = false;
+                        break None;
+                    }
+                    Join::No(why) => {
+                        say_line_once(&s3_cfg.bucket, &why);
+                        return Err(VfsError::S3(S3Error::Config(why)));
+                    }
+                }
+                continue;
             }
             let maybe_wait = {
                 let mut map = open_in_flight().lock();
                 // Double-check after acquiring singleflight lock to eliminate race between
                 // `shared_batched().insert()` and `open_in_flight().remove()`.
-                if let Some(existing) = shared_batched()
-                    .read()
-                    .get(&shared_key)
-                    .and_then(|w| w.upgrade())
-                {
-                    drop(map); // others open databases, too, and stderr may be slow
-                    say_if_nobody_has_the_lease(&existing, &resolved);
-                    return Ok(S3DbState::from_inner(existing));
+                if shared_batched().read().get(&shared_key).is_some_and(|db| db.strong_count() > 0) {
+                    continue; // without this lock: others open databases, too
                 }
                 if let Some(existing_flight) = map.get(&shared_key).cloned() {
                     Some(existing_flight)
@@ -18402,16 +18550,7 @@ fn open_dynamic_uri_state(
         .max(1_000);
 
     let retain_duration_secs = resolved.retain_duration_secs;
-    let base_encryption_key =
-        EncryptionKey::from_env().map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?;
-    let encryption_key = match (base_encryption_key, tenant_key_id) {
-        (Some(k), Some(tid)) => Some(
-            k.derive_for_tenant(&tid)
-                .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?,
-        ),
-        (Some(k), None) => Some(k),
-        (None, _) => None,
-    };
+    let encryption_key = own_key.get()?.cloned();
     let advertise_addr = if let Some(a) = params.get("advertise_addr") {
         if !allow_override {
             return Err(VfsError::S3(S3Error::Config(
@@ -18458,7 +18597,9 @@ fn open_dynamic_uri_state(
         snapshot_chunk_pages,
         encryption_key: encryption_key.clone(),
         kek_encryption_key: encryption_key.clone(),
+        known_keys: vec![own_key.id],
         connections: Arc::default(),
+        given_up: Arc::default(),
         envelope_encryption: params
             .get("envelope")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -18720,12 +18861,14 @@ fn open_dynamic_uri_state(
         flush_interval_ms,
         write_lease_enabled,
     );
+    let in_pool = Arc::downgrade(&inner_arc);
+    let state = S3DbState::from_inner(inner_arc); // before others find it: without a connection, it looks like a leftover
     if share_pool {
         let mut map = shared_batched().write();
         map.retain(|_, w| w.strong_count() > 0);
-        map.insert(shared_key, Arc::downgrade(&inner_arc));
+        map.insert(shared_key, in_pool);
     }
-    Ok(S3DbState::from_inner(inner_arc))
+    Ok(state)
 }
 
 /// `ATTACH '/data/import.db'` and `VACUUM INTO` use the VFS of their connection, so a local file ended up in the bucket,
@@ -18993,7 +19136,7 @@ unsafe extern "C" fn vfs_open(
                      the bucket. What to write instead: {HOW_TO_ATTACH}"
                 )
             });
-            match open_dynamic_uri_state(&path, &params) {
+            match open_dynamic_uri_state(&path, &params, flags & ffi::SQLITE_OPEN_READONLY != 0) {
                 Ok(state) => {
                     clear_last_vfs_error();
                     let is_new = flags & ffi::SQLITE_OPEN_CREATE != 0 && state.inner.lock().current_txid == 0;
@@ -20724,6 +20867,14 @@ mod tests {
         mem: Arc<MemStore>,
         others: Mutex<Option<(&'static str, Turn)>>,
     }
+    impl Held {
+        fn turn(&self, key: &str) {
+            let now = self.others.lock().take_if(|(at, _)| key.contains(*at));
+            if let Some((_, others)) = now {
+                others();
+            }
+        }
+    }
     impl BlockingObjectStore for Held {
         fn ensure_bucket(&self) -> Result<(), S3Error> {
             Ok(())
@@ -20738,13 +20889,11 @@ mod tests {
             self.mem.put_object(key, body)
         }
         fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
-            let now = self.others.lock().take_if(|(at, _)| key.contains(*at));
-            if let Some((_, others)) = now {
-                others();
-            }
+            self.turn(key);
             self.mem.put_if_none_match(key, body)
         }
         fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
+            self.turn(key);
             self.mem.put_if_match(key, body, etag)
         }
         fn delete_object(&self, key: &str) -> Result<(), S3Error> {
@@ -27631,6 +27780,99 @@ mod tests {
         assert!(!inner.lock().loss_unreported);
         assert!(matches!(db.flush(), Err(VfsError::Fenced)), "nobody has said it");
         assert!(db.flush().is_ok(), "it is said once");
+    }
+
+    /// The variable and `tenant_key_id` of a connection. Its key is worked out only when somebody needs it.
+    fn own_key(text: &str) -> OwnKey {
+        OwnKey::new(KeyTexts([Some(text.to_string()), None]), None)
+    }
+
+    /// Work in the background can hold a database for a while after its last connection. That refuses nobody.
+    #[test]
+    fn a_database_that_nobody_has_open_any_more_is_taken_or_left_behind() {
+        let [right, wrong, new] = ["5a", "a5", "77"].map(|byte| own_key(&byte.repeat(32)));
+        wrong.get().unwrap();
+        let store = Arc::<MemStore>::default();
+        let opts = S3VfsOptions {
+            encryption_key: right.get().unwrap().cloned(),
+            sync_mode: SyncMode::Batched,
+            write_lease: true,
+            ..S3VfsOptions::new("left-behind")
+        };
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn().execute_batch("CREATE TABLE t (id)").unwrap();
+        let background = Arc::clone(&db.state.inner);
+        let asks = |key: &OwnKey| join(Arc::clone(&background), key, Some(&None));
+        assert!(matches!(asks(&wrong), Join::No(_)), "it's open");
+        drop(db);
+        background.lock().unsettled_commits.push((1, 1, CommitFate::default()));
+        assert!(matches!(asks(&wrong), Join::No(_)), "a commit that said OK still waits");
+        background.lock().unsettled_commits.clear();
+
+        let Join::Yes(taken) = asks(&right) else { panic!("the right key takes it") };
+        assert!(matches!(asks(&wrong), Join::No(_)), "it's open again");
+        assert!(matches!(asks(&new), Join::WorkOutTheirKey));
+        // Another text for the same key has to be worked out once, and then it's known.
+        let in_capitals = "5A".repeat(32);
+        assert!(matches!(asks(&own_key(&in_capitals)), Join::WorkOutTheirKey));
+        let other_text = own_key(&in_capitals);
+        other_text.get().unwrap();
+        assert!(matches!(asks(&other_text), Join::Yes(_)));
+        drop(other_text);
+        assert!(matches!(asks(&own_key(&in_capitals)), Join::Yes(_)));
+        assert!(matches!(asks(&wrong), Join::No(_)), "asking again doesn't help");
+        drop(taken);
+        assert!(!background.lock().given_up.load(Ordering::SeqCst));
+        assert!(matches!(asks(&wrong), Join::WasALeftover));
+        assert!(background.lock().given_up.load(Ordering::SeqCst));
+        assert!(matches!(asks(&right), Join::WasALeftover), "nobody joins it any more");
+    }
+
+    /// Somebody else may have the database open by now. So a compaction that is under way ends like in a process that was
+    /// killed: it publishes nothing and deletes nothing.
+    #[test]
+    fn a_compaction_stops_when_its_database_is_left_behind() {
+        // Every eighth commit starts one, and only the second one has something to delete. It's left behind before that one's
+        // first piece, or while it publishes.
+        for (left_behind_at, newest, cleaned_up) in [("nowhere", 24, true), ("/snapshots/", 8, false), ("/manifest.json", 16, false)] {
+            let store = Arc::new(Held { mem: Arc::default(), others: Mutex::default() });
+            let opts = S3VfsOptions { async_compact: true, compact_every_txids: 8, retain_txids: 1, ..S3VfsOptions::new("left-behind") };
+            let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+            let (compacting, given_up) = {
+                let g = db.state.inner.lock();
+                (Arc::clone(&g.compacting_in_flight), Arc::clone(&g.given_up))
+            };
+            db.conn().execute_batch("CREATE TABLE t (id)").unwrap();
+            for txid in 2..=24 {
+                if txid == 16 && left_behind_at != "nowhere" {
+                    let given_up = Arc::clone(&given_up);
+                    *store.others.lock() = Some((left_behind_at, Box::new(move || given_up.store(true, Ordering::SeqCst))));
+                }
+                db.conn().execute("INSERT INTO t VALUES (?1)", [txid]).unwrap();
+                let until = Instant::now() + Duration::from_secs(30);
+                while compacting.load(Ordering::SeqCst) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert!(store.others.lock().is_none(), "{left_behind_at}: it began");
+            let published = live_manifest(store.mem.as_ref(), "left-behind/").unwrap().unwrap().snapshot_txid;
+            let commits = store.list_prefix("left-behind/ltx/").unwrap().len();
+            assert_eq!((published, commits < 24), (newest, cleaned_up), "{left_behind_at}: {commits} commits");
+        }
+    }
+
+    /// 700,000 rounds, so once for all who ask at the same time. Afterwards, nobody remembers the words.
+    #[test]
+    fn a_passphrase_is_worked_out_once_for_all_who_wait_for_it() {
+        let [a, b, other] = ["pass:the words", "pass:the words", "pass:other words"].map(own_key);
+        assert!(Arc::ptr_eq(&a.worked_out, &b.worked_out) && a.id == b.id);
+        assert!(!Arc::ptr_eq(&a.worked_out, &other.worked_out) && a.id != other.id);
+        let customers = OwnKey::new(KeyTexts([Some("pass:the words".into()), None]), Some("acme".into()));
+        let rotated = OwnKey::new(KeyTexts(["pass:the words", "pass:other words"].map(|text| Some(text.into()))), None);
+        assert!(a.id != customers.id && a.id != rotated.id);
+        let before = Arc::downgrade(&a.worked_out);
+        drop((a, b));
+        assert!(before.upgrade().is_none());
     }
 
     /// An application goes through a result set and changes each row on the same connection, one commit

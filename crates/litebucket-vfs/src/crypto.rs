@@ -157,6 +157,31 @@ pub struct EncryptionKey {
     fallback_keys: Vec<([u8; 32], Arc<Aes256Gcm>)>,
 }
 
+/// In constant time.
+fn same_bytes(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
+}
+
+/// What `LITEBUCKET_ENCRYPTION_KEY` and `LITEBUCKET_PREVIOUS_ENCRYPTION_KEY` say, before a passphrase is worked out.
+#[derive(Hash)]
+pub(crate) struct KeyTexts(pub(crate) [Option<String>; 2]);
+
+impl KeyTexts {
+    pub(crate) fn in_env() -> Self {
+        let read = |name| std::env::var(name).ok().filter(|text| !text.trim().is_empty());
+        Self(["LITEBUCKET_ENCRYPTION_KEY", "LITEBUCKET_PREVIOUS_ENCRYPTION_KEY"].map(read))
+    }
+
+    pub(crate) fn key(&self) -> Result<Option<EncryptionKey>, String> {
+        let [Some(key), previous] = &self.0 else { return Ok(None) };
+        let key = EncryptionKey::parse(key)?;
+        Ok(Some(match previous {
+            Some(previous) => key.with_previous(EncryptionKey::parse(previous)?),
+            None => key,
+        }))
+    }
+}
+
 impl Drop for EncryptionKey {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.raw_bytes);
@@ -221,11 +246,19 @@ impl EncryptionKey {
 
     /// Constant-time comparison of the primary 256-bit key material.
     pub(crate) fn primary_key_eq(&self, other: &Self) -> bool {
-        let mut diff = 0u8;
-        for (a, b) in self.raw_bytes.iter().zip(other.raw_bytes.iter()) {
-            diff |= a ^ b;
+        same_bytes(&self.raw_bytes, &other.raw_bytes)
+    }
+
+    /// Whether this key, or a previous one, opens the key that a database is written with: that is the main key itself, or the
+    /// database's own one, which the main key has `wrapped`.
+    pub(crate) fn opens(&self, written_with: &Self, wrapped: Option<&WrappedDek>, prefix: &str) -> bool {
+        match wrapped {
+            Some(wrapped) => self.unwrap_dek(wrapped, prefix).is_ok_and(|key| key.primary_key_eq(written_with)),
+            None => {
+                let previous = self.fallback_keys.iter().any(|(raw, _)| same_bytes(raw, &written_with.raw_bytes));
+                self.primary_key_eq(written_with) || previous
+            }
         }
-        diff == 0
     }
 
     fn dek_aad(prefix: &str) -> Vec<u8> {
@@ -418,20 +451,7 @@ impl EncryptionKey {
     /// Load optional encryption key from `LITEBUCKET_ENCRYPTION_KEY`, automatically attaching
     /// `LITEBUCKET_PREVIOUS_ENCRYPTION_KEY` if set for zero-downtime key rotation.
     pub fn from_env() -> Result<Option<Self>, String> {
-        let val = std::env::var("LITEBUCKET_ENCRYPTION_KEY")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let Some(v) = val else {
-            return Ok(None);
-        };
-        let mut key = Self::parse(&v)?;
-        if let Some(prev_val) = std::env::var("LITEBUCKET_PREVIOUS_ENCRYPTION_KEY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-        {
-            key = key.with_previous(Self::parse(&prev_val)?);
-        }
-        Ok(Some(key))
+        KeyTexts::in_env().key()
     }
 
     fn build_aad(
