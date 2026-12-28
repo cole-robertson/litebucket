@@ -2186,7 +2186,13 @@ fn plan_schema_parts(
 
 /// The statements that make `branch` what it is, beside its tables and rows. For a preview.
 pub(crate) fn schema_changes(base_conn: &Connection, branch_conn: &Connection) -> Result<Vec<String>, VfsError> {
-    let (parts, _) = plan_schema_parts(base_conn, base_conn, branch_conn)?;
+    schema_left(base_conn, base_conn, branch_conn)
+}
+
+/// The statements that take `target` from what `base` has to what `branch` has, beside its tables and rows. Not for what the target
+/// has changed itself.
+pub(crate) fn schema_left(base_conn: &Connection, target_conn: &Connection, branch_conn: &Connection) -> Result<Vec<String>, VfsError> {
+    let (parts, _) = plan_schema_parts(base_conn, target_conn, branch_conn)?;
     Ok(in_order(&parts))
 }
 
@@ -4105,10 +4111,10 @@ pub fn build_logical_changeset(
     base_rev_id: impl Into<String>,
     source_rev_id: impl Into<String>,
     source_sha256: impl Into<String>,
-    dirty_tables_hint: Option<&BTreeSet<String>>,
+    dirty_scope: Option<&DirtyScopeHint>,
 ) -> Result<LogicalChangeset, VfsError> {
-    let base_snaps = read_table_snapshots_from_conn(base_conn, dirty_tables_hint)?;
-    let source_snaps = read_table_snapshots_from_conn(source_conn, dirty_tables_hint)?;
+    let read = |conn| read_table_snapshots_from_conn_scoped(conn, dirty_scope.map(|s| &s.dirty_tables), dirty_scope.map(|s| &s.row_scopes));
+    let (base_snaps, source_snaps) = (read(base_conn)?, read(source_conn)?);
     changeset_from_snapshots(
         &base_snaps,
         &source_snaps,
