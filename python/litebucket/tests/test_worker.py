@@ -219,6 +219,30 @@ class TestWorker(unittest.TestCase):
                 self.assertEqual(cloud.execute("SELECT count(*) FROM t").fetchone(), (1,))
                 cloud.close()
 
+    def test_it_says_why_nothing_is_uploaded_without_the_right_key(self) -> None:
+        """Whoever starts it with another key than the backup has would never hear of it otherwise."""
+        keys = [{"LITEBUCKET_ENCRYPTION_KEY": key * 32} for key in ("11", "22")]
+        code = HEAD + textwrap.dedent("""
+            app.execute("INSERT INTO t DEFAULT VALUES")
+            wait_for(lambda s: s["total_syncs"] >= 1 or s["total_errors"] >= 3)
+            print(rep.status()["last_error"], flush=True)
+            rep.stop()
+        """)
+
+        def start(**env: str) -> subprocess.CompletedProcess:
+            env = os.environ | {"LITEBUCKET_WORKER_PATH": str(self.worker)} | env
+            command = [sys.executable, "-c", code, str(PKG_ROOT), str(self.db), self.prefix]
+            return subprocess.run(command, capture_output=True, text=True, env=env, timeout=60)
+
+        for env, why in ((keys[0], None), ({}, "no key is set here"), (keys[1], "the key that is set here doesn't open it"), (keys[0], None)):
+            app = start(**env)
+            self.assertEqual(app.returncode, 0, app.stderr)
+            if why is None:
+                self.assertEqual((app.stdout, app.stderr), ("None\n", ""))
+            else:
+                self.assertIn(f"NOTHING IS UPLOADED for '{self.prefix}': this backup is encrypted, and {why}", app.stdout)
+                self.assertEqual(app.stderr, f"[litebucket] {app.stdout}", "once, and the same as in last_error")
+
     def test_it_names_options_without_effect_and_a_stderr_that_nobody_reads_stops_nothing(self) -> None:
         options = '"checkpoint_page": "secret", "compact_every": 6, "compact_every_txids": 5, "force_overwrite": True, "replace_larger_backup": True, "interval_ms": 50'
         head = HEAD.replace('"interval_ms": 50', options).replace('"prefix": prefix', '"prefix": prefix, "tenant_key": "secret"')
