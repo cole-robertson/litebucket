@@ -976,6 +976,36 @@ fn missing_for_a_restore(store: &dyn BlockingObjectStore, ps: &str, up_to: u64) 
     }
 }
 
+/// Nobody can restore the newest state in the bucket, whoever has written it.
+struct Hole {
+    missing: String,
+    /// The newest commit there is, also beyond the hole.
+    newest: u64,
+    /// Without a manifest: the last commit before the hole.
+    below: Option<u64>,
+    /// Tells this state from every other one, also from that of a new database with this name. Commits beyond the hole don't change it.
+    state: u64,
+}
+
+impl Hole {
+    fn find(store: &dyn BlockingObjectStore, ps: &str) -> Result<Option<Self>, VfsError> {
+        let Some(missing) = missing_for_a_restore(store, ps, 0)? else { return Ok(None) };
+        let begin = Newest::read(store, ps)?;
+        let commits = list_own_files_after(store, &format!("{ps}ltx/"), None)?;
+        let commits: Vec<(u64, String)> = commits.into_iter().filter_map(|o| Some((parse_txid_from_key_pub(&o.key)?, o.key))).collect();
+        let hole = missing.strip_prefix(&format!("{ps}ltx/")).and_then(|_| parse_txid_from_key_pub(&missing));
+        let before = commits.iter().rfind(|(txid, _)| hole.is_some_and(|hole| *txid < hole));
+        // The first one there is, and the first one after the hole. Where it begins says nothing: before a stray commit far ahead, it begins
+        // later with each upload.
+        let after = commits.iter().find(|(txid, _)| hole.is_some_and(|hole| *txid > hole));
+        let mark = |(_, key): &(u64, String)| Ok::<_, VfsError>(LtxHeader::decode(&store.get_range(key, 0, (LTX_HEADER_SIZE - 1) as u64)?)?.tag());
+        let marks = (commits.first().map(mark).transpose()?, after.map(mark).transpose()?);
+        let state = crate::ltx::checksum(format!("{} {:?} {marks:?}", begin.txid, begin.pieces).as_bytes());
+        let below = before.map(|commit| commit.0).filter(|_| begin.txid == 0);
+        Ok(Some(Self { missing, newest: commits.last().map_or(0, |commit| commit.0), below, state }))
+    }
+}
+
 /// What the looks at a backup have found so far, and what has been said about it.
 #[derive(Clone, Copy, Default)]
 struct Broken {
@@ -983,6 +1013,8 @@ struct Broken {
     looks: u32,
     said: Option<Instant>,
     said_all: Option<Instant>,
+    /// The hole that the lines were about.
+    state: Option<u64>,
 }
 
 impl Broken {
@@ -1006,6 +1038,8 @@ impl Broken {
 
 /// Everything that the lines about a broken backup name.
 struct AboutBroken {
+    /// See [`WalReplicator::repair_if_asked`].
+    note: PathBuf,
     prefix: String,
     db_path: PathBuf,
     program: Option<PathBuf>,
@@ -1014,7 +1048,8 @@ struct AboutBroken {
 }
 
 impl AboutBroken {
-    fn lines(&self, missing: &str, now: &str) -> [String; 3] {
+    /// `hole`: its state. `None`: what's in the bucket can be restored, only our newest commits aren't there.
+    fn lines(&self, missing: &str, hole: Option<u64>, now: &str) -> [String; 3] {
         // SQLite keeps the newest rows beside the real file, not beside a link to it.
         let path = self.db_path.canonicalize().or_else(|_| std::path::absolute(&self.db_path)).unwrap_or(self.db_path.clone());
         let prefix = self.prefix.trim_matches('/');
@@ -1032,14 +1067,26 @@ impl AboutBroken {
             }
             None => format!("make a safe copy of {path} now, everything can keep running. There is no command for it here, but the README has one"),
         };
-        [
-            format!("{prefix}: nobody can restore this backup any more. Missing in the bucket: {missing}. New commits don't repair it."),
-            format!("{prefix}: {copy}"),
-            format!(
-                "{prefix}: how to repair it: README, \"A backup that nobody can restore\", \
-                 https://github.com/cole-robertson/litebucket#a-backup-that-nobody-can-restore"
+        let readme = "README, \"A backup that nobody can restore\", https://github.com/cole-robertson/litebucket#a-backup-that-nobody-can-restore";
+        let (what, repair) = match hole {
+            Some(state) => (
+                format!("nobody can restore this backup any more. Missing in the bucket: {missing}. New commits don't repair it."),
+                format!(
+                    "how to repair it: {readme}. In short: the command at the end of this line uploads the whole database once more, and everything \
+                     can keep running. Your file here replaces what's in the bucket. If you've deleted that database on purpose, don't run it: \
+                     echo {state:016x} > {}",
+                    quoted_path(&self.note)
+                ),
             ),
-        ]
+            None => (
+                format!(
+                    "commits that were uploaded from here are gone, from {missing} on. Somebody has put the bucket back to an older state, or there \
+                     is another database with this name now. What's in the bucket can be restored, until this app writes again."
+                ),
+                format!("what to do: {readme}"),
+            ),
+        };
+        [format!("{prefix}: {what}"), format!("{prefix}: {copy}"), format!("{prefix}: {repair}")]
     }
 }
 
@@ -1159,6 +1206,8 @@ pub struct WalReplicator {
     read_mark_active: bool,
     /// Commits up to this one can't be used, see [`Self::begin_anew`].
     begin_anew_after: Option<u64>,
+    /// Because somebody has asked for it. The state of the hole, see [`Hole::state`].
+    repairs: Option<u64>,
     /// What lay beside the database when `read_mark_conn` began to use it, see [`crate::side_files`].
     side_files: Option<SideFiles>,
     said_exchanged: bool,
@@ -1271,6 +1320,7 @@ impl WalReplicator {
             read_mark_conn: None,
             read_mark_active: false,
             begin_anew_after: None,
+            repairs: None,
             side_files: None,
             said_exchanged: false,
             tenant_key_id: None,
@@ -2368,6 +2418,7 @@ impl WalReplicator {
         self.looked = Some((Instant::now(), self.current_txid));
         let (store, ps, up_to, mut broken) = (Arc::clone(&self.store), prefix_slash(&self.prefix), self.current_txid, self.broken);
         let about = AboutBroken {
+            note: self.repair_note(),
             prefix: self.prefix.clone(),
             db_path: self.db_path.clone(),
             program: self.config.program.clone(),
@@ -2378,15 +2429,25 @@ impl WalReplicator {
         self.look = Some(look);
         let look = move || {
             let _looking = looking;
-            match missing_for_a_restore(store.as_ref(), &ps, up_to) {
+            // Is there a hole, or are only our own newest commits gone? Then what's there can be whole, and somebody else's.
+            let missing = || missing_for_a_restore(store.as_ref(), &ps, up_to);
+            let found = missing().and_then(|first| match first.map(|_| Hole::find(store.as_ref(), &ps)).transpose()? {
+                Some(Some(hole)) => Ok(Some((hole.missing, Some(hole.state)))),
+                Some(None) => Ok(missing()?.map(|missing| (missing, None))),
+                None => Ok(None),
+            });
+            match found {
                 Err(e) => tracing::debug!(prefix = %ps, error = %e, "can't tell whether this backup can be restored"),
                 Ok(None) => drop(answer.send(Broken::default())),
-                Ok(Some(missing)) => {
+                Ok(Some((missing, state))) => {
                     broken.looks += 1;
+                    if broken.state != state {
+                        (broken.said, broken.said_all, broken.state) = (None, None, state); // the old command doesn't work any more
+                    }
                     let due = broken.lines_due(Instant::now());
                     let _ = answer.send(broken);
                     let until = Instant::now() + std::time::Duration::from_secs(1);
-                    for line in &about.lines(&missing, &Utc::now().format("%Y%m%d-%H%M").to_string())[..due] {
+                    for line in &about.lines(&missing, state, &Utc::now().format("%Y%m%d-%H%M").to_string())[..due] {
                         say_on_stderr(line, until);
                     }
                 }
@@ -2526,6 +2587,7 @@ impl WalReplicator {
             }
             return self.upload_full_frame(1, parsed_wal.as_ref(), "bootstrap");
         }
+        self.repair_if_asked();
         if let Some(unusable) = self.begin_anew_after {
             return self.begin_anew(unusable);
         }
@@ -2848,6 +2910,47 @@ impl WalReplicator {
         })
     }
 
+    fn repair_note(&self) -> PathBuf {
+        let position = self.position_file_path();
+        let name = position.file_name().unwrap_or_default().to_string_lossy();
+        position.with_file_name(name.replace("litebucket-pos.json", "litebucket-repair"))
+    }
+
+    /// Somebody has run the command from the line about a broken backup. It only leaves a note beside the database: a second program that
+    /// uploads would take our next number away.
+    fn repair_if_asked(&mut self) {
+        let note = self.repair_note();
+        // raw open: the note is a file of its own.
+        let Ok(asked) = std::fs::read(&note) else { return };
+        // (PowerShell writes two bytes for each letter.)
+        let asked: String = asked.into_iter().map(char::from).filter(char::is_ascii_hexdigit).collect();
+        let (store, ps) = (Arc::clone(&self.store), prefix_slash(&self.prefix));
+        let changed = || VfsError::S3(S3Error::Config("the bucket has changed since that command was printed. If the backup is still broken, a new command comes".into()));
+        let mut prepare = || {
+            std::fs::remove_file(&note).map_err(|e| S3Error::Config(format!("can't delete {}: {e}", note.display())))?;
+            let hole = Hole::find(store.as_ref(), &ps)?.filter(|hole| format!("{:016x}", hole.state) == asked).ok_or_else(changed)?;
+            // Without a manifest, a restore begins at commit 1. Nobody could get past the hole then, to the new manifest. So what's below the hole
+            // gets one, and the new one keeps it.
+            if let Some(txid) = hole.below {
+                let mut opts = S3VfsOptions::new(&self.prefix);
+                (opts.pin_txid, opts.encryption_key) = (Some(txid), self.encryption_key.clone());
+                S3SqliteDb::open_with_store(Arc::clone(&store), opts)?.compact()?;
+            }
+            self.repairs = Some(Hole::find(store.as_ref(), &ps)?.ok_or_else(changed)?.state);
+            self.current_txid = self.current_txid.max(hole.newest);
+            self.begin_anew_after = Some(self.current_txid);
+            Ok::<_, VfsError>(())
+        };
+        if let Err(e) = prepare() {
+            let why = e.to_string();
+            self.say(&format!("the backup wasn't repaired, and nothing was uploaded: {}", why.trim_start_matches("s3 error: config error: ")));
+        }
+    }
+
+    fn say(&self, what: &str) {
+        say_on_stderr(&format!("{}: {what}", self.prefix.trim_matches('/')), Instant::now() + std::time::Duration::from_secs(1));
+    }
+
     /// Up to v0.8.1, `replicate` took the commits of a database below its `ltx/` for its own and went on counting after them. In the
     /// bucket that looks like a database with the rows of both, so nobody can restore it. We have the right file: it is uploaded
     /// once more, as a version that needs no commit before it. That takes a manifest.
@@ -2859,6 +2962,11 @@ impl WalReplicator {
             return Err(VfsError::S3(S3Error::Config(why)));
         }
         self.begin_anew_after = None;
+        if self.repairs.take().is_some() {
+            // The next look can be a minute away, and one that is still running has begun before this.
+            (self.broken, self.look) = (Broken::default(), None);
+            self.say("the backup is repaired: the whole database is in the bucket once more.");
+        }
         Ok(report)
     }
 
@@ -3460,6 +3568,12 @@ impl WalReplicator {
             let ltx_key = format!("{pfx}ltx/{target_txid:016x}.ltx");
             // The pieces may have taken minutes.
             self.check_that_we_are_the_first(&pfx, false)?;
+            if let Some(state) = self.repairs
+                && Hole::find(self.store.as_ref(), &pfx)?.is_none_or(|hole| hole.state != state)
+            {
+                (self.repairs, self.begin_anew_after) = (None, None);
+                return Err(VfsError::S3(S3Error::Config("the bucket has changed meanwhile, so the backup wasn't repaired".into())));
+            }
             if let Err(e) = self.store.put_if_none_match(&ltx_key, ltx_bytes) {
                 if !matches!(e, S3Error::PreconditionFailed(_)) {
                     let hash_update = built_hashes.map(|hashes| {
@@ -4698,9 +4812,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&file, "").unwrap();
         std::os::unix::fs::symlink(&file, &link).unwrap();
-        let about = AboutBroken { prefix: "app/db".into(), db_path: link, program: Some("/lb".into()), encrypted: false, tenant_key_id: None };
+        let about = AboutBroken { note: PathBuf::new(), prefix: "app/db".into(), db_path: link, program: Some("/lb".into()), encrypted: false, tenant_key_id: None };
         let command = format!("'/lb' safe-copy --db '{}=app/db-copy-now'", file.display());
-        assert!(about.lines("a piece", "now")[1].ends_with(&command));
+        assert!(about.lines("a piece", None, "now")[1].ends_with(&command));
         std::fs::remove_dir_all(&dir).unwrap();
     }
     use crate::vfs::pull_sqlite_file_with_store_opts;

@@ -352,15 +352,19 @@ litebucket verify --prefix app/db-copy-20261227-1505
 
 **With a large database, the app can have to wait after the copy.** After 369 MB, an app that kept writing couldn't write for 14 to 34 seconds, and some of its writes failed with `database is locked`. No row was lost. The reason is that `replicate` then moves everything that has piled up in the `-wal` file into the database. If the database isn't in WAL mode, the copy can end with an error while the app writes. Then try again under another name.
 
-**3. Repair it, if the file is still there after a stop** (a server, or a container with a volume). Stop `replicate`, delete the broken backup, and start `replicate` again. It uploads the whole database:
+**3. Repair it.** You don't have to stop anything, and it works in a container without a volume, too. The log has this command, with your path and a number that stands for the state of the bucket:
 
 ```bash
-litebucket shred --prefix app/db --yes
+echo 5b1f09c2d4e6a7f8 > '/data/app.db-litebucket-repair'
 ```
 
-`shred` also deletes all older points in time of this backup. Once the first upload is done, check again as in step 1. The copy can go after that. If the backup has branches, or if other databases lie below its name, such as `app/db/eu`, `shred` ends with an error and deletes nothing. **Don't add `--with-databases-below` then,** or those are gone, too. Instead, give the database a new name in your settings and start `replicate` again: it uploads everything there.
+**Your file here then replaces what's in the bucket. If you've deleted that database on purpose, or if another server has the right one, don't run it.**
 
-**In a container without a volume,** don't stop anything yet. Make a fresh copy as in step 2, put its name into your settings instead of the old name, and deploy. The new container fetches the copy, and from then on that name is its live backup. **What the app has written between that command and the stop is lost.**
+The command itself uploads nothing. It leaves a note beside the database, the running `replicate` finds it, uploads the whole database once more, and says so on stderr. If the bucket has changed since the command was printed, nothing is uploaded, and it says that. So a command from yesterday does no harm. The older points in time from before the damage can still be fetched after the repair. If a new command comes instead of the message, take that one: a cleanup may have come in between.
+
+Then check again as in step 1. After that, the copy can go.
+
+**If the line says "commits that were uploaded from here are gone",** the backup can be restored, but it's older than your file, or it belongs to another database. Then there is no command. If somebody has put the bucket back on purpose, stop the app and `replicate` before the app writes again, move the local file away together with its `-wal`, `-shm` and `-litebucket-pos.json`, and start again: `replicate` fetches the older state. If it was a mistake, make a copy as in step 2. Once the app has written again, the backup has a hole, and the command for step 3 comes.
 
 **Without the `litebucket` program:** the Ruby gem and the Python and Node packages also replicate, but have no command for step 2. Install the program (newer than v0.8.1: up to that version, it ends with "unknown subcommand" and uploads nothing) with the line at the top of this section. It reads the same `LITEBUCKET_*` and `AWS_*` variables. Don't use the gem's `litebucket-replicate --db` for the copy: that always uploads to `<prefix>/production`, so it writes into your main backup.
 
