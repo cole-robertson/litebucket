@@ -576,6 +576,8 @@ fn merge_at_once() {
     ONCE.call_once(|| unsafe {
         std::env::set_var("LITEBUCKET_L1_ROLLUP_WINDOW", "4");
         std::env::set_var("LITEBUCKET_L1_MIN_AGE_SECS", "0");
+        // Not by blocks of the wall clock: one could end between two of the commits, and they would be merged in two parts.
+        std::env::set_var("LITEBUCKET_L1_BUCKET_SECS", "0");
     });
 }
 

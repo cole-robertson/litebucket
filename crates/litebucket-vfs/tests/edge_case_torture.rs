@@ -342,8 +342,13 @@ fn live_schema_migrations_alter_table_under_concurrent_traffic() {
         )
         .unwrap();
 
-    // Node B immediately inserts using the NEW `tag` column & NEW `comments` table (zero retry wrapper!)
-    std::thread::sleep(Duration::from_millis(80));
+    // Node B learns of it by itself, a moment later. Until then, it doesn't know the new column and table.
+    let started = Instant::now();
+    while b.conn().prepare("SELECT tag, body FROM posts, comments").is_err() {
+        assert!(started.elapsed() < Duration::from_secs(30), "B never sees the migration");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // From then on, it uses the NEW `tag` column & NEW `comments` table (zero retry wrapper!)
     b.conn()
         .execute("INSERT INTO posts (title, tag) VALUES ('after-migration', 'rust')", [])
         .unwrap();

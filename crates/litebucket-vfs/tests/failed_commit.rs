@@ -647,19 +647,23 @@ fn a_lost_page_that_is_read_again_does_not_count_as_put_back() {
     let one = |page_size: u32, cause: Cause, cache: i32, between: [&str; 2]| {
         let case = Case::new(cause).with_pages_of(page_size);
         let c = case.db.conn();
-        // SQLite's own cache has 2 MB. The table is larger than that, or than the small one.
-        let rows = if cache == -2000 { 3_500 } else { 900 };
-        let fill = format!("WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) INSERT INTO t SELECT i, printf('%01000d', i) FROM n");
+        // SQLite's own cache has 2 MB. The table is larger than that, or than the small one. Several rows are on each page.
+        let (rows, bytes) = if cache == -2000 { (3_500, 1_000) } else { (900, 100) };
+        let fill = format!("WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) INSERT INTO t SELECT i, printf('%0{bytes}d', 0) FROM n");
         c.execute_batch(&fill).unwrap();
         case.db.flush().unwrap();
         c.execute_batch(&format!("PRAGMA cache_size = {cache}")).unwrap();
         if cause == Cause::Backpressure {
             c.execute_batch("INSERT INTO u VALUES (99)").unwrap(); // staged, and not flushed
         }
-        c.execute_batch("BEGIN; UPDATE t SET v = 'mine' WHERE id = 700; SAVEPOINT a").unwrap();
+        // Of the same length, so nothing moves.
+        let to = |digit: u8, which: &str| format!("UPDATE t SET v = printf('%0{bytes}d', {digit}) WHERE {which}");
+        c.execute_batch(&format!("BEGIN; {}; SAVEPOINT a", to(1, "id = 700"))).unwrap();
         case.spoil();
         c.execute_batch("COMMIT").unwrap_err();
-        let _ = between.map(|sql| c.execute_batch(sql));
+        for sql in between {
+            let _ = c.execute_batch(&sql.replace("LATER", &to(2, "")));
+        }
         let _ = c.execute_batch("ROLLBACK TO a");
         let said_ok = c.execute_batch("COMMIT").is_ok();
         if !c.is_autocommit() {
@@ -668,20 +672,19 @@ fn a_lost_page_that_is_read_again_does_not_count_as_put_back() {
         case.recover();
         let cold = S3SqliteDb::open_with_store(case.bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
         let there: String = cold.conn().query_row("SELECT v FROM t WHERE id = 700", [], |r| r.get(0)).unwrap();
-        (said_ok && there != "mine").then(|| format!("{cause:?}, pages of {page_size}, cache_size {cache}, {:.6}", between[0]))
+        (said_ok && !there.ends_with('1')).then(|| format!("{cause:?}, pages of {page_size}, cache_size {cache}, {}", between[0]))
     };
-    let reads = ["SELECT sum(length(v)) FROM t", "UPDATE t SET v = 'later' WHERE id = 701"];
-    let changes = ["UPDATE t SET v = v || 'later' WHERE id <> 700", "SELECT 1"];
+    let orders = [["SELECT sum(length(v)) FROM t", "LATER id = 701"], ["LATER id <> 700", "SELECT 1"], ["LATER id > 0", "SELECT 1"]];
     let wrong: Vec<String> = std::thread::scope(|scope| {
         let runs = ALL_PAGE_SIZES.map(|page_size| {
             scope.spawn(move || {
-                let cases = CAUSES.into_iter().flat_map(|c| [8, -64, -2000].map(|n| (c, n)));
-                cases.flat_map(|(cause, cache)| [reads, changes].map(|between| one(page_size, cause, cache, between))).flatten().collect::<Vec<_>>()
+                let cases = CAUSES.into_iter().flat_map(|c| [3, 8, -64, -2000].map(|n| (c, n)));
+                cases.flat_map(|(cause, cache)| orders.map(|between| one(page_size, cause, cache, between))).flatten().collect::<Vec<_>>()
             })
         });
         runs.into_iter().flat_map(|run| run.join().unwrap()).collect()
     });
-    assert!(wrong.is_empty(), "said OK, and the first change is lost:\n{}", wrong.join("\n"));
+    assert!(wrong.is_empty(), "said OK, and the first change is lost: {}\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// SQLite's page is larger than ours. After `ROLLBACK TO`, everything is put back, and then the app changes something in the second half of a page.

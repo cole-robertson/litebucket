@@ -21533,8 +21533,18 @@ mod tests {
         assert_eq!(db.verify_ltx_chain().unwrap(), 50);
     }
 
+    /// Merging goes by blocks of the wall clock, five minutes each. If one ends in the middle of a test, its commits are merged in two parts. So a
+    /// test that counts them, or needs them to be merged, doesn't begin right before that.
+    fn begin_in_one_block() {
+        let left = 300_000 - Utc::now().timestamp_millis().rem_euclid(300_000);
+        if left < 10_000 {
+            std::thread::sleep(Duration::from_millis(left as u64 + 5));
+        }
+    }
+
     #[test]
     fn multilevel_l1_l2_rollup_collapses_history_and_preserves_pitr_and_integrity() {
+        begin_in_one_block();
         let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
         let mut opts = S3VfsOptions::new("rollup-pitr");
         opts.compact_every_txids = 0;
@@ -21685,6 +21695,7 @@ mod tests {
 
     #[test]
     fn rollup_handles_aes256_gcm_encryption_and_vacuum_shrink() {
+        begin_in_one_block();
         let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
         let key = EncryptionKey::from_bytes([0xAB; 32]);
         let mut opts = S3VfsOptions::new("rollup-enc-vac");
@@ -23072,6 +23083,7 @@ mod tests {
 
     #[test]
     fn gc_404_mid_scan_refuses_to_mix_newer_snapshot_and_reloads_on_next_txn() {
+        begin_in_one_block();
         let store = Arc::new(MemStore::default());
 
         let mut w_opts = S3VfsOptions::new("gc-404-isolation");
@@ -27498,6 +27510,31 @@ mod tests {
         assert_eq!(says(ptr::null_mut()), (ffi::SQLITE_OK, false));
     }
 
+    /// Everything is put back after a failed COMMIT, and the next one is right to say OK. The connection still has its lock, and goes on in the state
+    /// it knows. If that was out of date already, it stays out of date, and its next COMMIT is refused. No SQL gets there: nobody loads a newer
+    /// version while somebody has the lock.
+    #[test]
+    fn a_writer_that_was_out_of_date_stays_so_when_everything_is_put_back() {
+        for behind in [0, 1] {
+            let db = open_no_wal(&Arc::new(MemStore::default()), SyncMode::Strict);
+            db.conn().execute_batch("CREATE TABLE t (v); BEGIN IMMEDIATE").unwrap();
+            let file = main_file(db.conn()).unwrap().0 as *mut S3MainFile;
+            {
+                let mut g = db.state.inner.lock();
+                assert_eq!(g.writer_owner, Some(file as usize));
+                g.pager_reset_gen += behind;
+            }
+            // SAFETY: the connection is open, and nobody else uses its file.
+            let said = unsafe {
+                (*file).synced_after_failure = true;
+                main_file_control(file.cast(), ffi::SQLITE_FCNTL_COMMIT_PHASETWO, ptr::null_mut())
+            };
+            let g = db.state.inner.lock();
+            assert_eq!(said, ffi::SQLITE_NOTFOUND, "it says OK");
+            assert_eq!(g.writer_base_reset_gen == Some(g.pager_reset_gen), behind == 0, "{behind} versions behind");
+        }
+    }
+
     const WAL: &str = "PRAGMA journal_mode = WAL";
     const EXCLUSIVE: &str = "PRAGMA locking_mode = EXCLUSIVE";
     /// SQLite's page 1 can be smaller than one of ours, or as large as several.
@@ -27689,8 +27726,14 @@ mod tests {
         let make = format!("PRAGMA page_size = {size}; CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); PRAGMA litebucket_flush");
         old.conn().execute_batch(&make).unwrap();
         let db = S3SqliteDb::open_with_store(store, opts).unwrap();
-        old.conn().execute_batch("INSERT INTO t VALUES(2)").unwrap();
-        old.state.inner.lock().staged_pages.get_mut(&1).unwrap()[18..20].fill(2);
+        loop {
+            old.conn().execute_batch("INSERT OR REPLACE INTO t VALUES(2)").unwrap();
+            // Another test can flush all databases of this process at any moment. Then the page is uploaded already, as it was.
+            if let Some(page) = old.state.inner.lock().staged_pages.get_mut(&1) {
+                page[18..20].fill(2);
+                break;
+            }
+        }
         old.flush().unwrap();
         drop(old);
         db.state.inner.lock().catch_up_inner().unwrap(); // `db.catch_up` opens its connection again, and can't
