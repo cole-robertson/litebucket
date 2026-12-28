@@ -152,6 +152,9 @@ pub struct DiffReport {
     pub fork_txid: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_diffs: Vec<TableRowDiff>,
+    /// The statements for everything that has changed beside tables and rows: indexes, views, triggers and `user_version`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_changes: Vec<String>,
 }
 
 /// Report returned by [`merge_branch_with_store`] (`litebucket merge`).
@@ -172,6 +175,9 @@ pub struct MergeReport {
     pub granularity: String,
     pub tables_created: Vec<String>,
     pub tables_dropped: Vec<String>,
+    /// The statements that the merge runs on the target beside tables and rows: for indexes, views, triggers and `user_version`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_changes: Vec<String>,
     pub rows_inserted: usize,
     pub rows_updated: usize,
     pub rows_deleted: usize,
@@ -3511,6 +3517,7 @@ pub fn diff_prefixes_with_store_opts(
         )?
     } else {
         LogicalDiffResult {
+            schema_changes: Vec::new(),
             total_tables_compared: 0,
             tables_skipped: 0,
             changed_tables: Vec::new(),
@@ -3539,6 +3546,7 @@ pub fn diff_prefixes_with_store_opts(
         changed_tables: logical.changed_tables,
         fork_txid,
         row_diffs: logical.row_diffs,
+        schema_changes: logical.schema_changes,
     })
 }
 
@@ -4044,6 +4052,7 @@ pub fn merge_branch_with_store_opts(
 
     if plan.has_schema_conflict || plan.has_unresolved_conflict {
         return Ok(MergeReport {
+            schema_changes: plan.schema_changes(),
             branch_prefix: branch_prefix.to_string(),
             target_prefix: target_prefix.to_string(),
             base_txid,
@@ -4068,6 +4077,7 @@ pub fn merge_branch_with_store_opts(
 
     if merge_opts.dry_run {
         return Ok(MergeReport {
+            schema_changes: plan.schema_changes(),
             branch_prefix: branch_prefix.to_string(),
             target_prefix: target_prefix.to_string(),
             base_txid,
@@ -4092,6 +4102,7 @@ pub fn merge_branch_with_store_opts(
 
     if plan.is_noop() {
         return Ok(MergeReport {
+            schema_changes: Vec::new(),
             branch_prefix: branch_prefix.to_string(),
             target_prefix: target_prefix.to_string(),
             base_txid,
@@ -4130,6 +4141,7 @@ pub fn merge_branch_with_store_opts(
         ) {
             Ok(promo) => {
                 return Ok(MergeReport {
+                    schema_changes: plan.schema_changes(),
                     branch_prefix: branch_prefix.to_string(),
                     target_prefix: target_prefix.to_string(),
                     base_txid,
@@ -4180,6 +4192,7 @@ pub fn merge_branch_with_store_opts(
     crate::vfs::invalidate_prefetched_prefix(target_prefix);
 
     Ok(MergeReport {
+        schema_changes: plan.schema_changes(),
         branch_prefix: branch_prefix.to_string(),
         target_prefix: target_prefix.to_string(),
         base_txid,

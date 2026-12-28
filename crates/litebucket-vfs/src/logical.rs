@@ -210,6 +210,9 @@ pub struct LogicalMergeOptions {
 /// Result of a backend-agnostic logical diff between two SQLite connections.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogicalDiffResult {
+    /// The statements for everything that has changed beside tables and rows: indexes, views, triggers and `user_version`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_changes: Vec<String>,
     pub total_tables_compared: usize,
     pub tables_skipped: usize,
     pub changed_tables: Vec<TableDiffEntry>,
@@ -1782,6 +1785,7 @@ pub fn diff_connections_scoped(
 ) -> Result<LogicalDiffResult, VfsError> {
     if !include_tables && !include_rows {
         return Ok(LogicalDiffResult {
+            schema_changes: Vec::new(),
             total_tables_compared: 0,
             tables_skipped: 0,
             changed_tables: Vec::new(),
@@ -1890,7 +1894,12 @@ pub fn diff_connections_scoped(
         }
     }
 
+    let schema_changes = match (base_conn, branch_conn) {
+        (Some(base), Some(branch)) => schema_changes(base, branch)?,
+        _ => Vec::new(),
+    };
     Ok(LogicalDiffResult {
+        schema_changes,
         total_tables_compared,
         tables_skipped,
         changed_tables,
@@ -2015,6 +2024,8 @@ pub struct LogicalMergePlan {
     pub indexes_to_create: Vec<String>,
     pub tables_to_drop: Vec<String>,
     pub(crate) ops: Vec<MergeRowOp>,
+    /// What the branch has changed beside tables and rows: see [`plan_schema_parts`].
+    pub(crate) schema_parts: Vec<SchemaPart>,
     pub conflicts: Vec<MergeConflict>,
     pub has_schema_conflict: bool,
     pub has_unresolved_conflict: bool,
@@ -2030,11 +2041,164 @@ impl LogicalMergePlan {
         self.tables_to_create.is_empty()
             && self.tables_to_drop.is_empty()
             && self.ops.is_empty()
+            && self.schema_parts.is_empty()
+    }
+
+    /// The statements that the merge runs on the target, for everything beside tables and rows.
+    pub fn schema_changes(&self) -> Vec<String> {
+        in_order(&self.schema_parts)
     }
 
     pub fn tables_created_names(&self) -> Vec<String> {
         self.tables_to_create.iter().map(|(n, _)| n.clone()).collect()
     }
+}
+
+/// An index, a view, a trigger or `user_version` that the branch has changed: what makes it on the target what it is on the branch.
+#[derive(Debug, Clone)]
+pub(crate) struct SchemaPart {
+    kind: String,
+    table: String,
+    /// Before the rows are written, or an index that's gone on the branch could refuse one.
+    drop: Option<String>,
+    /// After them, and one by one: SQLite takes only one statement at a time here.
+    make: Vec<String>,
+}
+
+/// The statements for `parts`, one after the other as they can be run: a view takes its triggers with it.
+fn in_order(parts: &[SchemaPart]) -> Vec<String> {
+    let drops = parts.iter().rev().filter_map(|part| part.drop.as_ref());
+    // The semicolon must not be in a comment at the end.
+    let ended = |sql: &String| format!("{sql}{};", if sql.contains("--") { "\n" } else { "" });
+    drops.chain(parts.iter().flat_map(|part| &part.make)).map(ended).collect()
+}
+
+/// For somebody to run. If one of them fails, nothing is lost.
+fn advice(parts: &[SchemaPart]) -> String {
+    let all = in_order(parts);
+    if all.len() > 1 { format!("BEGIN; {} COMMIT;", all.join(" ")) } else { all.concat() }
+}
+
+/// (kind, name), with the table and the statement that makes it.
+type SchemaParts = BTreeMap<(String, String), (String, String)>;
+
+/// Indexes, views, triggers and `user_version`. Not the ones that SQLite has made itself.
+fn read_schema_parts(conn: &Connection) -> Result<SchemaParts, VfsError> {
+    // Bytes that aren't UTF-8 can stand in any of them. Such a statement is only compared, see [`NOT_UTF8`].
+    let text = |r: &rusqlite::Row<'_>, i: usize| -> rusqlite::Result<String> {
+        let bytes = r.get_ref(i)?.as_bytes()?;
+        Ok(std::str::from_utf8(bytes).map_or_else(|_| format!("{NOT_UTF8}{}", bytes.escape_ascii()), Into::into))
+    };
+    let mut stmt = conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type <> 'table' AND sql IS NOT NULL")?;
+    let rows = stmt.query_map([], |r| Ok(((text(r, 0)?, text(r, 1)?), (text(r, 2)?, text(r, 3)?))))?;
+    let mut parts: SchemaParts = rows.collect::<Result<_, _>>()?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    parts.insert(("user_version".into(), String::new()), (String::new(), format!("PRAGMA user_version = {version}")));
+    Ok(parts)
+}
+
+/// What a statement begins with here if it isn't UTF-8. SQLite knows no such statement.
+const NOT_UTF8: &str = "not UTF-8: ";
+
+/// The same statement, whatever its spaces and capitals. With a quote or a comment in it, only if it's the same to the letter.
+fn same_statement(a: &str, b: &str) -> bool {
+    let words = |sql: &str| -> Option<Vec<String>> {
+        let special = sql.contains(['\'', '"', '`', '[']) || sql.contains("--") || sql.contains("/*");
+        let in_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+        let spaced: String = sql.chars().map(|c| if in_word(c) { c.to_string() } else { format!(" {c} ") }).collect();
+        (!special).then(|| spaced.split_whitespace().map(str::to_lowercase).collect())
+    };
+    a == b || words(a).is_some_and(|a| Some(a) == words(b))
+}
+
+/// Everything that `branch` has changed beside tables and rows, unless `target` has it like that already. What only the target has
+/// changed stays as it is, and what both have changed is a conflict.
+fn plan_schema_parts(
+    base_conn: &Connection,
+    target_conn: &Connection,
+    branch_conn: &Connection,
+) -> Result<(Vec<SchemaPart>, Vec<MergeConflict>), VfsError> {
+    let (base, target, branch) = (read_schema_parts(base_conn)?, read_schema_parts(target_conn)?, read_schema_parts(branch_conn)?);
+    let same = |a: Option<&(String, String)>, b: Option<&(String, String)>| match (a, b) {
+        (Some(a), Some(b)) => same_statement(&a.1, &b.1),
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    // From what `on` has to what `other` has.
+    let change = |key @ (kind, name): &(String, String), on: &SchemaParts, other: &SchemaParts| {
+        let made = other.get(key).map(|(_, sql)| sql.clone());
+        // A view takes its triggers with it.
+        let its_triggers = on.iter().filter(|((k, _), (view, _))| kind == "view" && made.is_some() && k == "trigger" && view.eq_ignore_ascii_case(name));
+        let stay = its_triggers.filter(|(trigger, there)| same(base.get(trigger), other.get(trigger)) || same(Some(there), other.get(trigger)));
+        SchemaPart {
+            kind: kind.clone(),
+            table: other.get(key).or(on.get(key)).map(|(table, _)| table.clone()).unwrap_or_default(),
+            // A trigger may have gone with its view already.
+            drop: on.get(key).filter(|_| kind != "user_version").map(|_| format!("DROP {} IF EXISTS {}", kind.to_uppercase(), quote_sql_ident(name))),
+            make: made.iter().cloned().chain(stay.map(|(_, (_, sql))| sql.clone())).collect(),
+        }
+    };
+    let (base_tables, branch_tables) = (list_user_tables_meta(base_conn)?, list_user_tables_meta(branch_conn)?);
+    let (mut parts, mut conflicts) = (Vec::new(), Vec::new());
+    let mut keys: Vec<_> = base.keys().chain(branch.keys().filter(|key| !base.contains_key(*key))).collect();
+    // A view first: a trigger can be for one. Dropped the other way round.
+    keys.sort_by_key(|(kind, _)| ["index", "view", "trigger", "user_version"].iter().position(|k| k == kind));
+    for key @ (kind, name) in keys {
+        let (on_base, on_target, on_branch) = (base.get(key), target.get(key), branch.get(key));
+        // What belongs to a table goes with it.
+        let gone = on_branch.is_none() && on_base.is_some_and(|(table, _)| base_tables.contains_key(table) && !branch_tables.contains_key(table));
+        if same(on_base, on_branch) || same(on_target, on_branch) || gone {
+            continue;
+        }
+        let part = change(key, &target, &branch);
+        // So does a trigger of a view, but the branch knows nothing of one that only the target has.
+        let unknown = kind == "view"
+            && on_branch.is_none()
+            && target.iter().any(|(key, there)| key.0 == "trigger" && there.0.eq_ignore_ascii_case(name) && !same(base.get(key), Some(there)));
+        if same(on_base, on_target) && !unknown {
+            parts.push(part);
+            continue;
+        }
+        let what = if name.is_empty() { kind.clone() } else { format!("{kind} '{name}'") };
+        conflicts.push(MergeConflict {
+            table: part.table.clone(),
+            kind: "schema_conflict".into(),
+            pk: None,
+            conflict_key: Some(format!("{}:__schema__", if name.is_empty() { kind } else { name })),
+            conflicting_columns: Vec::new(),
+            base_row: None,
+            target_row: None,
+            branch_row: None,
+            detail: Some(format!(
+                "both sides have changed the {what}. To take the branch's, run this on the target: {} To keep the target's, run this on the branch: {}",
+                advice(&[part]),
+                advice(&[change(key, &branch, &target)])
+            )),
+            resolution: "unresolved".into(),
+        });
+    }
+    Ok((parts, conflicts))
+}
+
+/// The statements that make `branch` what it is, beside its tables and rows. For a preview.
+pub(crate) fn schema_changes(base_conn: &Connection, branch_conn: &Connection) -> Result<Vec<String>, VfsError> {
+    let (parts, _) = plan_schema_parts(base_conn, base_conn, branch_conn)?;
+    Ok(in_order(&parts))
+}
+
+/// A changeset is approved for its rows. It can't have a change to an index, a view, a trigger or `user_version`, so it says so.
+pub(crate) fn refuse_schema_changes(base_conn: &Connection, target_conn: &Connection, source_conn: &Connection) -> Result<(), VfsError> {
+    let (mut parts, conflicts) = plan_schema_parts(base_conn, target_conn, source_conn)?;
+    // It has the indexes of a new table.
+    let tables = list_user_tables_meta(base_conn)?;
+    parts.retain(|part| part.kind != "index" || tables.contains_key(&part.table));
+    if parts.is_empty() && conflicts.is_empty() {
+        return Ok(());
+    }
+    let statements: Vec<String> = [advice(&parts)].into_iter().chain(conflicts.into_iter().filter_map(|c| c.detail)).collect();
+    Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+        "a changeset can't bring a change to an index, a view, a trigger or user_version. Use `merge` or `pr`, or run this on the target first: {}",
+        statements.join(" ")
+    ))))
 }
 
 fn table_snapshots_equal(a: &TableSnapshot, b: &TableSnapshot) -> bool {
@@ -2244,7 +2408,6 @@ pub(crate) fn plan_three_way_merge_inner(
     scan_tables.extend(branch_snaps.keys().cloned());
 
     let mut tables_to_create: Vec<(String, String)> = Vec::new();
-    let mut indexes_to_create: Vec<String> = Vec::new();
     let mut tables_to_drop: Vec<String> = Vec::new();
     let mut ops: Vec<MergeRowOp> = Vec::new();
     let mut conflicts: Vec<MergeConflict> = Vec::new();
@@ -2279,9 +2442,6 @@ pub(crate) fn plan_three_way_merge_inner(
             // Branch created a brand new table.
             (None, None, Some(br)) => {
                 tables_to_create.push((name.clone(), br.ddl.clone()));
-                if let Ok(idxs) = list_indexes_for_table(branch_conn, &name) {
-                    indexes_to_create.extend(idxs);
-                }
                 for (pk, vals) in &br.rows {
                     rows_inserted += 1;
                     ops.push(MergeRowOp::Insert {
@@ -2719,11 +2879,17 @@ pub(crate) fn plan_three_way_merge_inner(
         }
     }
 
+    let (schema_parts, schema_conflicts) = plan_schema_parts(base_conn, target_conn, branch_conn)?;
+    has_schema_conflict |= !schema_conflicts.is_empty();
+    has_unresolved_conflict |= !schema_conflicts.is_empty();
+    conflicts.extend(schema_conflicts);
+
     Ok(LogicalMergePlan {
         tables_to_create,
-        indexes_to_create,
+        indexes_to_create: Vec::new(),
         tables_to_drop,
         ops,
+        schema_parts,
         conflicts,
         has_schema_conflict,
         has_unresolved_conflict,
@@ -2960,6 +3126,18 @@ fn ask_triggers(conn: &Connection, table: &str, write: impl Fn() -> Result<(), V
     Ok(())
 }
 
+/// Runs one statement of a [`SchemaPart`]. In a name with double quotes, SQLite sees a text if there's no such column, and then an
+/// index is one for nothing. Not here: the target may have renamed the column.
+fn change_schema(conn: &Connection, sql: &str) -> Result<(), VfsError> {
+    let before = conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL, false)?;
+    let done = conn.execute(sql, []);
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL, before)?;
+    done.map(|_| ()).map_err(|e| {
+        VfsError::S3(S3Error::PreconditionFailed(format!("the merge can't run this on the target: {sql}; {e}. Nothing was changed")))
+    })
+}
+
 /// Execute the body of a [`LogicalMergePlan`] inside an ALREADY OPEN `BEGIN IMMEDIATE` transaction
 /// (with triggers and foreign key actions switched off before it began), followed by `PRAGMA foreign_key_check` and
 /// post-merge `validate_sql` invariant checks.
@@ -2968,6 +3146,7 @@ pub fn apply_merge_plan_body_and_validate(
     plan: &LogicalMergePlan,
     validate_sql: &[String],
 ) -> Result<(), VfsError> {
+    plan.schema_parts.iter().rev().filter_map(|part| part.drop.as_ref()).try_for_each(|sql| change_schema(conn, sql))?;
     for (_, ddl) in &plan.tables_to_create {
         conn.execute(ddl, [])?;
     }
@@ -3100,6 +3279,7 @@ pub fn apply_merge_plan_body_and_validate(
         let qtable = quote_sql_ident(tbl);
         conn.execute_batch(&format!("DROP TABLE {qtable};"))?;
     }
+    plan.schema_parts.iter().flat_map(|part| &part.make).try_for_each(|sql| change_schema(conn, sql))?;
     // Always verify foreign key integrity inside the transaction BEFORE COMMIT, scoped to
     // touched tables + referencing child tables (while PRAGMA foreign_keys = ON +
     // PRAGMA defer_foreign_keys = ON enforce all FKs natively at COMMIT).
@@ -4467,6 +4647,7 @@ pub fn plan_changeset_against_target(
         indexes_to_create,
         tables_to_drop,
         ops,
+        schema_parts: Vec::new(),
         conflicts,
         has_schema_conflict,
         has_unresolved_conflict,

@@ -126,6 +126,401 @@ fn an_insert_into_an_autoincrement_table_reads_no_other_table() {
     assert_eq!(one::<String>(&db, "SELECT group_concat(name || seq) FROM (SELECT * FROM sqlite_sequence ORDER BY name)"), "comments2,posts3,users3");
 }
 
+/// Everything but the rows, and the table in which LiteBucket writes down what it has applied.
+fn schema(path: &Path) -> Vec<String> {
+    let c = Connection::open(path).unwrap();
+    let mut all = c.prepare("SELECT type || ' ' || name || ' on ' || tbl_name || ': ' || coalesce(sql, '') FROM sqlite_master WHERE name NOT GLOB 'sqlite_stat*' AND tbl_name NOT GLOB '_litebucket_*' ORDER BY 1").unwrap();
+    let mut all: Vec<String> = all.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    all.push(format!("user_version {}", one::<i64>(path, "PRAGMA user_version")));
+    all
+}
+
+const APP: &str = "PRAGMA journal_mode = WAL; PRAGMA user_version = 1;
+    CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT, n INTEGER); INSERT INTO users (email, n) VALUES ('a@x', 1), ('b@x', 2);
+    CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT UNIQUE); INSERT INTO posts VALUES (1, 'one');
+    CREATE INDEX users_n ON users (n); CREATE VIEW names AS SELECT email FROM users;
+    CREATE TRIGGER log AFTER INSERT ON posts BEGIN SELECT 1; END;";
+
+/// `app.sqlite3` with a branch of it, both changed.
+fn app(on_branch: &str, on_target: &str) -> (Dir, PathBuf, LocalBranchRepo, PathBuf) {
+    let dir = Dir::new();
+    let db = dir.0.join("app.sqlite3");
+    exec(&db, APP);
+    let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+    let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
+    exec(&work, on_branch);
+    exec(&db, on_target);
+    (dir, db, repo, work)
+}
+
+const CHANGES: [(&str, &str); 16] = [
+    ("view", "DROP VIEW names; CREATE VIEW names AS SELECT n FROM users; CREATE TRIGGER t INSTEAD OF INSERT ON names BEGIN SELECT 1; END"),
+    ("index", "CREATE UNIQUE INDEX users_email ON users (email)"),
+    ("index", "DROP INDEX users_n"),
+    ("index", "DROP INDEX users_n; CREATE INDEX users_n ON users (n, email)"),
+    ("view", "CREATE VIEW ids AS SELECT id FROM users"),
+    ("view", "DROP VIEW names"),
+    ("view", "DROP VIEW names; CREATE VIEW names AS SELECT email, n FROM users"),
+    ("trigger", "CREATE TRIGGER never BEFORE DELETE ON users BEGIN SELECT raise(ABORT, 'it''s \"no\"; or'); END"),
+    ("trigger", "DROP TRIGGER log"),
+    ("trigger", "DROP TRIGGER log; CREATE TRIGGER log AFTER DELETE ON posts BEGIN SELECT 2; END"),
+    ("user_version", "PRAGMA user_version = 2"),
+    ("trigger", "CREATE VIEW ids AS SELECT id FROM users; CREATE TRIGGER into_ids INSTEAD OF INSERT ON ids BEGIN SELECT 1; END"),
+    ("trigger", "CREATE TABLE tags (v TEXT); CREATE TRIGGER tag AFTER INSERT ON users BEGIN INSERT INTO tags VALUES (new.email); END"),
+    ("index", "CREATE TABLE tags (v TEXT); CREATE INDEX tags_v ON tags (v); INSERT INTO tags VALUES ('v')"),
+    ("view", "ALTER TABLE posts RENAME TO articles; CREATE INDEX articles_id ON articles (id); CREATE VIEW titles AS SELECT title FROM articles"),
+    ("index", "DROP TABLE posts; CREATE VIEW posts AS SELECT 1 AS id, 'one' AS title; CREATE INDEX users_id ON users (id)"),
+];
+
+/// Indexes, views, triggers and `user_version` are what they are on the branch, and the answer names each of them. So do `diff` and `pr`.
+#[test]
+fn a_merge_brings_the_whole_schema() {
+    for (kind, change) in CHANGES {
+        for row in ["", "UPDATE users SET n = 9 WHERE id = 1"] {
+            for way in ["merge", "pr"] {
+                let what = format!("{way}, {change}; {row}");
+                let (_dir, db, repo, work) = app(&format!("{change}; {row}"), "UPDATE users SET n = 7 WHERE id = 2");
+                let opts = LogicalMergeOptions::default();
+                let names = |changes: &[String]| changes.iter().any(|sql| sql.to_lowercase().contains(kind));
+                let diff = repo.diff("main", "work", true, true, 50).unwrap();
+                assert!(names(&diff.schema_changes), "{what}: {diff:?}");
+                let merged = if way == "pr" {
+                    let pr = repo.create_pr("work", "main", "title", "me").unwrap();
+                    assert_eq!(pr.diff_summary["schema_changes"], serde_json::json!(diff.schema_changes), "{what}");
+                    repo.merge_pr(&pr.id, &opts, false).unwrap()
+                } else {
+                    let dry = repo.merge("work", "main", None, &LogicalMergeOptions { dry_run: true, ..opts.clone() }).unwrap();
+                    assert!(names(&dry.schema_changes), "{what}: {dry:?}");
+                    repo.merge("work", "main", None, &opts).unwrap()
+                };
+                assert!(merged.applied && merged.conflicts.is_empty() && names(&merged.schema_changes), "{what}: {merged:?}");
+                assert_eq!(schema(&db), schema(&work), "{what}");
+                assert_eq!(one::<String>(&db, "SELECT group_concat(n) FROM (SELECT n FROM users ORDER BY id)"), if row.is_empty() { "1,7" } else { "9,7" }, "{what}");
+                assert_eq!(one::<String>(&db, "PRAGMA integrity_check"), "ok", "{what}");
+                // There's nothing left to do.
+                assert!(repo.diff("main", "work", true, true, 50).unwrap().schema_changes.is_empty(), "{what}");
+            }
+        }
+    }
+}
+
+/// Both sides change their schema at random. Each part has to be what follows from what it was, and what each side has made of it.
+#[test]
+fn a_merge_brings_what_only_the_branch_has_changed() {
+    let seeds = std::env::var("MERGE_SEEDS").unwrap_or("0..40".into());
+    let (from, to) = seeds.split_once("..").unwrap();
+    // A part of the schema can be missing, or one of three.
+    let part = |name: &str, n: usize| match (name, n) {
+        (_, 0) => None,
+        ("i" | "j", n) => Some(format!("CREATE INDEX {name} ON {}", ["users (n)", "users (n, email)", "posts (title)"][n - 1])),
+        ("v", n) => Some(format!("CREATE VIEW v AS SELECT {n} AS n")),
+        ("on_v", n) => Some(format!("CREATE TRIGGER on_v INSTEAD OF INSERT ON v BEGIN SELECT {n}; END")),
+        (_, n) => Some(format!("CREATE TRIGGER {name} AFTER {} ON posts BEGIN SELECT {n}; END", ["INSERT", "DELETE", "UPDATE"][n - 1])),
+    };
+    let names = ["i", "j", "v", "on_v", "t"];
+    let (mut merges, mut conflicts) = (0, 0);
+    for seed in from.parse::<u64>().unwrap()..to.parse().unwrap() {
+        let mut rng = Rng((seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut some = |of: Option<&[usize; 6]>| {
+            let mut all = std::array::from_fn(|i| match of {
+                Some(of) if rng.below(3) > 0 => of[i],
+                _ => rng.below(4),
+            });
+            if all[2] == 0 {
+                all[3] = 0; // no trigger without its view
+            }
+            all
+        };
+        let base = some(None);
+        let (branch, target) = (some(Some(&base)), some(Some(&base)));
+        let sql = |all: &[usize; 6]| {
+            let drop = ["DROP INDEX IF EXISTS i", "DROP INDEX IF EXISTS j", "DROP VIEW IF EXISTS v", "DROP TRIGGER IF EXISTS t"].join("; ");
+            let make = names.iter().zip(all).filter_map(|(name, n)| part(name, *n)).collect::<Vec<_>>().join("; ");
+            format!("{drop}; {make}; PRAGMA user_version = {}", all[5])
+        };
+        let dir = Dir::new();
+        let db = dir.0.join("app.sqlite3");
+        exec(&db, &format!("{APP}; {}", sql(&base)));
+        let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+        let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
+        exec(&work, &format!("{}; UPDATE users SET n = 9 WHERE id = 1", sql(&branch)));
+        exec(&db, &sql(&target));
+        let before = (rows(&db), schema(&db));
+
+        let mut right = [0; 6];
+        let mut conflict = false;
+        for i in 0..6 {
+            right[i] = if branch[i] == base[i] { target[i] } else { branch[i] };
+            conflict |= branch[i] != base[i] && target[i] != base[i] && branch[i] != target[i];
+        }
+        // One side has removed the view, and the other has a new trigger on it.
+        conflict |= right[2] == 0 && right[3] != 0;
+        let what = format!("seed {seed}, {base:?} -> branch {branch:?}, target {target:?}");
+        let merged = repo.merge("work", "main", None, &LogicalMergeOptions::default());
+        assert_eq!(merged.as_ref().is_ok_and(|m| m.applied), !conflict, "{what}: {merged:?}");
+        if conflict {
+            conflicts += 1;
+            assert_eq!((rows(&db), schema(&db)), before, "{what}: a refused merge has changed something");
+        } else {
+            merges += 1;
+            let mut wanted: Vec<String> = names.iter().zip(&right).filter_map(|(name, n)| part(name, *n)).collect();
+            wanted.sort();
+            let there = "SELECT sql FROM sqlite_master WHERE name IN ('i', 'j', 'v', 'on_v', 't') ORDER BY 1";
+            let there: Vec<String> = Connection::open(&db).unwrap().prepare(there).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+            assert_eq!(there, wanted, "{what}: {merged:?}");
+            assert_eq!(one::<i64>(&db, "PRAGMA user_version"), right[5] as i64, "{what}");
+            assert_eq!(one::<i64>(&db, "SELECT n FROM users WHERE id = 1"), 9, "{what}");
+        }
+    }
+    assert!(merges > 0 && conflicts > 0, "{merges} merges, {conflicts} conflicts");
+    println!("{seeds}: {merges} merges, {conflicts} conflicts");
+}
+
+/// A change that only looks small is one.
+#[test]
+fn a_merge_brings_a_view_with_other_capitals_in_a_text() {
+    for (old, new) in [("'A'", "'a'"), ("\"A\"", "\"a\""), ("1 -- two\n + 2", "1 -- two + 2"), ("'a  b'", "'a b'"), ("1 + 23", "12 + 3"), ("1 /* the customer's app */ || 'A'", "1 /* the customer's app */ || 'a'"), ("1 /* a  b */", "1 /* a b */")] {
+        let view = |what: &str| format!("DROP VIEW IF EXISTS w; CREATE VIEW w AS SELECT {what}\n AS v FROM (SELECT 1 AS \"A\")");
+        let dir = Dir::new();
+        let db = dir.0.join("app.sqlite3");
+        exec(&db, &format!("{APP}; {}", view(old)));
+        let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+        let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
+        exec(&work, &view(new));
+        assert!(repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap().applied, "{old} -> {new}");
+        assert_eq!(schema(&db), schema(&work), "{old} -> {new}");
+    }
+}
+
+/// If the target has something else under the same name, the merge changes nothing and has a statement for each side.
+#[test]
+fn a_part_of_the_schema_that_both_sides_have_changed_is_a_conflict() {
+    const VIEW: &str = "CREATE TRIGGER t INSTEAD OF INSERT ON names BEGIN SELECT 1; END";
+    for (what, on_branch, on_target) in [
+        ("index 'users_n'", "DROP INDEX users_n; CREATE INDEX users_n ON users (n, email)", "DROP INDEX users_n; CREATE INDEX users_n ON users (n, id)"),
+        ("index 'users_n'", "DROP INDEX users_n; CREATE INDEX users_n ON users (n, email)", "DROP INDEX users_n"),
+        ("index 'users_n'", "DROP INDEX users_n", "DROP INDEX users_n; CREATE INDEX users_n ON users (n, id)"),
+        ("index 'i'", "CREATE INDEX i ON users (n, email)", "CREATE INDEX i ON posts (title)"),
+        ("view 'names'", "DROP VIEW names; CREATE VIEW names AS SELECT 1", "DROP VIEW names; CREATE VIEW names AS SELECT 2"),
+        ("view 'names'", "DROP VIEW names", VIEW),
+        ("trigger 'log'", "DROP TRIGGER log; CREATE TRIGGER log AFTER DELETE ON posts BEGIN SELECT 2; END", "DROP TRIGGER log"),
+        ("user_version", "PRAGMA user_version = 2", "PRAGMA user_version = 3"),
+    ] {
+        for (take, after) in [("the branch's, run this on the target: ", "To keep"), ("the target's, run this on the branch: ", "\0")] {
+            let (_dir, db, repo, work) = app(on_branch, on_target);
+            exec(&work, "UPDATE users SET n = 9 WHERE id = 1");
+            let before = (rows(&db), schema(&db));
+            let merge = || repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
+            let refused = merge();
+            assert!(!refused.applied && refused.mode == "conflict" && refused.conflicts.len() == 1, "{what}: {refused:?}");
+            assert_eq!((rows(&db), schema(&db)), before, "{what}: a refused merge has changed something");
+            let said = refused.conflicts[0].detail.clone().unwrap();
+            assert!(said.contains(&format!("changed the {what}. ")), "{said}");
+            // Somebody does what it says, for one side or the other.
+            let statement = said.split_once(take).unwrap().1.split(after).next().unwrap();
+            let on_the_target = after == "To keep";
+            exec(if on_the_target { &db } else { &work }, statement);
+            let merged = merge();
+            assert!(merged.applied && merged.conflicts.is_empty(), "{what}: {said} {merged:?}");
+            assert_eq!(schema(&db), if on_the_target { schema(&work) } else { before.1 }, "{what}: {said}");
+        }
+    }
+}
+
+/// A trigger that only the target has on a view stays there if the branch makes the view anew.
+#[test]
+fn a_view_that_is_made_anew_keeps_its_triggers() {
+    let (_dir, db, repo, _) = app(
+        "DROP VIEW names; CREATE VIEW names AS SELECT email, n FROM users",
+        "CREATE TRIGGER own INSTEAD OF INSERT ON names BEGIN SELECT 1; END",
+    );
+    assert!(repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap().applied);
+    assert_eq!(one::<String>(&db, "SELECT group_concat(name) FROM (SELECT name FROM sqlite_master WHERE tbl_name = 'names' ORDER BY 1)"), "names,own");
+    exec(&db, "INSERT INTO names VALUES ('c@x', 3)");
+}
+
+/// The rows of the target can stand against a new index. Then nothing is changed, and the answer names the statement.
+#[test]
+fn a_merge_whose_index_cant_be_made_changes_nothing() {
+    let (_dir, db, repo, _) = app("CREATE UNIQUE INDEX users_email ON users (email); UPDATE posts SET title = 'new'", "INSERT INTO users (email) VALUES ('a@x')");
+    let before = (rows(&db), schema(&db));
+    let error = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap_err().to_string();
+    assert!(error.contains("CREATE UNIQUE INDEX users_email ON users (email)") && error.contains("UNIQUE constraint failed"), "{error}");
+    assert_eq!((rows(&db), schema(&db)), before);
+}
+
+/// The target has renamed a column that a new index of the branch names. In double quotes, the name would be a text for SQLite then, and the
+/// index would be one for nothing. Rails, Django and Laravel write them.
+#[test]
+fn an_index_on_a_missing_column_is_never_brought() {
+    for change in [
+        "CREATE UNIQUE INDEX \"u\" ON \"users\" (\"email\") WHERE \"n\" = 1",
+        "CREATE INDEX \"u\" ON \"users\" (\"n\")",
+        "CREATE INDEX \"u\" ON \"users\" (\"email\", \"n\" DESC)",
+        "CREATE INDEX u ON users (n)",
+    ] {
+        for renamed in [false, true] {
+            let (_dir, db, repo, work) = app(change, if renamed { "DROP INDEX users_n; ALTER TABLE users RENAME COLUMN n TO points" } else { "" });
+            let before = (rows(&db), schema(&db));
+            let merged = repo.merge("work", "main", None, &LogicalMergeOptions::default());
+            if renamed {
+                let error = merged.unwrap_err().to_string();
+                assert!(error.contains(&format!("the merge can't run this on the target: {change}; ")), "{change}: {error}");
+                assert_eq!((rows(&db), schema(&db)), before, "{change}");
+            } else {
+                assert!(merged.unwrap().applied, "{change}");
+                assert_eq!(schema(&db), schema(&work), "{change}");
+            }
+        }
+    }
+}
+
+/// A view that doesn't work on the branch either is brought as it is.
+#[test]
+fn a_view_that_is_broken_on_the_branch_is_no_reason_to_refuse() {
+    let (_dir, db, repo, work) = app("CREATE VIEW a AS SELECT * FROM names; DROP VIEW names; UPDATE users SET n = 9 WHERE id = 1", "");
+    assert!(repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap().applied);
+    assert_eq!(schema(&db), schema(&work));
+}
+
+/// A statement can have bytes that aren't UTF-8. Rows are merged all the same, and a change of such a byte isn't left out without a word.
+#[test]
+fn bytes_that_are_not_utf_8_in_a_statement() {
+    let with_byte = |path: &Path, byte: &str| {
+        exec(path, &format!(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_master SET sql = replace('CREATE VIEW names AS SELECT email, ''~'' FROM users', '~', CAST(x'{byte}' AS TEXT)) WHERE name = 'names';
+             PRAGMA writable_schema = RESET"
+        ));
+    };
+    for byte in ["ff", "fe"] {
+        for way in ["merge", "pr", "changeset"] {
+            let dir = Dir::new();
+            let db = dir.0.join("app.sqlite3");
+            exec(&db, APP);
+            with_byte(&db, "ff");
+            let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+            let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
+            exec(&work, "UPDATE users SET n = 9 WHERE id = 1");
+            with_byte(&work, byte);
+            let opts = LogicalMergeOptions::default();
+            let merged = match way {
+                "merge" => repo.merge("work", "main", None, &opts),
+                "pr" => repo.create_pr("work", "main", "title", "me").and_then(|pr| repo.merge_pr(&pr.id, &opts, false)),
+                _ => repo.create_changeset("work", "main", None).and_then(|cs| repo.apply_changeset(&cs.id, &opts)),
+            };
+            let done = one::<i64>(&db, "SELECT n FROM users WHERE id = 1") == 9;
+            assert_eq!((merged.is_ok(), done), if byte == "ff" { (true, true) } else { (false, false) }, "{way}, {byte}: {merged:?}");
+            if let Err(e) = merged {
+                assert!(e.to_string().contains("not UTF-8: CREATE VIEW names AS SELECT email, "), "{way}: {e}");
+            }
+        }
+    }
+}
+
+/// `changeset` waits for the target as long as everything else does.
+#[test]
+fn a_changeset_waits_for_a_locked_target() {
+    let (_dir, db, repo, work) = app("UPDATE users SET n = 9 WHERE id = 1", "");
+    exec(&db, "PRAGMA journal_mode = DELETE");
+    let changeset = repo.create_changeset("work", "main", None).unwrap();
+    exec(&work, "UPDATE users SET n = 8 WHERE id = 2");
+    let app = Connection::open(&db).unwrap();
+    app.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    std::thread::scope(|s| {
+        let create = s.spawn(|| repo.create_changeset("work", "main", None).map(|_| ()));
+        let apply = s.spawn(|| repo.apply_changeset(&changeset.id, &LogicalMergeOptions::default()).map(|_| ()));
+        std::thread::sleep(std::time::Duration::from_secs(7));
+        app.execute_batch("COMMIT").unwrap();
+        create.join().unwrap().unwrap();
+        apply.join().unwrap().unwrap();
+    });
+}
+
+/// What a conflict says to run: if the second statement fails, the first one isn't done either. A comment at the end swallows nothing.
+#[test]
+fn the_advice_of_a_conflict_loses_nothing() {
+    let advice = |said: &str| said.split_once("run this on the target: ").unwrap().1.split(" To keep").next().unwrap().to_string();
+    let (_dir, db, repo, _) = app(
+        "DROP INDEX users_n; CREATE UNIQUE INDEX users_n ON users (n)",
+        "DROP INDEX users_n; CREATE INDEX users_n ON users (n, id); UPDATE users SET n = 1",
+    );
+    let refused = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
+    let said = refused.conflicts[0].detail.clone().unwrap();
+    let before = schema(&db);
+    let error = Connection::open(&db).unwrap().execute_batch(&advice(&said)).unwrap_err().to_string();
+    assert!(error.contains("UNIQUE constraint failed"), "{said}: {error}");
+    assert_eq!(schema(&db), before, "{said}");
+
+    let (_dir, db, repo, work) = app(
+        "DROP VIEW names; CREATE VIEW names AS SELECT id FROM users -- the numbers\n; CREATE TRIGGER t INSTEAD OF INSERT ON names BEGIN SELECT 1; END",
+        "DROP VIEW names; CREATE VIEW names AS SELECT 2; CREATE TRIGGER t INSTEAD OF INSERT ON names BEGIN SELECT 2; END",
+    );
+    for conflict in repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap().conflicts {
+        exec(&db, &advice(&conflict.detail.unwrap()));
+    }
+    assert_eq!(schema(&db), schema(&work));
+}
+
+/// Nobody approves something that a changeset doesn't have. Rows, new tables and their indexes are fine.
+#[test]
+fn a_changeset_refuses_what_it_cant_bring() {
+    for (kind, change) in CHANGES {
+        let (_dir, db, repo, work) = app(change, "");
+        exec(&work, "UPDATE users SET n = 9 WHERE id = 1");
+        let made = repo.create_changeset("work", "main", None);
+        if change.contains("tags_v") {
+            repo.apply_changeset(&made.unwrap().id, &LogicalMergeOptions::default()).unwrap();
+            assert_eq!(schema(&db), schema(&work));
+            continue;
+        }
+        let error = made.unwrap_err().to_string();
+        let statement = error.split_once("run this on the target first: ").unwrap_or_else(|| panic!("{change}: {error}")).1;
+        assert!(statement.to_lowercase().contains(kind), "{change}: {statement}");
+        // Somebody does what it says. What refers to a table that only the branch has can't be run before.
+        if !change.contains("tags") && !change.contains("posts") {
+            exec(&db, statement.trim_end_matches(')'));
+            let applied = repo.apply_changeset(&repo.create_changeset("work", "main", None).unwrap().id, &LogicalMergeOptions::default());
+            assert!(applied.unwrap().applied, "{change}");
+            assert_eq!(schema(&db), schema(&work), "{change}");
+        }
+    }
+    // An index that went with its table isn't one of them.
+    let (_dir, _, repo, _) = app("DROP VIEW names; DROP TABLE users; CREATE VIEW names AS SELECT email FROM users", "");
+    assert_eq!(repo.create_changeset("work", "main", None).unwrap().changeset.tables_to_drop, ["users"]);
+    // A `pr` has a changeset of its own, and it can be applied by hand. An older version has stored one without a word.
+    let (_dir, db, repo, _) = app("CREATE INDEX i ON users (email); UPDATE users SET n = 9 WHERE id = 1", "");
+    let pr = repo.create_pr("work", "main", "title", "me").unwrap();
+    let before = (rows(&db), schema(&db));
+    let error = repo.apply_changeset(&pr.changeset_id, &LogicalMergeOptions::default()).unwrap_err().to_string();
+    assert!(error.contains("run this on the target first: CREATE INDEX i ON users (email);"), "{error}");
+    assert_eq!((rows(&db), schema(&db)), before);
+    exec(&db, "CREATE INDEX i ON users (email)");
+    assert!(repo.apply_changeset(&pr.changeset_id, &LogicalMergeOptions::default()).unwrap().applied);
+}
+
+/// What a merge has always done right goes on.
+#[test]
+fn a_merge_is_not_refused_for_a_schema_that_needs_nothing() {
+    for (what, on_branch, on_target) in [
+        ("only rows", "", ""),
+        ("the same on both sides", "CREATE UNIQUE INDEX i ON users (email); PRAGMA user_version = 2", "CREATE UNIQUE INDEX i ON users (email); PRAGMA user_version = 2"),
+        ("the same in another spelling", "CREATE INDEX i ON users (email, n)", "create index  i on Users( email,n )"),
+        ("both have dropped it", "DROP INDEX users_n; DROP VIEW names", "DROP VIEW names; DROP INDEX users_n"),
+        ("only the target has more", "", "CREATE INDEX own ON users (email); CREATE TRIGGER own_t AFTER DELETE ON users BEGIN SELECT 1; END; DROP VIEW names; PRAGMA user_version = 5"),
+        ("a new table with an index", "CREATE TABLE tags (id INTEGER PRIMARY KEY, v TEXT UNIQUE); CREATE INDEX tags_id ON tags (id); INSERT INTO tags VALUES (1, 'v')", ""),
+        ("a table is gone, with its trigger", "DROP TABLE posts", ""),
+        ("ANALYZE", "ANALYZE", ""),
+    ] {
+        let (_dir, db, repo, work) = app(on_branch, on_target);
+        let own = schema(&db);
+        exec(&work, "UPDATE users SET n = 9 WHERE id = 1");
+        let merged = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
+        assert!(merged.applied && merged.rows_updated == 1, "{what}: {merged:?}");
+        assert!(own.iter().all(|part| schema(&db).contains(part) || on_branch.contains("DROP TABLE posts") && part.contains("on posts")), "{what}: {:?}", schema(&db));
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {

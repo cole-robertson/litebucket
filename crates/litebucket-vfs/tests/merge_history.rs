@@ -408,3 +408,40 @@ fn a_target_that_was_pushed_again() {
     let full = w.merge(BRANCH, MAIN, Some(fork), true);
     assert_eq!((report, rows), (full.0, full.2));
 }
+
+/// Everything but the rows: tables, indexes, views, triggers, and the number that apps count their migrations with.
+fn schema(db: &S3SqliteDb) -> Vec<String> {
+    let mut all = db.conn().prepare("SELECT type || ' ' || name || ' on ' || tbl_name || ': ' || coalesce(sql, '') FROM sqlite_master ORDER BY 1").unwrap();
+    let mut all: Vec<String> = all.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    all.push(format!("user_version {}", db.conn().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap()));
+    all
+}
+
+/// Whether main has moved or not: after the merge it has the whole schema of the branch.
+#[test]
+fn a_merge_in_the_bucket_brings_the_whole_schema() {
+    const MIGRATION: &str = "CREATE UNIQUE INDEX users_email ON users (email); CREATE VIEW names AS SELECT email FROM users;
+        CREATE TRIGGER never BEFORE DELETE ON posts BEGIN SELECT raise(ABORT, 'no'); END; PRAGMA user_version = 2;";
+    for (what, on_branch) in [
+        ("only the schema", ""),
+        ("and rows", "INSERT INTO users (email) VALUES ('c'); UPDATE posts SET v = 'x';"),
+        ("and a table that was dropped and made again", "DROP TABLE posts; CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO posts (v) VALUES ('new');"),
+    ] {
+        for moved in [false, true] {
+            let w = World::new(8);
+            w.sql(MAIN, "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT); INSERT INTO users (email) VALUES ('a'), ('b');
+                         CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO posts (v) VALUES ('a'), ('b'); CREATE TABLE other (v); PRAGMA user_version = 1;");
+            w.branch(MAIN, BRANCH, None);
+            w.sql(BRANCH, on_branch);
+            w.sql(BRANCH, MIGRATION);
+            if moved {
+                w.sql(MAIN, "INSERT INTO other VALUES (1)");
+            }
+            let merged = merge_branch_with_store_opts(w.store(), BRANCH, MAIN, None, None, &LogicalMergeOptions::default(), None, None);
+            let merged = merged.unwrap_or_else(|e| panic!("{what}, {moved}: {e}"));
+            assert!(merged.applied && merged.conflicts.is_empty() && merged.schema_changes.len() == 4, "{what}, {moved}: {merged:?}");
+            let (main, branch) = (w.open(MAIN, 32), w.open(BRANCH, 32));
+            assert_eq!(schema(&main), schema(&branch), "{what}, {moved}: {merged:?}");
+        }
+    }
+}

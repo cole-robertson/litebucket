@@ -3122,7 +3122,8 @@ fn cmd_compare(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send +
         && integrity_b == "ok"
         && fk_a.is_empty()
         && fk_b.is_empty()
-        && diff.changed_tables.is_empty();
+        && diff.changed_tables.is_empty()
+        && diff.schema_changes.is_empty();
 
     println!(
         "{}",
@@ -3141,6 +3142,7 @@ fn cmd_compare(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send +
             "total_tables_compared": diff.total_tables_compared,
             "changed_tables": diff.changed_tables,
             "row_diffs": diff.row_diffs,
+            "schema_changes": diff.schema_changes,
         }))?
     );
     Ok(if identical { 0 } else { 2 })
