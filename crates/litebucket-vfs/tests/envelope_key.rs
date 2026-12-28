@@ -504,14 +504,17 @@ fn own_key_next_to_the_main_key(opts: fn() -> S3VfsOptions) {
             done.send((early, ok)).unwrap();
         }));
         let started = Instant::now();
-        loop {
-            // A batched commit says OK before anybody notices, and the flush reports it then.
-            keep_trying(&late, "CREATE TABLE IF NOT EXISTS t(v TEXT)").unwrap();
-            keep_trying(&late, "INSERT INTO t SELECT 'late' WHERE NOT EXISTS (SELECT 1 FROM t WHERE v = 'late')").unwrap();
-            if late.flush().is_ok() {
-                break;
+        // A batched commit says OK before anybody notices, and the flush reports it then. If a flush in the background was faster,
+        // the next statement doesn't find the table. So start over from the beginning.
+        while let Err(why) = run(&late, "CREATE TABLE IF NOT EXISTS t(v TEXT)")
+            .and_then(|()| run(&late, "INSERT INTO t SELECT 'late' WHERE NOT EXISTS (SELECT 1 FROM t WHERE v = 'late')"))
+            .and_then(|()| late.flush().map(drop).map_err(|e| e.to_string()))
+        {
+            assert!(started.elapsed() < Duration::from_secs(30), "it never notices: {why}");
+            if !late.conn().is_autocommit() {
+                let _ = run(&late, "ROLLBACK");
             }
-            assert!(started.elapsed() < Duration::from_secs(30), "it never notices");
+            std::thread::sleep(Duration::from_millis(20));
         }
         let (early, ok) = is_done.try_recv().expect("nobody came in between");
         std::mem::forget(early);
