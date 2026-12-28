@@ -1738,6 +1738,18 @@ pub fn format_prometheus_metrics(stats: &[VfsStats]) -> String {
         let p = escape_prom_label(&s.prefix);
         out.push_str(&format!("litebucket_lease_handoffs_total{{prefix=\"{p}\"}} {}\n", s.lease_handoffs));
     }
+    out.push_str("# HELP litebucket_lease_wait_ms For how long writes here have been waiting for the write lease of another process.\n");
+    out.push_str("# TYPE litebucket_lease_wait_ms gauge\n");
+    for s in stats {
+        let p = escape_prom_label(&s.prefix);
+        out.push_str(&format!("litebucket_lease_wait_ms{{prefix=\"{p}\"}} {}\n", s.lease_wait_ms));
+    }
+    out.push_str("# HELP litebucket_lease_wanted_ms For how long another process has been waiting for the write lease that is held here.\n");
+    out.push_str("# TYPE litebucket_lease_wanted_ms gauge\n");
+    for s in stats {
+        let p = escape_prom_label(&s.prefix);
+        out.push_str(&format!("litebucket_lease_wanted_ms{{prefix=\"{p}\"}} {}\n", s.lease_wanted_ms));
+    }
     out.push_str("# HELP litebucket_batched_fences_total How often batched commits that had said OK were lost to another writer.\n");
     out.push_str("# TYPE litebucket_batched_fences_total counter\n");
     for s in stats {

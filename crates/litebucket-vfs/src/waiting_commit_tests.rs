@@ -172,7 +172,7 @@ fn refused_after(before: &str, first: &str) -> Case {
     Case { bucket, app, inner, f, go_on }
 }
 
-/// F hears that somebody else has the lease. By then, they have given it back and written nothing: the number is free.
+/// F hears that somebody restores the database. By then, they have given up and written nothing: the number is free.
 fn told_too_late() -> Case {
     let bucket = Arc::new(Bucket::default());
     let short = |o: &mut S3VfsOptions| {
@@ -185,13 +185,19 @@ fn told_too_late() -> Case {
     app.conn().execute_batch(&add(8, "first", 200)).unwrap();
     let inner = Arc::clone(&app.state.inner);
     inner.lock().paused_bg.store(true, Ordering::SeqCst); // this process stands still, and the lease runs out
-    let (_, other) = open(&bucket, short);
-    other.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+    wait_until("the lease has run out", || inner.lock().lease_held_until.is_none_or(|t| t <= Instant::now()));
+    let give_the_lease_to = |owner: &str| {
+        let mut objects = bucket.objects.lock();
+        let (body, etag) = objects.get_mut("app/write_lock.json").unwrap();
+        let mut lease: WriteLockRecord = serde_json::from_slice(body).unwrap();
+        (lease.owner, lease.epoch, lease.expires_at_ms) = (owner.into(), lease.epoch + 1, 0);
+        (*body, *etag) = (serde_json::to_vec(&lease).unwrap().into(), format!("\"{}\"", bucket.etags.fetch_add(1, Ordering::SeqCst)));
+    };
+    give_the_lease_to("__ops_fence__");
     let (is_there, go_on) = node.hold("get app/write_lock.json".into());
     let f = upload(&inner);
     is_there.recv_timeout(Duration::from_secs(10)).expect("F asks who has the lease");
-    other.conn().execute_batch("ROLLBACK").unwrap();
-    drop(other);
+    give_the_lease_to("");
     inner.lock().paused_bg.store(false, Ordering::SeqCst);
     Case { bucket, app, inner, f, go_on }
 }
@@ -347,25 +353,34 @@ fn a_large_commit_is_not_saved_without_what_it_is_made_on() {
     x_waits_for_what_it_is_made_on(told_too_late(), 20, 0);
 }
 
-/// Other connections started to read while X was writing. X waits for them, and F goes on first.
+/// Other connections started to read while X was writing. X waits for them, and so does F. Either of the two can go on first.
 #[test]
 fn a_commit_that_waited_for_readers_is_not_saved_without_what_it_is_made_on() {
-    let Case { bucket, app, inner, f, go_on } = told_too_late();
-    app.conn().execute_batch("PRAGMA cache_size = 2; BEGIN IMMEDIATE").unwrap();
-    app.conn().execute_batch(&add(3, "x", 1_900)).unwrap();
-    let reader = usize::MAX;
-    {
-        let mut g = inner.lock();
-        assert_eq!(g.writer_lock_level, ffi::SQLITE_LOCK_EXCLUSIVE, "X has written pages already");
-        g.shared_readers.insert(reader);
-        g.snapshot_chunk_pages = 1_000; // large commits don't wait for readers
+    for x_first in [false, true] {
+        let Case { bucket, app, inner, f, go_on } = told_too_late();
+        app.conn().execute_batch("PRAGMA cache_size = 2; BEGIN IMMEDIATE").unwrap();
+        app.conn().execute_batch(&add(3, "x", 1_900)).unwrap();
+        let reader = usize::MAX;
+        {
+            let mut g = inner.lock();
+            assert_eq!(g.writer_lock_level, ffi::SQLITE_LOCK_EXCLUSIVE, "X has written pages already");
+            g.shared_readers.insert(reader);
+            g.snapshot_chunk_pages = 1_000; // large commits don't wait for readers
+            g.flush_max_pages = 1; // it uploads itself: otherwise it may say OK, and is lost with the one before it
+        }
+        let x = commit(app);
+        wait_until("X waits for the reader", || inner.lock().publishing_commit);
+        if x_first {
+            inner.lock().shared_readers.remove(&reader);
+            sleep(Duration::from_millis(100)); // X waits for F
+            go_on.send(()).unwrap();
+        } else {
+            go_on.send(()).unwrap();
+            sleep(Duration::from_millis(100)); // F waits for the reader too
+            inner.lock().shared_readers.remove(&reader);
+        }
+        x_is_refused(&bucket, x, f, 0);
     }
-    let x = commit(app);
-    wait_until("X waits for the reader", || inner.lock().publishing_commit);
-    go_on.send(()).unwrap();
-    sleep(Duration::from_millis(100)); // F waits for the reader too
-    inner.lock().shared_readers.remove(&reader); // whoever looks next goes on first, X or F
-    x_is_refused(&bucket, x, f, 0);
 }
 
 /// X's pages wait here already, and X for its turn to upload them. F takes them along, and is refused.
@@ -630,7 +645,10 @@ fn the_next_commit_stays(what: &str, case: GivenUp) {
     let GivenUp { bucket, app, f, go_on, _reader, .. } = case;
     let inner = Arc::clone(&app.state.inner);
     run_background_catch_up(Arc::clone(&inner), Arc::new(AtomicBool::new(true)));
-    app.conn().execute_batch(&add(1, "next", 20)).unwrap();
+    app.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+    // As if whoever had the lease had been gone for a while. Otherwise, this commit would upload itself.
+    inner.lock().lease_shared_at = None;
+    app.conn().execute_batch(&format!("{}; COMMIT", add(1, "next", 20))).unwrap();
     assert!(inner.lock().has_staged(), "{what}: it doesn't wait");
     go_on.send(()).unwrap();
     f.join().unwrap().unwrap_or_else(|e| panic!("{what}: F says {e}"));

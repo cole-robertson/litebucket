@@ -246,6 +246,9 @@ litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs
 litebucket replicate /data -- ./your-app
 
 # Run an app in Cloud VFS mode with fenced lease handoff (sets DATABASE_URL=litebucket://<prefix>)
+# A local file next to it needs file: and ?vfs=unix: ATTACH 'file:/data/import.db?vfs=unix' AS x, VACUUM INTO 'file:/data/copy.db?vfs=unix'.
+# With v0.8.3 and older, never leave them out: ATTACH '/data/import.db' opens your production database there, and a DELETE empties it.
+# More: https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md
 litebucket run -- ./your-app
 
 # Zero-disk streaming integrity verification & Litestream v0.5+ migration
