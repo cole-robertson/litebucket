@@ -47,12 +47,12 @@ class TenantsTest < Minitest::Test
     before = files("")
     error = assert_raises(LiteBucket::TenantNotFoundError) { LiteBucket.shred_tenant!("acme") }
     assert_equal 'nothing of the customer "acme" is in the bucket under tenants/acme/main, and nothing was deleted. It was deleted ' \
-                 "already, or the name is written differently. tenants/Acme/main is there, but it may be another customer's, so it " \
-                 "wasn't touched.", error.message
+                 "already, or never there: the name counts exactly, capitals too. tenants/Acme/main is there, but it may be another " \
+                 "customer's, so it wasn't touched.", error.message
     refute LiteBucket.tenant_exists?("acme")
 
     error = assert_raises(LiteBucket::TenantNotFoundError) { LiteBucket.shred_tenant!("somebody") }
-    assert error.message.end_with?("It was deleted already, or the name is written differently."), error.message
+    assert error.message.end_with?("It was deleted already, or never there: the name counts exactly, capitals too."), error.message
     assert_equal before, files("")
     assert_equal "Acme", owner("Acme")
   end
@@ -88,6 +88,25 @@ class TenantsTest < Minitest::Test
       assert_raises(ArgumentError, name.inspect) { LiteBucket.tenant_exists?(name) }
     end
     assert_equal before, files("")
+  end
+
+  def test_the_error_looks_for_other_capitals_but_not_for_the_name_itself
+    create("ACME")
+    asked, look = [], LiteBucket.method(:prefix_exists?)
+    LiteBucket.define_singleton_method(:prefix_exists?) { |prefix| asked.push(prefix) && look.call(prefix) }
+    error = assert_raises(LiteBucket::TenantNotFoundError) { LiteBucket.shred_tenant!("acme") }
+    assert_includes error.message, "tenants/ACME/main is there, but"
+    assert_equal %w[tenants/Acme/main tenants/ACME/main], asked
+  ensure
+    LiteBucket.define_singleton_method(:prefix_exists?, look)
+  end
+
+  # The name is put in once, whatever is in it.
+  def test_a_name_that_looks_like_the_placeholder
+    ["a{tenant}", "a"].each { |name| create(name) }
+    LiteBucket.shred_tenant!("a{tenant}")
+    assert_equal [false, true], ["a{tenant}", "a"].map { |name| LiteBucket.tenant_exists?(name) }
+    assert_equal %w[tenants/a/main], files("").map { |key| key.split("/").first(3).join("/") }.uniq
   end
 
   # `litebucket replicate` has the file Acme.sqlite3 there. Whoever deletes customers like that has to see where it is.
@@ -143,7 +162,8 @@ class TenantsTest < Minitest::Test
     refute_includes log.string, "nothing of the customer"
     refute LiteBucket.tenant_exists?("Acme")
     DeleteCustomerJob.perform_later("Acme")
-    assert_includes log.string, 'nothing of the customer "Acme" is in the bucket under tenants/Acme/main'
+    # Active Job writes a line of its own that has the message in brackets.
+    assert_match(/ERROR -- : nothing of the customer "Acme" is in the bucket under tenants\/Acme\/main/, log.string)
     assert_equal "acme", owner("acme")
   end
 

@@ -178,8 +178,9 @@ If each customer has a database of their own (`LiteBucket.tenanted_database_uri`
 LiteBucket.shred_tenant!("Acme")
 ```
 
-- **The name counts exactly as your app opens it:** `Acme` and `acme` are two customers. If your template isn't `tenants/%{tenant}/main`, add it: `template: "app/%{tenant}/db"`.
-- **If nothing is there, it raises `LiteBucket::TenantNotFoundError`:** the database was deleted already, or the name is written differently.
+- **Close the customer's connections first, in every process.** An app that still has the database open puts a file back with its next commit, and that commit says OK. After that, nobody can open the name. A second `shred_tenant!` removes the file.
+- **The name counts exactly as your app opens it:** `Acme` and `acme` are two customers, for `tenant_exists?` as well. If your template isn't `tenants/%{tenant}/main`, add it: `template: "app/%{tenant}/db"`.
+- **If nothing is there, it raises `LiteBucket::TenantNotFoundError`:** the database was deleted already, or it was never there under this name.
 - **If it breaks off, run it again.** The next run deletes the rest.
 
 A job that may be repeated:

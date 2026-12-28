@@ -29,7 +29,7 @@ module LiteBucket
   # connection since its last flush. The last one may be safe, so check before you write it again.
   class LostCommitError < StandardError; end
 
-  # `shred_tenant!` found nothing under exactly this name: it was deleted already, or it is written differently.
+  # `shred_tenant!` found nothing under exactly this name: it was deleted already, or never there.
   class TenantNotFoundError < StandardError; end
 
   @loaded = false
@@ -877,8 +877,11 @@ module LiteBucket
     # two customers. Returns the number of deleted S3/R2 objects. If a run breaks off, the next one deletes
     # the rest.
     #
-    # Raises TenantNotFoundError if nothing is there: it was deleted already, or the name is written
-    # differently. The bucket doesn't show which of the two it is. A job that may be repeated says:
+    # Close the customer's connections first, in every process. One that still has the database open puts
+    # a file back with its next commit. Then nobody can open the name until it is shredded again.
+    #
+    # Raises TenantNotFoundError if nothing is there: it was deleted already, or never there. The bucket
+    # doesn't show which of the two it is. A job that may be repeated says:
     #
     #   discard_on(LiteBucket::TenantNotFoundError) { |_job, error| logger.error(error.message) }
     #   def perform(name) = LiteBucket.shred_tenant!(name)
@@ -899,7 +902,7 @@ module LiteBucket
       end
       raise TenantNotFoundError,
             "nothing of the customer #{name.inspect} is in the bucket under #{prefix}, and nothing was deleted. " \
-            "It was deleted already, or the name is written differently.#{hint}"
+            "It was deleted already, or never there: the name counts exactly, capitals too.#{hint}"
     end
 
     # Force an immediate S3/R2 durability barrier (`PRAGMA litebucket_flush`) on the given connection.
