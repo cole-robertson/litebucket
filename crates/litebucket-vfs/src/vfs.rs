@@ -14318,6 +14318,10 @@ impl S3SqliteDb {
         Ok(manifest)
     }
 
+    pub(crate) fn has_own_key(&self) -> bool {
+        self.state.inner.lock().manifest_wrapped_dek.is_some()
+    }
+
     /// Stream ALL chunks of this database re-encrypted with `new_key` at `next_txid`
     /// (used for the AES-256-GCM key rotation `litebucket rekey`).
     pub(crate) fn stream_rekey_all_chunks_to_txid(

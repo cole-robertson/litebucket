@@ -645,6 +645,183 @@ fn the_first_snapshot_after_an_upgrade_keeps_its_chunks() {
     }
 }
 
+/// What `change` does to a database is stopped at each of its writes: from there on nothing works, or only that one fails.
+/// `before` are points that have to stay, also after the next cleanup.
+fn keeps_points_at_every_step(
+    what: &str,
+    s: &Arc<Bucket>,
+    (before, wrote): (&[u64], &BTreeMap<u64, u64>),
+    keys: [Option<&EncryptionKey>; 2],
+    change: &dyn Fn(&Arc<Bucket>),
+) {
+    for only_one in [false, true] {
+        for step in 1.. {
+            let s = s.fork();
+            let left = Arc::new(AtomicI64::new(step));
+            let counter = left.clone();
+            s.on_request(move |op, key| {
+                let left = if op == Op::Read { counter.load(Relaxed) } else { counter.fetch_sub(1, Relaxed) - 1 };
+                let fails = if only_one { left == 0 && op != Op::Read } else { left <= 0 };
+                if fails { Err(unavailable(key)) } else { Ok(()) }
+            });
+            change(&s);
+            *s.hook.lock() = None;
+            for cleaned in [false, true] {
+                if cleaned {
+                    let open = |key: &Option<&EncryptionKey>| {
+                        let mut opts = one_day("app");
+                        (opts.compact_every_txids, opts.encryption_key) = (0, key.cloned());
+                        S3SqliteDb::open_with_store(s.clone(), opts).ok()
+                    };
+                    // `rekey` may have stopped before or after its commit.
+                    let _ = keys.iter().find_map(open).unwrap().compact_and_gc();
+                }
+                let at = format!("{what}, step {step}, only one fails: {only_one}, cleaned up: {cleaned}");
+                let listed = points(&s, "app");
+                assert!(before.iter().all(|t| listed.contains(t)), "{at}: {listed:?} instead of {before:?}");
+                assert_restores(&s, "app", keys[0], wrote, before.iter().copied());
+            }
+            if left.load(Relaxed) > 0 {
+                assert!(step > 2, "{what} wrote almost nothing");
+                break;
+            }
+        }
+    }
+}
+
+/// As v0.8.x leaves a database: one snapshot without a kept list, and nothing from before it. Then five more commits.
+fn after_an_older_version(mut opts: S3VfsOptions, fill: &str) -> (Writer, Vec<u64>) {
+    opts.compact_every_txids = 0;
+    let s = Bucket::new();
+    let mut w = Writer::open(&s, opts);
+    w.db.conn().execute_batch(fill).unwrap();
+    w.note();
+    w.small_commits(12);
+    w.db.compact().unwrap();
+    let first = w.db.current_txid();
+    for txid in 1..first {
+        s.delete_object(&format!("app/ltx/{txid:016x}.ltx")).unwrap();
+    }
+    for key in s.keys("app/snapshots/base-") {
+        s.delete_object(&key).unwrap();
+    }
+    for _ in 0..5 {
+        s.age(3 * HOUR);
+        w.small_commits(1);
+    }
+    let before = points(&s, "app");
+    assert_eq!(before, (first..first + 6).collect::<Vec<_>>());
+    (w, before)
+}
+
+/// Whoever replaces the only snapshot has to write its list first, and may not go on without it. With an older list, nobody
+/// would notice.
+fn writes_the_first_list_in_time(what: &str, change: &dyn Fn(&Arc<Bucket>)) {
+    let (w, before) = after_an_older_version(one_day("app"), "");
+    branch(&w.s, "app", "branch", None);
+    let on_branch = S3SqliteDb::open_with_store(w.s.clone(), S3VfsOptions::new("branch")).unwrap();
+    on_branch.conn().execute("UPDATE items SET body = 'branch'", []).unwrap();
+    drop(on_branch);
+    keeps_points_at_every_step(what, &w.s, (&before, &w.wrote), [None; 2], change);
+}
+
+fn on_a_new_connection(s: &Arc<Bucket>, f: impl Fn(&S3SqliteDb)) {
+    let mut opts = one_day("app");
+    opts.compact_every_txids = 0;
+    // In a bucket that fails, there is none.
+    let _ = S3SqliteDb::open_with_store(s.clone(), opts).map(|db| f(&db));
+}
+
+const LARGE: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+    INSERT INTO items SELECT 1000 + i, 1, hex(randomblob(400)) FROM n";
+
+#[test]
+fn compact_writes_the_first_list_in_time() {
+    writes_the_first_list_in_time("compact", &|s| on_a_new_connection(s, |db| drop(db.compact())));
+}
+
+#[test]
+fn a_cleanup_writes_the_first_list_in_time() {
+    writes_the_first_list_in_time("compact and clean up", &|s| on_a_new_connection(s, |db| drop(db.compact_and_gc())));
+}
+
+#[test]
+fn a_large_commit_writes_the_first_list_in_time() {
+    writes_the_first_list_in_time("large commit", &|s| on_a_new_connection(s, |db| drop(db.conn().execute_batch(LARGE))));
+}
+
+#[test]
+fn promote_writes_the_first_list_in_time() {
+    writes_the_first_list_in_time("promote", &|s| {
+        drop(promote_branch_with_store(s.clone(), "branch", "app", None, true, None, None));
+    });
+}
+
+#[test]
+fn rekey_writes_the_first_list_in_time() {
+    let mut opts = one_day("app");
+    opts.encryption_key = Some(key(1));
+    let (w, before) = after_an_older_version(opts, "");
+    let both = key(2).with_previous(key(1));
+    let keys = [Some(&both), Some(&key(1))];
+    keeps_points_at_every_step("rekey", &w.s, (&before, &w.wrote), keys, &|s| {
+        drop(rekey_prefix_with_store(s.clone(), "app", key(2), Some(key(1))));
+    });
+    keeps_points_at_every_step("first rekey --envelope", &w.s, (&before, &w.wrote), keys, &|s| {
+        drop(rekey_envelope_with_store(s.clone(), "app", key(1), key(2), None));
+    });
+}
+
+/// Above 16 MB, it writes a new snapshot.
+#[test]
+fn a_large_restore_writes_the_first_list_in_time() {
+    let fill = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4700)
+        INSERT INTO items SELECT 5000 + i, 0, hex(zeroblob(1900)) FROM n";
+    let (w, before) = after_an_older_version(one_day("app"), fill);
+    keeps_points_at_every_step("restore", &w.s, (&before, &w.wrote), [None; 2], &|s| {
+        drop(restore_in_place_with_store(s.clone(), "app", before[1], None));
+    });
+}
+
+/// It uploads a file that it doesn't know as a whole, in chunks.
+#[test]
+fn a_replicator_writes_the_first_list_in_time() {
+    writes_the_first_list_in_time("replicate", &|s| {
+        let file = tmp("replicated");
+        Connection::open(&file).unwrap().execute_batch(&format!("{SCHEMA} {LARGE}")).unwrap();
+        let mut cfg = WalReplicatorConfig::production();
+        (cfg.async_compact, cfg.snapshot_chunk_pages) = (false, 16);
+        let _ = WalReplicator::with_config(s.clone(), &file, "app", None, cfg).sync_once();
+        std::fs::remove_file(&file).unwrap();
+    });
+}
+
+/// Nothing was ever compacted, and most of it is older than the window. The first snapshot is new, so everything in the
+/// window still builds on the very first commit.
+#[test]
+fn the_first_cleanup_ever_keeps_the_window() {
+    let s = Bucket::new();
+    let mut opts = one_day("app");
+    opts.compact_every_txids = 0;
+    let mut w = Writer::open(&s, opts);
+    for _ in 0..40 {
+        s.age(2 * HOUR);
+        w.small_commits(1);
+    }
+    let day_ago = || {
+        let time = chrono::Utc::now().timestamp_millis() - DAY;
+        resolve_txid_at_timestamp_with_store(s.clone(), "app", time).unwrap().unwrap().txid
+    };
+    let (start, before) = (day_ago(), points(&s, "app"));
+    assert!(start > 20 && s.bases("app").is_empty(), "{start}");
+    w.db.compact_and_gc().unwrap();
+    assert_eq!(day_ago(), start);
+    let listed = points(&s, "app");
+    let window: Vec<u64> = before.into_iter().filter(|t| *t >= start).collect();
+    assert!(window.len() > 10 && window.iter().all(|t| listed.contains(t)), "{listed:?} instead of {window:?}");
+    assert_restores(&s, "app", None, &w.wrote, window);
+}
+
 /// A cleanup that was stopped for a while uploads what it has merged, from before the oldest kept snapshot.
 #[test]
 fn a_late_merged_upload_costs_no_kept_snapshot_its_chunks() {
@@ -921,6 +1098,198 @@ fn points_from_before_the_move_to_an_envelope_key_still_restore() {
     w.note();
     w.commits(20, 10 * MINUTE);
     assert_restores(&s, "app", Some(&both), &w.wrote, points(&s, "app"));
+}
+
+/// Without `--envelope`, `rekey` can't take the own key away safely. So it changes nothing, and names the way that works.
+#[test]
+fn a_plain_rekey_leaves_an_own_key_alone() {
+    let refused = |s: &Arc<Bucket>, old: Option<EncryptionKey>, what: &str| {
+        let before = s.objects.lock().clone();
+        let e = rekey_prefix_with_store(s.clone(), "app", key(3), old).unwrap_err().to_string();
+        assert!(e.contains("has a key of its own") && e.contains("rekey --envelope") && e.contains("replicate"), "{what}: {e}");
+        assert!(*s.objects.lock() == before, "{what}: it changed something");
+    };
+    // From an app, with commits after the snapshot and without any snapshot.
+    for compacted in [true, false] {
+        let mut opts = one_day("app");
+        (opts.compact_every_txids, opts.encryption_key, opts.envelope_encryption) = (0, Some(key(1)), true);
+        let s = Bucket::new();
+        let mut w = Writer::open(&s, opts);
+        w.small_commits(3);
+        if compacted {
+            w.db.compact().unwrap();
+            w.small_commits(3);
+        }
+        refused(&s, Some(key(1)), "own key from an app");
+        refused(&s, None, "own key from an app, no old key");
+        // The way that it names.
+        rekey_envelope_with_store(s.clone(), "app", key(1), key(2), None).unwrap();
+        let last = w.db.current_txid();
+        assert_restores(&s, "app", Some(&key(2)), &w.wrote, [last]);
+    }
+    // From `rekey --envelope`, killed after each of its writes: there is an own key as soon as its commit is there.
+    let (mut opts, s) = (one_day("app"), Bucket::new());
+    (opts.compact_every_txids, opts.encryption_key) = (0, Some(key(1)));
+    let mut w = Writer::open(&s, opts);
+    w.small_commits(3);
+    w.db.compact().unwrap();
+    w.small_commits(3);
+    let head = w.db.current_txid();
+    let mut own = 0;
+    for survive in 0..6 {
+        let s = s.fork();
+        let left = AtomicI64::new(survive);
+        s.on_request(move |op, key| {
+            let left = if op == Op::Read { left.load(Relaxed) } else { left.fetch_sub(1, Relaxed) - 1 };
+            if left < 0 { Err(unavailable(key)) } else { Ok(()) }
+        });
+        let _ = rekey_envelope_with_store(s.clone(), "app", key(1), key(2), None);
+        *s.hook.lock() = None;
+        if s.frames("app").contains(&(head + 1)) {
+            own += 1;
+            refused(&s, Some(key(2).with_previous(key(1))), "a killed rekey --envelope");
+        }
+    }
+    assert!(own > 1, "{own}");
+}
+
+/// A plain `rekey` by an older version that was interrupted right after its commit: the newest state is under the new main
+/// key, and the manifest still has the own one.
+#[test]
+fn rekey_envelope_locks_nobody_out_after_an_interrupted_rekey() {
+    let mut opts = one_day("app");
+    (opts.compact_every_txids, opts.encryption_key, opts.envelope_encryption) = (0, Some(key(1)), true);
+    let s = Bucket::new();
+    let mut w = Writer::open(&s, opts);
+    w.small_commits(3);
+    w.db.compact().unwrap();
+    w.small_commits(3);
+    let last = w.db.current_txid();
+    // Its commit, made on a copy that has no own key.
+    let copy = Bucket::new();
+    let mut plain = one_day("app");
+    (plain.compact_every_txids, plain.encryption_key) = (0, Some(key(1)));
+    let mut c = Writer::open(&copy, plain);
+    while c.db.current_txid() < last {
+        c.small_commits(1);
+    }
+    rekey_prefix_with_store(copy.clone(), "app", key(2), Some(key(1))).unwrap();
+    for (key, (body, _)) in copy.objects.lock().iter() {
+        if key.contains(&format!("{:016x}", last + 1)) && !key.contains("base-") {
+            s.put_object(key, body.clone()).unwrap();
+        }
+    }
+    let before = s.objects.lock().clone();
+    let e = rekey_envelope_with_store(s.clone(), "app", key(1), key(2), None).unwrap_err().to_string();
+    assert!(*s.objects.lock() == before);
+    assert_eq!(what_it_says_gives(&s, &e), w.wrote[&last]);
+}
+
+/// Follow the message of a refused `rekey --envelope`, with the old and the new key.
+fn what_it_says_gives(s: &Arc<Bucket>, message: &str) -> u64 {
+    assert!(message.contains("can't be read with its own key") && message.contains("nothing was changed"), "{message}");
+    let (_, command) = message.split_once("litebucket pull --prefix app --txid ").expect(message);
+    let txid = command.split(' ').next().unwrap().parse().expect(message);
+    let (file, both) = (tmp("rescued"), key(2).with_previous(key(1)));
+    litebucket_vfs::pull_sqlite_file_with_store_opts(s.clone(), "app", &file, Some(txid), Some(both)).unwrap();
+    push_sqlite_file_with_store_opts(s.clone(), "app-new", &file, false, Some(key(2))).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let mut new = S3VfsOptions::new("app-new");
+    new.encryption_key = Some(key(2));
+    digest(S3SqliteDb::open_with_store(s.clone(), new).unwrap().conn())
+}
+
+/// After a restart, a replicator goes on with the main key: it doesn't know the own key that `rekey --envelope` has made.
+#[test]
+fn rekey_envelope_says_how_to_read_what_a_replicator_has_mixed() {
+    let (s, file) = (Bucket::new(), tmp("replicated"));
+    let c = Connection::open(&file).unwrap();
+    c.execute_batch(&format!("PRAGMA journal_mode = WAL; {SCHEMA}")).unwrap();
+    let replicate = |steps: std::ops::Range<u64>| {
+        let mut cfg = WalReplicatorConfig::production();
+        cfg.async_compact = false;
+        let mut r = WalReplicator::with_config(s.clone(), &file, "app", Some(key(1)), cfg);
+        for step in steps {
+            write(&c, step);
+            r.sync_once().unwrap();
+        }
+    };
+    replicate(0..5);
+    rekey_envelope_with_store(s.clone(), "app", key(1), key(1), None).unwrap();
+    replicate(5..8);
+    let before = s.objects.lock().clone();
+    let e = rekey_envelope_with_store(s.clone(), "app", key(1), key(2), None).unwrap_err().to_string();
+    assert!(*s.objects.lock() == before);
+    assert_eq!(what_it_says_gives(&s, &e), digest(&c));
+    std::fs::remove_file(&file).unwrap();
+}
+
+/// It refuses only what can't be read. Each of these is healthy, and gets a new main key twice.
+#[test]
+fn rekey_envelope_refuses_no_healthy_database() {
+    let own = || {
+        let mut opts = one_day("app");
+        (opts.compact_every_txids, opts.encryption_key, opts.envelope_encryption) = (0, Some(key(1)), true);
+        opts
+    };
+    let plain = || S3VfsOptions { envelope_encryption: false, ..own() };
+    type Make = fn(&mut Writer) -> &'static str;
+    let cases: [(&str, S3VfsOptions, Make); 8] = [
+        ("one commit", own(), |_| "app"),
+        ("commits after the snapshot", own(), |w| {
+            w.db.compact().unwrap();
+            w.small_commits(3);
+            "app"
+        }),
+        ("cleaned up", own(), |w| {
+            for _ in 0..3 {
+                w.commits(20, HOUR);
+                w.db.compact_and_gc().unwrap();
+            }
+            assert!(!w.s.frames("app").contains(&1));
+            "app"
+        }),
+        ("a branch", own(), |w| {
+            w.db.compact().unwrap();
+            let k = Some(key(1));
+            branch_sqlite_prefix_with_store_keys(w.s.clone(), "app", "copy", None, false, k.clone(), k, true).unwrap();
+            "copy"
+        }),
+        ("a clone", own(), |w| {
+            let k = Some(key(1));
+            clone_sqlite_prefix_with_store_keys(w.s.clone(), "app", "copy", None, None, false, k.clone(), k, true).unwrap();
+            "copy"
+        }),
+        ("an own key from rekey --envelope", plain(), |w| {
+            rekey_envelope_with_store(w.s.clone(), "app", key(1), key(1), None).unwrap();
+            "app"
+        }),
+        ("a restore", own(), |w| {
+            w.small_commits(3);
+            restore_in_place_with_store(w.s.clone(), "app", 2, Some(key(1))).unwrap();
+            "app"
+        }),
+        ("a plain key", plain(), |_| "app"),
+    ];
+    for (what, opts, make) in cases {
+        let s = Bucket::new();
+        let mut w = Writer::open(&s, opts);
+        w.small_commits(3);
+        let prefix = make(&mut w);
+        let read = |k: u8| {
+            let mut opts = S3VfsOptions::new(prefix);
+            opts.encryption_key = Some(key(k));
+            digest(S3SqliteDb::open_with_store(s.clone(), opts).unwrap_or_else(|e| panic!("{what}, key {k}: {e}")).conn())
+        };
+        let before = read(1);
+        for (old, new) in [(1, 2), (2, 3)] {
+            rekey_envelope_with_store(s.clone(), prefix, key(old), key(new), None).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(read(new), before, "{what}");
+            let mut opts = S3VfsOptions::new(prefix);
+            opts.encryption_key = Some(key(old));
+            assert!(S3SqliteDb::open_with_store(s.clone(), opts).is_err(), "{what}: the old main key still opens it");
+        }
+    }
 }
 
 /// `rekey --envelope` swaps the outer key with one write. Saved snapshots must not keep a copy that the

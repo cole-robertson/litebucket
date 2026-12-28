@@ -262,7 +262,7 @@ fn child(b: &Arc<Bucket>, key: Option<EncryptionKey>) {
 fn what_is_changed_from_outside_never_comes_back() {
     let clear: Change = |b| drop(set_branch_ttl_with_store(b.clone(), BR, None).unwrap());
     // 0: not encrypted. 1: with key 1. 2: with an envelope, whose master key is key 2.
-    let changes: [(&str, u8, Change); 9] = [
+    let changes: [(&str, u8, Change); 8] = [
         ("ttl --clear", 0, clear),
         ("ttl 7d", 0, |b| drop(set_branch_ttl_with_store(b.clone(), BR, WEEK).unwrap())),
         ("rekey --envelope, another master key", 2, |b| {
@@ -271,7 +271,6 @@ fn what_is_changed_from_outside_never_comes_back() {
         ("rekey --envelope, the first time", 1, |b| {
             drop(rekey_envelope_with_store(b.clone(), BR, key(1).unwrap(), key(3).unwrap(), None).unwrap())
         }),
-        ("rekey, away from an envelope", 2, |b| drop(rekey_prefix_with_store(b.clone(), BR, key(3).unwrap(), key(2)).unwrap())),
         ("promote", 0, |b| {
             child(b, None);
             promote_branch_with_store(b.clone(), "app/child", BR, None, true, None, None).unwrap();
