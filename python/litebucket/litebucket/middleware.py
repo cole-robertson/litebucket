@@ -210,6 +210,10 @@ def _forward_http_sync(
             connection.sock.settimeout(max(0.001, until - time.monotonic()))
 
         length = {"content-length": str(len(body))} if body else {}
+        if len(body) <= 65_536:
+            # Whoever closes first keeps the port for a minute, and we only have some 28,000 of them. After a larger one, a server that
+            # answers early and closes could take its answer back.
+            length["connection"] = "close"
         try:
             connection.request(method, target, body=pieces() if body else None, headers=headers | length)
         except (BrokenPipeError, ConnectionResetError):
