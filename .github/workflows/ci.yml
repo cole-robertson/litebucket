@@ -178,7 +178,7 @@ jobs:
         run: seq 1000 125 2375 | xargs -P 4 -I{} sh -c './target/release/litebucket-sim run --world batched --seeds {}..$(({}+124))'
       - name: Replay the seeds that once found a bug
         run: ./target/release/litebucket-sim regressions
-      - name: Verify 29/29 fault-injection mutants killed
+      - name: Verify 30/30 fault-injection mutants killed
         run: ./target/release/litebucket-sim mutate --seeds 10
 
   test-mac-branches:
