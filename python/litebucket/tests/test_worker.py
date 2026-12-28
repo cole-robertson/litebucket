@@ -2,6 +2,7 @@
 
 import contextlib
 import os
+import resource
 import shutil
 import signal
 import sqlite3
@@ -359,6 +360,21 @@ class TestWorker(unittest.TestCase):
         local, cloud = self.rows()
         self.assertGreater(len(local), 10)
         self.assertEqual(local, cloud)
+
+    @unittest.skipUnless(sys.platform == "linux", "only Linux says which limit another process has")
+    def test_the_worker_may_open_more_files_and_the_app_keeps_its_limit(self) -> None:
+        app = self.app("""
+            wait_for(lambda s: s["total_syncs"] >= 1)
+            print("ready", flush=True)
+            sys.stdin.readline()
+            rep.stop()
+        """, stdin=subprocess.PIPE, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (256, 512)))
+        assert app.stdout is not None
+        self.assertEqual(app.stdout.readline(), "ready\n")
+        [worker] = self.workers()
+        limits = [resource.prlimit(pid, resource.RLIMIT_NOFILE) for pid in (app.pid, worker)]
+        app.communicate("\n")
+        self.assertEqual(limits, [(256, 512), (512, 512)])
 
     def test_a_killed_worker_is_started_again_without_being_asked(self) -> None:
         log = self.tmp / "stderr"

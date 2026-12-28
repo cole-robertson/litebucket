@@ -89,6 +89,38 @@ class ReplicateOptionsTest < Minitest::Test
     end
   end
 
+  # The values of these variables may have a slash too many. A backup doesn't stop because of that, and stays in its place.
+  def test_the_tools_go_on_with_a_slash_too_many
+    tool = ["-I#{LIB}", EXE, "--once", @dir]
+    rake = ["-I#{LIB}", "-rrake", "-e", 'load "tasks/litebucket.rake"; Rake::Task["litebucket:replicate"].invoke']
+    Dir.mkdir(tenants = File.join(@dir, "customers"))
+    FileUtils.cp(@small, File.join(tenants, "acme.sqlite3"))
+    { "LITEBUCKET_REPLICATE_DBS" => [tool, { "LITEBUCKET_REPLICATE_DBS" => "#{@small}=/#{@root}//a/" }, "a"],
+      "LITEBUCKET_PREFIX_ROOT" => [tool, { "LITEBUCKET_PREFIX_ROOT" => "/#{@root}//b/", "LITEBUCKET_REPLICATE_DBS" => "#{@small}=" }, "b/small"],
+      "LITEBUCKET_PREFIX" => [rake, { "LITEBUCKET_PREFIX" => "/#{@root}//c/", "LITEBUCKET_REPLICATE_DB" => @small }, "c"],
+      "LITEBUCKET_REPLICATE_DBS, rake" => [rake, { "LITEBUCKET_REPLICATE_DBS" => "#{@small}=/#{@root}//d/" }, "d"],
+      "LITEBUCKET_PREFIX, two databases" => [rake, { "LITEBUCKET_PREFIX" => "#{@root}/g/primary/", "LITEBUCKET_REPLICATE_DBS" => "#{@small},#{File.join(tenants, "acme.sqlite3")}" }, "g/primary/acme"],
+      "LITEBUCKET_TENANTS_PREFIX" => [rake, { "LITEBUCKET_TENANTS_PREFIX" => "/#{@root}//e/", "LITEBUCKET_TENANTS_DIR" => tenants }, "e/acme"],
+      "LITEBUCKET_TENANTS_PREFIX, without customers" => [rake, { "LITEBUCKET_TENANTS_PREFIX" => "../x", "LITEBUCKET_REPLICATE_DBS" => "#{@small}=#{@root}/f" }, "f"] }.each do |what, (command, env, place)|
+      skip "without the gem rake, only the program is tested" if command == rake && Gem::Specification.find_all_by_name("rake").empty?
+      said, status = Open3.capture2e({ "LITEBUCKET_REPLICATE_ONCE" => "1" }.merge(env), RbConfig.ruby, *command, chdir: @dir)
+      assert_predicate status, :success?, "#{what}: #{said}"
+      assert LiteBucket.prefix_exists?("#{@root}/#{place}"), "#{what}: #{said}"
+      # The replicator knows a backup by the text of its name. In another form, the whole database would go up again.
+      assert_includes said, " dbs=/#{@root}//a/(" if place == "a"
+    end
+    # A dot as a part has always been an error, and so have two databases with one name.
+    { "#{@small}=/" => /invalid empty/i, "#{@small}=./#{@root}/h" => /path segments are forbidden/, "#{@small}=#{@root}/h/." => /path segments are forbidden/,
+      "#{@small}=#{@root}/h,#{@large}=/#{@root}//h/" => /duplicate/i }.each do |dbs, why|
+      [tool, rake].each do |command|
+        said, status = Open3.capture2e({ "LITEBUCKET_REPLICATE_ONCE" => "1", "LITEBUCKET_REPLICATE_DBS" => dbs }, RbConfig.ruby, *command, chdir: @dir)
+        refute_predicate status, :success?, dbs
+        assert_match(why, said)
+        refute LiteBucket.prefix_exists?("#{@root}/h"), dbs
+      end
+    end
+  end
+
   private
 
   def database(name, rows)

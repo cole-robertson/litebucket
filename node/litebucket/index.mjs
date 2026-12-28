@@ -126,21 +126,209 @@ function addon() {
   return cachedAddon;
 }
 
-function sanitizePrefix(prefix) {
-  const cleaned = String(prefix ?? '').trim().replace(/^\/+|\/+$/g, '');
-  if (!cleaned) {
-    throw new Error('LiteBucket prefix must be non-empty');
+/**
+ * A name in an error. S3 takes no key with more than 1,024 bytes, so nothing is lost if a line for a longer name is no use. An address can
+ * have a password in it, and errors end up in logs.
+ */
+function shown(name, most = 1024) {
+  const text = JSON.stringify(name.replace(/:\/\/[^]*/, '://...').replace(/(^|\/)([^/:]*):[^/]*@/g, '$1$2:...@'));
+  return text.length <= most + 2 ? text : `${text.slice(0, most)}... (${text.length} characters)`;
+}
+
+/** @internal */
+export function validText(name) {
+  if (name.isWellFormed()) return name;
+  refuse(
+    "it isn't valid text",
+    `Invalid LiteBucket name ${shown(name, 200)}: it isn't valid text. It was cut in the middle of a character. ` +
+      'To go on with its database, write .toWellFormed() behind the name. Go on cutting the names as you do: in another way, others mean another database'
+  );
+}
+
+// LiteBucket keeps files of its own under these names below a database. S3 compares exactly, and above the first part there is never a
+// database. `x/branches/name` stays allowed: our playground makes such names.
+const OUR_FOLDERS = ['ltx', 'snapshots'];
+const OVERLAY_PINS = '_litebucket_overlay_pins';
+
+/** The folder with LiteBucket's own files in which a database of this name would be. */
+function ourFolder(name) {
+  const parts = name.split('/');
+  if (parts[0] === OVERLAY_PINS) return OVERLAY_PINS;
+  const at = parts.findIndex((part, i) => i > 0 && (OUR_FOLDERS.includes(part) || (part === 'branches' && i === parts.length - 1)));
+  return at === -1 ? null : parts.slice(0, at + 1).join('/');
+}
+
+/** Why a name was refused, without the name. For whoever only wants to say each reason once. */
+const REFUSALS = new WeakMap();
+/** @internal */
+export const refusalOf = (error) => REFUSALS.get(error);
+function refuse(kind, text) {
+  const error = new Error(text);
+  REFUSALS.set(error, kind);
+  throw error;
+}
+
+const OURS = ['DATABASE_URL', 'LITEBUCKET_PREFIX', 'S3_PREFIX'];
+/** @internal */
+export const SEEN = new Set(OURS.map((v) => process.env[v]));
+/**
+ * Whoever runs the app writes these variables. A value that is passed on as a whole means the same database as it always has, also when the
+ * app has taken the variable away in the meantime.
+ */
+function isOurVariable(value) {
+  const text = String(value ?? '');
+  if (text.trim() === '') return false;
+  const now = OURS.some((v) => process.env[v] === text);
+  if (now && SEEN.size < 100) SEEN.add(text);
+  return now || SEEN.has(text);
+}
+
+// The library leaves out these parts.
+/** @internal */
+export const same = (name) => name.split('/').filter((part) => part !== '' && part !== '.').join('/');
+
+/**
+ * The one check for the name of a database. Every function that takes one comes here before it does anything.
+ * A name is taken exactly as it is, or refused. In an `address`, SQLite reads some characters as something else. A space at either
+ * end is a part of the name, except where it was taken off up to v0.8.1: in an address, and with `spaces: false`. A `target` is written.
+ * `value` is the whole address, and `base` the base of a brancher.
+ *
+ * The value of one of our variables goes to the library exactly as it always has, so it can't move. Not where something is deleted or
+ * replaced (`trust: false`): there, a name with an empty part of its own can be the same text by chance.
+ *
+ * @internal
+ */
+export function checkName(given, { address = false, target = false, deletes = false, base = false, spaces = base || !address, value = given, trust = !(target || deletes) } = {}) {
+  // Up to v0.8.1, only an address took what isn't text.
+  if (!address && !(given === null || given === undefined || typeof given === 'string' || given instanceof String)) {
+    refuse("it isn't text", `Invalid LiteBucket name: it isn't text, but ${Array.isArray(given) ? 'array' : typeof given}`);
   }
-  for (const ch of ['\0', '\\', '#', ';', '?', '&', '%']) {
-    if (cleaned.includes(ch)) {
-      throw new Error(`Invalid character ${JSON.stringify(ch)} in LiteBucket prefix`);
+  let name = String(given ?? '');
+  if (trust && isOurVariable(value)) {
+    if (!address) return name;
+    name = (spaces ? name : name.trim()).replace(/^\/+|\/+$/g, '');
+    if (base) return name.includes('://') ? name : name.split('/').filter(Boolean).join('/'); // each method checks it again, where it uses it
+  }
+  validText(name);
+  const parts = name.split('/');
+  let kind = '';
+  let more = '';
+  if (/^ *$/.test(name)) {
+    kind = "it's empty";
+    more = " Perhaps a variable isn't set.";
+  } else if (name.includes('://')) {
+    kind = "it's an address, and not the name of a database";
+    if (name.startsWith('litebucket://')) more = ` The name in it is ${shown(same(name.slice('litebucket://'.length).split('?')[0]))}.`;
+  } else if (/[\u0000-\u001f\u007f-\u009f]/.test(name)) {
+    kind = 'it has a line break or another control character';
+    more = ' If it comes from a file, take that off where you read it, with .trim().';
+  } else if (['', '.', '..'].some((part) => parts.includes(part))) {
+    kind = 'it begins or ends with a slash, or it has a part that is empty, `.` or `..` (path traversal)';
+    if (same(name) && !parts.includes('.') && !parts.includes('..')) more = ` Without that, it's ${shown(same(name))}, the same database.`;
+  } else if (!spaces && (address ? name !== name.trim() : /^\p{White_Space}|\p{White_Space}$/u.test(name))) {
+    kind = 'it begins or ends with a space';
+    more = ' If it comes from a file, take that off where you read it, with .trim().';
+    if (name.trim()) more += ` Without that, it's ${shown(name.trim())}, the same database.`;
+  } else {
+    const c = [...(address ? '\\#;?&%' : '\\')].find((c) => name.includes(c));
+    if (c) kind = `it has a ${JSON.stringify(c)}`;
+  }
+  if (kind) {
+    refuse(kind, `Invalid LiteBucket prefix ${shown(name, 200)}: ${kind}.${more} If a customer or somebody else has chosen it, refuse it, and don't change it`);
+  }
+  const ours = ourFolder(name);
+  if (ours && (address || target)) {
+    refuse(
+      'our folder',
+      `Invalid LiteBucket prefix ${shown(name, 200)}: LiteBucket keeps files of its own under ${shown(ours, 200)}, so a database needs ` +
+        `another name. If there is one already, copy it, with the same encryption variables: branch(${shown(name)}, "another/name", ` +
+        '{ copy: true }). If its address has a tenant_key_id, set LITEBUCKET_TENANT_KEY_ID to it for that'
+    );
+  }
+  if (deletes && parts.length > 1 && [...OUR_FOLDERS, 'branches'].includes(parts.at(-1))) {
+    refuse(
+      'our folder',
+      `Invalid LiteBucket prefix ${shown(name, 200)}: nothing was deleted. LiteBucket keeps files of the database ` +
+        `${shown(parts.slice(0, -1).join('/'), 200)} there, and they would be deleted, too. A later version can delete only the database with this name`
+    );
+  }
+  return name;
+}
+
+/**
+ * The name that the library makes of it, without a slash too many. For whoever only looks up the owner of a database: nothing is opened
+ * with it, and the app may have built its address by hand.
+ *
+ * @internal
+ */
+export const librarysName = (given) => checkName(typeof given === 'string' || given instanceof String ? same(String(given)) : given, { value: given });
+
+// Here an empty name has always meant that none is given, or that there is no such database.
+/** v0.8.1 and older had this checkpoint or sandbox at another place, `older`. `deleted`: how many objects have been deleted at the new one. */
+export class CheckpointMovedError extends Error {
+  constructor(name, older, deleted = null) {
+    const [at, was] = [shown(name), shown(older)];
+    const [done, more] = deleted === null
+      ? [`Nothing is saved under ${at}`, `copy them: branch(${was}, ${at}, { copy: true }). If they are another id's, this begins a new one: new DatabaseSync(databaseUri(${at}))`]
+      : [`${deleted} objects were deleted under ${at}, so nothing is there any more`, 'delete them, too'];
+    super(`${done}. But v0.8.1 and older had it at ${was}, and something is still there. Several ids could have the same name there, so look whose rows they are. ` +
+      `Never let your app do this by itself for an id that somebody else has chosen. If they are its own, ${more}`);
+    Object.assign(this, { name: 'CheckpointMovedError', older, deleted });
+  }
+}
+
+// In front of the hash stands the name that Python gave it up to v0.8.1.
+const olderPlace = (name) => name?.match(/^(.*\/(?:checkpoints|sandboxes)\/[^/]+)\.id-[0-9a-f]{32}$/s)?.[1];
+/** The older place, if something is there and nothing at this one. */
+const hidden = (name, older) => (older && !addon().prefixExists(name) && addon().prefixExists(older) ? older : null);
+
+/**
+ * For each function that needs a database that is there already. Nobody hears that all is well, or gets an empty one, while a checkpoint is
+ * still at its older place. It may be another id's, so nothing goes there by itself.
+ */
+function there(name) {
+  const older = hidden(name, olderPlace(name));
+  if (older) throw new CheckpointMovedError(name, older);
+  return name;
+}
+
+/**
+ * The place that something writes. Something new there hides what is at the older place.
+ *
+ * @internal
+ */
+export function target(name, older = olderPlace(name)) {
+  const at = hidden(name, older);
+  if (at) sayOnce(`older ${name}`, `v0.8.1 and older had ${shown(name, 200)} at ${shown(at, 200)}, and something is still there. Look whose rows they are.`);
+  return name;
+}
+
+const checkOptionalName = (name) => (name === null || name === undefined || name === '' ? name ?? null : checkName(name));
+
+function fileUri(name, params, value) {
+  // While one of the two variables is set, the library takes a name that ends like a file for the variable's database, except in an
+  // old state or an overlay.
+  const exact = [...params.keys()].some((key) => /^overlay/i.test(key) || ['base', 'txid', 'at'].includes(key)); // as the library has it
+  if (!isOurVariable(value) && !exact && /\.(db|sqlite3?)$/i.test(name)) {
+    const variable = ['LITEBUCKET_PREFIX', 'S3_PREFIX'].find((v) => process.env[v]?.trim());
+    const itsValue = variable && process.env[variable].trim().replace(/^\/+|\/+$/g, '');
+    const its = variable && same(itsValue);
+    if (variable && name !== its) {
+      // With a slash too many or a dot in it, only the library takes it, and no address.
+      const line = its === itsValue ? `process.env.${variable} ?? ${shown(name)}` : shown(its);
+      throw new Error(
+        `Invalid LiteBucket prefix ${shown(name, 200)}: ${variable} is set, and then a name that ends like a file (.db, .sqlite, .sqlite3) ` +
+          `opens the database in ${variable}, not one that is called like that. To go on with that one, write ` +
+          `${its ? line : '"default"'}. If a customer or somebody else has chosen the name, refuse it`
+      );
     }
   }
-  const segs = cleaned.split('/');
-  if (segs.some((s) => !s || s === '.' || s === '..')) {
-    throw new Error(`Invalid path traversal segment in LiteBucket prefix: ${prefix}`);
+  const ourAddress = isOurVariable(value) && String(value).trimStart().startsWith('litebucket://');
+  if (params.has('prefix') && !ourAddress) {
+    const line = `litebucket://${shown(params.get('prefix').replaceAll(' ', '+')).replace(/^"|"$/g, '')}`; // the library leaves a + as it is
+    throw new Error(`Invalid LiteBucket address: the name of the database can't stand behind the ?. Write ${line}, and the other options behind a ?`);
   }
-  return cleaned;
+  return `file:${name}?${params.toString()}`;
 }
 
 /**
@@ -151,7 +339,7 @@ function sanitizePrefix(prefix) {
  * @returns {string}
  */
 export function databaseUri(prefix, options = {}) {
-  const cleanPrefix = sanitizePrefix(prefix);
+  const name = checkName(prefix, { address: true });
   const params = new URLSearchParams();
   params.set('vfs', VFS_NAME);
 
@@ -187,7 +375,7 @@ export function databaseUri(prefix, options = {}) {
     }
   }
 
-  return `file:${cleanPrefix}?${params.toString()}`;
+  return fileUri(name, params, prefix);
 }
 
 /**
@@ -199,15 +387,15 @@ export function databaseUri(prefix, options = {}) {
  */
 export function parseDatabaseUrl(url) {
   if (!url) return null;
-  const trimmed = String(url).trim();
+  const trimmed = String(url).trimStart();
   if (!trimmed.startsWith('litebucket://')) return null;
 
   const rest = trimmed.slice('litebucket://'.length);
   const qIdx = rest.indexOf('?');
   const rawPrefix = qIdx === -1 ? rest : rest.slice(0, qIdx);
-  const rawQuery = qIdx === -1 ? '' : rest.slice(qIdx + 1).split('#')[0];
+  const rawQuery = qIdx === -1 ? '' : rest.slice(qIdx + 1).trimEnd().split('#')[0];
 
-  const cleanPrefix = sanitizePrefix(rawPrefix);
+  const name = checkName(rawPrefix, { address: true, value: url });
   const params = new URLSearchParams();
   params.set('vfs', VFS_NAME);
   if (rawQuery) {
@@ -217,7 +405,7 @@ export function parseDatabaseUrl(url) {
       if (k !== 'vfs') params.append(k, v);
     }
   }
-  return `file:${cleanPrefix}?${params.toString()}`;
+  return fileUri(name, params, url);
 }
 
 /**
@@ -234,47 +422,58 @@ export function openDatabase(prefixOrUrl, options = {}) {
     String(prefixOrUrl).trim().startsWith('litebucket://')
       ? parseDatabaseUrl(prefixOrUrl)
       : databaseUri(prefixOrUrl, options);
+  if (!uri.includes('bucket=')) there(uri.slice('file:'.length).split('?')[0]); // another one can't be asked
   return new DatabaseSync(uri);
 }
 
 export function effectiveTxid(prefix = null) {
-  return addon().effectiveTxid(prefix);
+  return addon().effectiveTxid(checkOptionalName(prefix));
 }
 
 export function catchUpToTxid(prefix, minTxid, maxWaitMs = 1000) {
-  return addon().catchUpToTxid(prefix, minTxid, maxWaitMs);
+  return addon().catchUpToTxid(checkOptionalName(prefix), minTxid, maxWaitMs);
 }
 
 export function catchUpPrefix(prefix = null) {
-  return addon().catchUpPrefix(prefix);
+  return addon().catchUpPrefix(checkOptionalName(prefix));
 }
 
 export function flushStaged(prefix = null) {
-  return addon().flushStaged(prefix);
+  return addon().flushStaged(checkOptionalName(prefix));
 }
 
 export function writeOwnerAddr(prefix = null) {
-  return addon().writeOwnerAddr(prefix);
+  return addon().writeOwnerAddr(checkOptionalName(prefix));
 }
 
 export function writeOwnerAddrOrProbe(prefix) {
-  return addon().writeOwnerAddrOrProbe(prefix);
+  return addon().writeOwnerAddrOrProbe(checkOptionalName(prefix));
 }
 
 export function invalidateCachedOwner(prefix) {
-  addon().invalidateCachedOwner(prefix);
+  addon().invalidateCachedOwner(checkOptionalName(prefix));
 }
 
 export function notifyRemoteCommit(prefix, minTxid) {
-  return addon().notifyRemoteCommit(prefix, minTxid);
+  return addon().notifyRemoteCommit(checkOptionalName(prefix), minTxid);
 }
 
 export function prefixExists(prefix) {
-  return addon().prefixExists(prefix);
+  const name = checkOptionalName(prefix);
+  const found = addon().prefixExists(name);
+  if (!found) target(name); // it only says so
+  return found;
 }
 
 export function shredPrefix(prefix) {
-  return JSON.parse(addon().shredPrefix(prefix));
+  const name = there(checkName(prefix, { deletes: true }));
+  const report = JSON.parse(addon().shredPrefix(name));
+  if (report.deleted_objects === 0 && name !== name.trim()) {
+    throw new Error(`Nothing was deleted: there is nothing under ${shown(name)}. The name begins or ends with a space`);
+  }
+  const older = olderPlace(name);
+  if (older && addon().prefixExists(older)) throw new CheckpointMovedError(name, older, report.deleted_objects);
+  return report;
 }
 
 export function branch(
@@ -282,7 +481,8 @@ export function branch(
   toPrefix,
   { copy = false, force = false, ttlSeconds = null } = {}
 ) {
-  const res = JSON.parse(addon().branch(fromPrefix, toPrefix, copy, force, ttlSeconds));
+  const [from, to] = [checkName(fromPrefix), checkName(toPrefix, { target: true })];
+  const res = JSON.parse(addon().branch(there(from), target(to), copy, force, ttlSeconds));
   if (res && res.ok === false) {
     throw new Error(res.error || 'LiteBucket branch failed');
   }
@@ -290,7 +490,9 @@ export function branch(
 }
 
 export function gcBranches(parentPrefix = null, { dryRun = false } = {}) {
-  const res = JSON.parse(addon().gcBranches(parentPrefix, dryRun));
+  if (parentPrefix === '') throw new Error('Invalid LiteBucket prefix "": it\'s empty. For the whole bucket, leave it out or pass null');
+  const parent = parentPrefix === null || parentPrefix === undefined ? null : there(checkName(parentPrefix, { spaces: false, trust: false }));
+  const res = JSON.parse(addon().gcBranches(parent, dryRun));
   if (res && res.ok === false) {
     throw new Error(res.error || 'LiteBucket gcBranches failed');
   }
@@ -302,8 +504,9 @@ export function diffPrefixes(
   branchPrefix,
   { includeTables = false, includeRows = false, maxRowsPerTable = 200 } = {}
 ) {
+  const names = [checkName(basePrefix), checkName(branchPrefix)];
   const res = JSON.parse(
-    addon().diffPrefixes(basePrefix, branchPrefix, includeTables, includeRows, maxRowsPerTable)
+    addon().diffPrefixes(there(names[0]), there(names[1]), includeTables, includeRows, maxRowsPerTable)
   );
   if (res && res.ok === false) {
     throw new Error(res.error || 'LiteBucket diffPrefixes failed');
@@ -325,12 +528,14 @@ export function mergeBranch(
   } = {}
 ) {
   const payload = {
-    branch_prefix: branchPrefix,
-    target_prefix: targetPrefix,
+    branch_prefix: checkName(branchPrefix),
+    target_prefix: checkName(targetPrefix, { target: true }),
     on_conflict: onConflict,
     granularity,
     dry_run: dryRun,
   };
+  there(payload.branch_prefix);
+  target(payload.target_prefix);
   if (baseTxid !== null && baseTxid !== undefined) payload.base_txid = baseTxid;
   if (expectBranchTxid !== null && expectBranchTxid !== undefined) {
     payload.expect_branch_txid = expectBranchTxid;
@@ -364,7 +569,10 @@ export class OverlaySession {
   static create(file, source, { at = null, txid = null } = {}) {
     const session = new OverlaySession(file);
     if (txid !== null && !Number.isSafeInteger(txid)) throw new RangeError('Invalid txid');
-    session.#op('create', { source, at, txid });
+    const url = String(source);
+    // Otherwise it's a local file.
+    const from = url.startsWith('litebucket://') ? `litebucket://${there(checkName(url.slice('litebucket://'.length), { value: url }))}` : source;
+    session.#op('create', { source: from, at, txid });
     return session;
   }
 
@@ -684,8 +892,9 @@ export function promoteBranch(
   targetPrefix,
   { expectTargetTxid = null, force = false } = {}
 ) {
+  const [from, to] = [checkName(branchPrefix), checkName(targetPrefix, { target: true })];
   const res = JSON.parse(
-    addon().promoteBranch(branchPrefix, targetPrefix, expectTargetTxid, force)
+    addon().promoteBranch(there(from), target(to), expectTargetTxid, force)
   );
   if (res && res.ok === false) {
     throw new Error(res.error || 'LiteBucket promoteBranch failed');
@@ -694,7 +903,7 @@ export function promoteBranch(
 }
 
 export function setBranchTtl(prefix, ttlSeconds = null) {
-  const res = JSON.parse(addon().setBranchTtl(prefix, ttlSeconds));
+  const res = JSON.parse(addon().setBranchTtl(there(checkName(prefix, { trust: false })), ttlSeconds));
   if (res && res.ok === false) {
     throw new Error(res.error || 'LiteBucket setBranchTtl failed');
   }
@@ -714,7 +923,24 @@ export function lastError() {
 }
 
 export function pullToFile(prefix, outputPath, { pinTxid = null, seedWal = true } = {}) {
-  return JSON.parse(addon().pullToFile(prefix, outputPath, pinTxid, seedWal));
+  return JSON.parse(addon().pullToFile(there(checkName(prefix)), outputPath, pinTxid, seedWal));
+}
+
+const SAID = new Set();
+/**
+ * A line on stderr, once for each kind. It never throws, and never fills a disk.
+ *
+ * @internal
+ */
+export function sayOnce(kind, line) {
+  if (SAID.has(kind) || SAID.size >= 1000) return;
+  SAID.add(kind);
+  console.error(`LiteBucket: ${line}`);
+}
+
+// A backup goes on, but not without a word.
+function sayIfItsAnothersFolder(name, ours) {
+  if (ours) sayOnce(`backup ${name}`, `${name}: LiteBucket keeps files of another database under ${ours}. Give this backup another name.`);
 }
 
 /**
@@ -725,7 +951,18 @@ export function pullToFile(prefix, outputPath, { pinTxid = null, seedWal = true 
  * @returns {{ handleId: number, status(): any, stop(): any }}
  */
 export function startReplicator(config) {
-  const handleId = addon().replicateStart(JSON.stringify(config));
+  const checked = JSON.parse(JSON.stringify(config)); // as the library has always got it, also from an object with `toJSON`
+  for (const db of checked.dbs ?? []) db.prefix = checkName(db.prefix);
+  if (checked.prefix_root && checked.tenants_dir) { // no customer chooses it: it stays as it is
+    const root = String(checked.prefix_root);
+    if (/(^|\/)\.\.?(\/|$)/.test(root)) { // the library has always refused it, but the other databases go on
+      sayOnce(`backup ${root}`, `no customer in tenants_dir is backed up, because prefix_root ${shown(root, 200)} has a part that is \`.\` or \`..\`. Write it without that.`);
+    } else {
+      sayIfItsAnothersFolder(root, ourFolder(same(`${root}/x`)));
+    }
+  }
+  for (const { prefix } of checked.dbs ?? []) sayIfItsAnothersFolder(prefix, ourFolder(same(prefix)));
+  const handleId = addon().replicateStart(JSON.stringify(checked));
   return {
     handleId,
     status() {

@@ -85,7 +85,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build lean stripped LTO CLI, liblitebucket & litebucket-node
-        run: cargo build --profile dist -p litebucket -p litebucket-ext -p litebucket-node --target ${{ matrix.target }}
+        run: cargo build --locked --profile dist -p litebucket -p litebucket-ext -p litebucket-node --target ${{ matrix.target }}
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.4"

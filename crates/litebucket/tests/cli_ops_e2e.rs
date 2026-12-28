@@ -753,6 +753,48 @@ async fn until(what: &str, mut is_so: impl FnMut() -> bool) {
     }
 }
 
+/// systemd and Docker often start a program with 1,024 open files, and each database costs about four. With 300 customers, nobody's new
+/// rows were backed up any more.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicate_opens_as_many_files_as_it_may_and_its_command_gets_the_given_limit() {
+    use std::os::unix::process::CommandExt;
+    let (addr, _srv) = MockS3::default().start().await;
+    let tmp = TempDirGuard::new("open-files");
+    for n in 0..20 {
+        let db = rusqlite::Connection::open(tmp.path().join(format!("t{n}.sqlite3"))).unwrap();
+        db.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (v)").unwrap();
+    }
+    let mut own = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: it only writes to the struct that it gets.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut own) }, 0);
+    for command in [["--", "sh", "-c"].as_slice(), &["--exec"]] {
+        // 20 databases can need 280. And never more than 65,536, also where the system allows it.
+        for hard in [own.rlim_max, 512, 279] {
+            let ours = hard.min(65_536);
+            let mut replicate = cli_cmd(&format!("http://{addr}"));
+            replicate.args(["replicate", "--tenants-dir"]).arg(tmp.path()).args(command);
+            replicate.arg("echo its own: $(ulimit -Sn) $(ulimit -Hn), ours: $(grep 'open files' /proc/$PPID/limits)");
+            // SAFETY: `setrlimit` may be called between fork and exec.
+            unsafe {
+                replicate.pre_exec(move || {
+                    match libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: 128, rlim_max: hard }) {
+                        0 => Ok(()),
+                        _ => Err(std::io::Error::last_os_error()),
+                    }
+                })
+            };
+            let out = tokio::task::spawn_blocking(move || replicate.output()).await.unwrap().unwrap();
+            let (said, warned) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success(), "{said}{warned}");
+            assert!(said.contains(&format!("its own: 128 {hard}, ours: Max open files {ours} {hard} files")), "{said}{warned}");
+            let line = "[litebucket] TOO FEW OPEN FILES ARE ALLOWED HERE for 20 databases: enough for 19, and all of them need 280 files.";
+            assert_eq!(warned.matches(line).count(), usize::from(hard < 280), "{warned}");
+            assert_eq!(warned.matches("OPEN FILES").count(), usize::from(hard < 280), "{warned}");
+        }
+    }
+}
+
 /// `litebucket replicate` for the databases `e2e/db0`, `e2e/db1`, ..., with its endpoints.
 #[cfg(unix)]
 struct Replicate {
@@ -1367,6 +1409,8 @@ async fn cli_branch_ttl_gc_and_envelope_1put_rekey() {
     assert!(mig_out.status.success(), "{}", String::from_utf8_lossy(&mig_out.stderr));
     let mig_json: serde_json::Value = serde_json::from_slice(&mig_out.stdout).unwrap();
     assert_eq!(mig_json["mode"], "migrated_to_envelope");
+    let warns = |stderr: &[u8]| String::from_utf8_lossy(stderr).contains("replicator writes 'ops/main', stop it now");
+    assert!(warns(&mig_out.stderr), "{}", String::from_utf8_lossy(&mig_out.stderr));
 
     // Second rotation MUST be pure 1-PUT O(1) with 0 chunks rewritten!
     let rot_out = cli_cmd(&endpoint)
@@ -1378,6 +1422,7 @@ async fn cli_branch_ttl_gc_and_envelope_1put_rekey() {
     assert!(rot_out.status.success(), "{}", String::from_utf8_lossy(&rot_out.stderr));
     let rot_json: serde_json::Value = serde_json::from_slice(&rot_out.stdout).unwrap();
     assert_eq!(rot_json["mode"], "envelope_1put");
+    assert!(!warns(&rot_out.stderr), "it has a key of its own already");
     assert_eq!(rot_json["chunks_rewritten"], 0);
     assert_eq!(rot_json["s3_puts"], 1);
 
