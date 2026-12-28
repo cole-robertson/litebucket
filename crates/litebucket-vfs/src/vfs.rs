@@ -9604,16 +9604,11 @@ fn pull_file(
         std::fs::create_dir_all(parent)
             .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
     }
-    let tmp_path = out_path.with_extension(format!("sqlite3.tmp.{}", uuid::Uuid::new_v4()));
-    struct UnlinkOnDrop(PathBuf, bool);
-    impl Drop for UnlinkOnDrop {
-        fn drop(&mut self) {
-            if self.1 {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-    }
-    let mut tmp_guard = UnlinkOnDrop(tmp_path.clone(), true);
+    // Before we need room for another one.
+    crate::wip_copy::sweep_beside(out_path);
+    // Goes when this returns, unless it has got its name by then.
+    let copy = crate::wip_copy::WipCopy::beside(out_path).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+    let tmp_path = copy.path().to_path_buf();
 
     // Snapshot page locations & metadata under the lock, then drop the lock completely so
     // parallel S3 chunk downloads, AES-GCM decryption, and positional disk writes run lock-free.
@@ -9849,7 +9844,6 @@ fn pull_file(
     settle_replaced_file(out_path)?;
     std::fs::rename(&tmp_path, out_path)
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-    tmp_guard.1 = false;
 
     Ok(PullReport {
         prefix: prefix.to_string(),

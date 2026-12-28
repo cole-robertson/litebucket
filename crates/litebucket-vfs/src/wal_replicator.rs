@@ -4824,7 +4824,8 @@ mod tests {
         }
         fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
             for file in self.tidies_up.read().iter().flat_map(|dir| std::fs::read_dir(dir).unwrap().flatten()) {
-                if file.file_name().to_string_lossy().contains(".tmp.") {
+                let name = file.file_name().to_string_lossy().into_owned();
+                if name.contains(".restoring.") && !name.ends_with(".lock") {
                     std::fs::remove_file(file.path()).unwrap();
                 }
             }
@@ -7287,7 +7288,11 @@ mod tests {
             assert_eq!(files(), [""; 0]);
         }
         *mem.tidies_up.write() = None;
+        // What a restore leaves that was killed. Docker starts it again and again.
+        let half = format!("app.sqlite3.restoring.{}", uuid::Uuid::new_v4().simple());
+        [half.clone(), half + ".lock"].iter().for_each(|file| std::fs::write(new_server.join(file), "half").unwrap());
         pool.restore_missing_explicit_dbs().unwrap();
+        assert!(files().iter().all(|file| !file.to_string_lossy().contains(".restoring.")), "{:?}", files());
         assert_eq!(rows(), 2);
 
         // A database that is there stays as it is.
@@ -7296,7 +7301,7 @@ mod tests {
         assert_eq!(rows(), 2);
 
         // After it was checked.
-        let copy = new_server.join("app.sqlite3.tmp.1");
+        let copy = new_server.join("app.sqlite3.restoring.1");
         prepare_unnamed_db(&copy, &path, "shop/main", 1, 2).expect_err("the copy is gone");
         assert!(!copy.exists());
 

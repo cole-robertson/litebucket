@@ -1,22 +1,32 @@
-//! Unfinished database copies in `.litebucket/<db>/{revisions,branches}`: written under a hidden
-//! name, renamed into place once complete, and swept up if their process died.
+//! Unfinished database copies: written under a name of their own, renamed into place once complete,
+//! and swept up if their process died.
 //!
-//! A copy is `.wip-<id>.sqlite3`. Beside it, from before it exists until after it is renamed or
-//! removed, its writer holds an OS lock (`flock`) on `.wip-<id>.lock`. The OS drops that lock when
+//! In `.litebucket/<db>/{revisions,branches}`, a copy is `.wip-<id>.sqlite3`. A restore writes
+//! `<db>.restoring.<id>` beside the database.
+//!
+//! Beside the copy, from before it exists until after it is renamed or removed, its writer holds an
+//! OS lock (`flock`) on `.wip-<id>.lock` or `<db>.restoring.<id>.lock`. The OS drops that lock when
 //! the writer dies, however it dies, so a sweep may remove a copy exactly when it can take its lock.
 //!
 //! - The lock is on a file of its own because closing ANY descriptor of a database drops all the
 //!   POSIX locks SQLite holds on it in this process.
-//! - A copy without a lock file is never swept. That is how a writer says that its lock would mean
-//!   nothing to others: see [`only_this_machine_writes`].
+//! - A copy without a lock file is how a writer says that its lock would mean nothing to others: see
+//!   [`only_this_machine_writes`]. `.wip-*` without one is never swept. A restore's goes when nobody
+//!   has written to it for a day.
+//! - Restores of releases up to 0.8.3 write `<db without extension>.sqlite3.tmp.<id>` and take no
+//!   lock. Those go after a day, too.
 //! - Releases up to 0.8.0 use `.tmp-snap-*` and `.tmp-br-*`, and delete all files with those names
 //!   whenever they open a repo. They leave `.wip-*` alone.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const PREFIX: &str = ".wip-";
+const EXT: &str = ".sqlite3";
+const RESTORING: &str = ".restoring.";
+const A_DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const LOCK_EXT: &str = ".lock";
 const OLD_PREFIXES: [&str; 2] = [".tmp-snap-", ".tmp-br-"];
 
@@ -29,7 +39,18 @@ pub(crate) struct WipCopy {
 impl WipCopy {
     /// Reserve a name in `dir`. The file itself is for the caller to create.
     pub(crate) fn new_in(dir: &Path) -> io::Result<Self> {
-        let new_id = || format!("{PREFIX}{}", uuid::Uuid::new_v4().simple());
+        Self::named(dir, PREFIX, EXT)
+    }
+
+    /// The same for a copy that will replace `db`, in the same folder.
+    pub(crate) fn beside(db: &Path) -> io::Result<Self> {
+        let (dir, name) = folder_and_name(db);
+        // Not with the ending of a database: `--tenants-dir` would take it for one.
+        Self::named(dir, &format!("{name}{RESTORING}"), "")
+    }
+
+    fn named(dir: &Path, prefix: &str, ext: &str) -> io::Result<Self> {
+        let new_id = || format!("{prefix}{}", uuid::Uuid::new_v4().simple());
         if only_this_machine_writes(dir) {
             // More than one round only if a sweep hits the instant between create and lock.
             for _ in 0..100 {
@@ -40,7 +61,7 @@ impl WipCopy {
                 // A sweep that locked the file first has removed it, or is about to. If it is still
                 // there once we hold the lock, no sweep can touch it or the copy.
                 if locked.is_ok() && lock_path.exists() {
-                    let path = dir.join(format!("{id}.sqlite3"));
+                    let path = dir.join(format!("{id}{ext}"));
                     return Ok(Self { path, lock: Some((lock_path, lock)) });
                 }
                 let _ = fs::remove_file(&lock_path);
@@ -49,7 +70,7 @@ impl WipCopy {
                 }
             }
         }
-        Ok(Self { path: dir.join(format!("{}.sqlite3", new_id())), lock: None })
+        Ok(Self { path: dir.join(format!("{}{ext}", new_id())), lock: None })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -82,13 +103,56 @@ pub(crate) fn sweep(dir: &Path) {
             }
         } else if name.starts_with(PREFIX)
             && let Some(id) = name.strip_suffix(LOCK_EXT)
-            && let Ok(lock) = File::open(entry.path())
-            && lock.try_lock().is_ok()
-            && remove_copy(&dir.join(format!("{id}.sqlite3"))).is_ok()
         {
-            // Still locked, so its writer can't start on this name. Ids are never used twice.
-            let _ = fs::remove_file(entry.path());
+            remove_if_dead(&dir.join(format!("{id}{EXT}")), &entry.path());
         }
+    }
+}
+
+/// Remove what killed restores of `db` have left beside it. Each can be as large as the database, and
+/// a server that is killed while it restores usually tries again at once.
+pub(crate) fn sweep_beside(db: &Path) {
+    let (dir, name) = folder_and_name(db);
+    let locks_count = only_this_machine_writes(dir);
+    let (ours, older) = (format!("{name}{RESTORING}"), folder_and_name(&db.with_extension("sqlite3.tmp.")).1);
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name();
+        let Some(file) = file.to_str() else { continue };
+        let copy = file.strip_suffix(LOCK_EXT).unwrap_or(file);
+        let id = copy.strip_prefix(&ours).or_else(|| copy.strip_prefix(&older));
+        if id.is_none_or(|id| uuid::Uuid::parse_str(id).is_err()) {
+            continue;
+        }
+        let (copy, lock) = (dir.join(copy), dir.join(format!("{copy}{LOCK_EXT}")));
+        if !lock.exists() {
+            if is_old(&copy) {
+                let _ = remove_copy(&copy);
+            }
+        } else if locks_count {
+            remove_if_dead(&copy, &lock);
+        }
+    }
+}
+
+/// Whether this is a file that nobody has written to for a day.
+fn is_old(path: &Path) -> bool {
+    let age = |m: fs::Metadata| m.modified().ok()?.elapsed().ok();
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && age(m).is_some_and(|age| age > A_DAY))
+}
+
+fn folder_and_name(db: &Path) -> (&Path, String) {
+    let dir = db.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    (dir, db.file_name().unwrap_or_default().to_string_lossy().into_owned())
+}
+
+/// Remove a copy whose lock is free, and the lock file after it.
+fn remove_if_dead(copy: &Path, lock_path: &Path) {
+    if let Ok(lock) = File::open(lock_path)
+        && lock.try_lock().is_ok()
+        && remove_copy(copy).is_ok()
+    {
+        // Still locked, so its writer can't start on this name. Ids are never used twice.
+        let _ = fs::remove_file(lock_path);
     }
 }
 
@@ -246,6 +310,58 @@ mod tests {
         fs::write(with_suffix(copy.path(), "-wal"), b"x").unwrap();
         drop(copy);
         assert_eq!(dir.names(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_restore_removes_only_what_killed_restores_of_the_same_database_left() {
+        let dir = Dir::new();
+        let db = dir.0.join("app.sqlite3");
+        let write = |name: &str, age: Duration| {
+            let file = File::create(dir.0.join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - age).unwrap();
+        };
+        let live = WipCopy::beside(&db).unwrap();
+        fs::write(live.path(), b"live").unwrap();
+        // The check of a large database can take long, and nothing is written meanwhile.
+        File::options().write(true).open(live.path()).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        let other = die(WipCopy::beside(&dir.0.join("other-app.sqlite3")).unwrap());
+        fs::write(&other, b"another database").unwrap();
+        let id = uuid::Uuid::new_v4();
+        for name in [
+            "app.sqlite3",
+            "app.sqlite3-wal",
+            "app.sqlite3.damaged",
+            "app.sqlite3-wal.orphaned-20261228T101112123Z",
+            "app.sqlite3.tmp.mine",
+            "app.sqlite3.restoring.notes",
+            "app.sqlite3.restoring.notes.lock",
+            &format!("other-app.sqlite3.tmp.{id}"),
+            &format!("app.sqlite3.tmp.{id}.gz"),
+        ] {
+            write(name, 9 * A_DAY);
+        }
+        // A server with an older release may be writing these, or one that sees none of our locks.
+        write(&format!("app.sqlite3.tmp.{id}"), A_DAY / 2);
+        write(&format!("app.sqlite3.restoring.{}", id.simple()), A_DAY / 2);
+        let before = dir.names();
+
+        for _ in 0..2 {
+            let dead = die(WipCopy::beside(&db).unwrap());
+            for suffix in ["", "-wal", "-shm"] {
+                fs::write(with_suffix(&dead, suffix), b"dead").unwrap();
+            }
+        }
+        let id = uuid::Uuid::new_v4();
+        write(&format!("app.sqlite3.tmp.{id}"), 2 * A_DAY);
+        write(&format!("app.sqlite3.restoring.{}", id.simple()), 2 * A_DAY);
+        assert_eq!(dir.names().len(), before.len() + 2 * 4 + 2);
+        sweep_beside(&db);
+        assert_eq!(dir.names(), before);
+
+        // Releases up to 0.8.3 have left out the ending of the database.
+        write(&format!("shop.sqlite3.tmp.{id}"), 2 * A_DAY);
+        sweep_beside(&dir.0.join("shop.db"));
+        assert_eq!(dir.names(), before);
     }
 
     #[test]
