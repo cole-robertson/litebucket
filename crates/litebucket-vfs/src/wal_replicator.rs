@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::{EncryptionKey, sanitize_tenant_id};
 use crate::local_snapshot::{
-    LocalSnapshot, committed_wal_frames, read_change_counter, read_db_header,
+    LocalSnapshot, committed_wal_frames, page_size_of, read_change_counter, read_db_header,
 };
 use crate::ltx::{
     BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
@@ -668,6 +668,12 @@ pub(crate) fn prepare_unnamed_db(
         let conn = open_local_sqlite(file)?;
         let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
         let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |r| r.get(0))?;
+    }
+    // The bucket counts in other pages than SQLite if the app that made this database there has chosen their size. We
+    // upload SQLite's pages, and they can't follow the others. Without a position, the first sync uploads everything.
+    let same_pages = |(header, len): ([u8; 100], u64)| u64::from(commit_pages) * u64::from(page_size_of(&header)) == len;
+    if !read_db_header(file).is_some_and(same_pages) {
+        return Ok(());
     }
     let stamp = settled_file_stamp(file);
     let cc = read_change_counter(file);
