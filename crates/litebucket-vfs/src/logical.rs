@@ -1139,9 +1139,11 @@ where
     Ok(())
 }
 
-fn list_index_rootpages(conn: &Connection) -> Result<Vec<u32>, VfsError> {
+/// Indexes, and `sqlite_sequence`: every insert into an `AUTOINCREMENT` table changes it, and SQLite itself
+/// writes it again when the row gets into the other database.
+fn list_index_and_sequence_rootpages(conn: &Connection) -> Result<Vec<u32>, VfsError> {
     let mut stmt = conn.prepare(
-        "SELECT rootpage FROM sqlite_master WHERE type = 'index' AND rootpage IS NOT NULL AND rootpage > 0",
+        "SELECT rootpage FROM sqlite_master WHERE (type = 'index' OR name = 'sqlite_sequence') AND rootpage > 0",
     )?;
     let mut out = Vec::new();
     let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
@@ -1164,7 +1166,7 @@ fn list_index_rootpages(conn: &Connection) -> Result<Vec<u32>, VfsError> {
 ///   `[lo, hi]` `_rowid_` intervals covering EVERY modified, split, or deleted leaf page!
 /// - Enforces a strict **page-accounting soundness invariant**: every page in `modified_pages`
 ///   must be proven to belong to page 1 / `sqlite_master`, a dirty table's B-tree or traced
-///   overflow chain, an index B-tree/overflow chain, a freelist page, or a pointer-map page.
+///   overflow chain, an index or `sqlite_sequence` B-tree/overflow chain, a freelist page, or a pointer-map page.
 ///   If ANY modified page remains unaccounted for (for instance, an in-place `sqlite3_blob_write`
 ///   or freelist-reused overflow-page edit whose owning leaf page stayed byte-identical), returns
 ///   `None` so callers fall back safely to full scans with zero false negatives!
@@ -1396,9 +1398,9 @@ where
             )
             .ok()?;
         }
-        // 4. Account for all index B-trees (and overflow chains of modified index pages).
+        // 4. Account for all index B-trees and `sqlite_sequence` (and overflow chains of their modified pages).
         if has_unaccounted(&accounted_pages) {
-            let base_idxs = list_index_rootpages(base_conn).ok()?;
+            let base_idxs = list_index_and_sequence_rootpages(base_conn).ok()?;
             for rp in base_idxs {
                 collect_all_btree_pages_and_dirty_overflows(
                     rp,
@@ -1410,7 +1412,7 @@ where
                 )
                 .ok()?;
             }
-            let other_idxs = list_index_rootpages(other_conn).ok()?;
+            let other_idxs = list_index_and_sequence_rootpages(other_conn).ok()?;
             for rp in other_idxs {
                 collect_all_btree_pages_and_dirty_overflows(
                     rp,

@@ -655,7 +655,7 @@ fn a_refresh_whose_own_commit_was_cleaned_up() {
     }
 }
 
-/// N is free, and N - 1 is still there: either the bucket couldn't delete that one, or W is a version up to v0.8.3, and has deleted N itself
+/// N is free, and N - 1 is still there: either the bucket couldn't delete that one, or W is a version up to v0.8.1, and has deleted N itself
 /// because others were faster with a snapshot. S's upload lands on N. R is at N - 1, so N comes right after its own commit.
 #[test]
 fn a_refresh_beside_a_commit_that_is_still_there() {
@@ -952,7 +952,7 @@ fn a_merge_fetches_a_commit_late() {
     }
 }
 
-/// Up to v0.8.3, R kept what it had read, so S's page is in its disk cache under the right name. That survives an update.
+/// Up to v0.8.1, R kept what it had read, so S's page is in its disk cache under the right name. That survives an update.
 #[test]
 fn an_old_disk_cache_brings_no_wrong_page() {
     let bucket = Bucket::new(Normal);

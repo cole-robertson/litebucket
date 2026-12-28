@@ -274,7 +274,7 @@ fn a_start_goes_on_if_it_is_the_same_file_with_the_same_last_pages() {
         // If every upload has everything, this looks as if the app had changed the same pages again. Then it is as before.
         ("one from just before in the same file", [true, false], NOTHING, |file| into_the_same_file(&file.with_extension("before"), file)),
         ("VACUUM", [true, true], NOTHING, |file| Connection::open(file).unwrap().execute_batch("DELETE FROM big WHERE id % 3 = 0; VACUUM").unwrap()),
-        // Until v0.8.3, a position didn't say which file it was about.
+        // Until v0.8.1, a position didn't say which file it was about.
         ("a position of v0.8.1, another customer", [true, true], NOTHING, |file| {
             of_v0_8_1(file);
             std::fs::rename(another_customer(file, ""), file).unwrap();

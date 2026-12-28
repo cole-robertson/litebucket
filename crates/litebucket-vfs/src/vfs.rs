@@ -1383,7 +1383,7 @@ struct WriteLockRecord {
     /// `owner` was given the lease and hasn't claimed it yet, so nobody has written anything with it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     given: bool,
-    /// Whoever is in `yield_to`, or was given the lease, takes it even if somebody wants it back already. Up to v0.8.3,
+    /// Whoever is in `yield_to`, or was given the lease, takes it even if somebody wants it back already. Up to v0.8.1,
     /// nobody does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     takes_turn: bool,
@@ -2568,7 +2568,7 @@ impl DbInner {
     /// with the commits before it deletes them: so one from after the listing tells which of the listed ones still count.
     /// If there is a newer one, this fails and leaves it in `newer`, with the listing. That is all the next try needs.
     ///
-    /// `true`: this is the first load, v0.8.3 or older has written the newest commit, and others lie below. See [`Self::stop_if_mixed`].
+    /// `true`: this is the first load, v0.8.1 or older has written the newest commit, and others lie below. See [`Self::stop_if_mixed`].
     fn load_index(&mut self, had_prior_state: bool, newer: &mut Option<Wave1>) -> Result<bool, VfsError> {
         self.life = None;
         let unsaved_key = self.has_open_key() && self.manifest_wrapped_dek.is_some();
@@ -3175,7 +3175,7 @@ impl DbInner {
         Ok(newest.is_some_and(|newest| newest.can_be_mixed()))
     }
 
-    /// Up to v0.8.3, somebody who wrote to this database also had the pages of one below its `ltx/`, see [`Mix`]. No number tells, but
+    /// Up to v0.8.1, somebody who wrote to this database also had the pages of one below its `ltx/`, see [`Mix`]. No number tells, but
     /// most of the time SQLite finds pages that don't fit. That means reading all of them, so nobody waits for it for long, and once
     /// this version has written a commit, nobody asks again.
     fn stop_if_mixed(&self) -> Result<(), VfsError> {
@@ -4653,7 +4653,7 @@ impl DbInner {
 }
 
 fn l2_scoped_key(bucket: &str, key: &str, file: Option<FileId>, tags: &HashMap<Arc<str>, u64>) -> String {
-    // A commit's file. Not with `#`: up to v0.8.3, a page of another file under the same name could get in there, and a
+    // A commit's file. Not with `#`: up to v0.8.1, a page of another file under the same name could get in there, and a
     // persistent cache survives an update. Chunks are not affected, so theirs stay valid.
     if let Some(file) = file {
         return format!("{bucket}:{key}@{:016x}", file.tag());
@@ -11999,7 +11999,7 @@ fn say_that_some_are_missing(prefix: &str, first: u64, taken: u64) {
     say_on_stderr(&line, Instant::now() + STDERR_WAIT);
 }
 
-/// A database below `folder`, an `ltx/`, that has come as far as `last`. Up to v0.8.3, the one above has counted its commits, too.
+/// A database below `folder`, an `ltx/`, that has come as far as `last`. Up to v0.8.1, the one above has counted its commits, too.
 pub(crate) fn one_below(s3: &dyn BlockingObjectStore, folder: &str, last: u64) -> Option<String> {
     let own = crate::ops::database_of(folder);
     let files = s3.list_prefix(folder).unwrap_or_default();
@@ -12007,7 +12007,7 @@ pub(crate) fn one_below(s3: &dyn BlockingObjectStore, folder: &str, last: u64) -
     far.find_map(|o| crate::ops::database_of(&o.key).filter(|db| Some(*db) != own)).map(|db| db.trim_end_matches('/').to_string())
 }
 
-/// Up to v0.8.3, a database took the commits of one below its `ltx/` for its own and went on counting after them. Then commits
+/// Up to v0.8.1, a database took the commits of one below its `ltx/` for its own and went on counting after them. Then commits
 /// seem to be missing. SQLite only tells the app that it can't open the file, so stderr says why, once per process.
 ///
 /// That also stops a backup by `replicate`, whose rows are right: in the bucket it looks like a small database that an app has
@@ -12073,7 +12073,7 @@ fn is_sound(conn: &mut Connection, within: Duration) -> Result<Option<String>, S
     }
 }
 
-/// `own` can have the rows of `below`, a database below its `ltx/`, because v0.8.3 or older took the commits of both for its own.
+/// `own` can have the rows of `below`, a database below its `ltx/`, because v0.8.1 or older took the commits of both for its own.
 struct Mix {
     own: String,
     below: String,
@@ -12111,7 +12111,7 @@ impl Mix {
                 *first = header(&o.key)?.map(|hdr| (hdr, is_first(&hdr)));
             }
         }
-        // The clocks of two servers differ. And if its first commit is gone, it can have been there all along: up to v0.8.3, the
+        // The clocks of two servers differ. And if its first commit is gone, it can have been there all along: up to v0.8.1, the
         // cleanup of the one above deletes its files. Then only the manifest is left, perhaps.
         let too_late = |hdr: &LtxHeader| newest.is_some_and(|newest| hdr.timestamp_ms > newest.timestamp_ms + 3_600_000);
         let there = below.into_iter().filter(|(_, first)| !first.as_ref().is_some_and(|(hdr, is_first)| *is_first && too_late(hdr)));
@@ -12154,7 +12154,7 @@ impl Mix {
         let key = format!("'{own}' is encrypted, so do this where LITEBUCKET_ENCRYPTION_KEY is set as for your app: without it, the push would upload clear text. ");
         let key = if self.encrypted { key } else { String::new() };
         format!(
-            "{what}. That can come from '{below}', which lies in a folder of '{own}': LiteBucket v0.8.3 or older took the commits of '{below}' \
+            "{what}. That can come from '{below}', which lies in a folder of '{own}': LiteBucket v0.8.1 or older took the commits of '{below}' \
              for some of '{own}', so '{own}' can have the rows of both. The way back: don't push yet. An app on an older version may still show \
              rows that the next commands don't get. v0.8.0 shows the most: https://github.com/cole-robertson/litebucket/releases/tag/v0.8.0. \
              Copy them out there first, and write nothing there. {key}Then, while nothing uses '{own}': {steps} Delete the rows of '{below}' from \
@@ -19187,7 +19187,7 @@ unsafe extern "C" fn vfs_open(
             let prefix = resolve_dynamic_prefix_from(&path, &params, env_non_empty).unwrap_or_default();
             let refusal = why_not_attach(name, &path, &params, vfs_is_read).map(|why| {
                 format!(
-                    "LiteBucket didn't open {name:?} for ATTACH or VACUUM INTO: {why}. Up to v0.8.3, that was the database {prefix:?} in \
+                    "LiteBucket didn't open {name:?} for ATTACH or VACUUM INTO: {why}. Up to v0.8.1, that was the database {prefix:?} in \
                      the bucket. What to write instead: {HOW_TO_ATTACH}"
                 )
             });

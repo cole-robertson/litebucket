@@ -72,7 +72,7 @@ LITEBUCKET_REPLICATE_DBS="storage/production.sqlite3=litebucket/production,stora
   bundle exec litebucket-replicate
 ```
 
-**Without containers, for example with Capistrano: give it the shared folder,** as in `bundle exec litebucket-replicate /var/www/app/shared/storage`, and restart it with each deploy. Without a path, it uses `./storage` in the release where it was started. Once that release is deleted, nothing is backed up any more, without a message. If the database file itself is a link (`linked_files`), it needs a version newer than v0.8.3: up to that one, the newest rows are missing, and copies can be damaged.
+**Without containers, for example with Capistrano: give it the shared folder,** as in `bundle exec litebucket-replicate /var/www/app/shared/storage`, and restart it with each deploy. Without a path, it uses `./storage` in the release where it was started. Once that release is deleted, nothing is backed up any more, without a message. If the database file itself is a link (`linked_files`), it needs a version newer than v0.8.1: up to that one, the newest rows are missing, and copies can be damaged.
 
 ### Moving to a new server
 
@@ -97,7 +97,7 @@ LITEBUCKET_REPLICATE_DBS="storage/production.sqlite3=litebucket/production,stora
 3. Only then start the new server. **Don't run step 2 any more after that:** the two servers could replace each other's changes, without a message.
 4. Keep the old server's files until you have checked your data on the new one, and don't start anything there again.
 
-**On the new server, let the app fetch the backup before it creates its databases.** Kamal starts the replicator only after `web` is healthy. By then, `db:prepare` has created empty databases, and the replicator uploads them over your backup. It only refuses that for a tiny new database (up to 256 KB) and a backup of at least 32 KB that is much larger, and only as long as both stay true. A new Rails app with its tables is usually larger than 256 KB. From v0.8.4 on, the old server's last state can then still be fetched for 7 days. With older versions, it's gone for good after 64 uploads if the old server had been running for more than a week.
+**On the new server, let the app fetch the backup before it creates its databases.** Kamal starts the replicator only after `web` is healthy. By then, `db:prepare` has created empty databases, and the replicator uploads them over your backup. It only refuses that for a tiny new database (up to 256 KB) and a backup of at least 32 KB that is much larger, and only as long as both stay true. A new Rails app with its tables is usually larger than 256 KB. From v0.8.2 on, the old server's last state can then still be fetched for 7 days. With older versions, it's gone for good after 64 uploads if the old server had been running for more than a week.
 
 Put this into `bin/docker-entrypoint`, directly before `./bin/rails db:prepare`:
 
@@ -162,7 +162,7 @@ The generated `bin/docker-entrypoint` creates the tables at the first start. If 
 
 Both modes read and write the **exact same S3 LTX1 bucket format**, so you can restore, inspect, or move between a VPS and ephemeral cloud with zero migration.
 
-**Only if your app uses SQLite's shared cache (`cache=shared`, the flag `SQLITE_OPEN_SHAREDCACHE` or `sqlite3_enable_shared_cache`) and has several databases under one name in one process:** the name is the part before the `?`, as in `file:main?prefix=tenants/1` and `file:main?prefix=tenants/2`. Write `cache=shared` into every address, or give each database a name of its own (`LiteBucket.database_uri("tenants/1")` does that). A connection that turns the shared cache on in another way, with the flag or the function, can read and write another one's database, and if both ways are mixed, the app can nearly stand still. Otherwise, there's nothing to do. Up to v0.8.3, `cache=shared` in every address doesn't help: give each database a name of its own.
+**Only if your app uses SQLite's shared cache (`cache=shared`, the flag `SQLITE_OPEN_SHAREDCACHE` or `sqlite3_enable_shared_cache`) and has several databases under one name in one process:** the name is the part before the `?`, as in `file:main?prefix=tenants/1` and `file:main?prefix=tenants/2`. Write `cache=shared` into every address, or give each database a name of its own (`LiteBucket.database_uri("tenants/1")` does that). A connection that turns the shared cache on in another way, with the flag or the function, can read and write another one's database, and if both ways are mixed, the app can nearly stand still. Otherwise, there's nothing to do. Up to v0.8.1, `cache=shared` in every address doesn't help: give each database a name of its own.
 
 **Batched mode, the gem's default, answers before the commit is in the bucket.** If the process is killed, or paused for more than a few seconds while another one takes over, its last commits can be lost. Your app only hears of it when it flushes. If the bucket has a fault at that moment, that is up to about 10 seconds of commits that said OK: after that, `COMMIT` gives an error until uploads work again. While another process writes to the same database, too, for example Solid Queue's, each commit is uploaded before it says OK, so it takes as long as an upload. For writes that must not be lost, use `LiteBucket.with_durable_commit { … }` or `sync: :strict`. **With `sync: :strict` and several threads or connections in one process, set `LITEBUCKET_SHARED_POOL=1` too** (or `shared: true`): without it, commits nearly stand still.
 
@@ -178,7 +178,7 @@ end
 
 Rails 8 starts it with `BEGIN IMMEDIATE` by itself. With Rails 7.1 and 7.2, add `default_transaction_mode: immediate` to `config/database.yml`. It has to be the outermost `transaction`: one inside another only joins it. `with_durable_commit` opens this transaction for you: put the look and the write into its block.
 
-**A local file in `ATTACH` or `VACUUM INTO` needs `file:` in front and `?vfs=unix`:** `ATTACH 'file:/data/import.db?vfs=unix' AS x`, `VACUUM INTO 'file:/data/copy.db?vfs=unix'`. Without them, a name that looks like a file is refused. **Up to v0.8.3, it isn't:** it opens a database in the bucket, or even your production database, and a `DELETE` meant for the file empties it. [How to attach files and other databases](https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md).
+**A local file in `ATTACH` or `VACUUM INTO` needs `file:` in front and `?vfs=unix`:** `ATTACH 'file:/data/import.db?vfs=unix' AS x`, `VACUUM INTO 'file:/data/copy.db?vfs=unix'`. Without them, a name that looks like a file is refused. **Up to v0.8.1, it isn't:** it opens a database in the bucket, or even your production database, and a `DELETE` meant for the file empties it. [How to attach files and other databases](https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md).
 
 **Ruby without Rails:** stop your own threads that write, and wait for them, before the process ends. A thread that is waiting for a locked database when the process stops can keep it from ending, with `sqlite3` older than 2.10.2 also without LiteBucket.
 

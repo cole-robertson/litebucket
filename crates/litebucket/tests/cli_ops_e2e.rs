@@ -2156,7 +2156,7 @@ async fn run_and_its_child_mean_the_same_database() {
     // This one names a single database.
     let (ok, out, err) = run(&[("DATABASE_URL", "litebucket://acme/main?tenant_key_id=%{tenant}")], show);
     assert!(ok && out.contains(" acme/main") && !err.contains("many databases"), "{out}{err}");
-    // Whatever has started up to v0.8.3 goes on starting, with the same database, and says that it's wrong.
+    // Whatever has started up to v0.8.1 goes on starting, with the same database, and says that it's wrong.
     for (url, says) in [
         ("litebucket://x//y?key=secret", "DATABASE_URL is 'litebucket://x//y...'"),
         ("litebucket://prod%2Fmain", "DATABASE_URL is 'litebucket://prod%2Fmain'"),
