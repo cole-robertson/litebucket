@@ -181,7 +181,7 @@ if ENV["SOLID_QUEUE_IN_PUMA"]
 end
 ```
 
-With Kamal, the generated `config/deploy.yml` already sets `SOLID_QUEUE_IN_PUMA`. Everywhere else, set `SOLID_QUEUE_IN_PUMA=true` yourself: without it, no job runs. **Leave out `plugin :litebucket`, and remove it from `config/puma.rb` if you have it:** with it, Puma ends with an error at every stop, and jobs that were interrupted don't run again by themselves.
+With Kamal, the generated `config/deploy.yml` already sets `SOLID_QUEUE_IN_PUMA`. Everywhere else, set `SOLID_QUEUE_IN_PUMA=true` yourself: without it, no job runs. **If you have `plugin :litebucket` in `config/puma.rb`, put it above these lines:** then the newest commits are uploaded before Solid Queue ends the process.
 
 **Use `async` only inside Puma, not in a job container of its own.** There, Solid Queue ends its process hard whenever a job is still running after 5 seconds: in our test, the newest commits were missing in 12 of 12 such stops.
 

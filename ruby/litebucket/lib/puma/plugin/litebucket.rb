@@ -45,8 +45,9 @@ Puma::Plugin.create do
   def start(launcher)
     if launcher.respond_to?(:events) && launcher.events.respond_to?(:on_stopped)
       launcher.events.on_stopped do
-        require "litebucket"
-        LiteBucket.begin_shutdown_drain!
+        # On SIGTERM, Puma calls this in its signal handler, where Ruby allows no locks. In a thread of its own it does.
+        # Without `require`: if the app is still loading, that could wait for the thread that waits here.
+        Thread.new { LiteBucket.begin_shutdown_drain! if defined?(LiteBucket.begin_shutdown_drain!) }.join
       end
     end
   end
