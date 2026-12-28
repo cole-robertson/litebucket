@@ -178,18 +178,15 @@ pub fn prefix_exists(prefix: String) -> Result<bool> {
     Ok(rc == 1)
 }
 
-/// Delete all S3/R2 objects under `prefix`. Returns JSON.
+/// Delete the database at `prefix`, its branches below that name, and with `with_databases_below` every other one below it.
+/// Returns JSON, also for an error.
 /// Close the database in every process first: an app that still has it open can write all of
 /// the old rows into the bucket again, without a message. Old versions that the bucket keeps, and copies, stay.
 #[napi]
-pub fn shred_prefix(prefix: String) -> Result<String> {
+pub fn shred_prefix(prefix: String, with_databases_below: Option<bool>) -> Result<String> {
     let c_prefix = to_cstring(&prefix, "prefix")?;
-    let n = unsafe { litebucket_ext::litebucket_shred_prefix(c_prefix.as_ptr()) };
-    if n < 0 {
-        let msg = litebucket_vfs::last_vfs_error().unwrap_or_else(|| "shred_prefix failed".into());
-        return Err(Error::from_reason(msg));
-    }
-    Ok(serde_json::json!({ "deleted_objects": n }).to_string())
+    let with_databases_below = c_int::from(with_databases_below.unwrap_or(false));
+    call_json_op(|ptr, cap| unsafe { litebucket_ext::litebucket_shred(c_prefix.as_ptr(), with_databases_below, ptr, cap) })
 }
 
 /// Create an instant 1-PUT virtual CoW branch (`copy = false`) with optional expiration TTL

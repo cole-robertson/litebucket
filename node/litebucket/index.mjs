@@ -465,9 +465,13 @@ export function prefixExists(prefix) {
   return found;
 }
 
-export function shredPrefix(prefix) {
+export function shredPrefix(prefix, { withDatabasesBelow = false } = {}) {
   const name = there(checkName(prefix, { deletes: true }));
-  const report = JSON.parse(addon().shredPrefix(name));
+  const { ok, error, ...report } = JSON.parse(addon().shredPrefix(name, withDatabasesBelow));
+  if (!ok) {
+    const more = `. To delete them as well: shredPrefix(${JSON.stringify(name)}, { withDatabasesBelow: true })`;
+    throw new Error(error + (report.databases_below ? more : ''));
+  }
   if (report.deleted_objects === 0 && name !== name.trim()) {
     throw new Error(`Nothing was deleted: there is nothing under ${shown(name)}. The name begins or ends with a space`);
   }

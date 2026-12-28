@@ -12,7 +12,7 @@ use litebucket_vfs::{
     EncryptionKey, LogicalMergeOptions, OverlayOptions, OverlaySession, S3SqliteDb, ShredReport, S3VfsOptions, SnapshotManifest, VfsError, WalReplicator, WalReplicatorConfig,
     branch_sqlite_prefix_with_store_ttl, clone_sqlite_prefix_with_store, diff_prefixes_with_store,
     gc_expired_branches_with_store, inspect_prefix_with_store, list_ltx_history_with_store, merge_branch_with_store_opts, poll_cdc_events_with_store,
-    promote_branch_with_store, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store, s3_prefix_exists_and_prefetch, set_branch_ttl_with_store, shred_prefix_with_store,
+    promote_branch_with_store, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store, s3_prefix_exists_and_prefetch, set_branch_ttl_with_store, shred_prefix_with_databases_below, shred_prefix_with_store,
     verify_prefix_streaming_with_store, wal_pos_path_for,
 };
 use parking_lot::Mutex;
@@ -1357,15 +1357,20 @@ fn whoever_has_a_open_stays_with_a() {
     }
 }
 
-/// The one exception, as documented: `shred` deletes everything below the name.
+/// The one exception, if somebody says so: `shred` deletes everything below the name.
 #[test]
 fn shred_deletes_what_lies_below() {
     let b = Arc::new(Bucket::default());
     database(&b, "a", 1, 1);
     database(&b, "a/snapshots/b", 1, 1);
     database(&b, "ab", 1, 1);
-    shred_prefix_with_store(b.clone(), "a").unwrap();
+    shred_all(&b, "a").unwrap();
     assert!(b.objects.lock().keys().all(|k| k.starts_with("ab/")));
+}
+
+/// The database, and every other one below its name.
+fn shred_all(b: &Arc<Bucket>, name: &str) -> Result<ShredReport, VfsError> {
+    shred_prefix_with_databases_below(b.clone(), name)
 }
 
 fn said(shredded: Result<ShredReport, VfsError>) -> String {
@@ -1408,15 +1413,15 @@ fn shred_asks_the_branches_of_every_database_that_goes() {
             }
             let kid = rows(&b, "kid");
             let before = b.objects.lock().clone();
-            let why = said(shred_prefix_with_store(b.clone(), name));
+            let why = said(shred_all(&b, name));
             let once = format!("1 branch(es) elsewhere still need what is in '{name}': 'kid' needs '{database_there}'. To keep a branch, copy it first: ");
             assert!(why.contains(&once), "{what}: {why}");
             assert!(*b.objects.lock() == before, "{what}: something is gone");
             assert!(rows(&b, "kid") == kid, "{what}");
             // The way out in the error.
             clone_sqlite_prefix_with_store(b.clone(), "kid", "kept", None, None, false, None).unwrap();
-            shred_prefix_with_store(b.clone(), "kid").unwrap();
-            assert_eq!(shred_prefix_with_store(b.clone(), name).unwrap().remaining_objects, 0, "{what}");
+            shred_all(&b, "kid").unwrap();
+            assert_eq!(shred_all(&b, name).unwrap().remaining_objects, 0, "{what}");
             assert!(rows(&b, "kept") == kid, "{what}");
             // Only the marker that `branch` puts into the wrong folder stays, where `shred` doesn't delete.
             let elsewhere = |k: &str| k.starts_with("db-branches/") || name != "prod" && k.starts_with("prod/branches/");
@@ -1479,7 +1484,7 @@ fn a_branch_knows_its_parent_by_any_name() {
                 continue; // `shred` would take the parent along, and `kid` still needs it
             }
             for name in [grandkid, kid] {
-                shred_prefix_with_store(b.clone(), name).unwrap_or_else(|e| panic!("{what}: {e}"));
+                shred_all(&b, name).unwrap_or_else(|e| panic!("{what}: {e}"));
             }
             assert_eq!(markers_in(&b), Vec::<String>::new(), "{what}");
         }
@@ -1507,14 +1512,14 @@ fn shred_finds_the_markers_that_v081_put_into_the_wrong_folder() {
         let (body, _) = b.objects.lock().remove(marker).unwrap();
         b.put(&format!("{folder}{}", marker.rsplit_once('/').unwrap().1), body.to_vec());
         let (kid, before) = (rows(&b, "kid"), b.objects.lock().clone());
-        let why = said(shred_prefix_with_store(b.clone(), name));
+        let why = said(shred_all(&b, name));
         assert!(why.contains(&format!("'kid' needs '{database_there}'")), "{name}: {why}");
         assert!(*b.objects.lock() == before && rows(&b, "kid") == kid, "{name}");
         // Another file there is no marker.
-        shred_prefix_with_store(b.clone(), "kid").unwrap();
+        shred_all(&b, "kid").unwrap();
         b.put(&format!("{folder}notes.json"), b"{}".to_vec());
         b.put(&format!("{folder}x/0123456789abcdef.json"), b"{}".to_vec());
-        assert_eq!(shred_prefix_with_store(b.clone(), name).unwrap().remaining_objects, 0, "{name}");
+        assert_eq!(shred_all(&b, name).unwrap().remaining_objects, 0, "{name}");
     }
 }
 
@@ -1534,7 +1539,7 @@ fn shred_does_not_ask_a_branch_that_goes_too() {
         }
         b.objects.lock().retain(|k, _| !k.starts_with("gone/") && !k.starts_with("gone-too/"));
         assert!(b.objects.lock().keys().any(|k| k.starts_with("_litebucket_overlay_pins/")));
-        assert_eq!(shred_prefix_with_store(b.clone(), "prod").unwrap().remaining_objects, 0);
+        assert_eq!(shred_all(&b, "prod").unwrap().remaining_objects, 0);
         assert!(b.objects.lock().keys().all(|k| k.starts_with("product/")), "{parent}, {kid}");
         assert_eq!(rows(&b, "product").len(), 60);
     }
@@ -1547,11 +1552,11 @@ fn shred_finds_the_markers_that_lie_elsewhere() {
     database(&b, "prod/b", 3, 0);
     push_an_overlay(&b, "prod/b", "preview");
     let preview = rows(&b, "preview");
-    let why = said(shred_prefix_with_store(b.clone(), "prod"));
+    let why = said(shred_all(&b, "prod"));
     assert!(why.contains("'preview' needs 'prod/b'"), "{why}");
     assert!(rows(&b, "preview") == preview);
-    shred_prefix_with_store(b.clone(), "preview").unwrap();
-    shred_prefix_with_store(b.clone(), "prod").unwrap();
+    shred_all(&b, "preview").unwrap();
+    shred_all(&b, "prod").unwrap();
     assert!(b.objects.lock().is_empty(), "{:?}", b.objects.lock().keys());
 
     let b = Arc::new(Bucket::default());
@@ -1562,7 +1567,7 @@ fn shred_finds_the_markers_that_lie_elsewhere() {
     let kid = rows(&b, "kid");
     let markers = |b: &Arc<Bucket>| b.objects.lock().keys().filter(|k| k.contains("branches/")).cloned().collect::<Vec<_>>();
     let before = markers(&b);
-    shred_prefix_with_store(b.clone(), "db-snapshots/prod").unwrap();
+    shred_all(&b, "db-snapshots/prod").unwrap();
     assert_eq!(markers(&b), before);
     assert!(rows(&b, "kid") == kid);
 }
@@ -1587,18 +1592,18 @@ fn shred_refuses_if_it_cannot_read_who_needs_something() {
                 b.objects.lock().retain(|k, _| !k.starts_with("kid/"));
             }
             *b.unreadable.lock() = Some(unreadable.into());
-            said(shred_prefix_with_store(b.clone(), name));
+            said(shred_all(&b, name));
             *b.unreadable.lock() = None;
             assert!(b.objects.lock().iter().all(|(k, v)| before.get(k) == Some(v)), "{db}, {unreadable}");
             assert!(b.objects.lock().len() + 5 > before.len(), "{db}, {unreadable}");
         }
-        assert_eq!(shred_prefix_with_store(b.clone(), name).unwrap().remaining_objects, 0);
+        assert_eq!(shred_all(&b, name).unwrap().remaining_objects, 0);
     }
     // Neither is a marker that nobody can read.
     let b = Arc::new(Bucket::default());
     database(&b, "prod/b", 3, 1);
     b.put("prod/b/branches/0123456789abcdef.json", b"half a marker".to_vec());
-    let why = said(shred_prefix_with_store(b.clone(), "prod"));
+    let why = said(shred_all(&b, "prod"));
     assert!(why.contains("prod/b/branches/0123456789abcdef.json"), "{why}");
     assert_eq!(rows(&b, "prod/b").len(), 60);
 }
@@ -1672,13 +1677,13 @@ fn shred_refuses_if_a_branch_has_a_manifest_that_nobody_can_read() {
         branch(&b, "prod/b", "kid");
         b.put("kid/manifest.json", b"pending overlay 0b6c5a52-6d0f-4b0e-9a3e-0d8c1f7a2b11".to_vec());
         let before = b.objects.lock().clone();
-        let said = said(shred_prefix_with_store(b.clone(), name));
+        let said = said(shred_all(&b, name));
         assert!(said.contains("nothing was deleted. Nobody can say whether a branch still needs") && said.contains("read: 'kid/manifest.json'"), "{said}");
         assert!(!said.contains("shred the branch"), "nobody knows whose 'kid' is: {said}");
         assert!(*b.objects.lock() == before, "{name}");
         // It wasn't published in the end.
         b.objects.lock().retain(|key, _| !key.starts_with("kid/"));
-        shred_prefix_with_store(b.clone(), name).unwrap();
+        shred_all(&b, name).unwrap();
         assert!(b.objects.lock().is_empty(), "{name}");
     }
 }
@@ -1693,7 +1698,7 @@ fn shred_looks_at_no_other_ones_markers() {
         }
         push_an_overlay(&b, "tenants/other/main", "preview");
         *b.unlistable.lock() = Some("_litebucket_overlay_pins/".into());
-        assert_eq!(shred_prefix_with_store(b.clone(), name).unwrap().remaining_objects, 0);
+        assert_eq!(shred_all(&b, name).unwrap().remaining_objects, 0);
         *b.unlistable.lock() = None;
         assert!(!b.objects.lock().keys().any(|key| key.starts_with(&format!("{name}/"))));
         assert_eq!(rows(&b, "preview").len(), 60);
@@ -1723,7 +1728,7 @@ fn shred_deletes_nothing_of_the_one_above() {
         let of_a: Vec<_> = b.objects.lock().keys().filter(|k| k.starts_with("a/")).cloned().collect();
         database(&b, other, 3, 1);
         database(&b, &format!("{other}/deeper"), 1, 1);
-        assert_eq!(shred_prefix_with_store(b.clone(), other).unwrap().remaining_objects, 0, "{other}");
+        assert_eq!(shred_all(&b, other).unwrap().remaining_objects, 0, "{other}");
         let left: Vec<_> = b.objects.lock().keys().filter(|k| k.starts_with("a/")).cloned().collect();
         assert_eq!(left, of_a, "{other}");
         assert_eq!(rows(&b, "a"), before, "{other}");
@@ -1884,4 +1889,151 @@ fn a_cleanup_that_cannot_read_an_old_marker_deletes_nothing() {
         work(&b, "db-snapshots", 12);
         assert!(before.iter().all(|key| b.objects.lock().contains_key(key)), "{unreadable}");
     }
+}
+
+/// `prod` with a branch, two branches of that one, one of an older state, and one that has nothing of `prod` left.
+fn with_branches(b: &Arc<Bucket>) -> Vec<&'static str> {
+    database(b, "prod", 3, 1);
+    branch(b, "prod", "prod/sandboxes/a");
+    branch(b, "prod/sandboxes/a", "prod/sandboxes/a/checkpoints/1");
+    branch(b, "prod/sandboxes/a", "prod/before");
+    // Of an older state: that is copied, and still a branch.
+    let txid = inspect_prefix_with_store(b.clone(), "prod").unwrap().head_txid - 1;
+    let r = branch_sqlite_prefix_with_store_ttl(b.clone(), "prod", "prod/older", Some(txid), false, None, None, true, None).unwrap();
+    assert!(!r.virtual_branch);
+    branch(b, "prod", "prod/on-its-own");
+    let db = open(b, "prod/on-its-own");
+    db.conn().execute("UPDATE t SET v = hex(randomblob(1500))", []).unwrap();
+    db.compact_and_gc().unwrap();
+    drop(db);
+    vec!["prod/before", "prod/older", "prod/on-its-own", "prod/sandboxes/a", "prod/sandboxes/a/checkpoints/1"]
+}
+
+fn others_below(shredded: Result<ShredReport, VfsError>) -> Vec<String> {
+    match shredded {
+        Err(VfsError::DatabasesBelow { others, .. }) => others,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A database only belongs to the one above if its own manifest says that it came from there, whatever its name is.
+#[test]
+fn shred_only_takes_branches_along() {
+    let b = Arc::new(Bucket::default());
+    let branches = with_branches(&b);
+    database(&b, "elsewhere", 1, 1);
+    // They all stop the deletion, and nothing is gone.
+    type Make = fn(&Arc<Bucket>, &str);
+    let others: [(&str, Make); 6] = [
+        ("prod/queue", |b, name| database(b, name, 3, 1)),
+        ("prod/small", |b, name| {
+            open(b, name).conn().execute_batch("CREATE TABLE t (id)").unwrap();
+            assert!(!b.objects.lock().contains_key(&format!("{name}/manifest.json")));
+        }),
+        // `litebucket clone`, and `litebucket branch --copy`
+        ("prod/clone", |b, name| drop(clone_sqlite_prefix_with_store(b.clone(), "prod", name, None, None, false, None).unwrap())),
+        ("prod/sandboxes/of-elsewhere", |b, name| branch(b, "elsewhere", name)),
+        ("prod/sandboxes/a/queue", |b, name| database(b, name, 0, 0)),
+        ("prod/unreadable", |b, name| {
+            branch(b, "prod", name);
+            b.put(&format!("{name}/manifest.json"), b"{".to_vec());
+        }),
+    ];
+    for (name, make) in others {
+        let b = fork(&b);
+        make(&b, name);
+        let before = b.objects.lock().clone();
+        let refused = shred_prefix_with_store(b.clone(), "prod");
+        assert_eq!(refused.as_ref().unwrap_err().to_string(), format!("nothing was deleted. Below 'prod' there are databases that aren't its branches (1): '{name}'"));
+        assert_eq!(others_below(refused), [name]);
+        assert!(*b.objects.lock() == before, "{name}");
+        shred_all(&b, "prod").unwrap();
+        assert!(b.objects.lock().keys().all(|k| k.starts_with("elsewhere/")), "{name}");
+    }
+    assert!(branches.iter().all(|name| b.objects.lock().keys().any(|k| k.starts_with(&format!("{name}/")))));
+    assert_eq!(shred_prefix_with_store(b.clone(), "prod/").unwrap().remaining_objects, 0);
+    assert!(b.objects.lock().keys().all(|k| !k.starts_with("prod/")));
+
+    // The branch in the middle lies elsewhere, and needs `prod`.
+    let b = Arc::new(Bucket::default());
+    database(&b, "prod", 3, 1);
+    branch(&b, "prod", "outside");
+    branch(&b, "outside", "prod/from-outside");
+    assert!(said(shred_prefix_with_store(b.clone(), "prod")).contains("'outside' needs 'prod'"));
+
+    // Locks and leases without any rows are no database.
+    let b = Arc::new(Bucket::default());
+    database(&b, "prod", 3, 1);
+    b.put("prod/queue/write_lock.json", b"{}".to_vec());
+    b.put("prod/cache/lease.json", b"{}".to_vec());
+    shred_prefix_with_store(b.clone(), "prod").unwrap();
+    assert!(b.objects.lock().is_empty());
+
+    // A name that is no database itself has no branches, however many databases lie below it.
+    let b = Arc::new(Bucket::default());
+    let names: Vec<_> = (0..12).map(|n| format!("customers/{n:02}/main")).collect();
+    names.iter().for_each(|name| database(&b, name, 0, 0));
+    let refused = shred_prefix_with_store(b.clone(), "customers");
+    let said = refused.as_ref().unwrap_err().to_string();
+    assert!(said.contains("(12): 'customers/00/main', ") && said.ends_with(", 'customers/09/main', and 2 more"), "{said}");
+    assert_eq!(others_below(refused), names);
+}
+
+/// The branch in the middle is gone. Whatever still reads pieces of `prod` is one of its branches all the same.
+#[test]
+fn shred_takes_a_branch_along_whose_own_parent_is_gone() {
+    let b = Arc::new(Bucket::default());
+    database(&b, "prod", 3, 1);
+    branch(&b, "prod", "prod/a");
+    branch(&b, "prod/a", "prod/b");
+    shred_prefix_with_store(b.clone(), "prod/a").unwrap();
+    shred_prefix_with_store(b.clone(), "prod").unwrap();
+    assert!(b.objects.lock().is_empty());
+}
+
+/// Up to v0.8.3, a branch noted its origin as somebody typed it.
+#[test]
+fn a_branch_of_a_typed_name_is_a_branch_all_the_same() {
+    let b = Arc::new(Bucket::default());
+    database(&b, "app/production", 1, 1);
+    branch(&b, "app/production", "app/production/kid");
+    let key = "app/production/kid/manifest.json";
+    let mut manifest: serde_json::Value = serde_json::from_slice(&b.get_object(key).unwrap().body).unwrap();
+    assert_eq!(manifest["fork_parent_prefix"], "app/production");
+    manifest["fork_parent_prefix"] = "/app//production".into();
+    b.put(key, serde_json::to_vec(&manifest).unwrap());
+    shred_prefix_with_store(b.clone(), "app/production").unwrap();
+    assert!(b.objects.lock().is_empty());
+}
+
+/// A manifest that can't be read just now says nothing about whose the database is.
+#[test]
+fn shred_deletes_nothing_if_a_manifest_cannot_be_read() {
+    let b = Arc::new(Bucket::default());
+    for unreadable in with_branches(&b).into_iter().map(|name| format!("{name}/manifest.json")) {
+        let before = b.objects.lock().clone();
+        *b.unreadable.lock() = Some(unreadable.clone());
+        let why = shred_prefix_with_store(b.clone(), "prod").unwrap_err().to_string();
+        assert!(why.contains("503") && why.contains(&unreadable), "{why}");
+        assert!(*b.objects.lock() == before, "{unreadable}");
+    }
+}
+
+/// Manifests aren't encrypted, so whoever deletes a customer needs no key.
+#[test]
+fn shred_needs_no_key_to_know_the_branches() {
+    let b = Arc::new(Bucket::default());
+    let key = |customer: &str| Some(EncryptionKey::from_bytes([7; 32]).derive_for_tenant(customer).unwrap());
+    for (customer, name) in [("acme", "acme"), ("other", "acme/queue")] {
+        let db = open_with(&b, name, |o| o.encryption_key = key(customer));
+        db.conn().execute_batch("CREATE TABLE t (id, v); INSERT INTO t VALUES (1, hex(randomblob(90000)))").unwrap();
+        db.compact_and_gc().unwrap();
+    }
+    for (to, txid) in [("acme/preview", None), ("acme/older", Some(2))] {
+        branch_sqlite_prefix_with_store_ttl(b.clone(), "acme", to, txid, false, key("acme"), key("acme"), true, None).unwrap();
+    }
+    assert_eq!(others_below(shred_prefix_with_store(b.clone(), "acme")), ["acme/queue"]);
+    b.objects.lock().retain(|k, _| !k.starts_with("acme/queue/"));
+    shred_prefix_with_store(b.clone(), "acme").unwrap();
+    assert!(b.objects.lock().is_empty());
 }

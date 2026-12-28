@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::{
-    BranchGcReport, EncryptionKey, LogicalMergeOptions, S3SqliteDb, S3VfsOptions, SnapshotManifest,
+    BranchGcReport, EncryptionKey, LogicalMergeOptions, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     branch_sqlite_prefix_with_store_ttl, diff_prefixes_with_store_opts,
     gc_expired_branches_with_store, merge_branch_with_store_opts, promote_branch_with_store,
-    set_branch_ttl_with_store, shred_prefix_with_store,
+    set_branch_ttl_with_store, shred_prefix_with_databases_below, shred_prefix_with_store,
 };
 use parking_lot::Mutex;
 
@@ -410,13 +410,16 @@ fn an_expired_branch_spares_the_databases_below_its_name() {
     }
 }
 
-/// The command means everything below the prefix.
+/// The command means everything below the prefix, if somebody says so.
 #[test]
 fn shred_deletes_the_databases_below_the_name_too() {
     let b = small_db(None);
     branch(&b, None, None);
     databases_below(&b);
-    let report = shred_prefix_with_store(b.clone(), BR).unwrap();
+    let had = b.objects.lock().clone();
+    let refused = shred_prefix_with_store(b.clone(), BR).unwrap_err();
+    assert!(matches!(refused, VfsError::DatabasesBelow { .. }) && *b.objects.lock() == had, "{refused}");
+    let report = shred_prefix_with_databases_below(b.clone(), BR).unwrap();
     assert_eq!(keys(&b, BR), Vec::<String>::new());
     assert!(report.deleted_objects > 8 && report.remaining_objects == 0, "{report:?}");
     assert_eq!(rows(&b, MAIN).unwrap(), "1=a 2=b 3=c");

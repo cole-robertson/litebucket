@@ -1157,6 +1157,46 @@ async fn cli_replicate_is_ready_again_once_a_failing_tenant_is_deleted() {
     }
 }
 
+/// The error names the other databases, and its command works as it stands there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_shred_deletes_other_databases_only_if_told_to() {
+    let s3 = MockS3::default();
+    let (addr, _srv) = s3.clone().start().await;
+    let endpoint = format!("http://{addr}");
+    let tmp = TempDirGuard::new("shred-below");
+    let db_path = tmp.path().join("src.sqlite3");
+    let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);";
+    rusqlite::Connection::open(&db_path).unwrap().execute_batch(sql).unwrap();
+    let db = db_path.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let out = cli_cmd(&endpoint).args(args).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    for args in [
+        ["push", "--prefix", "my shop/production", db].as_slice(),
+        &["compact", "--prefix", "my shop/production"],
+        &["branch", "--from", "my shop/production", "--to", "my shop/production/preview"],
+        &["push", "--prefix", "my shop/production/queue", db],
+    ] {
+        let (ok, _, why) = run(args);
+        assert!(ok, "{args:?}: {why}");
+    }
+    let files = || s3.objects.lock().unwrap().keys().cloned().collect::<Vec<_>>();
+    let before = files();
+    let (ok, out, why) = run(&["shred", "--prefix", "my shop/production", "--yes"]);
+    assert!(!ok && out.is_empty() && why.contains("nothing was deleted") && why.contains("(1): 'my shop/production/queue'"), "{why}");
+    assert_eq!(files(), before);
+    let told = why.lines().last().unwrap().split("To delete them as well: litebucket ").nth(1).unwrap().to_string();
+
+    let mut typed = Command::new("sh");
+    let known = cli_cmd(&endpoint);
+    typed.envs(known.get_envs().filter_map(|(k, v)| Some((k, v?))));
+    let out = typed.args(["-c", &format!("'{}' {told}", known.get_program().to_str().unwrap())]).output().unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["deleted_objects"].as_u64().unwrap() > 5 && files().is_empty(), "{report} {:?}", files());
+}
+
 /// A `shred` that could not delete everything must not look finished, and the next one finishes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_shred_says_when_it_is_not_finished() {
@@ -1188,6 +1228,13 @@ async fn cli_shred_says_when_it_is_not_finished() {
     let out = shred();
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(left(), Vec::<String>::new());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("There is nothing named"));
+
+    // Once more proves that it is gone. But whoever has mistyped the name must not take that for a deletion.
+    let out = shred();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains(r#""deleted_objects": 0"#));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("There is nothing named 'ops/gone' in this bucket, so nothing was deleted"));
 }
 
 /// The app would go on without a backup.

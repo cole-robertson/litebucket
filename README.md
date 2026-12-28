@@ -299,7 +299,8 @@ litebucket shred --prefix tenants/acme/main --yes
 This deletes the files of one database from the bucket, with the older states that LiteBucket could restore. `shred_tenant!` and `shred_prefix!` in Ruby, `shred_prefix` in Python, `shredPrefix` in Node, and `sqlite:shred` and `tenant:delete` in Laravel for Rust do the same, and all of this counts for them, too.
 
 - **Close the database first, in every process on every server, and make sure that nothing opens it again.** Otherwise it comes back: an app that still has it open can write all of the old rows into the bucket again. The deletion and the app's commits say OK, there is no message, and the database can be opened as before. If you aren't sure, restart the app everywhere, and run `shred` again.
-- **The prefix has to be exactly one database:** everything below it is deleted, other databases too.
+- **Its branches go as well,** if they lie below that name, such as `tenants/acme/main/sandboxes/1`.
+- **If other databases lie below that name, nothing is deleted,** and the error names them. For example, the gem puts `queue`, `cache` and `cable` below `shop/production`. If they are meant to go as well, add `--with-databases-below` (in Laravel, too), `with_databases_below: true` in Ruby, `with_databases_below=True` in Python, or `{ withDatabasesBelow: true }` in Node.
 - **If it breaks off, repeat it until it reports success.** An interrupted `shred` leaves objects behind, and nothing else removes them.
 - **Restore points of its branches that build on it disappear, too.**
 
@@ -344,7 +345,7 @@ litebucket verify --prefix app/db-copy-20261227-1505
 litebucket shred --prefix app/db --yes
 ```
 
-`shred` deletes **every database below that name**, such as `app/db/eu`, and all older points in time of this one. Once the first upload is done, check again as in step 1. The copy can go after that. If the backup has branches, `shred` ends with an error and deletes nothing. Then give the database a new name in your settings and start `replicate` again: it uploads everything there.
+`shred` also deletes all older points in time of this backup. Once the first upload is done, check again as in step 1. The copy can go after that. If the backup has branches, or if other databases lie below its name, such as `app/db/eu`, `shred` ends with an error and deletes nothing. **Don't add `--with-databases-below` then,** or those are gone, too. Instead, give the database a new name in your settings and start `replicate` again: it uploads everything there.
 
 **In a container without a volume,** don't stop anything yet. Make a fresh copy as in step 2, put its name into your settings instead of the old name, and deploy. The new container fetches the copy, and from then on that name is its live backup. **What the app has written between that command and the stop is lost.**
 

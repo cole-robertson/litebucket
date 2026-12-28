@@ -133,11 +133,12 @@ export function invalidateCachedOwner(prefix: string): void;
 export function notifyRemoteCommit(prefix: string, minTxid: number): boolean;
 export function prefixExists(prefix: string): boolean;
 /**
- * Delete the database at `prefix` from the bucket, and every other one below it. Close it in every process first: an app
- * that still has it open can write all of the old rows into the bucket again, without a message. Old versions that the
- * bucket keeps, and copies, stay.
+ * Delete the database at `prefix` from the bucket, and its branches below that name. If other databases lie below it,
+ * nothing is deleted, and the error names them. With `withDatabasesBelow`, they go as well. Close it in every process
+ * first: an app that still has it open can write all of the old rows into the bucket again, without a message. Old versions
+ * that the bucket keeps, and copies, stay.
  */
-export function shredPrefix(prefix: string): Record<string, unknown>;
+export function shredPrefix(prefix: string, options?: { withDatabasesBelow?: boolean }): Record<string, unknown>;
 export class CheckpointMovedError extends Error {
   readonly older: string;
   readonly deleted: number | null;

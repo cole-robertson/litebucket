@@ -770,7 +770,7 @@ pub fn s3_shred_tenant(
         let prefix = render_tenant_prefix(&template, tenant_id).map_err(laravel::Error::msg)?;
         run_blocking_s3(move |store| {
             let rep = litebucket_vfs::shred_prefix_with_store(store, &prefix)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| why_not_shredded(&prefix, e))?;
             if rep.remaining_objects > 0 {
                 return Err(format!(
                     "failed to shred all objects under {prefix}: {} remaining",
@@ -4418,9 +4418,19 @@ impl SqliteBranch {
     }
 }
 
-/// `sqlite:shred` — delete every S3/R2 object under `--prefix` or `--tenant`.
+fn why_not_shredded(prefix: &str, e: VfsError) -> String {
+    match e {
+        VfsError::DatabasesBelow { .. } => {
+            let prefix = litebucket_vfs::in_quotes(prefix);
+            format!("{e}. To delete them as well: cargo run -- sqlite:shred --prefix {prefix} --yes --with-databases-below")
+        }
+        e => e.to_string(),
+    }
+}
+
+/// `sqlite:shred` — delete the database at `--prefix` or of `--tenant`, and its branches below that name.
 #[derive(clap::Parser)]
-#[command(name = "sqlite:shred", about = "Delete the LiteBucket database at --prefix from the bucket, and every other database below it. Old versions that the bucket keeps, and copies, stay")]
+#[command(name = "sqlite:shred", about = "Delete the LiteBucket database at --prefix from the bucket, and its branches below that name. If other databases lie below it, nothing is deleted, and the error names them. Old versions that the bucket keeps, and copies, stay")]
 pub struct SqliteShred {
     #[arg(long)]
     pub prefix: Option<String>,
@@ -4430,11 +4440,16 @@ pub struct SqliteShred {
     /// Really delete it. Stop every app that has the database open first, or it can write all of the old rows back, without a message.
     #[arg(long)]
     pub yes: bool,
+    /// Delete the other databases below that name as well.
+    #[arg(long)]
+    pub with_databases_below: bool,
 }
 
 #[laravel::console::command]
 impl SqliteShred {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        use litebucket_vfs::{shred_prefix_with_databases_below, shred_prefix_with_store};
+        let shred = if self.with_databases_below { shred_prefix_with_databases_below } else { shred_prefix_with_store };
         if !self.yes {
             return Err(laravel::Error::msg("refusing to shred prefix without --yes"));
         }
@@ -4452,7 +4467,7 @@ impl SqliteShred {
         let rep = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let store: Arc<dyn BlockingObjectStore> =
                 Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
-            litebucket_vfs::shred_prefix_with_store(store, &prefix).map_err(|e| e.to_string())
+            shred(store, &prefix).map_err(|e| why_not_shredded(&prefix, e))
         })
         .await
         .map_err(|e| laravel::Error::msg(e.to_string()))?
@@ -4872,7 +4887,13 @@ mod tests {
         .unwrap();
         assert_eq!(shred.tenant.as_deref(), Some("acme"));
         assert!(shred.prefix.is_none());
-        assert!(shred.yes);
+        assert!(shred.yes && !shred.with_databases_below);
+        // What the error says can be typed as it is.
+        let others = VfsError::DatabasesBelow { prefix: "app".into(), others: vec!["app/queue".into()] };
+        let said = why_not_shredded("app", others);
+        let typed = said.split("cargo run -- ").nth(1).unwrap().replace('\'', "");
+        let shred = SqliteShred::try_parse_from(typed.split(' ')).unwrap();
+        assert!(said.contains("'app/queue'") && shred.prefix.as_deref() == Some("app") && shred.yes && shred.with_databases_below);
     }
 
     #[test]

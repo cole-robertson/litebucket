@@ -174,6 +174,13 @@ pub enum VfsError {
     Fenced,
     #[error("batched write backpressure: unflushed staged pages exceeded max_unflushed_pages during S3 lag")]
     Backpressure,
+    /// `shred` has deleted nothing. Whoever asked adds how to say in their language that these go as well.
+    #[error(
+        "nothing was deleted. Below '{prefix}' there are databases that aren't its branches ({}): {}",
+        .others.len(),
+        crate::ops::first_names(.others)
+    )]
+    DatabasesBelow { prefix: String, others: Vec<String> },
 }
 
 fn busy(why: &str) -> VfsError {
