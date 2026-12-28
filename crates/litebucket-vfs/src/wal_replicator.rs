@@ -7286,6 +7286,10 @@ mod tests {
         let copy = new_server.join("app.sqlite3.tmp.1");
         prepare_unnamed_db(&copy, &path, "shop/main", 1, 2).expect_err("the copy is gone");
         assert!(!copy.exists());
+
+        // `clone --redact` would upload it.
+        crate::ops::redact(&copy, "DROP TABLE IF EXISTS secrets").expect_err("the copy is gone");
+        assert!(!copy.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

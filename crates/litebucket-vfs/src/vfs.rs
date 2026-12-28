@@ -8517,14 +8517,17 @@ pub fn push_sqlite_file_with_store(
 /// Open a local filesystem SQLite database explicitly bypassing the process-default VFS so
 /// local operations (`pull` verification, `push` checkpointing, `clone --redact`) still work
 /// reliably when `"litebucket"` has been registered as the process-default VFS (`LITEBUCKET_VFS=1`).
-pub(crate) fn open_local_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
-    open_local_sqlite_rw(path, OpenFlags::SQLITE_OPEN_CREATE)
-}
-
-/// [`open_local_sqlite`] for a database that must already be there. SQLite would create a missing
-/// one empty and drop the WAL it left behind.
+///
+/// The database must already be there. SQLite would create a missing one empty and drop the WAL it left behind.
 pub(crate) fn open_existing_local_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
     open_local_sqlite_rw(path, OpenFlags::empty())
+}
+
+/// [`open_existing_local_sqlite`] that creates a missing database. An empty one that nobody expects would be
+/// restored or uploaded like any other, so this is only for tests.
+#[cfg(test)]
+pub(crate) fn open_local_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
+    open_local_sqlite_rw(path, OpenFlags::SQLITE_OPEN_CREATE)
 }
 
 fn open_local_sqlite_rw(path: &Path, extra: OpenFlags) -> Result<Connection, rusqlite::Error> {
@@ -8543,7 +8546,7 @@ fn open_local_sqlite_rw(path: &Path, extra: OpenFlags) -> Result<Connection, rus
     }
 }
 
-/// Read-only sibling of [`open_local_sqlite`] (used by `WalReplicator` to pin WAL read-marks
+/// Read-only sibling of [`open_existing_local_sqlite`] (used by `WalReplicator` to pin WAL read-marks
 /// without interfering with `LITEBUCKET_VFS=1` or blocking concurrent local SQLite writers).
 pub(crate) fn open_local_sqlite_ro(path: &Path) -> Result<Connection, rusqlite::Error> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -8745,7 +8748,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     // after this are read from the WAL by the snapshot below. This connection closes last, so that
     // SQLite tidies up the `-wal` and `-shm` files of a database nobody else has open.
     let _conn = {
-        let conn = open_local_sqlite(local_path)?;
+        let conn = open_existing_local_sqlite(local_path)?;
         let _ = conn.busy_timeout(Duration::from_millis(250));
         // Avoid thrashing SQLite's default 2 MB page cache when checking multi-GB databases.
         let _ = conn.execute_batch("PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;");
