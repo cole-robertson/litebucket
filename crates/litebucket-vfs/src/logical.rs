@@ -887,6 +887,10 @@ fn parse_sqlite_header_layout(page1: &[u8]) -> Option<SqliteHeaderLayout> {
     if page_size < 512 || !page_size.is_power_of_two() || reserved >= page_size {
         return None;
     }
+    // LiteBucket's pages, with an app that has chosen another size for SQLite's. What has number 5 here isn't SQLite's page 5.
+    if page_size != page1.len() {
+        return None;
+    }
     let usable_size = page_size - reserved;
     if usable_size < 480 {
         return None;
@@ -1164,6 +1168,7 @@ fn list_index_rootpages(conn: &Connection) -> Result<Vec<u32>, VfsError> {
 ///   If ANY modified page remains unaccounted for (for instance, an in-place `sqlite3_blob_write`
 ///   or freelist-reused overflow-page edit whose owning leaf page stayed byte-identical), returns
 ///   `None` so callers fall back safely to full scans with zero false negatives!
+/// - Also returns `None` if the pages on either side aren't as large as SQLite's.
 pub fn compute_dirty_scope_from_modified_pages<F1, F2>(
     base_conn: &Connection,
     other_conn: &Connection,
@@ -1185,6 +1190,9 @@ where
         return Some(DirtyScopeHint::default());
     }
 
+    let base_layout = parse_sqlite_header_layout(&read_base_page(1)?)?;
+    let other_layout = parse_sqlite_header_layout(&read_other_page(1)?)?;
+
     if base_meta == other_meta
         && modified_pages.len() <= 64
         && let Some(hint) = sparse_rowid_scope(
@@ -1196,9 +1204,6 @@ where
     {
         return Some(hint);
     }
-
-    let base_layout = parse_sqlite_header_layout(&read_base_page(1)?)?;
-    let other_layout = parse_sqlite_header_layout(&read_other_page(1)?)?;
 
     let mut accounted_pages: BTreeSet<u32> = BTreeSet::new();
     accounted_pages.insert(1);
