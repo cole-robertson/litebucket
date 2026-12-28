@@ -5056,6 +5056,7 @@ mod tests {
 
     #[test]
     fn txid_cookie_signs_parses_and_rejects_forgery() {
+        let _env_lock = env_test_mutex().blocking_lock(); // another test sets SESSION_SECURE_COOKIE
         let secret = "test-cluster-secret-key";
         let c1 = build_txid_set_cookie(42, None, Some(secret));
         assert!(c1.starts_with("_lb_txid=42."));
