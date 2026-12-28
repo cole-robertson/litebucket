@@ -67,6 +67,7 @@ jobs:
           --test big_rollback
           --test branch_during_compaction
           --test branch_markers
+          --test bucket_put_back
           --test broken_backup
           --test catch_up_unflushed
           --test clone_ttl
