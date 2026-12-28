@@ -13,7 +13,9 @@ use std::time::Duration;
 use common::{Bucket, Op, digest, tmp, unavailable};
 use litebucket_vfs::wal_replicator::WalReplicator;
 use litebucket_vfs::{
-    EncryptionKey, S3SqliteDb, S3VfsOptions, SyncMode, branch_sqlite_prefix_with_store_keys,
+    EncryptionKey, LogicalMergeOptions, OverlayOptions, OverlaySession, S3SqliteDb, S3VfsOptions,
+    SyncMode, apply_overlay_changeset_with_store, branch_sqlite_prefix_with_store_keys,
+    diff_overlay, diff_prefixes_with_store_opts, freeze_overlay, merge_branch_with_store_opts,
     pull_sqlite_file_for_replication, pull_sqlite_file_with_store_opts,
     push_sqlite_file_with_store_opts, rekey_prefix_with_store, restore_in_place_with_store,
 };
@@ -415,4 +417,139 @@ fn a_commit_that_fails() {
         app.check("after a commit that failed");
         app.small_change("the next one");
     });
+}
+
+/// `merge`, `diff` and an overlay only look at the rows on the changed pages. Those pages are ours, not SQLite's, and nobody
+/// may look for our numbers in SQLite's tables.
+#[test]
+fn a_comparison_sees_every_change() {
+    // How large our pages are, and SQLite's.
+    let sizes = [
+        (4096, 512),
+        (4096, 1024),
+        (4096, 2048),
+        (4096, 4096),
+        (4096, 8192),
+        (8192, 4096),
+        (1024, 4096),
+    ];
+    std::thread::scope(|s| {
+        for (ours, size) in sizes {
+            s.spawn(move || [1, 8, 50].map(|row| compare(ours, size, row)));
+        }
+    });
+}
+
+/// Eight small tables, then a large one, in which `row` changes. That is on another of SQLite's pages than ours has the number of.
+fn compare(ours: u32, size: u32, row: u32) {
+    let what = format!("{size} in pages of {ours}, row {row}");
+    let bucket = Bucket::new();
+    *bucket.scope.lock() = Some(what.clone());
+    let open = |prefix: &str| {
+        S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(prefix)).unwrap()
+    };
+    let value = |db: &S3SqliteDb| -> i64 {
+        sound(db.conn());
+        db.conn()
+            .query_row(&format!("SELECT v FROM big WHERE id = {row}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    let set = |c: &Connection, v: i64| {
+        assert_eq!(c.execute(&format!("UPDATE big SET v = {v} WHERE id = {row}"), []).unwrap(), 1);
+    };
+    let file = tmp("compared");
+    let small: String = (0..8)
+        .map(|i| format!("CREATE TABLE t{i} (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t{i} VALUES (1, 0);"))
+        .collect();
+    Connection::open(&file).unwrap().execute_batch(&format!(
+        "PRAGMA page_size = {ours}; BEGIN; {small} CREATE TABLE big (id INTEGER PRIMARY KEY, v INTEGER, s TEXT);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
+         INSERT INTO big SELECT i, 0, printf('%.*c', {size} / 5, 'x') FROM n; COMMIT"
+    )).unwrap();
+    push_sqlite_file_with_store_opts(bucket.clone(), "app", &file, false, None).unwrap();
+    let db = open("app");
+    db.conn().execute_batch(&format!("PRAGMA page_size = {size}; VACUUM")).unwrap();
+    db.compact_and_gc().unwrap();
+    drop(db);
+    for branch in ["alone", "changed", "conflict", "overlay"] {
+        branch_sqlite_prefix_with_store_keys(
+            bucket.clone(),
+            "app",
+            branch,
+            None,
+            false,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        if branch != "overlay" {
+            set(open(branch).conn(), 77);
+        }
+    }
+
+    let diff =
+        diff_prefixes_with_store_opts(bucket.clone(), "app", "alone", None, None, true, true, 9)
+            .unwrap();
+    let seen: Vec<_> = diff.row_diffs.iter().map(|t| (t.table.as_str(), t.modified)).collect();
+    assert_eq!(seen, [("big", 1)], "{what}: diff");
+    assert_eq!(diff.tables_skipped, if size == ours { 8 } else { 0 }, "{what}: diff");
+
+    // An overlay, and what `speculate --changeset-out` takes from it. There is none for other pages of ours.
+    if ours == 4096 {
+        let dir = tmp("overlay").with_extension("");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = OverlayOptions { source: "litebucket://overlay".into(), ..Default::default() };
+        let overlay =
+            OverlaySession::create_with_store(dir.join("test.lbo"), source, bucket.clone(), None)
+                .unwrap();
+        set(overlay.conn(), 66);
+        let changed = diff_overlay(&overlay).unwrap().logical.row_diffs;
+        let seen: Vec<_> = changed.iter().map(|t| (t.table.as_str(), t.modified)).collect();
+        assert_eq!(seen, [("big", 1)], "{what}: the overlay's diff");
+        let changeset = freeze_overlay(&overlay, &[]).unwrap();
+        drop(overlay);
+        let _ = std::fs::remove_dir_all(dir);
+        let applied =
+            apply_overlay_changeset_with_store(bucket.clone(), "overlay", None, &changeset)
+                .unwrap();
+        assert_eq!(
+            (applied.rows_updated, value(&open("overlay"))),
+            (1, 66),
+            "{what}: the overlay, applied"
+        );
+    }
+
+    let merge = |branch| {
+        let options = LogicalMergeOptions::default();
+        merge_branch_with_store_opts(
+            bucket.clone(),
+            branch,
+            "app",
+            None,
+            None,
+            &options,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let merged = merge("alone");
+    assert!(merged.applied, "{what}: {merged:?}");
+    assert_eq!(value(&open("app")), 77, "{what}: merged into an unchanged database");
+
+    set(open("app").conn(), 55);
+    let merged = merge("conflict");
+    assert_eq!((merged.applied, merged.conflicts.len()), (false, 1), "{what}: {merged:?}");
+    assert_eq!(value(&open("app")), 55, "{what}: nothing is merged with a conflict");
+
+    set(open("app").conn(), 0);
+    open("app").conn().execute_batch("UPDATE t7 SET v = 5").unwrap();
+    assert!(merge("changed").applied, "{what}");
+    let kept: i64 = open("app").conn().query_row("SELECT v FROM t7", [], |r| r.get(0)).unwrap();
+    assert_eq!(
+        (value(&open("app")), kept),
+        (77, 5),
+        "{what}: merged into one that has changed, too"
+    );
 }
