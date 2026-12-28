@@ -18149,43 +18149,33 @@ mod tests {
             .unwrap();
         db.flush().unwrap();
 
-        // Single write: must flush immediately via Condvar within ~40 ms (NOT 60 seconds!)
+        let until = |what: &str, so: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !so() {
+                assert!(started.elapsed() < Duration::from_secs(30), "not in 30 s: {what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // A single write goes up at once, and not when the timer says so.
         store.reset_metrics();
         db.conn().execute("INSERT INTO ev VALUES (1, 'instant')", []).unwrap();
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while store.metrics_snapshot().put_requests == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(
-            store.metrics_snapshot().put_requests,
-            1,
-            "Condvar pipelined flusher must upload immediately without waiting for 60s timer"
-        );
+        until("the upload begins", &|| store.metrics_snapshot().put_requests > 0);
+        until("it is done", &|| db.stats().staged_commits == 0 && !db.state.inner.lock().flush_gate.is_active());
 
-        // Burst of 10 writes while a 120 ms PUT is in flight: all 10 commit at sub-ms speed and
-        // coalesce into at most 2 pipelined PUTs (1st wakes immediately, remaining 9 coalesce into 2nd)!
+        // The upload of the first one is held back until the nine others have said OK, and then they go up together. A COMMIT that
+        // waits for it takes 20 seconds. So much time is no question of how busy the machine is.
         store.reset_metrics();
-        store.put_delay_ms.store(120, Ordering::Relaxed);
-        let t0 = Instant::now();
+        store.put_delay_ms.store(20_000, Ordering::Relaxed);
+        let started = Instant::now();
         for i in 2..=11i64 {
-            db.conn()
-                .execute("INSERT INTO ev VALUES (?1, ?2)", (i, format!("burst-{i}")))
-                .unwrap();
+            db.conn().execute("INSERT INTO ev VALUES (?1, ?2)", (i, format!("burst-{i}"))).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(15), "commit {i} waited for an upload");
+            until("the upload begins", &|| store.metrics_snapshot().put_requests > 0);
         }
-        let local_commit_ms = t0.elapsed().as_millis();
-        assert!(
-            local_commit_ms < 50,
-            "10 batched commits blocked on 120ms background PUT! elapsed={local_commit_ms}ms"
-        );
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while (db.stats().staged_commits > 0 || db.state.inner.lock().flush_gate.is_active())
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let puts = store.metrics_snapshot().put_requests;
-        assert!((1..=3).contains(&puts), "expected 10 burst writes to coalesce into 1..=3 PUTs, got {puts}");
+        store.put_delay_ms.store(0, Ordering::Relaxed);
+        until("everything is uploaded", &|| db.stats().staged_commits == 0 && !db.state.inner.lock().flush_gate.is_active());
+        assert_eq!(store.metrics_snapshot().put_requests, 2, "the nine others didn't go up together");
 
         let cold = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("pipelined-flush")).unwrap();
         let cnt: i64 = cold.conn().query_row("SELECT COUNT(*) FROM ev", [], |r| r.get(0)).unwrap();
@@ -22340,13 +22330,16 @@ mod tests {
         r_opts.warmup_mode = WarmupMode::Off;
         r_opts.readahead_pages = 1;
         let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
-        // Issue 60 non-contiguous random point lookups in <1 second
-        for step in 0..60i64 {
-            let id = ((step * 37) % 199) + 1;
-            let _: i64 = r
-                .conn()
-                .query_row("SELECT LENGTH(pad) FROM big WHERE id = ?1", [id], |row| row.get(0))
-                .unwrap();
+        // Non-contiguous point lookups, 60 in a row. It takes 50 misses within one second, and a busy machine needs more than one try.
+        let started = Instant::now();
+        while r.stats().cold_scatter_warnings == 0 && started.elapsed() < Duration::from_secs(30) {
+            for step in 0..60i64 {
+                let id = ((step * 37) % 199) + 1;
+                let _: i64 = r
+                    .conn()
+                    .query_row("SELECT LENGTH(pad) FROM big WHERE id = ?1", [id], |row| row.get(0))
+                    .unwrap();
+            }
         }
         let st = r.stats();
         assert!(
