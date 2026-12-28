@@ -2021,6 +2021,8 @@ struct DbInner {
     /// Subset of `shared_readers` that had their lock when a newer version was loaded. What SQLite has in its own cache is
     /// still the old one, so they must not read any more from here. While there are any, nobody reads without our lock.
     left_behind: HashSet<usize>,
+    /// For whoever had a write transaction open when commits were lost: the pages of those. There, it would read the version before.
+    gone_pages: HashMap<usize, HashSet<u32>>,
     /// The writer's commit is in the version that we have loaded meanwhile, and others may have written on top of it. After
     /// a commit that makes the database smaller, SQLite also cuts the file. It must not cut off theirs.
     own_commit_loaded: bool,
@@ -2121,6 +2123,7 @@ impl DbInner {
             && self.flushing_commit_pages.is_none()
             && !self.publishing_commit
             && self.left_behind.is_empty()
+            && self.gone_pages.is_empty()
             && self.last_committed_change_counter.is_some();
         fr.page_size = self.page_size;
         fr.commit_pages = self.commit_pages;
@@ -2439,9 +2442,23 @@ impl DbInner {
         Err(VfsError::Fenced)
     }
 
+    /// The commits that wait for their upload are about to be dropped. A write transaction that is still open has begun with them, so it
+    /// would get a mix of its version and the one before. (Read transactions are waited for.) If only its own commit is refused, the
+    /// version that it has read is still there.
+    fn forget_the_version_of_an_open_writer(&mut self) {
+        // Commits of one upload share their fate, also with one that uploads itself.
+        let others = |(_, commits, fate): &(u64, u64, CommitFate)| *commits > 1 || fate.load(Ordering::Acquire) != COMMIT_UPLOADS_ITSELF;
+        if self.unsettled_commits.iter().any(others) {
+            for &reader in &self.shared_readers {
+                self.gone_pages.entry(reader).or_default().extend(self.staged_pages.keys().chain(self.flushing_pages.keys()));
+            }
+        }
+    }
+
     /// It ends its transaction, or begins with the version that there is now.
     fn no_longer_left_behind(&mut self, file_id: usize) {
-        if self.left_behind.remove(&file_id) && self.left_behind.is_empty() {
+        let gone = self.gone_pages.remove(&file_id).is_some();
+        if self.left_behind.remove(&file_id) || gone {
             self.sync_fast_read();
         }
     }
@@ -11576,6 +11593,7 @@ fn flush_staged_unlocked_impl(
                         if landed {
                             g.settle_uploaded_commits();
                         }
+                        g.forget_the_version_of_an_open_writer();
                         g.settle_lost_commits(0);
                         g.staged_pages.clear();
                         g.staged_commit_pages = None;
@@ -11663,6 +11681,7 @@ fn flush_staged_unlocked_impl(
                             }
                             g.pending_ambiguous_flush = None;
                             if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
+                                g.forget_the_version_of_an_open_writer();
                                 g.settle_lost_commits(0);
                                 g.staged_pages.clear();
                                 g.staged_commit_pages = None;
@@ -11745,6 +11764,7 @@ fn flush_staged_unlocked_impl(
                     }
                     g.pending_ambiguous_flush = None;
                     if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
+                        g.forget_the_version_of_an_open_writer();
                         g.settle_lost_commits(0);
                         g.staged_pages.clear();
                         g.staged_commit_pages = None;
@@ -11907,6 +11927,7 @@ fn flush_staged_unlocked_impl(
             );
             let mut g = wait_for_commit_publish_slot(inner);
             if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
+                g.forget_the_version_of_an_open_writer();
                 g.settle_lost_commits(0);
                 g.flushing_pages.clear();
                 g.flushing_commit_pages = None;
@@ -15124,6 +15145,7 @@ impl DbInner {
             readers_with_data_reads: HashSet::new(),
             growing: Arc::default(),
             left_behind: HashSet::new(),
+            gone_pages: HashMap::new(),
             own_commit_loaded: false,
             pending_refresh: None,
             failed_commits: 0,
@@ -16489,6 +16511,18 @@ unsafe extern "C" fn main_read(
         if i_ofst != 0 && !is_header_version_probe && g.left_behind.contains(&file_id) {
             set_last_vfs_error("a newer version was loaded in the middle of this transaction: run it again");
             return ffi::SQLITE_IOERR_READ;
+        }
+        // Not an I/O error: SQLite would end the transaction by itself, and the app's next statement would be one of its own.
+        if let Some(gone) = g.gone_pages.get(&file_id).filter(|_| !f.exclusive && g.page_size > 0) {
+            let size = g.page_size as u64;
+            let mut pages = i_ofst as u64 / size + 1..=(i_ofst as u64 + i_amt as u64 - 1) / size + 1;
+            let its_own = |page: u32| is_writer && g.dirty_pages.contains_key(page);
+            if pages.any(|page| gone.contains(&(page as u32)) && !its_own(page as u32)) {
+                set_last_vfs_error("this transaction began with commits that were refused since: roll it back, and run it again");
+                // In a `COMMIT`, only the plain code leaves the transaction open. After any other, SQLite rolls back by itself, and one more `RELEASE`, or
+                // `commit()` in Python, says OK without asking us.
+                return if f.lock_level >= ffi::SQLITE_LOCK_EXCLUSIVE { ffi::SQLITE_BUSY } else { ffi::SQLITE_BUSY_SNAPSHOT };
+            }
         }
         if !is_header_version_probe && f.lock_level >= ffi::SQLITE_LOCK_SHARED {
             g.readers_with_data_reads.insert(file_id);
@@ -18912,6 +18946,7 @@ fn open_dynamic_uri_state(
         readers_with_data_reads: HashSet::new(),
         growing: Arc::default(),
         left_behind: HashSet::new(),
+        gone_pages: HashMap::new(),
         own_commit_loaded: false,
         pending_refresh: None,
         failed_commits: 0,
