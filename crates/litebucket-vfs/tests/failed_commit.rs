@@ -228,6 +228,19 @@ fn pragma(c: &Connection, name: &str, value: &str) {
 
 const CAUSES: [Cause; 2] = [Cause::Rival, Cause::Backpressure];
 
+/// SQLite's pages needn't be as large as ours. With 512 bytes, `t`, `u` and SQLite's own table are all on our page 1.
+const JOURNALS: [(&str, u32); 9] = [
+    ("DELETE", 4096),
+    ("TRUNCATE", 4096),
+    ("PERSIST", 4096),
+    ("MEMORY", 4096),
+    ("DELETE", 512),
+    ("DELETE", 1024),
+    ("DELETE", 2048),
+    ("DELETE", 8192),
+    ("DELETE", 65536),
+];
+
 /// Ways to end a transaction, and what the application may do in it between two attempts.
 const ENDINGS: [(&str, &str, &str); 7] = [
     ("BEGIN; INSERT INTO t VALUES (2, 'lost')", "COMMIT", ""),
@@ -250,16 +263,16 @@ const ENDINGS: [(&str, &str, &str); 7] = [
 fn a_repeated_commit_fails_and_ends_the_transaction() {
     let mut wrong = Vec::new();
     for (cause, lease) in CAUSES.into_iter().flat_map(|c| [(c, false), (c, true)]) {
-        for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"] {
+        for (journal, page_size) in JOURNALS.into_iter().chain([("OFF", 4096)]) {
             // Closing a database with a lease is slow, so not all of them again.
             for (sql, end, between) in ENDINGS.into_iter().take(if lease { 1 } else { usize::MAX }) {
                 if journal == "OFF" && between.contains("ROLLBACK TO") {
                     continue; // SQLite does not support that
                 }
-                let case = Case::with(cause, |o| o.write_lease = lease);
+                let case = Case::with(cause, |o| o.write_lease = lease).with_pages_of(page_size);
                 let c = case.db.conn();
                 pragma(c, "journal_mode", journal);
-                let what = format!("{cause:?} lease={lease} {journal} `{sql}` {end} [{between:.30}]");
+                let what = format!("{cause:?} lease={lease} {journal} {page_size} `{sql}` {end} [{between:.30}]");
                 case.begin(c, sql);
                 case.spoil();
                 let first = c.execute_batch(end).unwrap_err();
@@ -383,8 +396,8 @@ fn the_first_commit_of_a_database_again() {
 #[test]
 fn a_program_that_only_uses_savepoints_keeps_saving() {
     for cause in [Cause::Rival, Cause::Backpressure, Cause::Outage] {
-        for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"] {
-            let mut case = Case::new(cause);
+        for (journal, page_size) in JOURNALS {
+            let mut case = Case::new(cause).with_pages_of(page_size);
             pragma(case.db.conn(), "journal_mode", journal);
             case.begin(case.db.conn(), "SELECT 1");
             for id in 2..6 {
@@ -395,10 +408,10 @@ fn a_program_that_only_uses_savepoints_keeps_saving() {
                     rival_commit(&bucket);
                 }
                 bucket.down.store(id == 2 && cause == Cause::Outage, SeqCst);
-                assert_eq!(savepoint.commit().is_ok(), id != 2, "{cause:?} {journal}: row {id}");
+                assert_eq!(savepoint.commit().is_ok(), id != 2, "{cause:?} {journal} {page_size}: row {id}");
                 case.recover();
             }
-            assert_eq!(case.in_bucket(), [1, 3, 4, 5], "{cause:?} {journal}: all but the first said OK");
+            assert_eq!(case.in_bucket(), [1, 3, 4, 5], "{cause:?} {journal} {page_size}: all but the first said OK");
         }
     }
 }
@@ -408,7 +421,7 @@ fn a_program_that_only_uses_savepoints_keeps_saving() {
 #[test]
 fn rolling_back_to_the_first_savepoint() {
     for cause in CAUSES {
-        for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"] {
+        for (journal, page_size) in JOURNALS {
             // In place, with new pages, with a new table, and with pages that are freed.
             for sql in [
                 "UPDATE t SET v = 'lost' WHERE id = 1",
@@ -416,8 +429,8 @@ fn rolling_back_to_the_first_savepoint() {
                 "CREATE TABLE lost (x); INSERT INTO lost VALUES (1)",
                 "DROP TABLE u",
             ] {
-                let what = format!("{cause:?} {journal} {sql}");
-                let case = Case::new(cause);
+                let what = format!("{cause:?} {journal} {page_size} {sql}");
+                let case = Case::new(cause).with_pages_of(page_size);
                 let c = case.db.conn();
                 pragma(c, "journal_mode", journal);
                 case.begin(c, &format!("SAVEPOINT s; {sql}"));
@@ -438,13 +451,13 @@ fn rolling_back_to_the_first_savepoint() {
 #[test]
 fn rolling_back_to_a_later_savepoint_is_not_enough() {
     for cause in CAUSES {
-        for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"] {
+        for (journal, page_size) in JOURNALS {
             for (sql, end, again) in [
                 ("BEGIN; UPDATE t SET v = 'lost'; SAVEPOINT s; INSERT INTO u VALUES (9)", "COMMIT", "ROLLBACK TO s"),
                 ("SAVEPOINT s; INSERT INTO u VALUES (9)", "RELEASE s", "ROLLBACK TO s; UPDATE t SET v = 'lost'"),
             ] {
-                let what = format!("{cause:?} {journal} {sql} {again}");
-                let case = Case::new(cause);
+                let what = format!("{cause:?} {journal} {page_size} {sql} {again}");
+                let case = Case::new(cause).with_pages_of(page_size);
                 let c = case.db.conn();
                 pragma(c, "journal_mode", journal);
                 case.begin(c, sql);
@@ -527,8 +540,8 @@ fn a_batched_commit_that_a_rival_beat() {
 /// not get in alone once there is room again.
 #[test]
 fn a_buffer_that_drains_does_not_let_half_a_transaction_in() {
-    for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"] {
-        let case = Case::new(Cause::Backpressure);
+    for (journal, page_size) in JOURNALS.into_iter().chain([("OFF", 4096)]) {
+        let case = Case::new(Cause::Backpressure).with_pages_of(page_size);
         let c = case.db.conn();
         pragma(c, "journal_mode", journal);
         case.begin(c, "BEGIN; INSERT INTO u VALUES (2)");
@@ -547,7 +560,7 @@ fn a_buffer_that_drains_does_not_let_half_a_transaction_in() {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .unwrap();
-        assert_eq!((said_ok, halves), (false, (0, 0)), "{journal}: (said OK, halves in the bucket)");
+        assert_eq!((said_ok, halves), (false, (0, 0)), "{journal} {page_size}: (said OK, halves in the bucket)");
     }
 }
 
@@ -557,8 +570,8 @@ fn a_buffer_that_drains_does_not_let_half_a_transaction_in() {
 fn exclusive_locking_mode_never_says_ok_for_a_lost_commit() {
     let mut wrong = Vec::new();
     for cause in [Cause::Rival, Cause::Backpressure, Cause::Outage] {
-        for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"] {
-            let case = Case::new(cause);
+        for (journal, page_size) in JOURNALS {
+            let case = Case::new(cause).with_pages_of(page_size);
             let c = case.db.conn();
             pragma(c, "locking_mode", "EXCLUSIVE");
             pragma(c, "journal_mode", journal);
@@ -567,7 +580,7 @@ fn exclusive_locking_mode_never_says_ok_for_a_lost_commit() {
             c.execute_batch("COMMIT").unwrap_err();
             for _ in 0..3 {
                 if c.execute_batch("COMMIT").is_ok() {
-                    wrong.push(format!("{cause:?} {journal}: a retry said OK"));
+                    wrong.push(format!("{cause:?} {journal} {page_size}: a retry said OK"));
                 }
             }
             if !c.is_autocommit() {
@@ -578,11 +591,11 @@ fn exclusive_locking_mode_never_says_ok_for_a_lost_commit() {
                 let said_ok = c.execute("INSERT INTO t VALUES (?1, 'later')", [id]).is_ok();
                 case.recover();
                 if said_ok && !case.in_bucket().contains(&id) {
-                    wrong.push(format!("{cause:?} {journal}: a later transaction said OK and is lost"));
+                    wrong.push(format!("{cause:?} {journal} {page_size}: a later transaction said OK and is lost"));
                 }
                 // After a rival's commit, the connection has to give up its lock first.
                 if cause != Cause::Rival && !said_ok {
-                    wrong.push(format!("{cause:?} {journal}: a later transaction failed for no reason"));
+                    wrong.push(format!("{cause:?} {journal} {page_size}: a later transaction failed for no reason"));
                 }
             }
         }
@@ -629,8 +642,8 @@ fn an_autocommit_statement_can_simply_run_again() {
 #[test]
 fn a_retried_commit_across_databases_fails_too() {
     let mut wrong = Vec::new();
-    for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"] {
-        let (main, other) = (Case::new(Cause::Rival), Case::new(Cause::Rival));
+    for (journal, page_size) in JOURNALS {
+        let (main, other) = (Case::new(Cause::Rival).with_pages_of(page_size), Case::new(Cause::Rival).with_pages_of(page_size));
         let c = main.db.conn();
         c.execute("ATTACH ?1 AS other", [other.db.conn().path().unwrap()]).unwrap();
         pragma(c, "main.journal_mode", journal);
@@ -643,17 +656,17 @@ fn a_retried_commit_across_databases_fails_too() {
         c.execute_batch("COMMIT").unwrap_err();
         for retry in 1..=3 {
             if c.execute_batch("COMMIT").is_ok() {
-                wrong.push(format!("{journal}: retry {retry} said OK, other has {:?}", other.in_bucket()));
+                wrong.push(format!("{journal} {page_size}: retry {retry} said OK, other has {:?}", other.in_bucket()));
                 break;
             }
         }
         if !c.is_autocommit() {
-            c.execute_batch("ROLLBACK").unwrap_or_else(|e| panic!("{journal}: ROLLBACK {e}"));
+            c.execute_batch("ROLLBACK").unwrap_or_else(|e| panic!("{journal} {page_size}: ROLLBACK {e}"));
         }
-        assert!(c.is_autocommit(), "{journal}");
-        assert_eq!(other.in_bucket(), [1], "{journal}");
+        assert!(c.is_autocommit(), "{journal} {page_size}");
+        assert_eq!(other.in_bucket(), [1], "{journal} {page_size}");
         c.execute_batch("INSERT INTO other.t VALUES (3, 'next')").unwrap();
-        assert_eq!(other.in_bucket(), [1, 3], "{journal}");
+        assert_eq!(other.in_bucket(), [1, 3], "{journal} {page_size}");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -661,8 +674,8 @@ fn a_retried_commit_across_databases_fails_too() {
 /// The transaction reaches a second database only after its first COMMIT has failed.
 #[test]
 fn a_failed_transaction_that_spreads_to_another_database() {
-    for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"] {
-        let (main, other) = (Case::new(Cause::Rival), Case::new(Cause::Rival));
+    for (journal, page_size) in JOURNALS {
+        let (main, other) = (Case::new(Cause::Rival).with_pages_of(page_size), Case::new(Cause::Rival).with_pages_of(page_size));
         let c = main.db.conn();
         c.execute("ATTACH ?1 AS other", [other.db.conn().path().unwrap()]).unwrap();
         pragma(c, "main.journal_mode", journal);
@@ -672,14 +685,14 @@ fn a_failed_transaction_that_spreads_to_another_database() {
         c.execute_batch("COMMIT").unwrap_err();
         c.execute_batch("INSERT INTO other.t VALUES (2, 'lost')").unwrap();
         for _ in 0..3 {
-            assert!(c.execute_batch("COMMIT").is_err(), "{journal}: told ok");
+            assert!(c.execute_batch("COMMIT").is_err(), "{journal} {page_size}: told ok");
         }
         if !c.is_autocommit() {
-            c.execute_batch("ROLLBACK").unwrap_or_else(|e| panic!("{journal}: ROLLBACK {e}"));
+            c.execute_batch("ROLLBACK").unwrap_or_else(|e| panic!("{journal} {page_size}: ROLLBACK {e}"));
         }
-        assert!(c.is_autocommit(), "{journal}");
-        c.execute_batch("INSERT INTO main.t VALUES (3, 'next')").unwrap_or_else(|e| panic!("{journal}: {e}"));
-        assert_eq!(main.in_bucket(), [1, 3], "{journal}");
+        assert!(c.is_autocommit(), "{journal} {page_size}");
+        c.execute_batch("INSERT INTO main.t VALUES (3, 'next')").unwrap_or_else(|e| panic!("{journal} {page_size}: {e}"));
+        assert_eq!(main.in_bucket(), [1, 3], "{journal} {page_size}");
     }
 }
 
@@ -1321,6 +1334,26 @@ fn a_transaction_that_grows_and_then_shrinks() {
             let pages = (count(&c) * page_size + 4095) / 4096;
             assert_eq!(pages, i64::from(cold.stats().commit_pages), "{what}, {step}: pages here and in the bucket");
             assert_eq!(ids(&c), case.in_bucket(), "{what}, {step}");
+        }
+    }
+}
+
+/// VACUUM can make the pages smaller. If that fails, SQLite writes the old ones back, and nothing is lost. With this locking, only the next
+/// commit shows whether we know that.
+#[test]
+fn a_vacuum_to_smaller_pages_that_failed() {
+    for cause in [Cause::Backpressure, Cause::Outage] {
+        for (before, after) in [(1024, 512), (4096, 512), (4096, 1024), (8192, 512), (8192, 4096), (65536, 1024)] {
+            let what = format!("{cause:?}, from {before} to {after}");
+            let case = Case::new(cause).with_pages_of(before);
+            let c = case.db.conn();
+            pragma(c, "locking_mode", "EXCLUSIVE");
+            case.begin(c, "SELECT 1");
+            case.spoil();
+            c.execute_batch(&format!("PRAGMA page_size = {after}; VACUUM")).unwrap_err();
+            case.recover();
+            c.execute_batch("BEGIN IMMEDIATE; COMMIT").unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(case.in_bucket(), [1], "{what}");
         }
     }
 }

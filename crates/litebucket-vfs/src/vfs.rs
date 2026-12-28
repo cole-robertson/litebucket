@@ -1889,8 +1889,9 @@ struct DbInner {
     /// Set when `xSync` fails inside a transaction (412 fence or S3 503) so that SQLite's
     /// subsequent ROLLBACK writes/syncs stay strictly local and never upload a rollback LTX to S3.
     failed_sync_in_txn: bool,
-    /// Pages of that transaction that `ROLLBACK TO` has not put back. None left: nothing is lost.
-    lost_pages: HashSet<u32>,
+    /// Pages of that transaction that `ROLLBACK TO` has not put back, as offsets: see [`DirtyPageBuffer::written`]. None left:
+    /// nothing is lost.
+    lost_pages: BTreeSet<u64>,
     /// Pointer identity of the `S3MainFile` currently holding `>= SQLITE_LOCK_RESERVED`
     /// (serializes concurrent connections in an in-process pool like `sqlx` sharing state).
     writer_owner: Option<usize>,
@@ -3930,21 +3931,39 @@ impl DbInner {
         skip_pages
     }
 
-    /// Whether the database has exactly this page, apart from the header fields that every commit
-    /// changes. `false` when that would take a download.
-    fn has_page(&self, pgno: u32, page: &[u8]) -> bool {
-        let same = |old: &[u8]| {
-            if pgno == 1 && page.len() > 100 && old.len() == page.len() {
-                // 18 and 19: see `normalize_page1_for_vfs`
-                old[..18] == page[..18] && old[20..24] == page[20..24] && old[28..92] == page[28..92] && old[100..] == page[100..]
-            } else {
-                old == page
-            }
-        };
+    /// Whether the database has exactly this at `at` in our page `pgno`, apart from the header fields that every commit
+    /// changes. SQLite's page can be smaller or larger than ours. `false` when that would take a download.
+    fn has_piece(&self, pgno: u32, at: usize, piece: &[u8]) -> bool {
+        let same = |old: &[u8]| old.get(at..at + piece.len()).is_some_and(|old| same_piece(pgno == 1 && at == 0, old, piece));
+        self.peek(pgno, same).unwrap_or(false)
+    }
+
+    /// Our page without a download, as it is after the last commit.
+    fn peek<R>(&self, pgno: u32, look: impl FnOnce(&[u8]) -> R) -> Option<R> {
         match self.staged_pages.get(&pgno).or_else(|| self.flushing_pages.get(&pgno)) {
-            Some(old) => same(old),
-            None => self.cache.peek_with(pgno, same).unwrap_or(false),
+            Some(page) => Some(look(page)),
+            None => self.cache.peek_with(pgno, look),
         }
+    }
+
+    /// Where the database ends. For SQLite, that can be in the middle of our last page. Page 1 says it, but the number only counts if
+    /// the one at 92 says that it's from the last commit.
+    fn end(&self) -> u64 {
+        let ours = u64::from(self.effective_pages_for(false)) * self.page_size as u64;
+        let sqlites = self.peek(1, |page| {
+            let number = |at: usize| Some(u32::from_be_bytes(page.get(at..at + 4)?.try_into().ok()?));
+            let size = number(16)? >> 16;
+            let size = if size == 1 { 65_536 } else { size };
+            (number(24)? == number(92)? && number(28)? > 0).then_some(u64::from(number(28)?) * u64::from(size))
+        });
+        sqlites.flatten().map_or(ours, |end| end.min(ours))
+    }
+
+    /// The same for SQLite's page 1, which can be smaller or larger than ours. The start is enough: whoever changes the schema
+    /// changes its version there. Downloads it if it has to.
+    fn has_sqlite_page_1(&mut self, page: &[u8]) -> bool {
+        let start = page.len().min(self.page_size);
+        self.read_page_for(1, false).is_ok_and(|old| same_piece(true, &old[..start], &page[..start]))
     }
 
     fn effective_pages_for(&self, is_writer: bool) -> u32 {
@@ -14492,7 +14511,7 @@ impl DbInner {
             lease_handoffs: 0,
             batched_fences: 0,
             failed_sync_in_txn: false,
-            lost_pages: HashSet::new(),
+            lost_pages: BTreeSet::new(),
             writer_owner: None,
             writer_lock_level: ffi::SQLITE_LOCK_NONE,
             writer_base_commits: None,
@@ -16105,15 +16124,19 @@ unsafe extern "C" fn main_write(
         if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
             // Ignore rollback page restorations after a failed xSync so local state stays pristine. In batched mode, that
             // sync has also fenced us. An error here would end the rollback, and SQLite would keep the failed pages.
-            let pgno = (i_ofst as u64 / g.page_size.max(1) as u64) as u32 + 1;
-            if g.has_page(pgno, &src) {
-                g.lost_pages.remove(&pgno);
-            } else {
-                g.lost_pages.insert(pgno);
+            let (page_size, mut offset) = (g.page_size.max(1), i_ofst as u64);
+            for piece in src.chunks(page_size) {
+                let (pgno, at) = ((offset / page_size as u64) as u32 + 1, (offset % page_size as u64) as usize);
+                if g.has_piece(pgno, at, piece) {
+                    g.lost_pages.remove(&offset);
+                } else {
+                    g.lost_pages.insert(offset);
+                }
+                offset += piece.len() as u64;
             }
             return ffi::SQLITE_OK;
         }
-        if wal_mode && g.has_page(1, &src) {
+        if wal_mode && g.has_sqlite_page_1(&src) {
             // Nothing else is new, so it is `PRAGMA journal_mode = WAL`, and `main_file_control` hasn't seen the locking mode:
             // the database is attached, or SQLite had prepared the statement before. It now puts page 1 back, as in any rollback.
             drop(g);
@@ -16128,6 +16151,9 @@ unsafe extern "C" fn main_write(
         let page_size = g.page_size;
         if page_size == 0 {
             return ffi::SQLITE_IOERR_WRITE;
+        }
+        if src.len() < page_size {
+            g.dirty_pages.note_small_page(i_ofst as u64);
         }
         let mut written = 0usize;
         while written < src.len() {
@@ -16269,14 +16295,14 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
                 // The end of a rollback: SQLite had written pages out and has put the old ones back.
                 // Nothing to commit. (A stale commit does not get here, its counter is higher.) If it was
                 // a commit after all, SQLite goes on to phase two, and it fails there.
-                g.lost_pages = g.dirty_pages.dirty_pgnos().into_iter().collect();
+                g.lost_pages = g.dirty_pages.written();
                 f.taken_for_rollback = !g.lost_pages.is_empty();
                 g.dirty_pages.clear();
                 g.pending_truncate_pages = None;
                 return ffi::SQLITE_OK;
             }
             let look = std::mem::take(&mut g.look_for_lease).then(|| (Arc::clone(&g.s3), g.write_lock_key()));
-            (page1, g.dirty_pages.dirty_pgnos(), look)
+            (page1, g.dirty_pages.written(), look)
         };
         if let Some((s3, lock_key)) = look {
             warn_if_others_use_the_lease(s3.as_ref(), &lock_key);
@@ -16285,8 +16311,8 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         f.waits_for_phase_two = res.is_ok() && !f.synced_after_failure;
         if res.is_err() {
             let mut g = state.inner.lock();
-            let old_size = g.effective_pages_for(false).max(1); // page 1 has the size, so new pages need no entry
-            g.lost_pages = pages.into_iter().filter(|p| *p <= old_size).collect();
+            let end = g.end().max(1); // page 1 has the size, so new pages need no entry
+            g.lost_pages = pages.into_iter().filter(|offset| *offset < end).collect();
         }
         let half_is_saved = PART_IS_SAVED.replace(PART_IS_SAVED.get() || f.waits_for_phase_two);
         match res {
@@ -16768,6 +16794,15 @@ unsafe extern "C" fn main_file_control(
     .unwrap_or(ffi::SQLITE_IOERR)
 }
 
+/// Apart from the header fields that every commit changes, if this is the start of page 1. Both have the same length.
+fn same_piece(has_header: bool, old: &[u8], page: &[u8]) -> bool {
+    if !has_header || page.len() <= 100 {
+        return old == page;
+    }
+    // 18 and 19: see `normalize_page1_for_vfs`
+    old[..18] == page[..18] && old[20..24] == page[20..24] && old[28..92] == page[28..92] && old[100..] == page[100..]
+}
+
 /// Whether SQLite takes this value of `PRAGMA journal_mode` for `WAL`: the start of the name is enough.
 fn is_wal(value: &[u8]) -> bool {
     !value.is_empty() && b"wal".get(..value.len()).is_some_and(|wal| wal.eq_ignore_ascii_case(value))
@@ -16798,8 +16833,9 @@ fn explain_wal_mode(state: &S3DbState) {
         state,
         "the database can't be opened, because it says that it is in WAL mode. That comes from an app with PRAGMA \
          locking_mode = EXCLUSIVE and an older version of LiteBucket. If it is still running, it can have commits that aren't \
-         uploaded yet: stop it first. Then start this version with the same settings. Once that app has written something, \
-         everybody can open the database again, and the locking mode can go.",
+         uploaded yet: stop it first. Then start this version with the same settings. If the app attaches this database, open it \
+         directly once before that, with that locking mode, and write something. Once something is written, everybody can open \
+         the database again, and the locking mode can go.",
     );
 }
 
@@ -18019,7 +18055,7 @@ fn open_dynamic_uri_state(
         lease_handoffs: 0,
         batched_fences: 0,
         failed_sync_in_txn: false,
-        lost_pages: HashSet::new(),
+        lost_pages: BTreeSet::new(),
         writer_owner: None,
         writer_lock_level: ffi::SQLITE_LOCK_NONE,
         writer_base_commits: None,
@@ -26365,6 +26401,8 @@ mod tests {
 
     const WAL: &str = "PRAGMA journal_mode = WAL";
     const EXCLUSIVE: &str = "PRAGMA locking_mode = EXCLUSIVE";
+    /// SQLite's page 1 can be smaller than one of ours, or as large as several.
+    const PAGE_SIZES: [u32; 6] = [512, 1024, 2048, 4096, 8192, 65536];
 
     fn open_no_wal(bucket: &Arc<MemStore>, sync_mode: SyncMode) -> S3SqliteDb {
         let mut opts = S3VfsOptions::new("no-wal");
@@ -26459,18 +26497,20 @@ mod tests {
     /// SQLite tells our VFS about a PRAGMA when it prepares it, and drivers keep prepared statements.
     #[test]
     fn a_statement_from_before_the_exclusive_locking_gets_no_wal() {
-        let bucket = Arc::new(MemStore::default());
-        let db = open_no_wal(&bucket, SyncMode::Strict);
-        db.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1)").unwrap();
-        let mut kept = [(); 3].map(|_| db.conn().prepare(WAL).unwrap());
-        assert_eq!(kept[0].query_row([], |r| r.get::<_, String>(0)).unwrap(), "delete");
-        db.conn().execute_batch(EXCLUSIVE).unwrap();
-        for (n, kept) in kept.iter_mut().enumerate() {
-            let before = db.current_txid();
-            // The first one was run before, so SQLite prepares it again. The next one fails, but the connection goes on.
-            let failed = kept.query([]).unwrap().mapped(|_| Ok(())).any(|row| row.is_err());
-            assert_eq!((failed, db.current_txid()), (n == 1, before), "statement {n}");
-            saves_what_it_writes(&bucket, db.conn(), "t", "a kept statement");
+        for size in PAGE_SIZES {
+            let bucket = Arc::new(MemStore::default());
+            let db = open_no_wal(&bucket, SyncMode::Strict);
+            db.conn().execute_batch(&format!("PRAGMA page_size = {size}; CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1)")).unwrap();
+            let mut kept = [(); 3].map(|_| db.conn().prepare(WAL).unwrap());
+            assert_eq!(kept[0].query_row([], |r| r.get::<_, String>(0)).unwrap(), "delete");
+            db.conn().execute_batch(EXCLUSIVE).unwrap();
+            for (n, kept) in kept.iter_mut().enumerate() {
+                let before = db.current_txid();
+                // The first one was run before, so SQLite prepares it again. The next one fails, but the connection goes on.
+                let failed = kept.query([]).unwrap().mapped(|_| Ok(())).any(|row| row.is_err());
+                assert_eq!((failed, db.current_txid()), (n == 1, before), "statement {n}, pages of {size}");
+                saves_what_it_writes(&bucket, db.conn(), "t", &format!("a kept statement, pages of {size}"));
+            }
         }
     }
 
@@ -26506,10 +26546,11 @@ mod tests {
     /// SQLite only asks the VFS of the main database about a PRAGMA that names none.
     #[test]
     fn an_attached_database_gets_no_wal() {
-        for exclusive_first in [false, true] {
+        for (size, exclusive_first) in PAGE_SIZES.into_iter().flat_map(|size| [(size, false), (size, true)]) {
             let bucket = Arc::new(MemStore::default());
             let db = open_no_wal(&bucket, SyncMode::Strict);
-            db.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1)").unwrap();
+            db.conn().execute_batch(&format!("PRAGMA page_size = {size}; CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1)")).unwrap();
+            let saves = |app: &Connection, what: &str| saves_what_it_writes(&bucket, app, "b.t", &format!("{what}, pages of {size}"));
             let app = Connection::open_in_memory().unwrap();
             let attach = format!("ATTACH 'file:{}?vfs={VFS_NAME}' AS b", db.reg_key);
             let order = if exclusive_first { [EXCLUSIVE, &attach] } else { [&attach, EXCLUSIVE] };
@@ -26517,13 +26558,13 @@ mod tests {
             let before = db.current_txid();
             app.execute_batch(WAL).unwrap(); // It gives up after the first row, and the error comes behind that.
             assert_eq!(db.current_txid(), before, "the PRAGMA has made a commit");
-            saves_what_it_writes(&bucket, &app, "b.t", "attached");
+            saves(&app, "attached");
             app.execute_batch("PRAGMA b.journal_mode = DELETE").unwrap();
             let mut ask = app.prepare(WAL).unwrap();
             assert!(ask.query([]).unwrap().mapped(|_| Ok(())).any(|row| row.is_err()), "it only said OK");
-            saves_what_it_writes(&bucket, &app, "b.t", "attached, and asked to the end");
+            saves(&app, "attached, and asked to the end");
             app.execute_batch("PRAGMA b.locking_mode = EXCLUSIVE; PRAGMA b.journal_mode = WAL").unwrap();
-            saves_what_it_writes(&bucket, &app, "b.t", "attached, and named");
+            saves(&app, "attached, and named");
         }
     }
 
@@ -26544,9 +26585,10 @@ mod tests {
 
     /// An older version has left it in WAL mode, with the rows 1 and 2. This process had opened it before: in Rust, opening it later
     /// fails already.
-    fn opened_before_it_said_wal(bucket: &Arc<MemStore>, store: Arc<dyn BlockingObjectStore>, opts: S3VfsOptions) -> S3SqliteDb {
+    fn opened_before_it_said_wal(bucket: &Arc<MemStore>, store: Arc<dyn BlockingObjectStore>, opts: S3VfsOptions, size: u32) -> S3SqliteDb {
         let old = open_no_wal(bucket, SyncMode::Batched);
-        old.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); PRAGMA litebucket_flush").unwrap();
+        let make = format!("PRAGMA page_size = {size}; CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); PRAGMA litebucket_flush");
+        old.conn().execute_batch(&make).unwrap();
         let db = S3SqliteDb::open_with_store(store, opts).unwrap();
         old.conn().execute_batch("INSERT INTO t VALUES(2)").unwrap();
         old.state.inner.lock().staged_pages.get_mut(&1).unwrap()[18..20].fill(2);
@@ -26563,7 +26605,7 @@ mod tests {
     fn a_database_that_says_wal_opens_again_after_a_commit_with_exclusive_locking() {
         let bucket = Arc::new(MemStore::default());
         let faulty = Arc::new(CommitPutFaultStore::new(Arc::clone(&bucket)));
-        let db = opened_before_it_said_wal(&bucket, Arc::clone(&faulty) as Arc<dyn BlockingObjectStore>, S3VfsOptions::new("no-wal"));
+        let db = opened_before_it_said_wal(&bucket, Arc::clone(&faulty) as Arc<dyn BlockingObjectStore>, S3VfsOptions::new("no-wal"), 4096);
 
         let commits = || bucket.objects.read().keys().filter(|key| key.contains("/ltx/")).count();
         let before = commits();
@@ -26610,13 +26652,14 @@ mod tests {
     #[test]
     fn an_app_that_reads_before_it_sets_the_locking_gets_out_of_wal_too() {
         let orders: [&[&str]; 3] = [&[WAL, EXCLUSIVE], &["SELECT * FROM t", EXCLUSIVE, WAL], &["BEGIN", "SELECT * FROM t", EXCLUSIVE]];
-        for (sync_mode, write_lease) in [(SyncMode::Strict, true), (SyncMode::Batched, true), (SyncMode::Strict, false)] {
-            for order in orders {
-                let what = format!("{sync_mode:?}, lease: {write_lease}, {order:?}");
+        for (n, (sync_mode, write_lease)) in [(SyncMode::Strict, true), (SyncMode::Batched, true), (SyncMode::Strict, false)].into_iter().enumerate() {
+            for (m, order) in orders.into_iter().enumerate() {
+                let size = PAGE_SIZES[(n * 3 + m) % 6];
+                let what = format!("{sync_mode:?}, lease: {write_lease}, pages of {size}, {order:?}");
                 let bucket = Arc::new(MemStore::default());
                 let mut opts = S3VfsOptions::new("no-wal");
                 (opts.sync_mode, opts.write_lease, opts.flush_interval_ms) = (sync_mode, write_lease, 0);
-                let db = opened_before_it_said_wal(&bucket, Arc::clone(&bucket) as Arc<dyn BlockingObjectStore>, opts);
+                let db = opened_before_it_said_wal(&bucket, Arc::clone(&bucket) as Arc<dyn BlockingObjectStore>, opts, size);
                 let (app, late) = (db.open_pooled_conn().unwrap(), db.open_pooled_conn().unwrap());
                 late.execute_batch("SELECT * FROM t").unwrap_err();
                 let said: Vec<_> = order.iter().map(|sql| app.execute_batch(sql).is_ok()).collect();
@@ -26644,26 +26687,77 @@ mod tests {
         }
     }
 
+    /// An app that attaches the database after it has set the locking gets nowhere on its own. What the docs advise helps.
+    #[test]
+    fn an_app_that_attaches_a_database_that_says_wal_opens_it_once_directly() {
+        for size in PAGE_SIZES {
+            let bucket = Arc::new(MemStore::default());
+            let mut opts = S3VfsOptions::new("no-wal");
+            opts.sync_mode = SyncMode::Strict;
+            let db = opened_before_it_said_wal(&bucket, Arc::clone(&bucket) as Arc<dyn BlockingObjectStore>, opts, size);
+            let app = Connection::open_in_memory().unwrap();
+            app.execute_batch(EXCLUSIVE).unwrap();
+            let starts = format!("ATTACH 'file:{}?vfs={VFS_NAME}' AS b; INSERT INTO b.t VALUES(3)", db.reg_key);
+            let said = app.execute_batch(&starts).unwrap_err().to_string();
+            assert!(said.contains("unable to open database"), "pages of {size}: {said}");
+
+            let once = db.open_pooled_conn().unwrap();
+            once.execute_batch("PRAGMA locking_mode = EXCLUSIVE; PRAGMA user_version;").unwrap();
+            assert_eq!(once.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            once.execute_batch("PRAGMA user_version = 0;").unwrap();
+            drop(once);
+            let _ = app.execute_batch("DETACH b");
+            app.execute_batch(&starts).unwrap_or_else(|e| panic!("pages of {size}: {e}"));
+            assert_eq!(others_find(&bucket), (vec![1, 2, 3], [1, 1]), "pages of {size}");
+            saves_what_it_writes(&bucket, &app, "b.t", &format!("attached, pages of {size}"));
+        }
+    }
+
+    /// After a COMMIT that failed. Only the very start of page 1 has numbers that every commit changes, and one of them says where the
+    /// database ends, if it's up to date.
+    #[test]
+    fn small_pages_are_compared_where_they_are() {
+        let db = open_no_wal(&Arc::new(MemStore::default()), SyncMode::Strict);
+        db.conn().execute_batch("PRAGMA page_size = 512; CREATE TABLE t(id INTEGER PRIMARY KEY); CREATE TABLE u(a)").unwrap();
+        let mut g = db.state.inner.lock();
+        let mut page = g.read_page(1).unwrap();
+        for at in (0..4096).step_by(512) {
+            let changed = |byte: usize| {
+                let mut small = page[at..at + 512].to_vec();
+                small[byte] ^= 1;
+                small
+            };
+            assert!(g.has_piece(1, at, &page[at..at + 512]));
+            assert_eq!(g.has_piece(1, at, &changed(27)), at == 0, "the change counter, at {at}");
+            assert!(!g.has_piece(1, at, &changed(31)), "the number of pages, at {at}");
+            assert!(!g.has_piece(1, at, &changed(511)), "the last byte, at {at}");
+        }
+        assert_eq!(g.end(), 3 * 512);
+        page[95] ^= 1;
+        g.cache.insert_main(1, page);
+        assert_eq!(g.end(), 4096, "an old SQLite has written since, and that one leaves the number as it was");
+    }
+
     /// SQLite's backup also copies the two bytes.
     #[test]
     fn a_copy_of_a_database_with_a_wal_can_be_opened() {
-        let file = std::env::temp_dir().join(format!("litebucket-copied-{}.db", uuid::Uuid::new_v4()));
-        let source = open_local_sqlite(&file).unwrap();
-        source.execute_batch(&format!("PRAGMA page_size = 4096; {WAL}; CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1)")).unwrap();
-        for sync_mode in [SyncMode::Strict, SyncMode::Batched] {
+        for (size, sync_mode) in PAGE_SIZES.into_iter().flat_map(|size| [(size, SyncMode::Strict), (size, SyncMode::Batched)]) {
+            let file = std::env::temp_dir().join(format!("litebucket-copied-{}.db", uuid::Uuid::new_v4()));
+            let source = open_local_sqlite(&file).unwrap();
+            source.execute_batch(&format!("PRAGMA page_size = {size}; {WAL}; CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1)")).unwrap();
             let bucket = Arc::new(MemStore::default());
             let mut db = open_no_wal(&bucket, sync_mode);
-            db.conn().execute_batch("CREATE TABLE another(a)").unwrap();
+            db.conn().execute_batch(&format!("PRAGMA page_size = {size}; CREATE TABLE u(id INTEGER PRIMARY KEY); INSERT INTO u VALUES(1)")).unwrap();
             let copy = rusqlite::backup::Backup::new(&source, db.conn_mut()).unwrap();
             copy.run_to_completion(100, Duration::ZERO, None).unwrap();
             drop(copy);
             db.flush().unwrap();
-            assert_eq!(others_find(&bucket), (vec![1], [1, 1]));
-            saves_what_it_writes(&bucket, db.conn(), "t", "a copy");
-        }
-        drop(source);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", file.display()));
+            assert_eq!(others_find(&bucket), (vec![1], [1, 1]), "pages of {size}");
+            saves_what_it_writes(&bucket, db.conn(), "t", &format!("a copy, pages of {size}"));
+            drop(source);
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", file.display()));
+            }
         }
     }
 
