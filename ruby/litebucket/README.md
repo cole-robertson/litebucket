@@ -64,6 +64,14 @@ The replicator refuses to upload a very small database (up to 64 pages, usually 
 
 If yours is the right one, start it once with `--force-overwrite`. **That counts for all databases and all tenants until it ends, also for tenants that appear later: each new, empty one replaces its backup too.**
 
+**Customers without a backup:** in the bucket, the name of a customer can only have small letters, digits, `-` and `_`, 63 at most. So `storage/tenants/Acme.sqlite3` is in `litebucket/tenants/acme`, and `shop.example.com.sqlite3` has no place. Nor has a link, or the second one of two files with the same place, such as `Acme.sqlite3` next to `acme.sqlite3`. That one doesn't get the place by itself later either, also if the first file is deleted. If nobody needs that one's backup any more, the line says which note to delete, so that it can. For each such file, stderr says `NO BACKUP of …` with the reason, `--once` ends with 1, and `databases_left_out` in the replicator's status counts them. In a customer's folder, only one database is backed up. If there are more, stderr names them once, and `--once` still ends with 0, because that can be on purpose. Give each a place of its own, **and name everything else that's backed up now as well, with the place it has now.** Otherwise, the others lose their backup:
+
+```bash
+LITEBUCKET_TENANTS_DIR=storage/tenants \
+LITEBUCKET_REPLICATE_DBS="storage/production.sqlite3=litebucket/production,storage/production_queue.sqlite3=litebucket/production_queue,storage/tenants/shop.example.com.sqlite3=litebucket/tenants/shop-example-com" \
+  bundle exec litebucket-replicate
+```
+
 **Without containers, for example with Capistrano: give it the shared folder,** as in `bundle exec litebucket-replicate /var/www/app/shared/storage`, and restart it with each deploy. Without a path, it uses `./storage` in the release where it was started. Once that release is deleted, nothing is backed up any more, without a message. If the database file itself is a link (`linked_files`), it needs a version newer than v0.8.3: up to that one, the newest rows are missing, and copies can be damaged.
 
 ### Moving to a new server
