@@ -2469,7 +2469,7 @@ impl DbInner {
     ///
     /// `true`: this is the first load, v0.8.3 or older has written the newest commit, and others lie below. See [`Self::stop_if_mixed`].
     fn load_index(&mut self, had_prior_state: bool, newer: &mut Option<Wave1>) -> Result<bool, VfsError> {
-        let unsaved_key = self.has_unsaved_key();
+        let unsaved_key = self.has_open_key() && self.manifest_wrapped_dek.is_some();
         self.page_index = PageIndex::new(self.page_size);
         self.last_committed_change_counter = None;
         self.current_txid = 0;
@@ -2633,6 +2633,8 @@ impl DbInner {
             self.encryption_key = self.kek_encryption_key.clone();
             self.manifest_wrapped_dek = None;
         }
+        // It says so also by not having one: then the database uses the main key.
+        self.manifest_dek_persisted |= usable_manifest.is_some();
 
         // Brand-new envelope-encrypted DB (no manifest.json and no LTX frames yet):
         // generate a random 256-bit DEK wrapped by the user's KEK so all future KEK rotations take 1 PUT!
@@ -3099,14 +3101,10 @@ impl DbInner {
         Ok(())
     }
 
-    /// The database is new, and its envelope key is only in this process. If the bucket has the database
-    /// after all, somebody else has created it, with another key.
-    fn has_unsaved_key(&self) -> bool {
-        self.current_txid == 0 && self.manifest_wrapped_dek.is_some() && !self.manifest_dek_persisted
-    }
-
-    fn unsaved_key(&self) -> Option<WrappedDek> {
-        self.manifest_wrapped_dek.clone().filter(|_| self.has_unsaved_key())
+    /// The database is new and encrypted, and `manifest.json` doesn't say yet which key it has. If the bucket has the database
+    /// after all, somebody else has created it, and maybe with another key.
+    fn has_open_key(&self) -> bool {
+        self.current_txid == 0 && self.encryption_key.is_some() && !self.manifest_dek_persisted
     }
 
     /// Incrementally discover and index all LTX files with `txid > current_txid` (up to `pin_txid`).
@@ -3147,7 +3145,7 @@ impl DbInner {
         let mut listed = Vec::new();
         let newer = frames_after(objects, self.current_txid, self.pin_txid);
         // Frames under another key don't fit onto ours either: a reload loads both.
-        let mut has_gap = newer.as_ref().is_none_or(|n| !n.is_empty() && self.has_unsaved_key());
+        let mut has_gap = newer.as_ref().is_none_or(|n| !n.is_empty() && self.has_open_key());
         let mut inline_budget_used: u64 = 0;
         for obj in newer.unwrap_or_default() {
             let inline_sz = if obj.size > 0
@@ -3189,7 +3187,7 @@ impl DbInner {
                 if !obj.etag.is_empty() {
                     self.last_manifest_etag = Some((obj.etag.clone(), m.snapshot_txid));
                 }
-                if m.snapshot_txid > self.current_txid || self.has_unsaved_key() {
+                if m.snapshot_txid > self.current_txid || self.has_open_key() {
                     has_gap = true;
                 }
             }
@@ -8814,7 +8812,7 @@ fn nothing_there(s3: &dyn BlockingObjectStore, ps: &str) -> Result<Option<String
 /// What `push` encrypts, it encrypts with the main key. So it takes the place where an app with envelope encryption
 /// saves the key of a new database, before it uploads its commit: whoever comes second finds out while nothing is
 /// lost. In the other order, that app could save its key after our look, and nobody could read the pushed commit.
-/// Apps take the same two steps in the same order, see [`save_envelope_key`]. Returns the ETag.
+/// Apps take the same two steps in the same order, see [`settle_first_key`]. Returns the ETag.
 fn put_empty_manifest(
     s3: &dyn BlockingObjectStore,
     ps: &str,
@@ -10345,7 +10343,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let chunk_pages = g.snapshot_chunk_pages;
         let s3 = Arc::clone(&g.s3);
         let enc_key = g.encryption_key.clone();
-        let unsaved_key = g.unsaved_key();
+        let own_key = g.manifest_wrapped_dek.clone();
         let disk_cache = g.disk_cache.clone();
         let index_snap = g.page_index.clone();
         let object_tags_snap = g.object_tags.clone();
@@ -10432,7 +10430,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
 
         let tag = LtxHeader::decode(&ltx_bytes)?.tag();
         let mut seen = None;
-        let verified_res: Result<(), VfsError> = save_envelope_key(inner, unsaved_key).and_then(|()| {
+        let verified_res: Result<(), VfsError> = settle_first_key(inner, Some(own_key)).and_then(|()| {
             match put_commit_ltx_resolving_ambiguity(s3.as_ref(), &prefix, &ltx_key, ltx_bytes) {
                 Ok(_) => DbInner::check_not_behind_compacted_snapshot(
                     s3.as_ref(),
@@ -10828,13 +10826,13 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let s3 = Arc::clone(&g.s3);
         let prefix = g.prefix.clone();
         let mut seen = g.seen_snapshot.clone();
-        let unsaved_key = g.unsaved_key();
+        let own_key = g.manifest_wrapped_dek.clone();
         drop(g);
 
         // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
         // Then the upload has to turn out to be part of the history, whatever the write lease says.
         let mut etag = ETag::default();
-        let verified_res: Result<(), VfsError> = match save_envelope_key(inner, unsaved_key) {
+        let verified_res: Result<(), VfsError> = match settle_first_key(inner, Some(own_key)) {
             Err(e) => Err(e),
             Ok(()) => match put_commit_ltx_resolving_ambiguity(
                 s3.as_ref(),
@@ -10977,33 +10975,39 @@ fn commit_put_timeout(ltx_len: usize) -> Duration {
     Duration::from_millis(base_ms.saturating_add(per_mib_ms))
 }
 
-/// Save the key of a new envelope-encrypted database in `manifest.json`. Every upload path calls this
-/// before the first upload: if the process ended in between, nobody could ever read the database.
+/// Before the first upload of a new encrypted database, `manifest.json` says which key it has: one of its own, wrapped, or none,
+/// and then it is the main key. Every upload path calls this. Whoever comes second finds out while nothing is lost: with
+/// two keys, nobody could open the database. And if the process ended before its own key was saved, nobody could ever read
+/// what it had uploaded.
 ///
-/// `Fenced` if somebody else has created the database meanwhile. Their key counts, and the next query
-/// loads it. `used`: the unsaved key that the upload is encrypted with already. Another connection may have
-/// loaded the database since, and then this one doesn't count any more.
-fn save_envelope_key(inner: &Arc<Mutex<DbInner>>, used: Option<WrappedDek>) -> Result<(), VfsError> {
-    let (s3, mkey, seed) = {
+/// `Fenced` if somebody else has chosen another key. Theirs counts, and the next query loads it. `used`: the own key that the
+/// upload is encrypted with already, if it has one. Another connection may have loaded the database since, and then this one
+/// doesn't count any more.
+fn settle_first_key(inner: &Arc<Mutex<DbInner>>, used: Option<Option<WrappedDek>>) -> Result<(), VfsError> {
+    let (s3, prefix, mkey, seed) = {
         let g = inner.lock();
-        if used.is_some() && used != g.manifest_wrapped_dek {
+        if g.current_txid > 0 {
+            return Ok(()); // `rekey` may have wrapped the same key anew
+        }
+        if used.is_some_and(|used| used != g.manifest_wrapped_dek) {
             return Err(VfsError::Fenced);
         }
-        if !g.has_unsaved_key() {
+        if !g.has_open_key() {
             return Ok(());
         }
         let seed =
             manifest_without_commits(g.page_size as u32, g.snapshot_chunk_pages.max(1), g.manifest_wrapped_dek.clone());
-        (Arc::clone(&g.s3), g.manifest_key(), seed)
+        (Arc::clone(&g.s3), g.prefix.clone(), g.manifest_key(), seed)
     };
-    match s3.put_if_none_match(&mkey, serde_json::to_vec(&seed).unwrap()) {
+    // It is a part of the commit, so it gets the same tries.
+    match put_commit_ltx_resolving_ambiguity(s3.as_ref(), &prefix, &mkey, serde_json::to_vec(&seed).unwrap()) {
         Ok(_) => {}
         Err(S3Error::PreconditionFailed(_)) => {
-            // It is our own if the answer to an earlier try got lost.
+            // It is our own if an earlier commit has failed after this step. And the main key is the same for everybody.
             let there = s3.get_object(&mkey).map_err(VfsError::S3)?;
-            let ours = serde_json::from_slice::<SnapshotManifest>(&there.body)
+            let same = serde_json::from_slice::<SnapshotManifest>(&there.body)
                 .is_ok_and(|m| m.wrapped_dek == seed.wrapped_dek);
-            if !ours {
+            if !same {
                 inner.lock().stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
                 return Err(VfsError::Fenced);
             }
@@ -11015,7 +11019,7 @@ fn save_envelope_key(inner: &Arc<Mutex<DbInner>>, used: Option<WrappedDek>) -> R
 }
 
 /// Publish a synchronous commit LTX with `PUT If-None-Match: *`, resolving transient S3 errors
-/// instead of failing the SQLite commit with `SQLITE_IOERR_FSYNC`.
+/// instead of failing the SQLite commit with `SQLITE_IOERR_FSYNC`. The first `manifest.json` goes the same way.
 ///
 /// Conditional PUTs are deliberately never blind-retried by the S3 client: a lost response to a
 /// PUT that actually landed would turn the retry into a false `412` fence. Instead, after a
@@ -11265,7 +11269,7 @@ fn flush_staged_unlocked_impl(
     }
 
     // If this fails, the commits wait. If somebody else has created the database, they are lost (below).
-    let key_saved = match save_envelope_key(inner, None) {
+    let key_saved = match settle_first_key(inner, None) {
         Err(e) if !matches!(e, VfsError::Fenced) => return Err(e),
         saved => saved,
     };
@@ -12278,7 +12282,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             }
             if has_gap || !items.is_empty() {
                 let mut g = inner.lock();
-                if g.has_unsaved_key() {
+                if g.has_open_key() {
                     // Only a reload under the lock brings the key too.
                     g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
                     return;
@@ -16443,7 +16447,7 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                         needs_reload_sync = true;
                     }
                     // After a refused commit it does that in the background, unless only this way brings the key, too.
-                    let new_key = g.starts_over() && g.has_unsaved_key();
+                    let new_key = g.starts_over() && g.has_open_key();
                     if needs_reload_sync && g.pin_txid.is_none() && (new_key || !g.starts_over()) {
                         g.pending_refresh = None;
                         if let Err(e) = g.load_initial_index() {
@@ -19374,7 +19378,9 @@ mod tests {
         assert!(s3_prefix_exists_and_prefetch(store.as_ref(), "test-bucket", "inline-warm").unwrap());
         let (manifest_obj, prefetched_ltx) =
             take_prefetched_list("test-bucket", "inline-warm/").expect("prefetched list must be stashed");
-        assert!(manifest_obj.is_none());
+        // It only says that the database uses the main key. Nothing is compacted yet.
+        let manifest: SnapshotManifest = serde_json::from_slice(&manifest_obj.expect("the first commit settles the key").body).unwrap();
+        assert_eq!((manifest.snapshot_txid, manifest.wrapped_dek), (0, None));
         assert_eq!(prefetched_ltx.len(), 3);
         // Single-use: a second take must return None.
         assert!(take_prefetched_list("test-bucket", "inline-warm/").is_none());
@@ -19417,6 +19423,18 @@ mod tests {
             after_metrics.range_requests, boot_ranges,
             "first SELECT + L2 mirror must incur 0 post-boot S3 Range GETs"
         );
+
+        // Whoever opens it after such a look takes the manifest from there, and doesn't ask for it again.
+        assert!(s3_prefix_exists_and_prefetch(store.as_ref(), "test-bucket", "inline-warm").unwrap());
+        store.reset_metrics();
+        {
+            let mut g = reader.state.inner.lock();
+            g.s3_bucket = "test-bucket".into();
+            g.load_initial_index().unwrap();
+            assert!(g.manifest_dek_persisted && g.manifest_wrapped_dek.is_none(), "it says that the database uses the main key");
+        }
+        assert_eq!(store.metrics_snapshot().get_requests, 0);
+        assert!(take_prefetched_list("test-bucket", "inline-warm/").is_none(), "the open has used it");
         drop(reader);
         let _ = std::fs::remove_dir_all(&tmp_cache);
     }
