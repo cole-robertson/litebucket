@@ -1719,13 +1719,13 @@ module LiteBucket
       false
     end
 
-    # `format` fills a placeholder up to its width. S3 takes no key with more than 1,024 bytes, so a larger width or a longer template has
-    # never worked. It's refused before anything fills it in.
+    # `format` fills a placeholder up to its width. S3 takes no key with more than 1,024 bytes, so a larger width has never worked. It's
+    # refused before anything fills it in.
     def check_template!(given)
       template = given.to_s.b
       return unless template.match?(/[<{]/)
 
-      large = template.bytesize > 1024 || template.scan(PLACEHOLDER).any? do |inside, last|
+      large = template.scan(PLACEHOLDER).any? do |inside, last|
         inside && (last == "{" || inside.include?("<")) && inside.gsub(/<[^>]*>/, " ").scan(/\d+/).any? { |number| number.to_i > 1024 }
       end
       raise ArgumentError, "invalid LiteBucket template #{shown(given.to_s, 200)}: S3 takes no key with more than 1,024 bytes" if large
