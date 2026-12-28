@@ -2219,7 +2219,7 @@ fn try_branch(
             //    any referenced snapshot chunk or boot pack.
             let mut pins_by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for c in &src_manifest.chunks {
-                if let Some((owner_ps, _)) = c.key.split_once("snapshots/") {
+                if let Some((owner_ps, _)) = c.key.rsplit_once("snapshots/") {
                     pins_by_owner
                         .entry(owner_ps.to_string())
                         .or_default()
@@ -2227,7 +2227,7 @@ fn try_branch(
                 }
             }
             if let Some(ref bp) = src_manifest.boot_pack_key
-                && let Some((owner_ps, _)) = bp.split_once("snapshots/")
+                && let Some((owner_ps, _)) = bp.rsplit_once("snapshots/")
             {
                 pins_by_owner
                     .entry(owner_ps.to_string())

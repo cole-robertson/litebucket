@@ -9,7 +9,7 @@ use bytes::Bytes;
 use litebucket_cas::*;
 use litebucket_vfs::ltx::{LTX_HEADER_SIZE, LtxHeader};
 use litebucket_vfs::{
-    EncryptionKey, LogicalMergeOptions, OverlayOptions, OverlaySession, S3SqliteDb, ShredReport, S3VfsOptions, VfsError, WalReplicator, WalReplicatorConfig,
+    EncryptionKey, LogicalMergeOptions, OverlayOptions, OverlaySession, S3SqliteDb, ShredReport, S3VfsOptions, SnapshotManifest, VfsError, WalReplicator, WalReplicatorConfig,
     branch_sqlite_prefix_with_store_ttl, clone_sqlite_prefix_with_store, diff_prefixes_with_store,
     gc_expired_branches_with_store, inspect_prefix_with_store, list_ltx_history_with_store, merge_branch_with_store_opts, poll_cdc_events_with_store,
     promote_branch_with_store, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store, s3_prefix_exists_and_prefetch, set_branch_ttl_with_store, shred_prefix_with_store,
@@ -332,7 +332,7 @@ fn the_branches_of_the_others_keep_their_data() {
             assert_eq!(gc_expired_branches_with_store(b.clone(), None, Some(later), false).unwrap().reaped_prefixes, ["a"]);
         }),
     ];
-    for other in ["a/ltx/b", "a/branches/b", "a/ltx", "a/branches", "a/b"] {
+    for other in OTHERS {
         for (name, run) in &what {
             let b = Arc::new(Bucket::default());
             database(&b, "source", 1, 1);
@@ -1057,7 +1057,67 @@ fn shred_asks_the_branches_of_every_database_that_goes() {
     }
 }
 
-/// Up to v0.8.3, `branch` put the marker for `db-snapshots/prod` into `db-branches/`, and nowhere else.
+fn markers_in(b: &Arc<Bucket>) -> Vec<String> {
+    b.objects.lock().keys().filter(|k| k.ends_with(".json") && k.contains("branches/")).cloned().collect()
+}
+
+/// A branch reads the pieces of its parent that it hasn't changed. With `snapshots` in the parent's name, it took `db-` for the
+/// parent of `db-snapshots`, and nobody could open the branch after its first own compaction.
+#[test]
+fn a_branch_knows_its_parent_by_any_name() {
+    for parent in ["db-snapshots", "db-snapshots/prod", "snapshots/prod", "prod/snapshots", "prod/snapshots/x", "prod/snapshots/x/snapshots/y", "prod"] {
+        // `prod` as a branch of `prod/snapshots/x` has pieces of its parent below its own `snapshots/`.
+        for (kid, grandkid) in [("kid", "grandkid"), ("prod", "kid"), ("kid", "prod"), ("kid-snapshots", "snapshots/kid")] {
+            if [kid, grandkid].contains(&parent) {
+                continue;
+            }
+            let what = format!("{grandkid} from {kid} from {parent}");
+            let b = Arc::new(Bucket::default());
+            database(&b, parent, 3, 0);
+            branch(&b, parent, kid);
+            let mut before = Vec::new();
+            for (name, id) in [(kid, 11), (grandkid, 33)] {
+                if name == grandkid {
+                    branch(&b, kid, grandkid);
+                }
+                let db = open(&b, name);
+                db.conn().execute("UPDATE t SET v = 'mine' WHERE id = ?1", [id]).unwrap();
+                db.compact_and_gc().unwrap();
+                drop(db);
+                let manifest: SnapshotManifest = serde_json::from_slice(&b.get_object(&format!("{name}/manifest.json")).unwrap().body).unwrap();
+                let parents = if name == kid { vec![parent] } else { vec![kid, parent] };
+                assert_eq!(manifest.parent_prefixes.iter().map(String::as_str).collect::<BTreeSet<_>>(), parents.into_iter().collect(), "{what}: {name}");
+                before.push((name, rows(&b, name)));
+            }
+            let mut folders: Vec<_> = markers_in(&b).iter().map(|marker| marker.rsplit_once('/').unwrap().0.to_string()).collect();
+            folders.sort();
+            let mut right = [parent, parent, kid].map(|owner| format!("{owner}/branches"));
+            right.sort();
+            assert_eq!(folders, right, "{what}");
+            // Whatever the parent and the first branch clean up now, everything that is still read stays.
+            for _ in 0..4 {
+                work(&b, parent, 12);
+            }
+            for (name, rows_before) in &before {
+                assert_eq!(rows(&b, name), *rows_before, "{what}: {name} after a cleanup of {parent}");
+            }
+            for _ in 0..4 {
+                work(&b, kid, 12);
+            }
+            assert_eq!(rows(&b, grandkid), before[1].1, "{what}: after a cleanup of {kid}");
+            // And no marker stays behind.
+            if grandkid == "prod" && parent.starts_with("prod/") {
+                continue; // `shred` would take the parent along, and `kid` still needs it
+            }
+            for name in [grandkid, kid] {
+                shred_prefix_with_store(b.clone(), name).unwrap_or_else(|e| panic!("{what}: {e}"));
+            }
+            assert_eq!(markers_in(&b), Vec::<String>::new(), "{what}");
+        }
+    }
+}
+
+/// Up to v0.8.3, `branch` put the marker for `db-snapshots/prod` into `db-branches/`.
 #[test]
 fn shred_finds_the_markers_that_v081_put_into_the_wrong_folder() {
     for (name, database_there, folder) in [
@@ -1073,14 +1133,10 @@ fn shred_finds_the_markers_that_v081_put_into_the_wrong_folder() {
         let b = Arc::new(Bucket::default());
         database(&b, database_there, 3, 1);
         branch(&b, database_there, "kid");
-        // This version puts one where it belongs, too.
-        let mut markers = b.objects.lock().keys().filter(|k| k.ends_with(".json") && k.contains("branches/")).cloned().collect::<Vec<_>>();
-        markers.retain(|marker| {
-            let right = marker.starts_with(&format!("{database_there}/branches/"));
-            right.then(|| b.objects.lock().remove(marker));
-            !right
-        });
-        assert!(matches!(&markers[..], [marker] if marker.rsplit_once('/').unwrap().0 == folder.trim_end_matches('/')), "{markers:?}");
+        let [marker] = &markers_in(&b)[..] else { panic!("{:?}", markers_in(&b)) };
+        assert!(marker.starts_with(&format!("{database_there}/branches/")), "{marker}");
+        let (body, _) = b.objects.lock().remove(marker).unwrap();
+        b.put(&format!("{folder}{}", marker.rsplit_once('/').unwrap().1), body.to_vec());
         let (kid, before) = (rows(&b, "kid"), b.objects.lock().clone());
         let why = said(shred_prefix_with_store(b.clone(), name));
         assert!(why.contains(&format!("'kid' needs '{database_there}'")), "{name}: {why}");

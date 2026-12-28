@@ -7179,12 +7179,11 @@ fn build_chunked_manifest_and_upload(
         None
     };
 
-    let own_snaps = format!("{prefix_slash}snapshots/");
     let mut parent_prefixes: Vec<String> = Vec::new();
+    // `db-snapshots` and `prod/snapshots/x` are databases, too. The second one can be the parent of `prod`.
     let mut record_parent = |key: &str| {
-        if !key.is_empty()
-            && !key.starts_with(&own_snaps)
-            && let Some((owner_ps, _)) = key.split_once("snapshots/")
+        if let Some((owner_ps, _)) = key.rsplit_once("snapshots/")
+            && owner_ps != prefix_slash
         {
             let p = owner_ps.trim_end_matches('/');
             if !p.is_empty() && !parent_prefixes.iter().any(|x| x == p) {

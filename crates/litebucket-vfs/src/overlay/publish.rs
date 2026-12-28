@@ -57,8 +57,8 @@ pub(crate) fn pins(s: &dyn BlockingObjectStore, owner: &str) -> Result<Vec<Liste
     list.extend(s.list_prefix(&format!("{}branches/", pin_root(owner)))?);
     Ok(list)
 }
-/// `branch` cuts the name of a chunk at its first `snapshots/` to find out whose it is. So for `db-snapshots/prod`, the markers
-/// are in `db-branches/`. `None`: they are where they belong.
+/// Up to v0.8.3, `branch` cut the name of a chunk at its first `snapshots/` to find out whose it is. So for `db-snapshots/prod`,
+/// the markers can be in `db-branches/`. `None`: they are where they belong.
 pub(crate) fn misplaced_folder(owner: &str) -> Option<String> {
     let chunks = format!("{owner}snapshots/");
     let (cut, _) = chunks.split_once("snapshots/")?;
