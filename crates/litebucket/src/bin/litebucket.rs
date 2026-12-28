@@ -3387,7 +3387,9 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \x20 --checkpoint-pages <N>      Controlled WAL TRUNCATE checkpoint threshold in pages (default: 1000; 0 disables)\n\
              \x20 --passive                   Shadow mode alongside Litestream: read-only snapshots, no checkpointing, no read-mark pin, no auto-restore\n\
              \x20 --state-dir <dir>           Store WAL position bookmarks in <dir> instead of beside live SQLite files\n\
-             \x20 --compact-every <N>         Periodic S3 LTX compaction cadence in txids (default: 64; 0 disables)\n\
+             \x20 --compact-every <N>              Minimum txids before compacting (default: 64; 0 disables)\n\
+             \x20 --compact-min-interval-secs <S>  Opt-in minimum seconds between compactions (default: 0 = txid-count only)\n\
+             \x20 --compact-max-txids <N>          Opt-in hard txid burst cap overriding --compact-min-interval-secs (default: 0)\n\
              \x20 --retain <N>                Minimum recent LTX txids retained for PITR during GC (default: 32 / LITEBUCKET_RETAIN_TXIDS)\n\
              \x20 --retain-hours <H>          Time-based PITR retention window in hours (default: 168 / LITEBUCKET_RETAIN_HOURS)\n\
              \x20 --force-overwrite           Let much smaller databases replace their backups: ALL of them, tenants too (only for one start)\n\
@@ -3427,8 +3429,23 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     if once {
         rep_cfg.async_compact = false;
     }
-    if let Some(n) = flag_val(flag_args, "--compact-every").and_then(|s| s.trim().parse::<u64>().ok()) {
+    if let Some(n) = flag_val(flag_args, "--compact-every")
+        .or_else(|| env_non_empty("LITEBUCKET_COMPACT_EVERY"))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
         rep_cfg.compact_every_txids = n;
+    }
+    if let Some(n) = flag_val(flag_args, "--compact-min-interval-secs")
+        .or_else(|| env_non_empty("LITEBUCKET_COMPACT_MIN_INTERVAL_SECS"))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        rep_cfg.compact_min_interval_secs = n;
+    }
+    if let Some(n) = flag_val(flag_args, "--compact-max-txids")
+        .or_else(|| env_non_empty("LITEBUCKET_COMPACT_MAX_TXIDS"))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        rep_cfg.compact_max_txids = n;
     }
     if let Some(n) = flag_val(flag_args, "--retain")
         .or_else(|| env_non_empty("LITEBUCKET_RETAIN_TXIDS"))
@@ -4055,6 +4072,8 @@ fn find_replicate_positional_dir(flag_args: &[String]) -> Option<PathBuf> {
         "--interval-ms",
         "--checkpoint-pages",
         "--compact-every",
+        "--compact-min-interval-secs",
+        "--compact-max-txids",
         "--retain",
         "--retain-hours",
         "--exec",
@@ -4402,5 +4421,31 @@ mod tests {
         assert!(!quick2);
 
         assert!(parse_push_args(&s(&["--quick-check", "--force"])).is_err());
+    }
+
+    #[test]
+    fn find_replicate_positional_dir_skips_compact_schedule_flags() {
+        let s = |xs: &[&str]| xs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            find_replicate_positional_dir(&s(&[
+                "--compact-every",
+                "256",
+                "--compact-min-interval-secs",
+                "3600",
+                "--compact-max-txids",
+                "2048",
+                "/rails/storage",
+            ])),
+            Some(PathBuf::from("/rails/storage"))
+        );
+        assert_eq!(
+            find_replicate_positional_dir(&s(&[
+                "--compact-min-interval-secs",
+                "3600",
+                "--compact-max-txids",
+                "2048",
+            ])),
+            None
+        );
     }
 }

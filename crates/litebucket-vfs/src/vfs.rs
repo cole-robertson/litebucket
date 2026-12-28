@@ -138,6 +138,10 @@ impl GrowingBucket {
     /// After each automatic compaction. One that fails is nothing special. Three in a row, and for five seconds, are: then
     /// it says so, once until one has worked again.
     pub(crate) fn after(&mut self, db: &str, compaction: &Result<CompactGcReport, VfsError>) {
+        self.after_ref(db, compaction.as_ref());
+    }
+
+    pub(crate) fn after_ref(&mut self, db: &str, compaction: Result<&CompactGcReport, &VfsError>) {
         let why = match compaction {
             Ok(CompactGcReport { cannot_delete: None, .. }) => {
                 *self = Self::default();
@@ -2576,10 +2580,11 @@ impl DbInner {
                 {
                     boot_pack_to_fetch = Some((bp_key.clone(), m.page_size, m.snapshot_txid));
                 }
+                let allow_inline_cache = self.cache.capacity() > 0 || self.disk_cache.is_some();
                 // Fallback (2-RTT): for older manifests or chunks 64..=128 KB, fetch the single
                 // chunk inline in Wave 2 in parallel with any tail LTX frames so cold boot still
                 // warms L1 with 0 cold page-fault RTTs.
-                if !warmed_from_manifest && m.chunks.len() == 1 {
+                if allow_inline_cache && !warmed_from_manifest && m.chunks.len() == 1 {
                     let c = &m.chunks[0];
                     let slot_bytes = (m.page_size as u64)
                         + if c.encrypted {
@@ -2611,6 +2616,7 @@ impl DbInner {
                 has_legacy_snapshot = true;
             }
         }
+        let allow_inline_ltx = self.cache.capacity() > 0 || self.disk_cache.is_some();
         let mut merged_later: Vec<String> = Vec::new();
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for obj in objects {
@@ -2630,7 +2636,8 @@ impl DbInner {
                     }
                     continue;
                 }
-            let inline_sz = if obj.size > 0
+            let inline_sz = if allow_inline_ltx
+                && obj.size > 0
                 && obj.size <= INLINE_LTX_MAX_BYTES
                 && inline_budget_used.saturating_add(obj.size) <= INLINE_LTX_TOTAL_BUDGET
             {
@@ -4037,6 +4044,7 @@ impl DbInner {
                 &db.page_index,
                 &db.object_tags,
                 db.disk_cache.as_ref(),
+                None,
                 None,
                 db.hotlist_enabled,
                 &db.manifest_hot_ranges,
@@ -6673,6 +6681,30 @@ fn live_manifest(s3: &dyn BlockingObjectStore, prefix_slash: &str) -> Result<Opt
     }
 }
 
+/// Verified local SQLite page source passed from [`crate::wal_replicator::WalReplicator`] so
+/// background compaction can read clean pages of dirty 16 MB chunks from local SSD (0 S3 GET
+/// egress) instead of downloading entire 16 MB base chunks back over the internet.
+///
+/// Safety guarantees:
+/// 1. **Zero WAL pinning across network I/O**: no SQLite connection or WAL read-mark is held
+///    while fetching S3 metadata or uploading chunks. Each dirty chunk opens a short-lived
+///    `LocalSnapshot`, reads its local pages, and calls `finish()` *before* any S3 I/O begins.
+/// 2. **Cryptographic per-page verification**: every local page read from disk MUST match its
+///    128-bit `page_content_hash16` recorded at upload time (`expected_page_hashes[pg - 1]`).
+///    Any mismatch — whether from a concurrent local write after `expected_txid` OR silent local
+///    disk corruption — is rejected and fetched cleanly from S3 instead.
+pub(crate) struct LocalCompactionSource {
+    pub(crate) db_path: std::path::PathBuf,
+    pub(crate) stamp_of: fn(&std::path::Path) -> Option<(u64, u64)>,
+    pub(crate) expected_file_id: Option<(u64, u64)>,
+    pub(crate) expected_txid: u64,
+    pub(crate) expected_ltx_crc: u64,
+    pub(crate) page_size: u32,
+    pub(crate) commit_pages: u32,
+    pub(crate) expected_page_hashes: Arc<Vec<[u8; 16]>>,
+    pub(crate) used_local_pages: AtomicU64,
+}
+
 /// Incrementally build and upload ONLY the dirty 16 MB chunks (`chunk_pages` pages per chunk)
 /// into immutable `snapshots/c{idx:08x}-{txid:016x}.ltx` objects. Untouched chunks keep their
 /// existing immutable S3 keys & txids. Peak RAM is strictly bounded to ONE chunk (~16–32 MB)
@@ -6690,6 +6722,7 @@ fn build_chunked_manifest_and_upload(
     index: &PageIndex,
     object_tags: &HashMap<Arc<str>, u64>,
     disk_cache: Option<&Arc<Mutex<DiskPageCache>>>,
+    local_source: Option<&LocalCompactionSource>,
     mut dirty_override: Option<&mut DirtyPageBuffer>,
     hotlist_enabled: bool,
     prev_hot_ranges: &[[u32; 2]],
@@ -6766,6 +6799,10 @@ fn build_chunked_manifest_and_upload(
         .take(BOOT_PACK_MAX_PAGES)
         .collect();
     let boot_pack_samples: Mutex<BTreeMap<u32, Vec<u8>>> = Mutex::new(BTreeMap::new());
+    // Serialize short-lived `LocalSnapshot` reads (a few ms on NVMe per 16 MB chunk) across
+    // parallel chunk workers so peak WAL parse memory stays strictly 1x instead of N_workers * 2x,
+    // while keeping all S3 network PUTs/GETs fully parallel!
+    let local_snapshot_lock: Mutex<()> = Mutex::new(());
 
     // Helper for processing & uploading ONE single 16 MB chunk (bounded to ~16-32 MB RAM).
     let upload_one_chunk = |cidx: u32,
@@ -6796,6 +6833,110 @@ fn build_chunked_manifest_and_upload(
                     if let Some(p) = l2_g.get_with_key(&l2_k, loc.start, encryption_key) {
                         chunk_pages_vec[(pg - start_pg) as usize] = Some(p);
                         have_pages.insert(pg);
+                    }
+                }
+            }
+        }
+
+        // Read verified local pages for every page in this chunk that is live in `index` and was
+        // not modified strictly after `local.expected_txid`.
+        //
+        // Opens a short-lived WAL `LocalSnapshot`, reads ONLY this chunk from local disk, and
+        // calls `finish()` immediately (releasing the SQLite read-mark *before* any S3 I/O so
+        // external checkpoints / passive-shadow mode are never pinned across network uploads).
+        // Every page byte is then checked against its 128-bit `expected_page_hashes` digest
+        // recorded when uploaded to S3; any mismatch (concurrent local write OR silent local disk
+        // bit-flip) is rejected and fetched authoritatively from S3 instead!
+        if let Some(local) = local_source {
+            let local_end = end_pg.min(local.commit_pages);
+            if start_pg <= local_end {
+                let needs_local = (start_pg..=local_end).any(|pg| {
+                    !have_pages.contains(&pg)
+                        && index.get(pg).is_some()
+                        && !index.is_overlay_after_txid(pg, local.expected_txid)
+                });
+                if needs_local {
+                    let file_matches = || {
+                        local.expected_file_id.is_none()
+                            || crate::wal_replicator::file_identity(&local.db_path)
+                                == local.expected_file_id
+                    };
+                    type LocalMatchedPages = (Vec<(u32, Vec<u8>)>, usize);
+                    let read_res = (|| -> Result<LocalMatchedPages, VfsError> {
+                        let _guard = local_snapshot_lock.lock();
+                        if !file_matches() {
+                            return Ok((Vec::new(), 0));
+                        }
+                        let snap = crate::local_snapshot::LocalSnapshot::open_for_compaction(
+                            &local.db_path,
+                            local.stamp_of,
+                        )?;
+                        if local.expected_file_id.is_some()
+                            && snap.file_id != local.expected_file_id
+                        {
+                            let _ = snap.finish();
+                            return Ok((Vec::new(), 0));
+                        }
+                        if !snap.wal_mode || snap.page_size != page_size {
+                            let _ = snap.finish();
+                            return Ok((Vec::new(), 0));
+                        }
+                        let read_end = local_end.min(snap.commit_pages);
+                        let mut matched = Vec::new();
+                        let mut mismatched = 0usize;
+                        if start_pg <= read_end {
+                            snap.visit_pages(start_pg, read_end, |pg, page| {
+                                if !have_pages.contains(&pg)
+                                    && index.get(pg).is_some()
+                                    && !index.is_overlay_after_txid(pg, local.expected_txid)
+                                    && let Some(&expected_hash) =
+                                        local.expected_page_hashes.get((pg - 1) as usize)
+                                {
+                                    if crate::wal_replicator::page_content_hash16(page)
+                                        == expected_hash
+                                    {
+                                        matched.push((pg, page.to_vec()));
+                                    } else {
+                                        mismatched += 1;
+                                    }
+                                }
+                            })?;
+                        }
+                        snap.finish()?;
+                        if !file_matches() {
+                            return Ok((Vec::new(), 0));
+                        }
+                        Ok((matched, mismatched))
+                    })();
+                    match read_res {
+                        Ok((matched, mismatched)) => {
+                            let matched_count = matched.len() as u64;
+                            for (pg, page) in matched {
+                                chunk_pages_vec[(pg - start_pg) as usize] = Some(page);
+                                have_pages.insert(pg);
+                            }
+                            if matched_count > 0 {
+                                local
+                                    .used_local_pages
+                                    .fetch_add(matched_count, Ordering::Relaxed);
+                            }
+                            if mismatched > 0 {
+                                warn!(
+                                    prefix = %prefix_slash,
+                                    chunk_idx = cidx,
+                                    mismatched_pages = mismatched,
+                                    "local compaction skipped pages whose digest differed from S3 (concurrent write or local corruption); fetching those pages from S3"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            warn!(
+                                prefix = %prefix_slash,
+                                chunk_idx = cidx,
+                                error = %e,
+                                "short-lived local compaction snapshot failed; falling back to S3 Range GETs for this chunk"
+                            );
+                        }
                     }
                 }
             }
@@ -7305,6 +7446,7 @@ fn ensure_global_compaction_workers_started() {
                             &job.index_snap,
                             &job.object_tags_snap,
                             job.disk_cache.as_ref(),
+                            None,
                             Some(&job.db_weak),
                             job.hotlist_enabled,
                             &job.prev_hot_ranges,
@@ -7312,10 +7454,10 @@ fn ensure_global_compaction_workers_started() {
                             &job.live_hot_pages,
                         );
                         if let Some(growing) = job.db_weak.upgrade().map(|db| Arc::clone(&db.lock().growing)) {
-                            growing.lock().after(&job.prefix, &compaction);
+                            growing.lock().after_ref(&job.prefix, compaction.as_ref().map(|(r, _)| r));
                         }
                         match compaction {
-                            Ok(rep) => info!(
+                            Ok((rep, _)) => info!(
                                 prefix = %job.prefix,
                                 snapshot_txid = rep.manifest.snapshot_txid,
                                 chunks = rep.manifest.chunks.len(),
@@ -7700,14 +7842,53 @@ fn compact_and_gc_detached(
     index: &PageIndex,
     object_tags: &HashMap<Arc<str>, u64>,
     disk_cache: Option<&Arc<Mutex<DiskPageCache>>>,
+    local_source: Option<LocalCompactionSource>,
     db_weak: Option<&Weak<Mutex<DbInner>>>,
     hotlist_enabled: bool,
     prev_hot_ranges: &[[u32; 2]],
     prev_structural_pages: &BTreeSet<u32>,
     live_hot_pages: &[u32],
-) -> Result<CompactGcReport, VfsError> {
+) -> Result<(CompactGcReport, bool), VfsError> {
+    // Fail-closed cryptographic verification before trusting a local SQLite page source:
+    // prove S3's `expected_txid` is our exact upload (matching CRC64, page size, and page count)
+    // and our 128-bit per-page digest table covers all `commit_pages`. The `base_snapshot_txid <=
+    // expected_txid` invariant is checked inside `build` against whichever `index` is active, so a
+    // `#166` 404 reindex that advances the base past `expected_txid` also drops the local source.
+    let verified_local = local_source.filter(|src| {
+        src.page_size == page_size as u32
+            && src.expected_page_hashes.len() == src.commit_pages as usize
+            && txid >= src.expected_txid
+            && index.base_snapshot_txid() <= src.expected_txid
+            && {
+                let ltx_key = format!("{prefix_slash}ltx/{:016x}.ltx", src.expected_txid);
+                s3.get_range(&ltx_key, 0, (LTX_HEADER_SIZE - 1) as u64)
+                    .ok()
+                    .and_then(|bytes| LtxHeader::decode(&bytes).ok())
+                    .is_some_and(|hdr| {
+                        hdr.payload_crc64 == src.expected_ltx_crc
+                            && hdr.page_size == page_size as u32
+                            && hdr.commit_pages == src.commit_pages
+                            && hdr.max_txid == src.expected_txid
+                    })
+            }
+    });
     let build = |index: &PageIndex, object_tags: &HashMap<Arc<str>, u64>| {
-        build_chunked_manifest_and_upload(
+        // Fail-closed encryption-key continuity check: authenticate page 1 from the existing
+        // remote encrypted history BEFORE writing any new chunks (inside `build` so a 404 on a
+        // GC'd page-1 object still triggers `#166`'s `reindex_for_compaction` retry).
+        if let Some(loc) = index.get(1)
+            && loc.encrypted
+        {
+            let raw = s3.get_range(loc.key.as_ref(), loc.start, loc.end)?;
+            decode_stored_page(&raw, page_size, &loc, 1, encryption_key, false)?;
+        }
+        let local_for_pass = verified_local
+            .as_ref()
+            .filter(|src| index.base_snapshot_txid() <= src.expected_txid);
+        if let Some(local) = local_for_pass {
+            local.used_local_pages.store(0, Ordering::Relaxed);
+        }
+        let (manifest, discovered_structural) = build_chunked_manifest_and_upload(
             s3.as_ref(),
             s3_bucket,
             prefix_slash,
@@ -7719,12 +7900,16 @@ fn compact_and_gc_detached(
             index,
             object_tags,
             disk_cache,
+            local_for_pass,
             None,
             hotlist_enabled,
             prev_hot_ranges,
             prev_structural_pages,
             live_hot_pages,
-        )
+        )?;
+        let used_local = local_for_pass
+            .is_some_and(|local| local.used_local_pages.load(Ordering::Relaxed) > 0);
+        Ok((manifest, discovered_structural, used_local))
     };
     let mut built = build(index, object_tags);
     if matches!(built, Err(VfsError::S3(S3Error::NotFound(_))))
@@ -7738,7 +7923,7 @@ fn compact_and_gc_detached(
             built = build(&index, &object_tags);
         }
     }
-    let (mut manifest, discovered_structural) = built?;
+    let (mut manifest, discovered_structural, used_local) = built?;
     if let Some(weak) = db_weak
         && let Some(arc) = weak.upgrade()
     {
@@ -7879,13 +8064,16 @@ fn compact_and_gc_detached(
             && let Some(arc) = weak.upgrade() {
                 arc.lock().gc_deleted_files += total_reduced;
             }
-    Ok(CompactGcReport {
-        manifest: applied_manifest,
-        deleted_ltx_files: gc.deleted_ltx_files,
-        deleted_snapshot_files: gc.deleted_snapshot_files,
-        rolled_up_ltx_files: gc.rolled_up_ltx_files,
-        cannot_delete: gc.cannot_delete,
-    })
+    Ok((
+        CompactGcReport {
+            manifest: applied_manifest,
+            deleted_ltx_files: gc.deleted_ltx_files,
+            deleted_snapshot_files: gc.deleted_snapshot_files,
+            rolled_up_ltx_files: gc.rolled_up_ltx_files,
+            cannot_delete: gc.cannot_delete,
+        },
+        used_local,
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -8168,14 +8356,62 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
     )
 }
 
+pub(crate) struct ReplicatorPushOutput {
+    pub(crate) report: PushReport,
+    pub(crate) ltx_payload_crc64: u64,
+    pub(crate) snapshot_file_id: Option<(u64, u64)>,
+    pub(crate) page_hashes: Option<Vec<[u8; 16]>>,
+}
+
+/// Internal bootstrap helper for `WalReplicator`: runs the exact same `#226` fencing
+/// (`nothing_there`, `put_empty_manifest`, `first_commit_counts`, `PRAGMA integrity_check`) as
+/// [`push_sqlite_file_with_store_opts`], while optionally capturing per-page digests and the
+/// uploaded LTX CRC64 in the same single pass so zero-egress local compaction works from `txid=1`.
+pub(crate) fn push_sqlite_file_for_replicator(
+    client: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    local_path: &Path,
+    encryption_key: Option<EncryptionKey>,
+    chunk_pages: u32,
+    collect_page_hashes: bool,
+) -> Result<ReplicatorPushOutput, VfsError> {
+    push_sqlite_file_inner(
+        client,
+        prefix,
+        local_path,
+        PushOptions {
+            force: false,
+            encryption_key,
+            integrity_check: PushIntegrityCheck::Full,
+            hotlist: None,
+        },
+        chunk_pages,
+        (None, None),
+        collect_page_hashes,
+    )
+}
+
 pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     client: Arc<dyn BlockingObjectStore>,
     prefix: &str,
     local_path: &Path,
     opts: PushOptions,
     chunk_pages: u32,
-    (fork_parent_prefix, fork_txid): (Option<String>, Option<u64>),
+    fork: (Option<String>, Option<u64>),
 ) -> Result<PushReport, VfsError> {
+    push_sqlite_file_inner(client, prefix, local_path, opts, chunk_pages, fork, false)
+        .map(|out| out.report)
+}
+
+fn push_sqlite_file_inner(
+    client: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    local_path: &Path,
+    opts: PushOptions,
+    chunk_pages: u32,
+    (fork_parent_prefix, fork_txid): (Option<String>, Option<u64>),
+    collect_page_hashes: bool,
+) -> Result<ReplicatorPushOutput, VfsError> {
     let force = opts.force;
     let encryption_key = opts.encryption_key;
     let hotlist_enabled = opts.hotlist.unwrap_or_else(hotlist_enabled_from_env);
@@ -8240,9 +8476,12 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     // One consistent state of the database for the whole upload, whatever the app does meanwhile.
     // The caller remembers the file's time, not we.
     let snapshot = crate::local_snapshot::LocalSnapshot::open(local_path, |_| None)?;
+    let snapshot_file_id = snapshot.file_id;
     let page_size = snapshot.page_size;
     let file_len = snapshot.file_len;
     let commit_pages = snapshot.commit_pages;
+    let collect_hashes =
+        collect_page_hashes && commit_pages <= crate::wal_replicator::MAX_TRACKED_HASH_PAGES;
 
     // `--force` commits on top of what is there and removes that last, so that a push which fails
     // or dies leaves the old database or the new one.
@@ -8261,296 +8500,333 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     // `LTX_FLAG_CHUNK_COMMIT` txid=1 + `manifest.json` so peak RAM stays bounded and never hits
     // S3's 5 GB PUT cap! A forced push always goes that way: only a manifest replaces a database that
     // may have another page size or key.
-    let (uploaded_len, boot_pack_key) = if commit_pages <= chunk_pages && !force {
-        let entries = snapshot.read_pages(1, commit_pages)?;
-        snapshot.finish()?;
-        let ltx_bytes = encode_ltx_entries_with_key(
-            LTX_FLAG_INCREMENTAL,
-            page_size as u32,
-            commit_pages,
-            1,
-            1,
-            now_ms,
-            &entries,
-            encryption_key.as_ref(),
-        )?;
-        let len = ltx_bytes.len();
-        let tag = LtxHeader::decode(&ltx_bytes)?.tag();
-        let key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
-        let empty_manifest = nothing_there(client.as_ref(), &prefix_slash)?;
-        if encryption_key.is_some() && empty_manifest.is_none() {
-            put_empty_manifest(client.as_ref(), &prefix_slash, page_size as u32, chunk_pages)?;
-        }
-        match client.put_if_none_match(&key, ltx_bytes) {
-            Ok(_) => {}
-            Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
-            Err(e) => return Err(VfsError::S3(e)),
-        }
-        // A large push finds out when it replaces the manifest.
-        match first_commit_counts(client.as_ref(), &prefix_slash, tag) {
-            Ok(true) => {}
-            Ok(false) => return Err(VfsError::Fenced),
-            Err(e) => {
-                return Err(VfsError::S3(S3Error::Config(format!(
-                    "the rows may be in '{prefix}', but the look after the commit failed ({e}). Before you push again, look at \
-                     what is there: `litebucket pull --prefix {prefix} -o <a new file>`"
-                ))));
-            }
-        }
-        (len, None)
-    } else {
-        // Check prefix isn't already populated unless `--force` (including compacted DBs whose
-        // `ltx/0000...0001.ltx` was already GC'd!).
-        let mut empty_manifest = if force { None } else { nothing_there(client.as_ref(), &prefix_slash)? };
-        let total_chunks = commit_pages.div_ceil(chunk_pages);
-        let mut chunks = Vec::with_capacity(total_chunks as usize);
-        let mut total_uploaded = 0usize;
-        let t_upload = Instant::now();
-        let completed_chunks = AtomicUsize::new(0);
-        let completed_bytes = AtomicUsize::new(0);
-        let progress_step = ((total_chunks as usize) / 10).clamp(1, 32);
-
-        type PushChunkOutput = (
-            SnapshotChunk,
-            usize,
-            Vec<u32>,
-            Vec<(u32, Vec<u8>)>,
-            Vec<(u32, Vec<u8>)>,
-        );
-
-        let upload_push_chunk = |cidx: u32| -> Result<PushChunkOutput, VfsError> {
-            let start_pg = cidx * chunk_pages + 1;
-            let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
-            let count = (end_pg - start_pg + 1) as usize;
-            let entries = snapshot.read_pages(start_pg, end_pg)?;
-            let mut structural = Vec::new();
-            let mut priority_bp: Vec<(u32, Vec<u8>)> = Vec::new();
-            let mut struct_bp: Vec<(u32, Vec<u8>)> = Vec::new();
-            let mut chunk_checksum = 0u64;
-            for (pg, page) in &entries {
-                chunk_checksum ^= page_checksum(*pg, page);
-                if hotlist_enabled {
-                    let is_struct = is_sqlite_btree_structural_page(*pg, page, commit_pages);
-                    let is_root = *pg == 1 || snapshot.schema_root_pages.contains(pg);
-                    if is_struct || is_root {
-                        structural.push(*pg);
-                    }
-                    if is_root && priority_bp.len() < BOOT_PACK_MAX_PAGES {
-                        priority_bp.push((*pg, page.clone()));
-                    } else if is_struct && struct_bp.len() < BOOT_PACK_MAX_PAGES {
-                        struct_bp.push((*pg, page.clone()));
-                    }
-                }
-            }
-            let snap_bytes = encode_ltx_entries_with_key(
-                LTX_FLAG_SNAPSHOT,
+    let (uploaded_len, boot_pack_key, ltx_payload_crc64, page_hashes) =
+        if commit_pages <= chunk_pages && !force {
+            let entries = snapshot.read_pages(1, commit_pages)?;
+            let hashes = collect_hashes.then(|| {
+                entries
+                    .iter()
+                    .map(|(_, data)| crate::wal_replicator::page_content_hash16(data))
+                    .collect::<Vec<[u8; 16]>>()
+            });
+            snapshot.finish()?;
+            let ltx_bytes = encode_ltx_entries_with_key(
+                LTX_FLAG_INCREMENTAL,
                 page_size as u32,
                 commit_pages,
                 1,
-                txid,
+                1,
                 now_ms,
                 &entries,
                 encryption_key.as_ref(),
             )?;
-            let snap_hdr = LtxHeader::decode(&snap_bytes)?;
-            let uniq = &uuid::Uuid::new_v4().simple().to_string()[..12];
-            let snap_key = format!("{prefix_slash}snapshots/c{cidx:08x}-{txid:016x}-{uniq}.ltx");
-            let sz = snap_bytes.len();
-            client.put_if_none_match(&snap_key, snap_bytes).map_err(|e| match e {
-                S3Error::PreconditionFailed(_) => VfsError::Fenced,
-                other => VfsError::S3(other),
-            })?;
-            let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
-            let bytes_done = completed_bytes.fetch_add(sz, Ordering::Relaxed) + sz;
-            if total_chunks >= 4 && (done.is_multiple_of(progress_step) || done == total_chunks as usize) {
-                let elapsed = t_upload.elapsed().as_secs_f64().max(0.001);
-                let mb_done = bytes_done as f64 / (1024.0 * 1024.0);
-                let total_mb = file_len as f64 / (1024.0 * 1024.0);
-                info!(
-                    prefix = %prefix,
-                    chunks = format_args!("{done}/{total_chunks}"),
-                    uploaded_mb = format_args!("{mb_done:.1}/{total_mb:.1}"),
-                    mib_per_s = format_args!("{:.1}", mb_done / elapsed),
-                    "litebucket push: chunk upload progress"
-                );
+            let len = ltx_bytes.len();
+            let hdr = LtxHeader::decode(&ltx_bytes)?;
+            let tag = hdr.tag();
+            let crc = hdr.payload_crc64;
+            let key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
+            let empty_manifest = nothing_there(client.as_ref(), &prefix_slash)?;
+            if encryption_key.is_some() && empty_manifest.is_none() {
+                put_empty_manifest(client.as_ref(), &prefix_slash, page_size as u32, chunk_pages)?;
             }
-            Ok((
-                SnapshotChunk {
-                    chunk_idx: cidx,
-                    key: snap_key,
-                    txid,
-                    page_count: count as u32,
-                    data_offset: snap_hdr.data_start_offset(),
-                    encrypted: snap_hdr.is_encrypted(),
-                    checksum: Some(chunk_checksum),
-                },
-                sz,
-                structural,
-                priority_bp,
-                struct_bp,
-            ))
-        };
+            match client.put_if_none_match(&key, ltx_bytes) {
+                Ok(_) => {}
+                Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
+                Err(e) => return Err(VfsError::S3(e)),
+            }
+            // A large push finds out when it replaces the manifest.
+            match first_commit_counts(client.as_ref(), &prefix_slash, tag) {
+                Ok(true) => {}
+                Ok(false) => return Err(VfsError::Fenced),
+                Err(e) => {
+                    return Err(VfsError::S3(S3Error::Config(format!(
+                        "the rows may be in '{prefix}', but the look after the commit failed ({e}). Before you push again, look at \
+                         what is there: `litebucket pull --prefix {prefix} -o <a new file>`"
+                    ))));
+                }
+            }
+            (len, None, crc, hashes)
+        } else {
+            // Check prefix isn't already populated unless `--force` (including compacted DBs whose
+            // `ltx/0000...0001.ltx` was already GC'd!).
+            let mut empty_manifest = if force { None } else { nothing_there(client.as_ref(), &prefix_slash)? };
+            let total_chunks = commit_pages.div_ceil(chunk_pages);
+            let mut chunks = Vec::with_capacity(total_chunks as usize);
+            let mut total_uploaded = 0usize;
+            let t_upload = Instant::now();
+            let completed_chunks = AtomicUsize::new(0);
+            let completed_bytes = AtomicUsize::new(0);
+            let progress_step = ((total_chunks as usize) / 10).clamp(1, 32);
 
-        let mut push_structural_pages: Vec<u32> = Vec::new();
-        let mut priority_bp_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-        let mut struct_bp_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-        let mut record_bp = |pri: Vec<(u32, Vec<u8>)>, st: Vec<(u32, Vec<u8>)>| {
-            for (pg, bytes) in pri {
-                if priority_bp_map.len() < BOOT_PACK_MAX_PAGES || pg == 1 {
-                    priority_bp_map.insert(pg, bytes);
-                }
-            }
-            for (pg, bytes) in st {
-                if struct_bp_map.len() < BOOT_PACK_MAX_PAGES {
-                    struct_bp_map.insert(pg, bytes);
-                }
-            }
-        };
-        if client.supports_parallel_io() && total_chunks > 1 {
-            let workers = (total_chunks as usize).min(4);
-            let next_c = AtomicUsize::new(0);
-            type ChunkUploadSlot = Mutex<Option<Result<PushChunkOutput, VfsError>>>;
-            let results: Vec<ChunkUploadSlot> =
-                (0..total_chunks).map(|_| Mutex::new(None)).collect();
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    let next_c = &next_c;
-                    let results = &results;
-                    let upload_push_chunk = &upload_push_chunk;
-                    scope.spawn(move || loop {
-                        let c = next_c.fetch_add(1, Ordering::Relaxed) as u32;
-                        if c >= total_chunks {
-                            break;
+            type PushChunkOutput = (
+                SnapshotChunk,
+                usize,
+                Vec<u32>,
+                Vec<(u32, Vec<u8>)>,
+                Vec<(u32, Vec<u8>)>,
+                Vec<[u8; 16]>,
+            );
+
+            let upload_push_chunk = |cidx: u32| -> Result<PushChunkOutput, VfsError> {
+                let start_pg = cidx * chunk_pages + 1;
+                let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
+                let count = (end_pg - start_pg + 1) as usize;
+                let entries = snapshot.read_pages(start_pg, end_pg)?;
+                let mut structural = Vec::new();
+                let mut priority_bp: Vec<(u32, Vec<u8>)> = Vec::new();
+                let mut struct_bp: Vec<(u32, Vec<u8>)> = Vec::new();
+                let mut chunk_hashes = if collect_hashes {
+                    Vec::with_capacity(entries.len())
+                } else {
+                    Vec::new()
+                };
+                let mut chunk_checksum = 0u64;
+                for (pg, page) in &entries {
+                    chunk_checksum ^= page_checksum(*pg, page);
+                    if collect_hashes {
+                        chunk_hashes.push(crate::wal_replicator::page_content_hash16(page));
+                    }
+                    if hotlist_enabled {
+                        let is_struct = is_sqlite_btree_structural_page(*pg, page, commit_pages);
+                        let is_root = *pg == 1 || snapshot.schema_root_pages.contains(pg);
+                        if is_struct || is_root {
+                            structural.push(*pg);
                         }
-                        *results[c as usize].lock() = Some(upload_push_chunk(c));
-                    });
+                        if is_root && priority_bp.len() < BOOT_PACK_MAX_PAGES {
+                            priority_bp.push((*pg, page.clone()));
+                        } else if is_struct && struct_bp.len() < BOOT_PACK_MAX_PAGES {
+                            struct_bp.push((*pg, page.clone()));
+                        }
+                    }
                 }
-            });
-            for slot in results {
-                let (ch, sz, st, pri_bp, st_bp) = slot.into_inner().expect("push worker result")?;
-                chunks.push(ch);
-                total_uploaded += sz;
-                push_structural_pages.extend(st);
-                record_bp(pri_bp, st_bp);
+                let snap_bytes = encode_ltx_entries_with_key(
+                    LTX_FLAG_SNAPSHOT,
+                    page_size as u32,
+                    commit_pages,
+                    1,
+                    txid,
+                    now_ms,
+                    &entries,
+                    encryption_key.as_ref(),
+                )?;
+                let snap_hdr = LtxHeader::decode(&snap_bytes)?;
+                let uniq = &uuid::Uuid::new_v4().simple().to_string()[..12];
+                let snap_key = format!("{prefix_slash}snapshots/c{cidx:08x}-{txid:016x}-{uniq}.ltx");
+                let sz = snap_bytes.len();
+                client.put_if_none_match(&snap_key, snap_bytes).map_err(|e| match e {
+                    S3Error::PreconditionFailed(_) => VfsError::Fenced,
+                    other => VfsError::S3(other),
+                })?;
+                let done = completed_chunks.fetch_add(1, Ordering::Relaxed) + 1;
+                let bytes_done = completed_bytes.fetch_add(sz, Ordering::Relaxed) + sz;
+                if total_chunks >= 4 && (done.is_multiple_of(progress_step) || done == total_chunks as usize) {
+                    let elapsed = t_upload.elapsed().as_secs_f64().max(0.001);
+                    let mb_done = bytes_done as f64 / (1024.0 * 1024.0);
+                    let total_mb = file_len as f64 / (1024.0 * 1024.0);
+                    info!(
+                        prefix = %prefix,
+                        chunks = format_args!("{done}/{total_chunks}"),
+                        uploaded_mb = format_args!("{mb_done:.1}/{total_mb:.1}"),
+                        mib_per_s = format_args!("{:.1}", mb_done / elapsed),
+                        "litebucket push: chunk upload progress"
+                    );
+                }
+                Ok((
+                    SnapshotChunk {
+                        chunk_idx: cidx,
+                        key: snap_key,
+                        txid,
+                        page_count: count as u32,
+                        data_offset: snap_hdr.data_start_offset(),
+                        encrypted: snap_hdr.is_encrypted(),
+                        checksum: Some(chunk_checksum),
+                    },
+                    sz,
+                    structural,
+                    priority_bp,
+                    struct_bp,
+                    chunk_hashes,
+                ))
+            };
+
+            let mut push_structural_pages: Vec<u32> = Vec::new();
+            let mut priority_bp_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+            let mut struct_bp_map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+            let mut all_hashes: Vec<[u8; 16]> = if collect_hashes {
+                Vec::with_capacity(commit_pages as usize)
+            } else {
+                Vec::new()
+            };
+            let mut record_bp = |pri: Vec<(u32, Vec<u8>)>, st: Vec<(u32, Vec<u8>)>| {
+                for (pg, bytes) in pri {
+                    if priority_bp_map.len() < BOOT_PACK_MAX_PAGES || pg == 1 {
+                        priority_bp_map.insert(pg, bytes);
+                    }
+                }
+                for (pg, bytes) in st {
+                    if struct_bp_map.len() < BOOT_PACK_MAX_PAGES {
+                        struct_bp_map.insert(pg, bytes);
+                    }
+                }
+            };
+            if client.supports_parallel_io() && total_chunks > 1 {
+                let workers = (total_chunks as usize).min(4);
+                let next_c = AtomicUsize::new(0);
+                type ChunkUploadSlot = Mutex<Option<Result<PushChunkOutput, VfsError>>>;
+                let results: Vec<ChunkUploadSlot> =
+                    (0..total_chunks).map(|_| Mutex::new(None)).collect();
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let next_c = &next_c;
+                        let results = &results;
+                        let upload_push_chunk = &upload_push_chunk;
+                        scope.spawn(move || loop {
+                            let c = next_c.fetch_add(1, Ordering::Relaxed) as u32;
+                            if c >= total_chunks {
+                                break;
+                            }
+                            *results[c as usize].lock() = Some(upload_push_chunk(c));
+                        });
+                    }
+                });
+                for slot in results {
+                    let (ch, sz, st, pri_bp, st_bp, ch_hashes) =
+                        slot.into_inner().expect("push worker result")?;
+                    chunks.push(ch);
+                    total_uploaded += sz;
+                    push_structural_pages.extend(st);
+                    record_bp(pri_bp, st_bp);
+                    if collect_hashes {
+                        all_hashes.extend(ch_hashes);
+                    }
+                }
+            } else {
+                for cidx in 0..total_chunks {
+                    let (ch, sz, st, pri_bp, st_bp, ch_hashes) = upload_push_chunk(cidx)?;
+                    chunks.push(ch);
+                    total_uploaded += sz;
+                    push_structural_pages.extend(st);
+                    record_bp(pri_bp, st_bp);
+                    if collect_hashes {
+                        all_hashes.extend(ch_hashes);
+                    }
+                }
             }
-        } else {
-            for cidx in 0..total_chunks {
-                let (ch, sz, st, pri_bp, st_bp) = upload_push_chunk(cidx)?;
-                chunks.push(ch);
-                total_uploaded += sz;
-                push_structural_pages.extend(st);
-                record_bp(pri_bp, st_bp);
-            }
-        }
-        snapshot.finish()?;
-        let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
-        let hot_page_ranges = if hotlist_enabled {
-            encode_hot_page_ranges(
-                &push_structural_pages,
-                &[],
-                commit_pages,
-                DEFAULT_HOTLIST_MAX_PAGES,
-            )
-        } else {
-            Vec::new()
-        };
-        let boot_pack_key = if hotlist_enabled {
-            if let Some((bp_key, bp_pages, bp_bytes)) = build_and_upload_boot_pack(
-                client.as_ref(),
-                &prefix_slash,
-                txid,
-                page_size as u32,
-                commit_pages,
-                priority_bp_map,
-                struct_bp_map,
-                encryption_key.as_ref(),
-                force,
-            ) {
-                total_uploaded += bp_bytes;
-                info!(
-                    prefix = %prefix,
-                    boot_pack_key = %bp_key,
-                    pages = bp_pages,
-                    compressed_bytes = bp_bytes,
-                    "litebucket push: uploaded 1-RTT boot_pack"
-                );
-                Some(bp_key)
+            snapshot.finish()?;
+            let snapshot_key = chunks.first().map(|c| c.key.clone()).unwrap_or_default();
+            let hot_page_ranges = if hotlist_enabled {
+                encode_hot_page_ranges(
+                    &push_structural_pages,
+                    &[],
+                    commit_pages,
+                    DEFAULT_HOTLIST_MAX_PAGES,
+                )
+            } else {
+                Vec::new()
+            };
+            let boot_pack_key = if hotlist_enabled {
+                if let Some((bp_key, _bp_pages, bp_bytes)) = build_and_upload_boot_pack(
+                    client.as_ref(),
+                    &prefix_slash,
+                    txid,
+                    page_size as u32,
+                    commit_pages,
+                    priority_bp_map,
+                    struct_bp_map,
+                    encryption_key.as_ref(),
+                    force,
+                ) {
+                    total_uploaded += bp_bytes;
+                    info!(
+                        prefix = %prefix,
+                        boot_pack_key = %bp_key,
+                        pages = _bp_pages,
+                        compressed_bytes = bp_bytes,
+                        "litebucket push: uploaded 1-RTT boot_pack"
+                    );
+                    Some(bp_key)
+                } else {
+                    None
+                }
             } else {
                 None
+            };
+            let db_checksum = if chunks.iter().all(|c| c.checksum.is_some()) {
+                Some(chunks.iter().fold(0u64, |acc, c| acc ^ c.checksum.unwrap_or(0)))
+            } else {
+                None
+            };
+            let manifest = SnapshotManifest {
+                snapshot_txid: txid,
+                snapshot_key,
+                page_size: page_size as u32,
+                commit_pages,
+                updated_at_ms: now_ms,
+                chunk_pages,
+                chunks,
+                inline_chunk_b64: None,
+                hot_page_ranges,
+                db_checksum,
+                boot_pack_key: boot_pack_key.clone(),
+                parent_prefixes: Vec::new(),
+                expires_at_ms: None,
+                wrapped_dek: None,
+                fork_parent_prefix,
+                fork_txid,
+                last_ltx: None,
+                life: new_life(),
+            };
+            let manifest_json = serde_json::to_vec(&manifest).unwrap();
+            let ltx_bytes = encode_chunk_commit_ltx(
+                page_size as u32,
+                commit_pages,
+                txid,
+                now_ms,
+                &manifest_json,
+            );
+            let crc = LtxHeader::decode(&ltx_bytes)?.payload_crc64;
+            total_uploaded += ltx_bytes.len();
+            let ltx_key = format!("{prefix_slash}ltx/{txid:016x}.ltx");
+            if let Some(old) = replaced {
+                old.replace_with(&client, &prefix_slash, &ltx_key, ltx_bytes, manifest)?;
+            } else {
+                // Only now: the upload may have taken minutes, and until then the name stays free.
+                if encryption_key.is_some() && empty_manifest.is_none() {
+                    empty_manifest =
+                        Some(put_empty_manifest(client.as_ref(), &prefix_slash, page_size as u32, chunk_pages)?);
+                }
+                match client.put_if_none_match(&ltx_key, ltx_bytes) {
+                    Ok(_) => {}
+                    Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
+                    Err(e) => return Err(VfsError::S3(e)),
+                }
+                let manifest_key = format!("{prefix_slash}manifest.json");
+                let put = match empty_manifest {
+                    Some(etag) => client.put_if_match(&manifest_key, manifest_json, &etag),
+                    None => client.put_if_none_match(&manifest_key, manifest_json),
+                };
+                match put {
+                    Ok(_) => {}
+                    Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
+                    Err(e) => return Err(VfsError::S3(e)),
+                }
             }
-        } else {
-            None
+            (total_uploaded, boot_pack_key, crc, collect_hashes.then_some(all_hashes))
         };
-        let db_checksum = if chunks.iter().all(|c| c.checksum.is_some()) {
-            Some(chunks.iter().fold(0u64, |acc, c| acc ^ c.checksum.unwrap_or(0)))
-        } else {
-            None
-        };
-        let manifest = SnapshotManifest {
-            snapshot_txid: txid,
-            snapshot_key,
+
+    Ok(ReplicatorPushOutput {
+        report: PushReport {
+            prefix: prefix.to_string(),
+            source_path: local_path.display().to_string(),
             page_size: page_size as u32,
             commit_pages,
-            updated_at_ms: now_ms,
-            chunk_pages,
-            chunks,
-            inline_chunk_b64: None,
-            hot_page_ranges,
-            db_checksum,
-            boot_pack_key: boot_pack_key.clone(),
-            parent_prefixes: Vec::new(),
-            expires_at_ms: None,
-            wrapped_dek: None,
-            fork_parent_prefix,
-            fork_txid,
-            last_ltx: None,
-            life: new_life(),
-        };
-        let manifest_json = serde_json::to_vec(&manifest).unwrap();
-        let ltx_bytes = encode_chunk_commit_ltx(
-            page_size as u32,
-            commit_pages,
+            bytes_uploaded: uploaded_len,
             txid,
-            now_ms,
-            &manifest_json,
-        );
-        total_uploaded += ltx_bytes.len();
-        let ltx_key = format!("{prefix_slash}ltx/{txid:016x}.ltx");
-        if let Some(old) = replaced {
-            old.replace_with(&client, &prefix_slash, &ltx_key, ltx_bytes, manifest)?;
-        } else {
-            // Only now: the upload may have taken minutes, and until then the name stays free.
-            if encryption_key.is_some() && empty_manifest.is_none() {
-                empty_manifest =
-                    Some(put_empty_manifest(client.as_ref(), &prefix_slash, page_size as u32, chunk_pages)?);
-            }
-            match client.put_if_none_match(&ltx_key, ltx_bytes) {
-                Ok(_) => {}
-                Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
-                Err(e) => return Err(VfsError::S3(e)),
-            }
-            let manifest_key = format!("{prefix_slash}manifest.json");
-            let put = match empty_manifest {
-                Some(etag) => client.put_if_match(&manifest_key, manifest_json, &etag),
-                None => client.put_if_none_match(&manifest_key, manifest_json),
-            };
-            match put {
-                Ok(_) => {}
-                Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
-                Err(e) => return Err(VfsError::S3(e)),
-            }
-        }
-        (total_uploaded, boot_pack_key)
-    };
-
-    Ok(PushReport {
-        prefix: prefix.to_string(),
-        source_path: local_path.display().to_string(),
-        page_size: page_size as u32,
-        commit_pages,
-        bytes_uploaded: uploaded_len,
-        txid,
-        boot_pack_key,
+            boot_pack_key,
+        },
+        ltx_payload_crc64,
+        snapshot_file_id,
+        page_hashes,
     })
 }
 
@@ -8560,7 +8836,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
 ///
 /// `false`: nobody can tell, because a snapshot is past it, and only names its own last commit. So the file has to stay: restore
 /// points can need it. And a DELETE has no condition, so one that arrives late could hit the next database with this name.
-fn first_commit_counts(s3: &dyn BlockingObjectStore, ps: &str, tag: u64) -> Result<bool, VfsError> {
+pub(crate) fn first_commit_counts(s3: &dyn BlockingObjectStore, ps: &str, tag: u64) -> Result<bool, VfsError> {
     match s3.get_object(&format!("{ps}manifest.json")) {
         Ok(obj) => Ok(serde_json::from_slice::<SnapshotManifest>(&obj.body)
             .is_ok_and(|m| m.snapshot_txid == 0 || (m.snapshot_txid == 1 && m.last_ltx == Some(tag)))),
@@ -8571,7 +8847,7 @@ fn first_commit_counts(s3: &dyn BlockingObjectStore, ps: &str, tag: u64) -> Resu
 
 /// Refuses if there is a database, also one whose first commits were cleaned up. Returns the ETag of a manifest
 /// from [`put_empty_manifest`] that has no commit yet: its `push` has failed, and this one goes on from there.
-fn nothing_there(s3: &dyn BlockingObjectStore, ps: &str) -> Result<Option<String>, VfsError> {
+pub(crate) fn nothing_there(s3: &dyn BlockingObjectStore, ps: &str) -> Result<Option<String>, VfsError> {
     let empty_manifest = match s3.get_object(&format!("{ps}manifest.json")) {
         Ok(obj) => match serde_json::from_slice::<SnapshotManifest>(&obj.body) {
             Ok(m) if m.snapshot_txid == 0 && m.wrapped_dek.is_none() => Some(obj.etag),
@@ -8590,7 +8866,7 @@ fn nothing_there(s3: &dyn BlockingObjectStore, ps: &str) -> Result<Option<String
 /// saves the key of a new database, before it uploads its commit: whoever comes second finds out while nothing is
 /// lost. In the other order, that app could save its key after our look, and nobody could read the pushed commit.
 /// Apps take the same two steps in the same order, see [`save_envelope_key`]. Returns the ETag.
-fn put_empty_manifest(
+pub(crate) fn put_empty_manifest(
     s3: &dyn BlockingObjectStore,
     ps: &str,
     page_size: u32,
@@ -10174,6 +10450,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 index,
                 object_tags,
                 disk_cache.as_ref(),
+                None,
                 Some(dirty),
                 hotlist_enabled,
                 &prev_hot_ranges,
@@ -14342,6 +14619,7 @@ impl S3SqliteDb {
             &g.object_tags,
             g.disk_cache.as_ref(),
             None,
+            None,
             g.hotlist_enabled,
             &g.manifest_hot_ranges,
             &g.structural_pages,
@@ -14842,6 +15120,62 @@ impl S3SqliteDb {
         Self::compact_without_lock(&self.state.inner)
     }
 
+    /// Compact a bucket prefix directly without opening a throwaway SQLite VFS connection (avoids
+    /// Page 1 S3 read, registry lock churn, and SQLite pager startup overhead).
+    pub(crate) fn compact_prefix_with_local_source(
+        s3: Arc<dyn BlockingObjectStore>,
+        mut opts: S3VfsOptions,
+        local_source: Option<LocalCompactionSource>,
+    ) -> Result<(CompactGcReport, bool), VfsError> {
+        // Throwaway compaction index load never serves SQLite reads, so skip L1/L2 inline page
+        // preloads and only fetch LTX headers/indices.
+        opts.cache_pages = 0;
+        opts.disk_cache_bytes = 0;
+        opts.warmup_mode = WarmupMode::Off;
+        let mut inner = DbInner::configured(Arc::clone(&s3), &opts)?;
+        inner.load_initial_index()?;
+        if inner.current_txid == 0 || inner.commit_pages == 0 {
+            return inner.compact_and_gc().map(|r| (r, false));
+        }
+        let prefix_slash = inner.prefix_slash();
+        let s3_bucket = inner.s3_bucket.clone();
+        let page_size = inner.page_size;
+        let commit_pages = inner.commit_pages;
+        let current_txid = inner.current_txid;
+        let retain_txids = inner.retain_txids;
+        let retain_duration_secs = inner.retain_duration_secs;
+        let snapshot_chunk_pages = inner.snapshot_chunk_pages;
+        let encryption_key = inner.encryption_key.clone();
+        let page_index = inner.page_index.clone();
+        let object_tags = inner.object_tags.clone();
+        let hotlist_enabled = inner.hotlist_enabled;
+        let manifest_hot_ranges = inner.manifest_hot_ranges.clone();
+        let structural_pages = inner.structural_pages.clone();
+        let inner_arc = Arc::new(Mutex::new(inner));
+        let db_weak = Arc::downgrade(&inner_arc);
+        compact_and_gc_detached(
+            s3,
+            &s3_bucket,
+            &prefix_slash,
+            page_size,
+            commit_pages,
+            current_txid,
+            retain_txids,
+            retain_duration_secs,
+            snapshot_chunk_pages,
+            encryption_key.as_ref(),
+            &page_index,
+            &object_tags,
+            None,
+            local_source,
+            Some(&db_weak),
+            hotlist_enabled,
+            &manifest_hot_ranges,
+            &structural_pages,
+            &[],
+        )
+    }
+
     /// What [`Self::compact_and_gc`] does once everything staged is uploaded.
     fn compact_without_lock(inner: &Arc<Mutex<DbInner>>) -> Result<CompactGcReport, VfsError> {
         let snap = {
@@ -14914,12 +15248,14 @@ impl S3SqliteDb {
                 &index_snap,
                 &object_tags_snap,
                 disk_cache.as_ref(),
+                None,
                 Some(&db_weak),
                 hotlist_enabled,
                 &prev_hot_ranges,
                 &prev_structural_pages,
                 &live_hot_pages,
             )
+            .map(|(r, _)| r)
         } else {
             inner.lock().compact_and_gc()
         }

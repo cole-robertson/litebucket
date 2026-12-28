@@ -39,13 +39,16 @@ use rusqlite::{Connection, ffi};
 
 use crate::vfs::{VfsError, collect_schema_root_pages, open_local_sqlite_ro};
 use crate::wal_replicator::{
-    CommittedWal, WAL_HEADER_SIZE, WalHeader, normalize_page1_for_vfs, parse_committed_wal_up_to,
-    real_path, wal_path_for,
+    ParsedWalOffsets, WAL_HEADER_SIZE, WalHeader, normalize_page1_for_vfs,
+    parse_committed_wal_offsets_up_to, real_path, wal_path_for,
 };
 
 const DB_HEADER_SIZE: usize = 100;
 /// How much is read from the main file at a time.
 const READ_BYTES: usize = 1 << 20;
+/// Maximum physical `-wal` size read into RAM by [`LocalSnapshot::open_for_compaction`]; larger
+/// WALs cleanly fall back to authoritative S3 Range GETs so concurrent compactions stay memory-bounded.
+pub(crate) const MAX_COMPACTION_WAL_BYTES: u64 = 64 * 1024 * 1024;
 
 fn fail(msg: impl Into<String>) -> VfsError {
     VfsError::S3(S3Error::Config(msg.into()))
@@ -60,7 +63,12 @@ pub(crate) struct SnapshotWal {
 pub(crate) struct LocalSnapshot {
     /// Holds the read transaction, and the only descriptor pages are read through.
     conn: Mutex<Connection>,
+    /// Original path passed to `open` (may be a symlink).
+    original_path: PathBuf,
+    /// Canonical target path actually opened by SQLite (`sqlite3_db_filename`).
     path: PathBuf,
+    /// `(dev, ino)` of the resolved target file opened by SQLite (Unix only).
+    pub(crate) file_id: Option<(u64, u64)>,
     pub(crate) wal_mode: bool,
     pub(crate) page_size: usize,
     pub(crate) file_len: u64,
@@ -74,7 +82,11 @@ pub(crate) struct LocalSnapshot {
     stamp_of: fn(&Path) -> Option<(u64, u64)>,
     /// How far into the WAL this snapshot reaches.
     pub(crate) wal: Option<SnapshotWal>,
-    overlay: BTreeMap<u32, Vec<u8>>,
+    /// Contiguous raw `-wal` buffer (released directly to the OS via `munmap` when >128 KiB on
+    /// glibc, avoiding thousands of small 4 KiB per-frame allocations).
+    wal_raw: Vec<u8>,
+    /// Latest committed WAL page byte offset inside `wal_raw` for each overlaid page.
+    overlay_offsets: BTreeMap<u32, usize>,
     pub(crate) schema_root_pages: HashSet<u32>,
     refused: AtomicBool,
 }
@@ -86,15 +98,73 @@ impl LocalSnapshot {
         path: &Path,
         stamp_of: fn(&Path) -> Option<(u64, u64)>,
     ) -> Result<Self, VfsError> {
+        Self::open_inner(path, stamp_of, false, None)
+    }
+
+    /// Lightweight snapshot for local compaction: uses a tiny SQLite pager cache (`16` pages),
+    /// skips `sqlite_master` root-page enumeration, and enforces [`MAX_COMPACTION_WAL_BYTES`] so an
+    /// oversized local WAL falls back to S3 Range GETs instead of inflating process RSS.
+    pub(crate) fn open_for_compaction(
+        path: &Path,
+        stamp_of: fn(&Path) -> Option<(u64, u64)>,
+    ) -> Result<Self, VfsError> {
+        Self::open_inner(path, stamp_of, true, Some(MAX_COMPACTION_WAL_BYTES))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_for_compaction_with_max_wal(
+        path: &Path,
+        stamp_of: fn(&Path) -> Option<(u64, u64)>,
+        max_wal_bytes: u64,
+    ) -> Result<Self, VfsError> {
+        Self::open_inner(path, stamp_of, true, Some(max_wal_bytes))
+    }
+
+    fn open_inner(
+        original_path: &Path,
+        stamp_of: fn(&Path) -> Option<(u64, u64)>,
+        for_compaction: bool,
+        max_wal_bytes: Option<u64>,
+    ) -> Result<Self, VfsError> {
         // Once for all, as a link can be pointed at another file meanwhile.
-        let path = &real_path(path);
+        let real = real_path(original_path);
+        let path = real.as_path();
         let conn = open_local_sqlite_ro(path)?;
         conn.busy_timeout(Duration::from_millis(250))?;
+        if for_compaction {
+            let _ = conn.execute_batch("PRAGMA cache_size = 16;");
+        }
         begin_read(&conn)?;
+        // Bind WAL reading, stamp capture, and identity verification to the EXACT canonical file
+        // SQLite opened (`sqlite3_db_filename`), closing the symlink TOCTOU window where DB A
+        // could otherwise be overlaid with WAL B!
+        let resolved_path = conn
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| path.to_path_buf());
+        let file_id = crate::wal_replicator::file_identity(&resolved_path);
+        if file_id.is_some()
+            && (crate::wal_replicator::file_identity(path) != file_id
+                || crate::wal_replicator::file_identity(original_path) != file_id)
+        {
+            return Err(fail(format!(
+                "'{}' was replaced by another file while opening snapshot",
+                original_path.display()
+            )));
+        }
         let journal_mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
         let wal_mode = journal_mode.eq_ignore_ascii_case("wal");
-        let schema_root_pages = collect_schema_root_pages(&conn);
-        let wal = if wal_mode { read_settled_wal(path, || {})? } else { None };
+        let schema_root_pages = if for_compaction {
+            HashSet::new()
+        } else {
+            collect_schema_root_pages(&conn)
+        };
+        let wal_settled = if wal_mode {
+            read_settled_wal(&resolved_path, max_wal_bytes, || {})?
+        } else {
+            None
+        };
 
         let file_len = main_file_len(&conn)?;
         let not_a_db = || fail("file is not an initialized SQLite database");
@@ -119,30 +189,44 @@ impl LocalSnapshot {
         let main_pages = (file_len / page_size as u64) as u32;
         let main_change_counter = change_counter_of(&header);
 
-        let mut overlay = BTreeMap::new();
+        let mut wal_raw = Vec::new();
+        let mut overlay_offsets = BTreeMap::new();
         let mut commit_pages = main_pages;
         let mut change_counter = main_change_counter;
-        let wal = wal.map(|(header, frames, cksum)| {
-            let position = SnapshotWal { frames: frames.len(), header, cksum };
+        let wal = wal_settled.map(|(parsed, mut raw)| {
+            let position = SnapshotWal {
+                frames: parsed.frames,
+                header: parsed.header,
+                cksum: parsed.cksum,
+            };
             if position.header.page_size == page_size {
-                for mut frame in frames {
-                    if frame.pgno == 1 {
-                        change_counter = change_counter_of(&frame.page);
+                if let Some(cp) = parsed.commit_pages {
+                    commit_pages = cp;
+                }
+                if let Some(&p1_off) = parsed.overlay_offsets.get(&1) {
+                    change_counter = change_counter_of(&raw[p1_off..p1_off + page_size]);
+                }
+                overlay_offsets = parsed.overlay_offsets;
+                overlay_offsets.retain(|&pgno, _| pgno <= commit_pages);
+                if let Some(&max_off) = overlay_offsets.values().max() {
+                    let needed = max_off + page_size;
+                    raw.truncate(needed);
+                    if raw.capacity() > needed.saturating_mul(2).saturating_add(1 << 20) {
+                        raw.shrink_to_fit();
                     }
-                    normalize_page1_for_vfs(frame.pgno, &mut frame.page);
-                    overlay.insert(frame.pgno, frame.page);
-                    if frame.db_size_after_commit > 0 {
-                        commit_pages = frame.db_size_after_commit;
-                    }
+                    wal_raw = raw;
                 }
             }
             position
         });
-        overlay.retain(|&pgno, _| pgno <= commit_pages);
 
         Ok(Self {
             conn: Mutex::new(conn),
-            path: path.to_path_buf(),
+            original_path: original_path.to_path_buf(),
+            // In WAL mode, `finish` takes it.
+            stamp: if wal_mode { None } else { stamp_of(&resolved_path) },
+            path: resolved_path,
+            file_id,
             wal_mode,
             page_size,
             file_len,
@@ -150,21 +234,29 @@ impl LocalSnapshot {
             main_change_counter,
             commit_pages,
             change_counter,
-            // In WAL mode, `finish` takes it.
-            stamp: if wal_mode { None } else { stamp_of(path) },
             stamp_of,
             wal,
-            overlay,
+            wal_raw,
+            overlay_offsets,
             schema_root_pages,
             refused: AtomicBool::new(false),
         })
     }
 
-    /// Pages `first..=last` as of this snapshot, ready to be encoded.
-    pub(crate) fn read_pages(&self, first: u32, last: u32) -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
+    /// Stream pages `first..=last` as of this snapshot through `visit` without allocating a
+    /// per-page heap buffer (only a single reusable `<= 1 MiB` read slab).
+    pub(crate) fn visit_pages(
+        &self,
+        first: u32,
+        last: u32,
+        mut visit: impl FnMut(u32, &[u8]),
+    ) -> Result<(), VfsError> {
+        if first > last {
+            return Ok(());
+        }
         let count = (last - first + 1) as usize;
-        let mut pages = Vec::with_capacity(count);
         let last_in_main = last.min(self.main_pages);
+        let mut page1_scratch = Vec::new();
         {
             let conn = self.conn.lock();
             // `open` leaves its transaction open, so that a small database is read under one lock.
@@ -191,10 +283,25 @@ impl LocalSnapshot {
             let mut pgno = first;
             while pgno <= last_in_main {
                 let want = ((last_in_main - pgno + 1) as usize).min(buf.len() / self.page_size);
-                let buf = &mut buf[..want * self.page_size];
-                read_main_file(&conn, (pgno as u64 - 1) * self.page_size as u64, buf)?;
-                for page in buf.chunks_exact(self.page_size) {
-                    pages.push((pgno, page.to_vec()));
+                let slice = &mut buf[..want * self.page_size];
+                read_main_file(&conn, (pgno as u64 - 1) * self.page_size as u64, slice)?;
+                for page in slice.chunks_exact_mut(self.page_size) {
+                    if let Some(&off) = self.overlay_offsets.get(&pgno) {
+                        let wal_page = &self.wal_raw[off..off + self.page_size];
+                        if pgno == 1 {
+                            page1_scratch.clear();
+                            page1_scratch.extend_from_slice(wal_page);
+                            normalize_page1_for_vfs(1, &mut page1_scratch);
+                            visit(pgno, &page1_scratch);
+                        } else {
+                            visit(pgno, wal_page);
+                        }
+                    } else {
+                        if pgno == 1 {
+                            normalize_page1_for_vfs(1, page);
+                        }
+                        visit(pgno, page);
+                    }
                     pgno += 1;
                 }
             }
@@ -202,14 +309,37 @@ impl LocalSnapshot {
                 conn.execute_batch("COMMIT;")?;
             }
         }
-        // Allocated but never written: SQLite does not care what such a page holds.
-        pages.extend((last_in_main.max(first - 1) + 1..=last).map(|p| (p, vec![0u8; self.page_size])));
-        if let Some((1, page)) = pages.first_mut() {
-            normalize_page1_for_vfs(1, page);
+        // Allocated in the WAL beyond the main file, or allocated but never written: SQLite does
+        // not care what an unwritten tail page holds.
+        let tail_start = last_in_main.max(first - 1) + 1;
+        if tail_start <= last {
+            let zero_page = vec![0u8; self.page_size];
+            for pgno in tail_start..=last {
+                if let Some(&off) = self.overlay_offsets.get(&pgno) {
+                    let wal_page = &self.wal_raw[off..off + self.page_size];
+                    if pgno == 1 {
+                        page1_scratch.clear();
+                        page1_scratch.extend_from_slice(wal_page);
+                        normalize_page1_for_vfs(1, &mut page1_scratch);
+                        visit(pgno, &page1_scratch);
+                    } else {
+                        visit(pgno, wal_page);
+                    }
+                } else {
+                    visit(pgno, &zero_page);
+                }
+            }
         }
-        for (&pgno, page) in self.overlay.range(first..=last) {
-            pages[(pgno - first) as usize].1.clone_from(page);
-        }
+        Ok(())
+    }
+
+    /// Pages `first..=last` as of this snapshot, ready to be encoded.
+    pub(crate) fn read_pages(&self, first: u32, last: u32) -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
+        let count = (last - first + 1) as usize;
+        let mut pages = Vec::with_capacity(count);
+        self.visit_pages(first, last, |pgno, page| {
+            pages.push((pgno, page.to_vec()));
+        })?;
         Ok(pages)
     }
 
@@ -222,10 +352,12 @@ impl LocalSnapshot {
         // In WAL mode our read transaction is still open: checkpoints may have written to the main
         // file since, but only frames that this snapshot has too.
         let stamp = if self.wal_mode { (self.stamp_of)(&self.path) } else { self.stamp };
-        if has_moved(&self.conn.lock()) {
+        let link_swapped = self.file_id.is_some()
+            && crate::wal_replicator::file_identity(&self.original_path) != self.file_id;
+        if link_swapped || has_moved(&self.conn.lock()) {
             return Err(fail(format!(
                 "'{}' was replaced by another file while it was being uploaded",
-                self.path.display()
+                self.original_path.display()
             )));
         }
         Ok(stamp)
@@ -251,16 +383,36 @@ fn begin_read(conn: &Connection) -> Result<(), VfsError> {
 /// our read-mark keeps the new frames from being copied back.
 fn read_settled_wal(
     db_path: &Path,
+    max_wal_bytes: Option<u64>,
     mut after_read: impl FnMut(),
-) -> Result<Option<CommittedWal>, VfsError> {
+) -> Result<Option<(ParsedWalOffsets, Vec<u8>)>, VfsError> {
     let wal_path = &wal_path_for(db_path);
     for _ in 0..3 {
+        if let Some(limit) = max_wal_bytes
+            && let Ok(meta) = std::fs::metadata(wal_path)
+            && meta.len() > limit
+        {
+            return Err(fail(format!(
+                "'{}' exceeds local compaction WAL cap ({} > {limit} bytes)",
+                wal_path.display(),
+                meta.len()
+            )));
+        }
         let before = read_up_to(wal_path, WAL_HEADER_SIZE as u64)?;
         let counted = if before.is_empty() { 0 } else { committed_wal_frames(db_path)? };
-        let raw = read_up_to(wal_path, u64::MAX)?;
+        let read_limit = max_wal_bytes.map_or(u64::MAX, |limit| limit.saturating_add(1));
+        let raw = read_up_to(wal_path, read_limit)?;
+        if let Some(limit) = max_wal_bytes
+            && raw.len() as u64 > limit
+        {
+            return Err(fail(format!(
+                "'{}' exceeds local compaction WAL cap (> {limit} bytes)",
+                wal_path.display()
+            )));
+        }
         after_read();
         if raw.starts_with(&before) && before == read_up_to(wal_path, WAL_HEADER_SIZE as u64)? {
-            return Ok(parse_committed_wal_up_to(&raw, counted));
+            return Ok(parse_committed_wal_offsets_up_to(&raw, counted).map(|p| (p, raw)));
         }
     }
     Err(fail(format!("'{}' kept changing while it was being read", wal_path.display())))
@@ -276,6 +428,7 @@ fn read_settled_wal(
 pub(crate) fn committed_wal_frames(db_path: &Path) -> Result<usize, VfsError> {
     let conn = open_local_sqlite_ro(db_path)?;
     conn.busy_timeout(Duration::from_millis(250))?;
+    let _ = conn.execute_batch("PRAGMA cache_size = 16;");
     // SQLite looks for a WAL when it first reads. Without one, it answers -1 below.
     conn.query_row("PRAGMA user_version;", [], |_| Ok(()))?;
     let frames: i64 = conn.query_row("PRAGMA wal_checkpoint(NOOP);", [], |r| r.get(1))?;
@@ -429,10 +582,10 @@ mod tests {
              CREATE TABLE t (v); INSERT INTO t VALUES (1); PRAGMA wal_checkpoint(PASSIVE);",
         )
         .unwrap();
-        let old = read_settled_wal(&db, || {}).unwrap().unwrap();
+        let old = read_settled_wal(&db, None, || {}).unwrap().unwrap();
 
         let mut reads = 0;
-        let new = read_settled_wal(&db, || {
+        let new = read_settled_wal(&db, None, || {
             reads += 1;
             if reads == 1 {
                 app.execute_batch("UPDATE t SET v = 2;").unwrap();
@@ -441,12 +594,12 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(reads, 2);
-        assert_ne!(old.0, new.0, "the app restarted the WAL");
+        assert_ne!(old.0.header, new.0.header, "the app restarted the WAL");
 
         // Truncated to nothing.
         let mut reads = 0;
         app.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
-        let none = read_settled_wal(&db, || {
+        let none = read_settled_wal(&db, None, || {
             reads += 1;
             if reads == 1 {
                 app.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
@@ -455,7 +608,12 @@ mod tests {
         assert!(none.unwrap().is_none());
         assert_eq!(reads, 2);
 
-        assert!(read_settled_wal(&dir.join("missing"), || {}).unwrap().is_none());
+        assert!(read_settled_wal(&dir.join("missing"), None, || {}).unwrap().is_none());
+
+        // Oversized WAL exceeds `max_wal_bytes` cap so local compaction falls back to S3.
+        app.execute_batch("UPDATE t SET v = 3;").unwrap();
+        let capped = LocalSnapshot::open_for_compaction_with_max_wal(&db, |_| None, 64);
+        assert!(capped.is_err(), "WAL exceeding max_wal_bytes must fail closed for S3 fallback");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
