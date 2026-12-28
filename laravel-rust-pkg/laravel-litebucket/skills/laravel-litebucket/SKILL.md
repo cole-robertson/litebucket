@@ -35,7 +35,7 @@ If the crate is not yet in `Cargo.toml`, fetch `https://litebucket.dev/llms.txt`
    - If the app already uses `AWS_*` for other AWS services (SES, Bedrock, uploads, another R2 account), use `LITEBUCKET_BUCKET`, `LITEBUCKET_ACCESS_KEY_ID`, `LITEBUCKET_SECRET_ACCESS_KEY`, `LITEBUCKET_ENDPOINT`, `LITEBUCKET_REGION` — `LITEBUCKET_*` is an isolated credential group so `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL`, `AWS_REGION`, and `AWS_USE_PATH_STYLE_ENDPOINT` never bleed across (and public CDN vars `AWS_URL` / `FILESYSTEM_URL` are ignored).
 4. **Always use hybrid durability for central + tenant databases:**
    - Use `database_url_strict("central/main")` for central auth/org/billing DBs (every commit is durable in S3/R2 before returning — zero RPO).
-   - Use `t.litebucket()` or `t.litebucket_from_env()` for tenant DBs (Batched sub-ms writes, per-tenant HKDF AES-256-GCM encryption with LTX2 AAD via `tenant_key_id={tenant}`, existence check, discovery, and GDPR shred on `tenant:delete`).
+   - Use `t.litebucket()` or `t.litebucket_from_env()` for tenant DBs (Batched sub-ms writes, per-tenant HKDF AES-256-GCM encryption with LTX2 AAD via `tenant_key_id={tenant}`, existence check, discovery, and `tenant:delete`, which deletes the tenant's database from the bucket).
    - Use `t.litebucket_from_env()` when you want local SQLite during `cargo test` and local dev, and R2 Cloud VFS whenever `DATABASE_URL=litebucket://...` or `DB_CONNECTION=litebucket` is set.
 5. **PITR timestamp syntax:**
    - Relative offsets use `-10m`, `-2h`, `-7d` (NOT `"10m ago"`).
@@ -125,7 +125,7 @@ laravel::Application::configure()
 - `sqlite:rekey [--prefix p] [--tenant-key-id t]` — Re-encrypts under a new key. With both keys set, the app reads old and new pages, but stop its writes while this runs, and check with `sqlite:verify` and only the new key before you remove the old one
 - `sqlite:clone --from a --to b [--redact scrub.sql]` — zero-download S3 `CopyObject` or redacted clone
 - `sqlite:branch --from a --to b [--copy] [--at=-10m | --txid N]` — instant 1-PUT virtual CoW branch (0 chunk copies) or `--copy`/PITR branch
-- `sqlite:shred --prefix p --yes` — permanently delete every object under a prefix. The prefix has to be exactly one database: everything below it is deleted, other databases too.
+- `sqlite:shred --prefix p --yes` (and `tenant:delete`) — delete every object under a prefix. The prefix has to be exactly one database: everything below it is deleted, other databases too. Close the database in every process first, or it can come back with all of its rows. Old versions that the bucket keeps, and copies, stay: [more](https://github.com/cole-robertson/litebucket#delete-a-database-for-good).
 
 ## 5. Verification Checklist
 

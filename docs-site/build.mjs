@@ -523,7 +523,7 @@ section('multi-tenancy', 'Multi-tenancy', 'Multi-tenancy', 'One database per ten
   `Pair LiteBucket with <a href="${LINKS.tenanted}" rel="noopener">laravel-tenanted</a> and every tenant gets its own SQLite database under its own prefix, with its own encryption key.`,
   `
 ${code(SNIP_TENANCY, 'rust', 'src/main.rs')}
-<p><code>t.litebucket()</code> wires the tenant database URL, per-tenant HKDF encryption, existence check, discovery, and GDPR shred hooks for <code>tenants/{tenant}/main</code> in one call:</p>
+<p><code>t.litebucket()</code> wires the tenant database URL, per-tenant HKDF encryption, existence check, discovery, and <a href="#offboarding">deletion</a> for <code>tenants/{tenant}/main</code> in one call:</p>
 ${table(['Method', 'Prefix', 'When to use'], [
   ['<code>t.litebucket()</code>', '<code>tenants/{tenant}/main</code>', 'Default production multi-tenancy on S3 / R2.'],
   ['<code>t.litebucket_prefix("orgs")</code>', '<code>orgs/{tenant}/main</code>', 'Custom root prefix inside your bucket.'],
@@ -553,9 +553,10 @@ cargo run -- tenant:delete acme --force
 
 # Or any prefix directly
 cargo run -- sqlite:shred --prefix tenants/acme/main --yes`, 'bash')}
-${callout('Repeat it until it succeeds', '<p><strong>The prefix has to be exactly one database: everything below it is deleted, other databases too.</strong> An interrupted <code>shred</code> leaves objects behind, and nothing else removes them. For a legal deletion, repeat it until it reports success.</p>', 'warn')}
+${callout('Repeat it until it succeeds', '<p><strong>The prefix has to be exactly one database: everything below it is deleted, other databases too.</strong> An interrupted <code>shred</code> leaves objects behind, and nothing else removes them. For a legal deletion, repeat it until it reports success. To prove it, run it once more after the app has restarted everywhere: it then has to report <code>"deleted_objects": 0</code>.</p>', 'warn')}
+${callout('Close it first, or it comes back', '<p><strong>An app that still has the database open can write all of the old rows into the bucket again.</strong> The deletion and the app\'s commits say OK, there is no message, and the database can be opened as before. So close it in every process on every server, and make sure that nothing opens it again. If you aren\'t sure, restart the app everywhere, and run <code>shred</code> again.</p>', 'warn')}
 ${callout('Before you delete or replace a database', `<p>Stop every app that has the database open before you <code>shred</code> it, let <code>gc-branches</code> delete it, or replace it with <code>--force</code>, also with a nightly <code>push --force</code>. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and <code>integrity_check</code> doesn't find all of that. <strong>The replicator counts too</strong> (<code>litebucket replicate</code>, the gem's <code>litebucket-replicate</code>, or one that your app starts): if it runs while you <code>shred</code> its backup, it goes on and says OK, but the backup can't be restored any more. To get a good backup again <strong>as long as the live database file is there</strong>, stop it, run <code>shred</code> once more, and start it. <strong>If that file is gone, don't run <code>shred</code> again:</strong> it would delete the last copy. Try <code>litebucket pull</code> of v0.8.0 first (<code>cargo install litebucket --version 0.6.0 --root old</code>). <strong>As long as an app runs v0.8.0 or older, stop it before a <code>restore</code> too:</strong> it could write rows into the wrong table afterwards. With v0.8.1, a running app reads its tables again instead, and <code>PRAGMA schema_version</code> can then show it another number than the file has, also a negative one.</p>`, 'warn')}
-${callout('Versioned buckets', '<p>Shredding deletes every current object under the prefix and verifies none remain. If your bucket has object versioning enabled, the provider keeps noncurrent versions. Add a lifecycle rule that expires them so erasure is complete.</p>', 'warn')}
+${callout('What it doesn\'t delete', '<p><strong>Old versions of the files, if your bucket has versioning on:</strong> everything can be brought back from them. Add a lifecycle rule that lets them expire. <strong>Copies under other names:</strong> clones, branches made with <code>--copy</code>, files from <code>litebucket pull</code>, the backup that <code>litebucket replicate</code> makes of a local file, and backups of the whole bucket. <strong>The servers\' disk cache,</strong> if you use <code>disk_cache_persistent</code>. <a href="https://github.com/cole-robertson/litebucket#delete-a-database-for-good">How to find them</a>.</p>', 'warn')}
 <a class="family" href="${LINKS.tenanted}" rel="noopener"><span class="fam-logo">${TENANTED_LOGO}</span><span><strong>tenanted.dev</strong><span>Database-per-tenant multi-tenancy for Laravel for Rust: resolution, fail-closed guards, tenant-scoped cache, queues and files.</span></span>${ICON.arrow}</a>
 `);
 
@@ -681,7 +682,7 @@ ${table(['Command', 'What it does'], [
   ['<code>litebucket clone --from a --to b [--redact f.sql] [--force]</code>', 'Zero-copy or redacted clone.'],
   ['<code>litebucket branch --from a --to b [--copy] [--at ts | --txid N] [--force]</code>', 'Instant 1-PUT virtual CoW branch (0 chunk copies) or PITR/materialized branch.'],
   ['<code>litebucket rekey [--prefix p] [--tenant-key-id t]</code>', 'Re-encrypts under the new key.'],
-  ['<code>litebucket shred --prefix p --yes</code>', 'Permanently deletes every object under a prefix. The prefix has to be exactly one database: everything below it is deleted, other databases too.'],
+  ['<code>litebucket shred --prefix p --yes</code>', 'Deletes every object under a prefix. The prefix has to be exactly one database: everything below it is deleted, other databases too. <a href="#offboarding">Close it in every process first, or it comes back</a>.'],
 ])}
 <p>Also included: <code>run</code>, <code>init</code>, <code>bench</code>, <code>verify</code>, <code>compact</code>, <code>pitr</code>, <code>tail</code>, <code>forward</code>, <code>sync-local</code>, <code>replicate</code>, <code>serve-metrics</code> and <code>watch-compact</code>. Run <code>litebucket help</code> for usage.</p>
 
@@ -701,7 +702,7 @@ ${table(['Command', 'What it does'], [
   ['<code>sqlite:rekey [--prefix]</code>', 'Re-encrypts under the new key. Stop the app\'s writes first.'],
   ['<code>sqlite:clone --from a --to b [--redact f.sql] [--force]</code>', 'Zero-copy or redacted clone.'],
   ['<code>sqlite:branch --from a --to b [--copy] [--at ts | --txid N] [--force]</code>', 'Instant 1-PUT virtual CoW branch (0 chunk copies) or PITR/materialized branch.'],
-  ['<code>sqlite:shred --prefix p --yes</code>', 'Permanently deletes a prefix. The prefix has to be exactly one database: everything below it is deleted, other databases too.'],
+  ['<code>sqlite:shred --prefix p --yes</code>', 'Deletes every object under a prefix. The prefix has to be exactly one database: everything below it is deleted, other databases too. <a href="#offboarding">Close it in every process first, or it comes back</a>.'],
 ])}
 <p>Commands that open an encrypted database (<code>status</code>, <code>verify</code>, <code>compact</code>, <code>pitr</code>, <code>restore</code>, <code>rekey</code>, <code>clone</code>) also accept <code>--tenant-key-id &lt;tenant&gt;</code>, defaulting to <code>LITEBUCKET_TENANT_KEY_ID</code>. Relative times start with a dash, so write them as <code>--at=-10m</code>.</p>
 `);

@@ -757,8 +757,9 @@ pub fn s3_discover_tenants(
 
 /// Plug-and-play `laravel-tenanted` `on_delete` hook backed by S3/R2!
 ///
-/// Permanently shreds every LTX, snapshot, manifest, and lease object under the deleted tenant's
-/// prefix (GDPR-compliant offboarding).
+/// Deletes every LTX, snapshot, manifest, and lease object under the deleted tenant's prefix.
+/// Close the database in every process first: an app that still has it open can write all of
+/// the old rows into the bucket again, without a message. Old versions that the bucket keeps, and copies, stay.
 pub fn s3_shred_tenant(
     prefix_template: impl Into<String>,
 ) -> impl Fn(&str) -> laravel::Result<()> + Send + Sync + 'static {
@@ -825,7 +826,7 @@ pub trait LiteBucketTenancy {
     /// Store every tenant SQLite database on LiteBucket under `tenants/{tenant}/main`.
     ///
     /// Wires the `sqlx-sqlite`-compatible LiteBucket URL (with per-tenant HKDF `tenant_key_id`),
-    /// `check_exists`, `discover_tenants`, and GDPR `on_delete` shred hooks in one call.
+    /// `check_exists`, `discover_tenants`, and an `on_delete` hook that deletes the tenant's database ([`s3_shred_tenant`]).
     fn litebucket(&mut self) -> &mut Self;
 
     /// Store every tenant SQLite database on LiteBucket under `<prefix>/{tenant}/main`
@@ -4412,16 +4413,16 @@ impl SqliteBranch {
     }
 }
 
-/// `sqlite:shred` — permanently delete every S3/R2 object under `--prefix` or `--tenant` (GDPR offboarding).
+/// `sqlite:shred` — delete every S3/R2 object under `--prefix` or `--tenant`.
 #[derive(clap::Parser)]
-#[command(name = "sqlite:shred", about = "Permanently delete the LiteBucket database at --prefix (GDPR offboarding), and every other database below it")]
+#[command(name = "sqlite:shred", about = "Delete the LiteBucket database at --prefix from the bucket, and every other database below it. Old versions that the bucket keeps, and copies, stay")]
 pub struct SqliteShred {
     #[arg(long)]
     pub prefix: Option<String>,
     /// Tenant slug shortcut: auto-wires `--prefix tenants/<slug>/main`.
     #[arg(long)]
     pub tenant: Option<String>,
-    /// Really delete it. Stop every app that has the database open first, or it can write its old database back.
+    /// Really delete it. Stop every app that has the database open first, or it can write all of the old rows back, without a message.
     #[arg(long)]
     pub yes: bool,
 }

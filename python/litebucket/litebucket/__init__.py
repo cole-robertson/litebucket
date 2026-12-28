@@ -436,6 +436,11 @@ def prefix_exists(prefix: str) -> bool:
 
 
 def shred_prefix(prefix: str) -> dict[str, int]:
+    """Delete the database at ``prefix`` from the bucket, and every other one below it.
+
+    Close it in every process first: an app that still has it open can write all of the old rows into the
+    bucket again, without a message. Old versions that the bucket keeps, and copies, stay.
+    """
     n = int(_lib().litebucket_shred_prefix(prefix.encode("utf-8")))
     if n < 0:
         raise RuntimeError(last_error() or "shred_prefix failed")
