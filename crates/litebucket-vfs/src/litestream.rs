@@ -20,7 +20,7 @@ use serde::Serialize;
 use crate::crypto::EncryptionKey;
 use crate::ltx::LtxError;
 use crate::vfs::{
-    PushIntegrityCheck, PushOptions, VfsError, open_local_sqlite,
+    PushIntegrityCheck, PushOptions, VfsError, open_existing_local_sqlite,
     push_sqlite_file_with_options,
 };
 
@@ -388,7 +388,7 @@ where
         .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
     drop(file);
 
-    let conn = open_local_sqlite(out_path)?;
+    let conn = open_existing_local_sqlite(out_path)?;
     let check: String = conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
     if check != "ok" {
         return Err(VfsError::S3(S3Error::Config(format!(
@@ -659,7 +659,7 @@ fn encode_superfly_ltx_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vfs::{S3SqliteDb, S3VfsOptions};
+    use crate::vfs::{S3SqliteDb, S3VfsOptions, open_local_sqlite};
     use bytes::Bytes;
     use litebucket_cas::{ListedObject, ObjectData, S3MetricsSnapshot};
     use parking_lot::Mutex;

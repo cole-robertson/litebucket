@@ -33,7 +33,7 @@ use crate::vfs::{FrameState, frame_states};
 use crate::vfs::{
     BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, PushOptions, S3SqliteDb, S3VfsOptions, SnapshotManifest,
     VfsError, VfsStats, branch_pin_object_key, check_follows, commit_version, fetch_ltx_headers_batch_pub, new_life,
-    open_local_sqlite, parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_fork,
+    open_existing_local_sqlite, parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_fork,
     release_retired_branch_pins, txid_in_name, validate_snapshot_manifest,
 };
 
@@ -971,25 +971,9 @@ pub fn clone_sqlite_prefix_with_store_keys(
         _ => (None, None),
     };
 
-    let mut redacted = false;
-    if let Some(sql) = redact_sql
-        && !sql.trim().is_empty() {
-            let conn = open_local_sqlite(&tmp_path)?;
-            // Prevent redaction SQL from attaching external local DBs or other S3 tenant prefixes.
-            let _ = conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
-            let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
-            conn.execute_batch(sql)?;
-            // SQLite's `VACUUM` internally attaches a temporary database; re-allow 1 attachment for it.
-            let _ = conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 1);
-            conn.execute_batch("VACUUM;")?;
-            let check: String = conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
-            if check != "ok" {
-                return Err(VfsError::S3(S3Error::Config(format!(
-                    "redaction script left corrupt DB ({check})"
-                ))));
-            }
-            redacted = true;
-        }
+    if has_redact {
+        redact(&tmp_path, redact_sql.unwrap_or_default())?;
+    }
 
     let opts = PushOptions { force, encryption_key: dst_encryption_key, ..Default::default() };
     let push = push_sqlite_file_with_fork(Arc::clone(&store), to_prefix, &tmp_path, opts, fork)?;
@@ -1017,7 +1001,7 @@ pub fn clone_sqlite_prefix_with_store_keys(
         dest_prefix: to_prefix.to_string(),
         source_txid: pull.txid,
         source_timestamp_iso: source_ts,
-        redacted,
+        redacted: has_redact,
         zero_copy: false,
         virtual_branch: false,
         commit_pages: push.commit_pages,
@@ -4238,6 +4222,23 @@ pub fn merge_branch_with_store_opts(
         tables_skipped: plan.tables_skipped,
         conflicts: plan.conflicts,
     })
+}
+
+/// Runs a redaction script on a copy of the database.
+pub(crate) fn redact(copy: &Path, sql: &str) -> Result<(), VfsError> {
+    let conn = open_existing_local_sqlite(copy)?;
+    // Prevent redaction SQL from attaching external local DBs or other S3 tenant prefixes.
+    let _ = conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
+    let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
+    conn.execute_batch(sql)?;
+    // SQLite's `VACUUM` internally attaches a temporary database; re-allow 1 attachment for it.
+    let _ = conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 1);
+    conn.execute_batch("VACUUM;")?;
+    let check: String = conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+    if check != "ok" {
+        return Err(VfsError::S3(S3Error::Config(format!("redaction script left corrupt DB ({check})"))));
+    }
+    Ok(())
 }
 
 pub fn read_redact_sql(path: &Path) -> Result<String, VfsError> {
