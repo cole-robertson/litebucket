@@ -193,4 +193,21 @@ fn a_branch_never_takes_the_file_of_one_in_other_capitals() {
     r.shred_branch("try").unwrap();
     r.branch("main", "TRY", None, None, true).unwrap();
     assert_eq!(rows("TRY"), "ok old=4000");
+
+    // An older version may have made both. Whichever goes first, the file stays for the other one.
+    for (gone, stays) in [("one", "ONE"), ("TWO", "two")] {
+        r.branch("main", &stays.to_lowercase(), None, None, false).unwrap();
+        run(&r, &stays.to_lowercase(), "UPDATE t SET v = 'work'");
+        r.branch("main", "another", None, None, false).unwrap();
+        let list = Connection::open(r.catalog_dir().join("catalog.sqlite3")).unwrap();
+        list.execute("UPDATE branches SET name = upper(?1) WHERE name = 'another'", [stays]).unwrap();
+        if one_file {
+            let said = r.branch("main", stays, None, None, true).unwrap_err().to_string();
+            assert!(said.contains(&format!("'{stays}' would have the same file as '{gone}'")), "{said}");
+            r.shred_branch(gone).unwrap();
+            assert_eq!(rows(stays), "ok work=4000");
+        }
+        r.shred_branch(stays).unwrap();
+        assert!(r.open_branch_conn(stays).is_err());
+    }
 }
