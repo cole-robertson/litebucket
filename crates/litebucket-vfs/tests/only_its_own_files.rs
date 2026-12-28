@@ -1995,7 +1995,7 @@ fn shred_takes_a_branch_along_whose_own_parent_is_gone() {
     assert!(b.objects.lock().is_empty());
 }
 
-/// Up to v0.8.3, a branch noted its origin as somebody typed it. Once it reads nothing of its parent any more, nothing else says so.
+/// Up to v0.8.1, a branch noted its origin as somebody typed it. Once it reads nothing of its parent any more, nothing else says so.
 #[test]
 fn a_branch_of_a_typed_name_is_a_branch_all_the_same() {
     let b = Arc::new(Bucket::default());
