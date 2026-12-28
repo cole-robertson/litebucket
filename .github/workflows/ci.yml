@@ -163,6 +163,9 @@ jobs:
         run: cargo build --release -p litebucket-sim
       - name: Run 11-world deterministic simulation (550 seeds)
         run: ./target/release/litebucket-sim run --world all
+      # 50 seeds per world didn't show what #205 changed here: 7 of 1,500 did.
+      - name: Run 1,500 more seeds of the batched world
+        run: seq 1000 125 2375 | xargs -P 4 -I{} sh -c './target/release/litebucket-sim run --world batched --seeds {}..$(({}+124))'
       - name: Replay the seeds that once found a bug
         run: ./target/release/litebucket-sim regressions
       - name: Verify 28/28 fault-injection mutants killed
