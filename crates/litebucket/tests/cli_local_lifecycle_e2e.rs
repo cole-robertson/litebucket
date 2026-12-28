@@ -566,3 +566,64 @@ fn cli_sql_rw_never_creates_a_branch_but_still_creates_a_new_database() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Both sides have run a migration, and a row differs in the new column. Somebody types what stands on stderr, with a key that needs quotes.
+#[test]
+fn what_a_refusal_after_a_migration_says_can_be_typed() {
+    let dir = std::env::temp_dir().join(format!("lb-after-migration-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The name of the table begins with a space, and the key is full of quotes.
+    const KEY: &str = r#"it''s = "1" $HOME"#;
+    for command in ["merge", "pr", "changeset"] {
+        for (all, value) in [(false, "branch"), (true, "branch"), (false, "target")] {
+            let db = dir.join(format!("{command}-{all}-{value}.sqlite3"));
+            let db_s = db.to_str().unwrap();
+            let sql = |path: &str, sql: &str| Connection::open(path).unwrap().execute_batch(sql).unwrap();
+            sql(db_s, &format!("CREATE TABLE \" t\" (id TEXT PRIMARY KEY, a TEXT); INSERT INTO \" t\" VALUES ('{KEY}', 'a'), ('2', 'b')"));
+            let run = |args: &[&str]| {
+                let (ok, out, err) = run_cli(args);
+                (ok, serde_json::from_str::<Value>(&out).unwrap_or(Value::Null), err)
+            };
+            assert!(run(&["init", db_s]).0);
+            let (_, branch, err) = run(&["branch", db_s, "--to", "work"]);
+            let work = branch["path"].as_str().unwrap_or_else(|| panic!("{err}"));
+            sql(work, r#"ALTER TABLE " t" ADD COLUMN x TEXT; UPDATE " t" SET x = 'branch'"#);
+            sql(db_s, r#"ALTER TABLE " t" ADD COLUMN x TEXT; UPDATE " t" SET x = 'target'"#);
+
+            // Merges, with more options at the end. `None`: refused, with what stands on stderr.
+            let merge = |more: &str| -> Option<String> {
+                let first = match command {
+                    "merge" => format!("merge '{db_s}' --from work"),
+                    "pr" => {
+                        let (_, pr, err) = run(&["pr", "create", db_s, "--from", "work", "--title", "t"]);
+                        format!("pr merge '{db_s}' --id {}", pr["id"].as_str().unwrap_or_else(|| panic!("{err}")))
+                    }
+                    _ => format!("changeset create '{db_s}' --from work"),
+                };
+                let typed = |line: &str| Command::new("sh").arg("-c").arg(format!("'{}' {line}", env!("CARGO_BIN_EXE_litebucket"))).output().unwrap();
+                let mut out = typed(&format!("{first} {more}"));
+                if command == "changeset" {
+                    let id = serde_json::from_slice::<Value>(&out.stdout).unwrap()["id"].as_str().unwrap().to_string();
+                    out = typed(&format!("changeset apply '{db_s}' --id {id} --bound"));
+                }
+                (!out.status.success()).then(|| String::from_utf8(out.stderr).unwrap())
+            };
+            let said = merge("").unwrap();
+            assert!(said.contains("[litebucket] nobody knows which side has changed  t:{") && said.contains(" and 1 more, because both sides ran a migration."), "{said}");
+            assert!(said.contains("create the changeset again") == (command == "changeset"), "{said}");
+            let advice = if all { said.split(" For all: ").nth(1) } else { said.split("For this row: ").nth(1).unwrap().split(" For all: ").next() };
+            let advice = advice.unwrap().trim().replace("branch-wins", &format!("{value}-wins"));
+            let mut typed = advice.clone();
+            if !all {
+                // One row is decided, and the next refusal is about the other one.
+                let said = merge(&typed).unwrap();
+                assert!(!said.contains(" more, because"), "{said}");
+                typed += &format!(" {}", said.split("For this row: ").nth(1).unwrap().split(" For all: ").next().unwrap().replace("branch-wins", &format!("{value}-wins")));
+            }
+            assert_eq!(merge(&typed), None, "{command}: {typed}");
+            let there: String = Connection::open(&db).unwrap().query_row(r#"SELECT group_concat(x) FROM " t""#, [], |r| r.get(0)).unwrap();
+            assert_eq!(there, format!("{value},{value}"), "{command}: {typed}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

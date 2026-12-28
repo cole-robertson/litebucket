@@ -87,24 +87,35 @@ fn a_commit_to_the_branch_during_its_merge_is_never_merged_in_part() {
     assert!(wrong.is_empty(), "one of two rows of a transaction was merged: {wrong:#?}");
 }
 
-/// `id INTEGER PRIMARY KEY` is the rowid, `id INT PRIMARY KEY` is not. When main was rebuilt from the first
-/// to the second, the branch's rowid ranges say nothing about main's rows.
+/// `id INTEGER PRIMARY KEY` is the rowid. With `DESC` behind it, or as `id INT PRIMARY KEY`, it is not. When main was rebuilt from the
+/// first to one of these, the branch's rowid ranges say nothing about main's rows.
 #[test]
 fn a_target_with_a_rebuilt_key_still_gets_every_change() {
-    for dry_run in [true, false] {
-        let (_dir, db, repo, work) = repo("INTEGER PRIMARY KEY");
-        exec(&work, "DELETE FROM t WHERE id = 10; UPDATE t SET v = 'branch' WHERE id = 1000");
-        exec(
-            &db,
-            "CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, pad TEXT);
-             INSERT INTO t2 SELECT * FROM t ORDER BY id DESC; DROP TABLE t; ALTER TABLE t2 RENAME TO t;",
-        );
-        let opts = LogicalMergeOptions { dry_run, ..Default::default() };
-        let r = repo.merge("work", "main", None, &opts).unwrap();
-        assert_eq!((r.rows_deleted, r.rows_updated, r.conflicts.len()), (1, 1, 0), "dry run: {dry_run}");
-        if !dry_run {
-            assert_eq!(one::<i64>(&db, "SELECT count(*) FROM t WHERE id = 10"), 0);
-            assert_eq!(one::<String>(&db, "SELECT v FROM t WHERE id = 1000"), "branch");
+    for (key, merges) in [("INTEGER PRIMARY KEY DESC", true), ("INT PRIMARY KEY", false)] {
+        for dry_run in [true, false] {
+            let (_dir, db, repo, work) = repo("INTEGER PRIMARY KEY");
+            exec(&work, "DELETE FROM t WHERE id = 10; UPDATE t SET v = 'branch' WHERE id = 1000");
+            exec(
+                &db,
+                &format!(
+                    "CREATE TABLE t2 (id {key}, v TEXT, pad TEXT);
+                     INSERT INTO t2 SELECT * FROM t ORDER BY id DESC; DROP TABLE t; ALTER TABLE t2 RENAME TO t;"
+                ),
+            );
+            assert_eq!(one::<i64>(&db, "SELECT rowid FROM t WHERE id = 10"), 1991, "{key} is the rowid");
+            let opts = LogicalMergeOptions { dry_run, ..Default::default() };
+            let r = repo.merge("work", "main", None, &opts).unwrap();
+            let there = |sql: &str| one::<i64>(&db, &format!("SELECT count(*) FROM t WHERE {sql}"));
+            if merges {
+                assert_eq!((r.rows_deleted, r.rows_updated, r.conflicts.len()), (1, 1, 0), "{key}, dry run: {dry_run}");
+            } else {
+                // The key has another type, and then the whole table is refused.
+                assert!(!r.applied && r.conflicts.len() == 1, "{r:?}");
+                assert_eq!((r.conflicts[0].kind.as_str(), r.conflicts[0].table.as_str()), ("schema_conflict", "t"));
+                assert!(r.conflicts[0].detail.as_ref().unwrap().contains("target altered table 't' incompatibly while branch modified its rows"), "{r:?}");
+            }
+            let merged = i64::from(merges && !dry_run);
+            assert_eq!((there("id = 10"), there("id = 1000 AND v = 'branch'"), there("v = 'v'")), (1 - merged, merged, 2000 - 2 * merged), "{key}, dry run: {dry_run}");
         }
     }
 }

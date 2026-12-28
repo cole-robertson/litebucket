@@ -1647,7 +1647,14 @@ fn compute_table_row_diff(
     base_tbl: Option<&TableSnapshot>,
     branch_tbl: Option<&TableSnapshot>,
     max_rows: usize,
+    has_default: impl Fn(&str) -> bool,
 ) -> Option<TableRowDiff> {
+    // A migration isn't a change to every row: `schema_changed` tells about the table. A column that's only new, and has nothing in it,
+    // isn't one either. If it has a default, or an old column is gone, it can be somebody's change.
+    let only_new: Vec<bool> = base_tbl.zip(branch_tbl).map_or(Vec::new(), |(b, br)| {
+        let gone = b.columns.iter().any(|c| !br.columns.contains(c));
+        br.columns.iter().map(|c| !gone && !b.columns.contains(c) && !has_default(c)).collect()
+    });
     let pk_columns = branch_tbl
         .or(base_tbl)
         .map(|t| t.pk_columns.clone())
@@ -1703,24 +1710,17 @@ fn compute_table_row_diff(
             (Some(before_vals), Some(after_vals)) => {
                 let b_cols = &base_tbl.unwrap().columns;
                 let br_cols = &branch_tbl.unwrap().columns;
-                let same = b_cols == br_cols && before_vals == after_vals;
-                if !same {
+                let changed = |i: usize| match b_cols.iter().position(|c| *c == br_cols[i]) {
+                    Some(before) => before_vals[before] != after_vals[i],
+                    None => !only_new[i] || after_vals[i] != SqlVal::Null,
+                };
+                if (0..br_cols.len()).any(changed) {
                     modified += 1;
                     if changes.len() < max_rows {
                         let before_map = row_to_json_map(b_cols, before_vals);
                         let after_map = row_to_json_map(br_cols, after_vals);
-                        let mut col_names: BTreeSet<&str> = BTreeSet::new();
-                        for c in b_cols {
-                            col_names.insert(c.as_str());
-                        }
-                        for c in br_cols {
-                            col_names.insert(c.as_str());
-                        }
-                        let changed_columns: Vec<String> = col_names
-                            .into_iter()
-                            .filter(|c| before_map.get(*c) != after_map.get(*c))
-                            .map(|c| c.to_string())
-                            .collect();
+                        let mut changed_columns: Vec<String> = (0..br_cols.len()).filter(|i| changed(*i)).map(|i| br_cols[i].clone()).collect();
+                        changed_columns.sort();
                         changes.push(RowChange {
                             kind: "modified".into(),
                             pk: pk_to_json_map(&pk_columns, pk),
@@ -1833,6 +1833,7 @@ pub fn diff_connections_scoped(
             &branch_snaps,
             dirty_row_scopes_hint,
             cap,
+            branch_conn,
             base_conn.zip(branch_conn),
         )?;
     } else {
@@ -1912,6 +1913,7 @@ pub(crate) fn diff_table_snapshots(
     branch_snaps: &BTreeMap<String, TableSnapshot>,
     dirty_row_scopes_hint: Option<&BTreeMap<String, TableRowScope>>,
     cap: usize,
+    branch_conn: Option<&Connection>,
     count_on: Option<(&Connection, &Connection)>,
 ) -> Result<(Vec<TableDiffEntry>, Vec<TableRowDiff>), VfsError> {
     let mut changed_tables = Vec::new();
@@ -1923,7 +1925,11 @@ pub(crate) fn diff_table_snapshots(
     for name in scan_names {
         let b_opt = base_snaps.get(&name);
         let br_opt = branch_snaps.get(&name);
-        let rdiff = compute_table_row_diff(&name, b_opt, br_opt, cap);
+        let has_default = |column: &str| {
+            let sql = "SELECT dflt_value IS NOT NULL FROM pragma_table_info(?1) WHERE name = ?2";
+            branch_conn.is_none_or(|c| c.query_row(sql, [name.as_str(), column], |r| r.get(0)).unwrap_or(true))
+        };
+        let rdiff = compute_table_row_diff(&name, b_opt, br_opt, cap, has_default);
         let has_row_changes = rdiff.is_some();
         if let Some(rd) = rdiff {
             row_diffs.push(rd);
@@ -2358,6 +2364,77 @@ pub(crate) fn widen_non_rowid_pk_scopes(
     Ok(())
 }
 
+/// Not known. SQLite stores no NaN, so this is different from every value in a row.
+const UNKNOWN: SqlVal = SqlVal::Real(f64::NAN);
+
+fn is_unknown(value: &SqlVal) -> bool {
+    matches!(value, SqlVal::Real(f) if f.is_nan())
+}
+
+/// How many of the first columns are still what they were before a migration. `None`: it can't be said, and the table isn't merged.
+///
+/// Nobody has written down the statements of a migration, and the names alone say little: a column can have got the name of another
+/// one, or can have been dropped and added again. So only two things count as plain: something was added at the end, or one column has a
+/// new name. What stands behind that one can also have been dropped and added again.
+fn known_columns(old_conn: &Connection, new_conn: &Connection, table: &str, key: &[String]) -> Result<Option<usize>, VfsError> {
+    type Column = (String, (String, bool, Option<String>));
+    let read = |conn: &Connection| -> Result<Vec<Column>, VfsError> {
+        let mut stmt = conn.prepare("SELECT name, type, \"notnull\", dflt_value FROM pragma_table_info(?1) ORDER BY cid")?;
+        let rows = stmt.query_map([table], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    };
+    let (old, new) = (read(old_conn)?, read(new_conn)?);
+    let same_names = old.iter().zip(&new).take_while(|(old, new)| old.0 == new.0).count();
+    let names = |columns: &[Column]| columns.iter().skip(same_names + 1).map(|c| c.0.clone()).collect::<Vec<_>>();
+    let same_key = old.iter().zip(&new).all(|(old, new)| !key.contains(&old.0) || old == new);
+    // The last one can have been dropped and added again with another definition. Behind a new name, that goes for all before it, too.
+    let added = same_names == old.len() && old.last() == new.get(same_names - 1);
+    let renamed = old.len() == new.len() && names(&old) == names(&new) && old[..same_names] == new[..same_names];
+    Ok((same_key && (added || renamed)).then_some(same_names))
+}
+
+/// For a table as a whole: nobody knows what its rows had before, and so nothing in it is merged.
+fn not_mergeable(table: &str, detail: String) -> MergeConflict {
+    MergeConflict {
+        table: table.into(),
+        kind: "schema_conflict".into(),
+        pk: None,
+        conflict_key: Some(format!("{table}:__schema__")),
+        conflicting_columns: Vec::new(),
+        base_row: None,
+        target_row: None,
+        branch_row: None,
+        detail: Some(detail),
+        resolution: "unresolved".into(),
+    }
+}
+
+/// The rows of `base` with the columns that both sides have after the same migration.
+///
+/// For a column that isn't certainly the same one, there is no value from before. If both sides have the same now, that's it. If not,
+/// it's [`UNKNOWN`], and so the row is a conflict.
+fn rows_before_migration(base: &TableSnapshot, target: &TableSnapshot, branch: &TableSnapshot, known: usize) -> TableSnapshot {
+    let mut same: Vec<bool> = (0..branch.columns.len()).map(|i| i < known).collect();
+    let both = |pk| target.rows.get(pk).zip(branch.rows.get(pk));
+    let rows: Vec<_> = base.rows.iter().map(|(pk, row)| (pk, row, both(pk))).collect();
+    for (i, same) in same.iter_mut().enumerate() {
+        // If both sides have the same other value, the migration has written it, or it's another column after all.
+        *same = *same && rows.iter().all(|(_, row, now)| now.is_none_or(|(t, br)| t[i] != br[i] || row[i] == br[i]));
+    }
+    let before = rows.into_iter().map(|(pk, row, now)| {
+        let agreed = |i: usize| now.filter(|(t, br)| t[i] == br[i]).map_or(UNKNOWN, |(t, _)| t[i].clone());
+        (pk.clone(), (0..same.len()).map(|i| if same[i] { row[i].clone() } else { agreed(i) }).collect())
+    });
+    let rows = before.collect();
+    TableSnapshot {
+        ddl: branch.ddl.clone(),
+        columns: branch.columns.clone(),
+        pk_columns: branch.pk_columns.clone(),
+        uses_rowid: branch.uses_rowid,
+        rows,
+    }
+}
+
 /// Compute a pure logical 3-way merge plan from `(base_conn, target_conn, branch_conn)`.
 ///
 /// Supports:
@@ -2468,6 +2545,9 @@ pub(crate) fn plan_three_way_merge_inner(
         }
     }
 
+    // It can have a new name on both sides.
+    let gone_on_both = base_meta.keys().find(|t| !target_meta.contains_key(*t) && !branch_meta.contains_key(*t));
+
     for name in scan_tables {
         let b_opt = base_snaps.get(&name);
         let t_opt = target_snaps.get(&name);
@@ -2494,7 +2574,17 @@ pub(crate) fn plan_three_way_merge_inner(
 
             // Both target and branch created a table with the same name.
             (None, Some(t), Some(br)) => {
-                if t.ddl != br.ddl {
+                if let Some(gone) = gone_on_both
+                    && t.ddl == br.ddl
+                    && t.rows != br.rows
+                {
+                    has_schema_conflict = true;
+                    has_unresolved_conflict = true;
+                    conflicts.push(not_mergeable(&name, format!(
+                        "both sides have a new table '{name}', and the table '{gone}' is gone. If that's the same one with a new name, a row that one side has deleted would come back. \
+                         Its rows differ. Make a new branch after the migration"
+                    )));
+                } else if t.ddl != br.ddl {
                     has_schema_conflict = true;
                     has_unresolved_conflict = true;
                     conflicts.push(MergeConflict {
@@ -2642,9 +2732,11 @@ pub(crate) fn plan_three_way_merge_inner(
                     if table_snapshots_equal(b, br) {
                         continue;
                     }
+                    // Without a key, a row only has its number, and a table that was made anew counts from 1 again.
                     let cols_compat = t.pk_columns == b.pk_columns
-                        && t.uses_rowid == b.uses_rowid
-                        && b.columns.iter().all(|c| t.columns.contains(c));
+                        && !t.uses_rowid
+                        && !b.uses_rowid
+                        && known_columns(base_conn, target_conn, &name, &b.pk_columns)? == Some(b.columns.len());
                     if !cols_compat {
                         has_schema_conflict = true;
                         has_unresolved_conflict = true;
@@ -2658,7 +2750,7 @@ pub(crate) fn plan_three_way_merge_inner(
                             target_row: None,
                             branch_row: None,
                             detail: Some(format!(
-                                "target altered table '{name}' incompatibly while branch modified its rows"
+                                "target altered table '{name}' incompatibly while branch modified its rows. Make a new branch after the migration"
                             )),
                             resolution: "unresolved".into(),
                         });
@@ -2666,6 +2758,54 @@ pub(crate) fn plan_three_way_merge_inner(
                     }
                 }
 
+                // Both sides have run the same migration.
+                let before = b;
+                let migrated;
+                let b = if b.ddl != br.ddl {
+                    let known = if b.uses_rowid || br.uses_rowid {
+                        // A row only has its number, and a table that was made anew counts from 1 again.
+                        Err("It has no primary key, so nobody knows which rows belong together".to_string())
+                    } else if b.pk_columns != br.pk_columns {
+                        Err("It has another primary key, so nobody knows which rows belong together".to_string())
+                    } else if let Some(gone) = gone_on_both {
+                        Err(format!("The table '{gone}' is gone, so nobody knows whether '{name}' is another table that got its name"))
+                    } else {
+                        known_columns(base_conn, branch_conn, &name, &b.pk_columns)?
+                            .ok_or("More has changed than one name or columns at the end, so nobody knows what a row had before".to_string())
+                    };
+                    migrated = match known {
+                        Ok(known) => rows_before_migration(b, t, br, known),
+                        Err(_) if t.rows == br.rows => continue,
+                        Err(why) => {
+                            has_schema_conflict = true;
+                            has_unresolved_conflict = true;
+                            conflicts.push(not_mergeable(&name, format!(
+                                "both sides ran a migration on table '{name}', and its rows differ. {why}. Make a new branch after the migration"
+                            )));
+                            continue;
+                        }
+                    };
+                    &migrated
+                } else {
+                    b
+                };
+                // A conflict only because of that is one of its own kind.
+                let not_known = |row: Option<&Vec<SqlVal>>, columns: &[String], open: bool| {
+                    let unknown = br.columns.iter().zip(row.into_iter().flatten()).filter(|(c, v)| is_unknown(v) && (columns.is_empty() || columns.contains(c)));
+                    let unknown: Vec<&str> = unknown.map(|(c, _)| c.as_str()).collect();
+                    let what_to_do = if open {
+                        ". Make a new branch after the migration, or choose a side: `--resolve` with this conflict_key, or `--on-conflict` for all such rows. \
+                         In the packages, that's `conflict_overrides` and `on_conflict` (Node: `conflictOverrides` and `onConflict`). A changeset has to get it when it's created"
+                    } else {
+                        ""
+                    };
+                    (!unknown.is_empty()).then(|| {
+                        format!(
+                            "both sides ran a migration on table '{name}', so nobody knows what this row had in {} before, and which side has changed it{what_to_do}",
+                            unknown.join(", ")
+                        )
+                    })
+                };
                 let t_col_positions: Vec<usize> = br
                     .columns
                     .iter()
@@ -2827,16 +2967,17 @@ pub(crate) fn plan_three_way_merge_inner(
                                 "branch_wins"
                             }
                         };
+                        let detail = not_known(Some(b_vals), &conflicting_cols, eff_policy == MergeConflictPolicy::Fail);
                         conflicts.push(MergeConflict {
                             table: name.clone(),
-                            kind: "column_update_update".into(),
+                            kind: if detail.is_some() { "after_migration" } else { "column_update_update" }.into(),
                             pk: Some(pk_map),
                             conflict_key: Some(ckey),
                             conflicting_columns: conflicting_cols,
-                            base_row: Some(row_to_json_map(&b.columns, b_vals)),
+                            base_row: before.rows.get(pk).map(|v| row_to_json_map(&before.columns, v)),
                             target_row: t_row.map(|v| row_to_json_map(&t.columns, v)),
                             branch_row: Some(row_to_json_map(&br.columns, br_vals)),
-                            detail: None,
+                            detail,
                             resolution: resolution.into(),
                         });
                         continue;
@@ -2900,16 +3041,17 @@ pub(crate) fn plan_three_way_merge_inner(
                             "branch_wins"
                         }
                     };
+                    let detail = not_known(b_row, &[], eff_policy == MergeConflictPolicy::Fail);
                     conflicts.push(MergeConflict {
                         table: name.clone(),
-                        kind: kind.into(),
+                        kind: if detail.is_some() { "after_migration" } else { kind }.into(),
                         pk: Some(pk_map),
                         conflict_key: Some(ckey),
                         conflicting_columns: Vec::new(),
-                        base_row: b_row.map(|v| row_to_json_map(&b.columns, v)),
+                        base_row: before.rows.get(pk).map(|v| row_to_json_map(&before.columns, v)),
                         target_row: t_row.map(|v| row_to_json_map(&t.columns, v)),
                         branch_row: br_row.map(|v| row_to_json_map(&br.columns, v)),
-                        detail: None,
+                        detail,
                         resolution: resolution.into(),
                     });
                 }
@@ -2917,6 +3059,8 @@ pub(crate) fn plan_three_way_merge_inner(
         }
     }
 
+    // Those come after the ordinary ones.
+    conflicts.sort_by_key(|c| c.kind == "after_migration");
     let (schema_parts, schema_conflicts) = plan_schema_parts(base_conn, target_conn, branch_conn)?;
     has_schema_conflict |= !schema_conflicts.is_empty();
     has_unresolved_conflict |= !schema_conflicts.is_empty();
