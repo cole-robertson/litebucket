@@ -645,6 +645,153 @@ fn the_first_snapshot_after_an_upgrade_keeps_its_chunks() {
     }
 }
 
+/// What `change` does to a database is stopped at each of its writes: from there on nothing works, or only that one fails.
+/// `before` are points that have to stay, also after the next cleanup.
+fn keeps_points_at_every_step(
+    what: &str,
+    s: &Arc<Bucket>,
+    (before, wrote): (&[u64], &BTreeMap<u64, u64>),
+    keys: [Option<&EncryptionKey>; 2],
+    change: &dyn Fn(&Arc<Bucket>),
+) {
+    for only_one in [false, true] {
+        for step in 1.. {
+            let s = s.fork();
+            let left = Arc::new(AtomicI64::new(step));
+            let counter = left.clone();
+            s.on_request(move |op, key| {
+                let left = if op == Op::Read { counter.load(Relaxed) } else { counter.fetch_sub(1, Relaxed) - 1 };
+                let fails = if only_one { left == 0 && op != Op::Read } else { left <= 0 };
+                if fails { Err(unavailable(key)) } else { Ok(()) }
+            });
+            change(&s);
+            *s.hook.lock() = None;
+            for cleaned in [false, true] {
+                if cleaned {
+                    let open = |key: &Option<&EncryptionKey>| {
+                        let mut opts = one_day("app");
+                        (opts.compact_every_txids, opts.encryption_key) = (0, key.cloned());
+                        S3SqliteDb::open_with_store(s.clone(), opts).ok()
+                    };
+                    // `rekey` may have stopped before or after its commit.
+                    let _ = keys.iter().find_map(open).unwrap().compact_and_gc();
+                }
+                let at = format!("{what}, step {step}, only one fails: {only_one}, cleaned up: {cleaned}");
+                let listed = points(&s, "app");
+                assert!(before.iter().all(|t| listed.contains(t)), "{at}: {listed:?} instead of {before:?}");
+                assert_restores(&s, "app", keys[0], wrote, before.iter().copied());
+            }
+            if left.load(Relaxed) > 0 {
+                assert!(step > 2, "{what} wrote almost nothing");
+                break;
+            }
+        }
+    }
+}
+
+/// As v0.8.x leaves a database: one snapshot without a kept list, and nothing from before it. Then five more commits.
+fn after_an_older_version(mut opts: S3VfsOptions) -> (Writer, Vec<u64>) {
+    opts.compact_every_txids = 0;
+    let s = Bucket::new();
+    let mut w = Writer::open(&s, opts);
+    w.small_commits(12);
+    w.db.compact().unwrap();
+    let first = w.db.current_txid();
+    for txid in 1..first {
+        s.delete_object(&format!("app/ltx/{txid:016x}.ltx")).unwrap();
+    }
+    for _ in 0..5 {
+        s.age(3 * HOUR);
+        w.small_commits(1);
+    }
+    assert!(s.keys("app/snapshots/base-").is_empty());
+    let before = points(&s, "app");
+    assert_eq!(before, (first..first + 6).collect::<Vec<_>>());
+    (w, before)
+}
+
+/// Whoever replaces the only snapshot has to write its list first, and may not go on without it. With an older list, nobody
+/// would notice.
+fn writes_the_first_list_in_time(what: &str, change: &dyn Fn(&Arc<Bucket>)) {
+    let (w, before) = after_an_older_version(one_day("app"));
+    branch(&w.s, "app", "branch", None);
+    let on_branch = S3SqliteDb::open_with_store(w.s.clone(), S3VfsOptions::new("branch")).unwrap();
+    on_branch.conn().execute("UPDATE items SET body = 'branch'", []).unwrap();
+    drop(on_branch);
+    keeps_points_at_every_step(what, &w.s, (&before, &w.wrote), [None; 2], change);
+}
+
+fn on_a_new_connection(s: &Arc<Bucket>, f: impl Fn(&S3SqliteDb)) {
+    let mut opts = one_day("app");
+    opts.compact_every_txids = 0;
+    // In a bucket that fails, there is none.
+    let _ = S3SqliteDb::open_with_store(s.clone(), opts).map(|db| f(&db));
+}
+
+const LARGE: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+    INSERT INTO items SELECT 1000 + i, 1, hex(randomblob(400)) FROM n";
+
+#[test]
+fn compact_writes_the_first_list_in_time() {
+    writes_the_first_list_in_time("compact", &|s| on_a_new_connection(s, |db| drop(db.compact())));
+}
+
+#[test]
+fn a_cleanup_writes_the_first_list_in_time() {
+    writes_the_first_list_in_time("compact and clean up", &|s| on_a_new_connection(s, |db| drop(db.compact_and_gc())));
+}
+
+#[test]
+fn a_large_commit_writes_the_first_list_in_time() {
+    writes_the_first_list_in_time("large commit", &|s| on_a_new_connection(s, |db| drop(db.conn().execute_batch(LARGE))));
+}
+
+#[test]
+fn promote_writes_the_first_list_in_time() {
+    writes_the_first_list_in_time("promote", &|s| {
+        drop(promote_branch_with_store(s.clone(), "branch", "app", None, true, None, None));
+    });
+}
+
+/// It uploads a file that it doesn't know as a whole, in chunks.
+#[test]
+fn a_replicator_writes_the_first_list_in_time() {
+    writes_the_first_list_in_time("replicate", &|s| {
+        let file = tmp("replicated");
+        Connection::open(&file).unwrap().execute_batch(&format!("{SCHEMA} {LARGE}")).unwrap();
+        let mut cfg = WalReplicatorConfig::production();
+        (cfg.async_compact, cfg.snapshot_chunk_pages) = (false, 16);
+        let _ = WalReplicator::with_config(s.clone(), &file, "app", None, cfg).sync_once();
+        std::fs::remove_file(&file).unwrap();
+    });
+}
+
+/// Nothing was ever compacted, and most of it is older than the window. The first snapshot is new, so everything in the
+/// window still builds on the very first commit.
+#[test]
+fn the_first_cleanup_ever_keeps_the_window() {
+    let s = Bucket::new();
+    let mut opts = one_day("app");
+    opts.compact_every_txids = 0;
+    let mut w = Writer::open(&s, opts);
+    for _ in 0..40 {
+        s.age(2 * HOUR);
+        w.small_commits(1);
+    }
+    let day_ago = || {
+        let time = chrono::Utc::now().timestamp_millis() - DAY;
+        resolve_txid_at_timestamp_with_store(s.clone(), "app", time).unwrap().unwrap().txid
+    };
+    let (start, before) = (day_ago(), points(&s, "app"));
+    assert!(start > 20 && s.bases("app").is_empty(), "{start}");
+    w.db.compact_and_gc().unwrap();
+    assert_eq!(day_ago(), start);
+    let listed = points(&s, "app");
+    let window: Vec<u64> = before.into_iter().filter(|t| *t >= start).collect();
+    assert!(window.len() > 10 && window.iter().all(|t| listed.contains(t)), "{listed:?} instead of {window:?}");
+    assert_restores(&s, "app", None, &w.wrote, window);
+}
+
 /// A cleanup that was stopped for a while uploads what it has merged, from before the oldest kept snapshot.
 #[test]
 fn a_late_merged_upload_costs_no_kept_snapshot_its_chunks() {
