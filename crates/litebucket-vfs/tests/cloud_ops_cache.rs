@@ -12,10 +12,14 @@ use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3M
 use litebucket_vfs::{
     EncryptionKey, S3SqliteDb, S3VfsOptions, push_sqlite_file_with_store, rekey_prefix_with_store, restore_in_place_with_store,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+
+type Hook = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 struct Bucket {
+    /// Runs once, before the first new chunk is stored.
+    before_chunk: Mutex<Option<Hook>>,
     objects: RwLock<BTreeMap<String, (Bytes, String)>>,
     etags: AtomicU64,
     requests: AtomicU64,
@@ -58,6 +62,10 @@ impl BlockingObjectStore for Bucket {
         self.insert(key, body)
     }
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        let hook = if key.contains("/snapshots/") { self.before_chunk.lock().take() } else { None };
+        if let Some(run) = hook {
+            run();
+        }
         match self.etag(key) {
             Some(_) => Err(S3Error::PreconditionFailed(key.into())),
             None => self.insert(key, body),
@@ -199,4 +207,39 @@ fn two_databases_with_the_same_name_keep_their_own_pages() {
             assert!(rows(&stores[i], Some(key(1 - i))).is_err(), "customer {i} can be read with the other key");
         }
     }
+}
+
+/// `rekey` has checked the database and builds the first chunk. Now another process compacts and cleans up, so the files that the other
+/// chunks are read from are gone. The same pages are in the new snapshot.
+#[test]
+fn rekey_goes_on_when_somebody_cleans_up_meanwhile() {
+    let bucket = Arc::new(Bucket::default());
+    let store = Arc::clone(&bucket) as Arc<dyn BlockingObjectStore>;
+    let open = |key: Option<EncryptionKey>| {
+        let mut opts = S3VfsOptions::new("t/main");
+        (opts.encryption_key, opts.retain_txids) = (key, 1);
+        S3SqliteDb::open_with_store(Arc::clone(&store), opts).unwrap()
+    };
+    let rows = |db: &S3SqliteDb| -> String {
+        db.conn().query_row("SELECT count(*) || ',' || sum(length(a)) || ',' || max(a) FROM child", [], |r| r.get(0)).unwrap()
+    };
+    seed(&store, 24);
+    let app = open(None);
+    for i in 0..4 {
+        app.conn().execute("UPDATE child SET a = hex(randomblob(16)) WHERE id % 500 = ?1", [i]).unwrap();
+    }
+    let before = rows(&app);
+    let commits: Vec<String> = bucket.objects.read().keys().filter(|key| key.contains("/ltx/")).cloned().collect();
+    let cleans_up = Arc::clone(&bucket);
+    *bucket.before_chunk.lock() = Some(Box::new(move || {
+        app.compact_and_gc().unwrap();
+        // The newest one always stays. The others go now, or with one of the next cleanups.
+        for key in &commits[..commits.len() - 1] {
+            cleans_up.delete_object(key).unwrap();
+        }
+    }));
+    let key = EncryptionKey::from_bytes([7; 32]);
+    rekey_prefix_with_store(Arc::clone(&store), "t/main", key.clone(), None).unwrap();
+    assert!(bucket.before_chunk.lock().is_none(), "nobody has cleaned up");
+    assert_eq!(rows(&open(Some(key))), before);
 }

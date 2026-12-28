@@ -1030,8 +1030,9 @@ pub fn clone_sqlite_prefix_with_store_keys(
 /// For `restore` and `rekey`, which check the whole database first. That follows every index and so jumps around the file: with the
 /// usual 4 MB they download the same pages again and again.
 ///
-/// All of them share 256 MB, however many run at once. `promote`, `merge` and `repair` don't use it: they need a lot of memory
-/// themselves later on, and with this on top some would no longer fit into a container with 512 MB.
+/// All of them share 256 MB, however many run at once, and let go of it after the check. Half of that is too little for 800 MB with
+/// indexes in random order. `promote`, `merge` and `repair` don't use it: they need a lot of memory themselves later on, and with this
+/// on top some would no longer fit into a container with 512 MB.
 fn cache_for_a_whole_check() -> SharedRamCache {
     static CACHE: PerProcess<SharedRamCache> = PerProcess::new();
     CACHE.get_or_init(|| SharedRamCache::new(256 << 20)).clone()

@@ -193,6 +193,8 @@ pub const MAX_HOT_PAGE_RANGES: usize = 4_096;
 pub const MAX_HOT_PAGES_TOTAL: u32 = 32_768;
 /// Default cap on hotlist pages persisted during compaction (16,384 × 4 KB = 64 MiB).
 pub const DEFAULT_HOTLIST_MAX_PAGES: usize = 16_384;
+/// The cache of a database that shares none with others.
+const DEFAULT_CACHE_PAGES: usize = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotManifest {
@@ -1340,7 +1342,7 @@ impl S3VfsOptions {
     pub fn new(prefix: impl Into<String>) -> Self {
         Self {
             prefix: prefix.into(),
-            cache_pages: 1024,
+            cache_pages: DEFAULT_CACHE_PAGES,
             pin_txid: None,
             base_manifest_override: None,
             behind_a_gap: false,
@@ -2110,6 +2112,17 @@ impl AmbiguousFlush {
 }
 
 impl DbInner {
+    /// `restore` and `rekey` have checked the whole database, and that is what the large cache was for. Building the new chunks needs
+    /// memory itself, so with the cache beside it, both would need twice as much.
+    fn end_whole_check(&mut self) {
+        self.cache = DbPageCache::local(DEFAULT_CACHE_PAGES);
+        // glibc keeps thousands of freed pages for the next small ones. The chunks are large, so they would come on top.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+
     fn sync_fast_read(&self) {
         let mut fr = self.fast_read.write();
         if fr.shared_cache.is_none() {
@@ -4481,6 +4494,7 @@ impl DbInner {
                 &db.manifest_hot_ranges,
                 &db.structural_pages,
                 &live_hot,
+                CHUNKS_AT_ONCE,
             )
         };
         let mut built = build(self);
@@ -7140,6 +7154,73 @@ fn live_manifest(s3: &dyn BlockingObjectStore, prefix_slash: &str) -> Result<Opt
     }
 }
 
+/// The stored pages of one chunk, in any order. Pages that were never written aren't among them.
+///
+/// Gap-tolerant, key-grouped parallel Range GET spans (same planner as `litebucket pull`), so fragmented LTX overlays over a 16 MB base
+/// snapshot chunk coalesce into 1 bulk chunk GET + parallel small LTX GETs instead of hundreds of serial per-page round-trips!
+fn fetch_pages(
+    s3: &dyn BlockingObjectStore,
+    index: &PageIndex,
+    page_size: usize,
+    encryption_key: Option<&EncryptionKey>,
+    allow_plaintext_read: bool,
+    pages: impl IntoIterator<Item = u32>,
+    at_once: usize,
+) -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
+    let (spans, _) = plan_parallel_pull_spans(index, pages);
+    let fetch_span = |span: &PullSpan| -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
+        let bytes = span.fetch(s3)?;
+        let mut decoded = Vec::with_capacity(span.pages.len());
+        for (pgno, loc) in &span.pages {
+            let off = loc.start.saturating_sub(span.fetch_start) as usize;
+            let slot_len = loc.end.saturating_sub(loc.start).saturating_add(1) as usize;
+            let end_off = off.saturating_add(slot_len).min(bytes.len());
+            let raw = if off < bytes.len() {
+                &bytes[off..end_off]
+            } else {
+                &[]
+            };
+            let page = decode_stored_page(raw, page_size, loc, *pgno, encryption_key, allow_plaintext_read)?;
+            decoded.push((*pgno, page));
+        }
+        Ok(decoded)
+    };
+    let workers = if s3.supports_parallel_io() { spans.len().min(at_once) } else { 1 };
+    if workers <= 1 {
+        let mut all = Vec::new();
+        for span in &spans {
+            all.extend(fetch_span(span)?);
+        }
+        return Ok(all);
+    }
+    let next_span = AtomicUsize::new(0);
+    type SpanFetchSlot = Mutex<Option<Result<Vec<(u32, Vec<u8>)>, VfsError>>>;
+    let span_results: Vec<SpanFetchSlot> = (0..spans.len()).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|span_scope| {
+        for _ in 0..workers {
+            let next_span = &next_span;
+            let spans = &spans;
+            let span_results = &span_results;
+            let fetch_span = &fetch_span;
+            span_scope.spawn(move || loop {
+                let idx = next_span.fetch_add(1, Ordering::Relaxed);
+                if idx >= spans.len() {
+                    break;
+                }
+                *span_results[idx].lock() = Some(fetch_span(&spans[idx]));
+            });
+        }
+    });
+    let mut all = Vec::new();
+    for slot in span_results {
+        all.extend(slot.into_inner().expect("span fetch result")?);
+    }
+    Ok(all)
+}
+
+/// How many changed chunks an app builds and uploads at once.
+const CHUNKS_AT_ONCE: usize = 4;
+
 /// Incrementally build and upload ONLY the dirty 16 MB chunks (`chunk_pages` pages per chunk)
 /// into immutable `snapshots/c{idx:08x}-{txid:016x}.ltx` objects. Untouched chunks keep their
 /// existing immutable S3 keys & txids. Peak RAM is strictly bounded to ONE chunk (~16–32 MB)
@@ -7162,6 +7243,7 @@ fn build_chunked_manifest_and_upload(
     prev_hot_ranges: &[[u32; 2]],
     prev_structural_pages: &BTreeSet<u32>,
     live_hot_pages: &[u32],
+    chunks_at_once: usize,
 ) -> Result<(SnapshotManifest, BTreeSet<u32>), VfsError> {
     let chunk_pages = chunk_pages.max(1);
     let now_ms = Utc::now().timestamp_millis();
@@ -7218,7 +7300,7 @@ fn build_chunked_manifest_and_upload(
         .copied()
         .filter(|&c| c < total_chunks)
         .collect();
-    let multi_dirty = dirty_list.len() > 1;
+    let workers = if s3.supports_parallel_io() { dirty_list.len().min(chunks_at_once) } else { 1 };
 
     // Never overwrite an existing snapshot chunk object at the same `txid` when re-chunking
     // with a different `chunk_pages` (preserves strict S3 object immutability for self & peers!).
@@ -7268,69 +7350,9 @@ fn build_chunked_manifest_and_upload(
             }
         }
 
-        // Use gap-tolerant, key-grouped parallel Range GET spans (same planner as `litebucket pull`)
-        // so fragmented LTX overlays over a 16 MB base snapshot chunk coalesce into 1 bulk chunk
-        // GET + parallel small LTX GETs instead of hundreds of serial per-page round-trips!
-        let (spans, _) = plan_parallel_pull_spans(
-            index,
-            (start_pg..=end_pg).filter(|pg| !have_pages.contains(pg)),
-        );
-        if !spans.is_empty() {
-            let fetch_span = |span: &PullSpan| -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
-                let bytes = span.fetch(s3)?;
-                let mut decoded = Vec::with_capacity(span.pages.len());
-                for (pgno, loc) in &span.pages {
-                    let off = loc.start.saturating_sub(span.fetch_start) as usize;
-                    let slot_len = loc.end.saturating_sub(loc.start).saturating_add(1) as usize;
-                    let end_off = off.saturating_add(slot_len).min(bytes.len());
-                    let raw = if off < bytes.len() {
-                        &bytes[off..end_off]
-                    } else {
-                        &[]
-                    };
-                    let page =
-                        decode_stored_page(raw, page_size, loc, *pgno, encryption_key, false)?;
-                    decoded.push((*pgno, page));
-                }
-                Ok(decoded)
-            };
-            if s3.supports_parallel_io() && spans.len() > 1 {
-                let span_workers = if multi_dirty {
-                    spans.len().min(4)
-                } else {
-                    spans.len().min(8)
-                };
-                let next_span = AtomicUsize::new(0);
-                type SpanFetchSlot = Mutex<Option<Result<Vec<(u32, Vec<u8>)>, VfsError>>>;
-                let span_results: Vec<SpanFetchSlot> =
-                    (0..spans.len()).map(|_| Mutex::new(None)).collect();
-                std::thread::scope(|span_scope| {
-                    for _ in 0..span_workers {
-                        let next_span = &next_span;
-                        let spans = &spans;
-                        let span_results = &span_results;
-                        let fetch_span = &fetch_span;
-                        span_scope.spawn(move || loop {
-                            let idx = next_span.fetch_add(1, Ordering::Relaxed);
-                            if idx >= spans.len() {
-                                break;
-                            }
-                            *span_results[idx].lock() = Some(fetch_span(&spans[idx]));
-                        });
-                    }
-                });
-                for slot in span_results {
-                    for (pgno, page) in slot.into_inner().expect("span fetch result")? {
-                        chunk_pages_vec[(pgno - start_pg) as usize] = Some(page);
-                    }
-                }
-            } else {
-                for span in &spans {
-                    for (pgno, page) in fetch_span(span)? {
-                        chunk_pages_vec[(pgno - start_pg) as usize] = Some(page);
-                    }
-                }
-            }
+        let missing = (start_pg..=end_pg).filter(|pg| !have_pages.contains(pg));
+        for (pgno, page) in fetch_pages(s3, index, page_size, encryption_key, false, missing, if workers > 1 { 4 } else { 8 })? {
+            chunk_pages_vec[(pgno - start_pg) as usize] = Some(page);
         }
 
         let mut encoded_entries: Vec<(u32, Vec<u8>)> = Vec::with_capacity(count);
@@ -7453,14 +7475,13 @@ fn build_chunked_manifest_and_upload(
         }
     }
 
-    // Parallelize up to 4 concurrent 16 MB chunk uploads on real S3/R2 when multiple chunks are dirty
+    // Parallelize up to `chunks_at_once` concurrent 16 MB chunk uploads on real S3/R2 when multiple chunks are dirty
     // (3-4x faster over WAN for BOTH compaction AND huge bulk commits, capped to ~64 MB peak RAM!).
     // Deterministic simulators stay single-threaded.
     let mut inline_chunk_b64: Option<String> = None;
-    if s3.supports_parallel_io() && dirty_list.len() > 1 {
+    if workers > 1 {
         type ChunkUploadSlot =
             Mutex<Option<Result<(SnapshotChunk, Option<String>, Vec<u32>), VfsError>>>;
-        let workers = dirty_list.len().min(4);
         let next_pos = AtomicUsize::new(0);
         let mut results: Vec<ChunkUploadSlot> =
             (0..dirty_list.len()).map(|_| Mutex::new(None)).collect();
@@ -8198,6 +8219,7 @@ fn compact_and_gc_detached(
             prev_hot_ranges,
             prev_structural_pages,
             live_hot_pages,
+            CHUNKS_AT_ONCE,
         )
     };
     let mut built = build(index, object_tags);
@@ -10691,6 +10713,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
                 &prev_hot_ranges,
                 &prev_structural,
                 &live_hot,
+                CHUNKS_AT_ONCE,
             )
         };
         let mut built = build(&index_snap, &object_tags_snap, &mut dirty_buf);
@@ -15488,12 +15511,15 @@ impl S3SqliteDb {
     /// Stream this database's state into immutable 16 MB snapshot chunks at `next_txid`
     /// without buffering the entire DB in RAM (used for large-DB in-place PITR restore).
     pub(crate) fn stream_snapshot_to_txid(&self, next_txid: u64) -> Result<SnapshotManifest, VfsError> {
-        let g = self.state.inner.lock();
+        let mut g = self.state.inner.lock();
+        // Every app that starts later downloads these at once. The check has read all pages, so its large cache says nothing about
+        // the app: no more of them than the usual cache holds.
         let live_hot = if g.hotlist_enabled {
-            g.cache.hottest_pages(DEFAULT_HOTLIST_MAX_PAGES)
+            g.cache.hottest_pages(DEFAULT_CACHE_PAGES)
         } else {
             Vec::new()
         };
+        g.end_whole_check();
         let (manifest, _) = build_chunked_manifest_and_upload(
             g.s3.as_ref(),
             &g.s3_bucket,
@@ -15511,6 +15537,7 @@ impl S3SqliteDb {
             &g.manifest_hot_ranges,
             &g.structural_pages,
             &live_hot,
+            1,
         )?;
         Ok(manifest)
     }
@@ -15558,19 +15585,31 @@ impl S3SqliteDb {
         let mut chunks = Vec::with_capacity(total_chunks as usize);
         let mut discovered_structural = Vec::new();
         let mut total_checksum = 0u64;
+        g.end_whole_check();
         for cidx in 0..total_chunks {
             let start_pg = cidx * chunk_pages + 1;
             let end_pg = ((cidx + 1) * chunk_pages).min(cp);
             let count = (end_pg - start_pg + 1) as usize;
-            let mut entries = Vec::with_capacity(count);
+            let fetch = |g: &DbInner| {
+                fetch_pages(g.s3.as_ref(), &g.page_index, ps, g.encryption_key.as_ref(), g.allow_plaintext_read, start_pg..=end_pg, 8)
+            };
+            let mut fetched = fetch(&g);
+            if matches!(fetched, Err(VfsError::S3(S3Error::NotFound(_)))) && g.reindex_from_manifest_on_gc_404()? {
+                fetched = fetch(&g); // another process has compacted and cleaned up, as in `read_page_for`
+            }
+            let mut entries: Vec<(u32, Vec<u8>)> = (start_pg..=end_pg).map(|pg| (pg, Vec::new())).collect();
+            for (pg, plain) in fetched? {
+                entries[(pg - start_pg) as usize].1 = plain;
+            }
             let mut chunk_checksum = 0u64;
-            for pg in start_pg..=end_pg {
-                let plain = g.read_page(pg)?;
-                chunk_checksum ^= page_checksum(pg, &plain);
-                if g.hotlist_enabled && is_sqlite_btree_structural_page(pg, &plain, cp) {
-                    discovered_structural.push(pg);
+            for (pg, plain) in &mut entries {
+                if plain.is_empty() {
+                    plain.resize(ps, 0);
                 }
-                entries.push((pg, plain));
+                chunk_checksum ^= page_checksum(*pg, plain);
+                if g.hotlist_enabled && is_sqlite_btree_structural_page(*pg, plain, cp) {
+                    discovered_structural.push(*pg);
+                }
             }
             total_checksum ^= chunk_checksum;
             let snap_bytes = encode_ltx_entries_with_key(
