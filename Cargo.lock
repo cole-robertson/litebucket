@@ -997,7 +997,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litebucket"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "litebucket-cas"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1123,7 +1123,7 @@ dependencies = [
 
 [[package]]
 name = "litebucket-vfs"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
