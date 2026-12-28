@@ -1820,6 +1820,18 @@ async fn try_forward_to_write_owner(
             ));
         }
     };
+    // Something in front of us has read it. The other server would save an empty form.
+    let length = parts.headers.get(laravel::http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.trim().parse::<usize>().ok());
+    if length.is_some_and(|length| body_bytes.len() < length) {
+        return Ok((
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "litebucket couldn't forward this request: its body was read before",
+            )
+                .into_response(),
+            None,
+        ));
+    }
 
     let method = match reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) {
         Ok(m) => m,
@@ -1970,10 +1982,10 @@ async fn try_forward_to_write_owner(
             parts,
             Body::from(body_bytes),
         ))),
-        Err(_) => Ok((
+        Err(e) => Ok((
             (
-                StatusCode::BAD_GATEWAY,
-                "litebucket write-forwarding to primary failed",
+                if e.is_timeout() { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY },
+                "The server that writes gave no answer. This may have been done or not, so look before you send it again.",
             )
                 .into_response(),
             None,
@@ -5522,6 +5534,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::str::from_utf8(&bytes).unwrap(), "host=acme.example.com");
+
+        // Somebody has read its body before us. The other server would save an empty form, and say 200.
+        let read_before = laravel::axum::extract::Request::builder()
+            .method(laravel::http::Method::POST)
+            .uri("https://acme.example.com/items")
+            .header("content-length", "8")
+            .body(laravel::axum::body::Body::empty())
+            .unwrap();
+        let (resp, _) = try_forward_to_write_owner(read_before, &format!("http://{addr}")).await.expect("an answer");
+        assert_eq!(resp.status().as_u16(), 500);
 
         primary_task.abort();
     }

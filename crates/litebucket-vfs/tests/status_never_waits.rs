@@ -11,8 +11,8 @@ use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::{
     S3SqliteDb, S3VfsOptions, SyncMode, all_open_dbs_prometheus_metrics, all_open_dbs_stats, all_open_dbs_stats_within,
-    catch_up_prefix, catch_up_to_txid, effective_txid_for_prefix, flush_prefix, flush_staged_prefix_or_all,
-    notify_remote_commit,
+    catch_up_prefix, catch_up_to_txid, current_write_owner_addr, current_write_owner_addr_or_probe, effective_txid_for_prefix,
+    flush_prefix, flush_staged_prefix_or_all, notify_remote_commit,
 };
 
 /// The open databases belong to the whole process.
@@ -164,7 +164,7 @@ fn looking_for_a_database_waits_for_no_other_one() {
         db.conn().execute_batch("CREATE TABLE t (v); INSERT INTO t VALUES (1)").unwrap();
     }
     type Ask = fn() -> String;
-    let ask: [(&str, Ask); 7] = [
+    let ask: [(&str, Ask); 9] = [
         ("flush_prefix", || format!("{:?}", flush_prefix("shop/fine"))),
         ("flush_staged_prefix_or_all", || format!("{:?}", flush_staged_prefix_or_all(Some("shop/fine")))),
         ("notify_remote_commit", || format!("{:?}", notify_remote_commit("shop/fine", 0))),
@@ -172,6 +172,8 @@ fn looking_for_a_database_waits_for_no_other_one() {
         ("effective_txid_for_prefix", || format!("{:?}", effective_txid_for_prefix(Some("shop/fine")))),
         ("the same with slashes", || format!("{:?}", effective_txid_for_prefix(Some("/shop/fine/")))),
         ("catch_up_to_txid", || format!("{:?}", catch_up_to_txid(Some("shop/fine"), 1, 100))),
+        ("current_write_owner_addr", || format!("{:?}", current_write_owner_addr(Some("shop/fine")))),
+        ("current_write_owner_addr_or_probe", || format!("{:?}", current_write_owner_addr_or_probe("shop/fine"))),
     ];
     let before = ask.map(|(what, ask)| (what, ask()));
     assert!(before[4].1.starts_with("Some(") && before[4].1 == before[5].1, "{before:?}");

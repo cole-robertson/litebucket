@@ -17,6 +17,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import socket
 import threading
 import time
 import unittest
@@ -623,6 +624,7 @@ class TestPrefixes(unittest.TestCase):
             await send({"type": "http.response.start", "status": 200, "headers": []})
 
         async def receive() -> dict:
+            await asyncio.sleep(more.get("waits", 0))
             return {"type": "http.request", "body": more.get("body", b"")}
 
         async def send(message: dict) -> None:
@@ -632,7 +634,7 @@ class TestPrefixes(unittest.TestCase):
         spied = {function: note for function in ("write_owner_addr", "write_owner_addr_or_probe", "notify_remote_commit")}
         with mock.patch.multiple(middleware, effective_txid=lambda name: asked.append(name) or 0, **spied):
             scope = {"type": "http", "method": method, "path": more.get("path", "/"), "query_string": more.get("query", b""), "headers": more.get("headers", [])}
-            asyncio.run(middleware.WriteForwardingMiddleware(app, prefix=prefix, forward_secret="s", owner_resolver=owner)(scope, receive, send))
+            asyncio.run(middleware.WriteForwardingMiddleware(app, prefix=prefix, forward_secret="s", owner_resolver=owner, timeout_secs=more.get("timeout_secs", 15.0))(scope, receive, send))
         return answers, set(asked)
 
     def test_the_middleware(self) -> None:
@@ -650,7 +652,7 @@ class TestPrefixes(unittest.TestCase):
     def test_the_path_of_a_request_that_is_forwarded(self) -> None:
         def ask(path: str, query: bytes = b"") -> tuple:
             went: list = []
-            with mock.patch.object(middleware, "_forward_http_sync", lambda url, *_: went.append(url) or (201, [], b"")):
+            with mock.patch.object(middleware, "_forward_http_sync", lambda origin, target, *_: went.append(origin + target) or (201, [], b"")):
                 return self.ask(None, owner=lambda name: "http://other", path=path, query=query)[0][0], went
 
         for path in ("/", "/a", "/a//b", "/a:b", "/@a", "/a!$&'()*+,;=-._~b"):
@@ -663,13 +665,10 @@ class TestPrefixes(unittest.TestCase):
             self.assertEqual(ask(path), (400, []), repr(path))
             self.assertEqual(self.ask(None, path=path)[0], [200])  # it isn't forwarded, so that's up to the app
         self.assertEqual(ask("/a", b"b\nc"), (400, []))
-        # Whatever the path is, the finished address has to be the other server's.
-        self.assertEqual(middleware._forward_address("http://other:1", "/a", b""), "http://other:1/a")
-        self.assertIsNone(middleware._forward_address("http://other/", "/a", b""))
 
     def test_a_clients_own_headers_of_ours_stay_here(self) -> None:
         sent: list = []
-        with mock.patch.object(middleware, "_forward_http_sync", lambda url, method, headers, *_: sent.append(headers) or (200, [], b"")):
+        with mock.patch.object(middleware, "_forward_http_sync", lambda origin, target, method, headers, *_: sent.append(headers) or (200, [], b"")):
             theirs = [(b"X-LiteBucket-Peer", b"http://a"), (b"x-litebucket-forwarded", b"1"), (b"x-litebucket-new", b"1"), (b"X-App", b"1"), (b"Host", b"a")]
             with mock.patch.dict(os.environ, NONE):
                 self.ask(None, owner=lambda name: "http://other", headers=theirs)
@@ -684,7 +683,7 @@ class TestPrefixes(unittest.TestCase):
                 heard.append((self.command, self.path))
                 status, place = self.path[1:].split("/")
                 self.send_response(int(status))
-                for name, value in (("Location", places[int(place)]), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2"), ("Content-Length", "2")):
+                for name, value in (("Location", places[int(place)]), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2"), ("Keep-Alive", "timeout=5"), ("Content-Length", "2")):
                     self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(b"ok")
@@ -698,11 +697,173 @@ class TestPrefixes(unittest.TestCase):
             threading.Thread(target=other.serve_forever, daemon=True).start()
             places[2:] = [f"http://127.0.0.1:{other.server_port}/302/0", f"//localhost:{other.server_port}/200/0", f"http://localhost:{other.server_port}/200/0"]
             for status, place in itertools.product((200, 201, 300, 301, 302, 303, 305, 306, 307, 308), range(len(places))):
-                got, headers, body = middleware._forward_http_sync(f"http://127.0.0.1:{other.server_port}/{status}/{place}", "POST", {}, b"", 5)
+                got, headers, body = middleware._forward_http_sync(f"http://127.0.0.1:{other.server_port}", f"/{status}/{place}", "POST", {}, b"", 5)
                 self.assertEqual((got, body, heard), (status, b"ok", [("POST", f"/{status}/{place}")]))
-                self.assertEqual([value.decode() for name, value in headers if name in (b"location", b"set-cookie")], [places[place], "a=1", "b=2"])
+                self.assertEqual([value.decode() for name, value in headers if name in (b"location", b"set-cookie", b"keep-alive")], [places[place], "a=1", "b=2"])
                 heard.clear()
             other.shutdown()
+
+    def test_a_write_is_done_once(self) -> None:
+        heard = []
+
+        class Other(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                heard.append(self.path)
+                if self.path == "/no-answer":
+                    time.sleep(1)
+                elif self.path == "/half-an-answer":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "10")
+                    self.end_headers()
+                    self.wfile.write(b"half")
+                elif self.path != "/gone":
+                    self.send_response(int(self.path[1:]))
+                    self.end_headers()
+                self.close_connection = True
+
+            def log_message(self, *_) -> None:
+                pass
+
+        def ask(path: str) -> int:
+            heard.clear()
+            with mock.patch.dict(os.environ, NONE):
+                return self.ask(None, owner=lambda name: address, path=path, timeout_secs=0.3)[0][0]
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Other) as other:
+            threading.Thread(target=other.serve_forever, daemon=True).start()
+            address = f"http://127.0.0.1:{other.server_port}"
+            for path, status in (("/no-answer", 504), ("/half-an-answer", 502), ("/gone", 502), ("/500", 500), ("/502", 502), ("/503", 503)):
+                self.assertEqual((ask(path), heard), (status, [path]), path)
+            other.shutdown()
+        # Nobody is there any more. It can't have been done, so it's done here.
+        self.assertEqual((ask("/500"), heard), (200, []))
+
+    def test_an_answer_before_the_end_of_the_upload(self) -> None:
+        def refuses(listener: socket.socket) -> None:
+            for _ in range(5):
+                client = listener.accept()[0]
+                client.recv(65_536)
+                client.sendall(b"HTTP/1.1 413 X\r\nContent-Length: 9\r\nConnection: close\r\n\r\ntoo large")
+                client.close()  # with a large part of the body unread, so the connection breaks
+
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            threading.Thread(target=refuses, args=(listener,), daemon=True).start()
+            for _ in range(5):
+                answer = middleware._forward_http_sync(f"http://127.0.0.1:{listener.getsockname()[1]}", "/", "POST", {}, bytes(9_000_000), 5)
+                self.assertEqual((answer[0], answer[2]), (413, b"too large"))
+
+    def test_the_other_server_closes_after_a_small_write(self) -> None:
+        """Otherwise each write keeps one of our ports for a minute. The answer arrives all the same, also if nobody has read the body."""
+        asked = []
+
+        def refuses(listener: socket.socket) -> None:
+            while True:
+                try:
+                    client = listener.accept()[0]
+                except OSError:
+                    return
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    head += client.recv(1024)
+                closes = b"\r\nconnection: close\r\n" in head.lower()
+                asked.append(closes)
+                client.sendall(b"HTTP/1.1 401 X\r\nContent-Length: 4\r\n\r\nwho?")
+                while not closes and client.recv(65_536):
+                    pass
+                client.close()
+
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            threading.Thread(target=refuses, args=(listener,), daemon=True).start()
+            for size, closes in ((0, True), (500, True), (65_536, True), (65_537, False)):
+                for _ in range(20):
+                    answer = middleware._forward_http_sync(f"http://127.0.0.1:{listener.getsockname()[1]}", "/", "POST", {}, bytes(size), 5)
+                    self.assertEqual((answer[0], answer[2], asked.pop()), (401, b"who?", closes), size)
+
+    def test_the_time_runs_while_the_other_server_takes_no_more_of_the_body(self) -> None:
+        got = []
+
+        class Slow(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                left = int(self.headers["Content-Length"])
+                while left > 0:
+                    piece = self.rfile.read(min(left, 60_000))
+                    if not piece:
+                        return  # the other side has given up
+                    left -= len(piece)
+                    time.sleep(0.01)
+                got.append((self.headers.get_all("Content-Length"), self.headers.get("Transfer-Encoding")))
+                self.send_response(201)
+                self.end_headers()
+
+            def log_message(self, *_) -> None:
+                pass
+
+        def ask(port: int, body: bytes = b"x" * 9_000_000, **more) -> int:
+            with mock.patch.dict(os.environ, NONE):
+                return self.ask(None, owner=lambda name: f"http://127.0.0.1:{port}", body=body, timeout_secs=0.5, **more)[0][0]
+
+        # The kernel says rarely that there is room again, so the limit is a little longer. Without that here, or it takes 12 seconds.
+        with socket.create_server(("127.0.0.1", 0)) as deaf, mock.patch.object(middleware, "_UNTIL_ROOM", 0):
+            started = time.monotonic()
+            self.assertEqual(ask(deaf.getsockname()[1], bytes(40_000_000)), 504)
+            self.assertLess(time.monotonic() - started, 6)
+            self.assertEqual(middleware._forward_http_sync(f"http://127.0.0.1:{deaf.getsockname()[1]}", "/", "POST", {}, None, 1)[::2], (500, middleware.BODY_IS_GONE))
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow) as other:
+            threading.Thread(target=other.serve_forever, daemon=True).start()
+            started = time.monotonic()
+            self.assertEqual(ask(other.server_port), 201)
+            self.assertGreater(time.monotonic() - started, 1, "or it says nothing about the limit")
+            self.assertEqual(ask(other.server_port, b"abc", waits=1), 201)
+            self.assertEqual(got, [(["9000000"], None), (["3"], None)])
+            # But not without end, and not only once it has everything, which takes more than 6 seconds here.
+            started = time.monotonic()
+            with mock.patch.object(middleware, "_BYTES_PER_SECOND", 100_000_000):
+                self.assertEqual(ask(other.server_port, bytes(40_000_000)), 504)
+            self.assertLess(time.monotonic() - started, 4)
+            other.shutdown()
+
+    def test_the_whole_body_reaches_whoever_does_the_write(self) -> None:
+        def run(messages: list, headers: dict, reached: bool) -> tuple:
+            """The status, and what the app here and the other server get."""
+            here, there, answers = [], [], []
+
+            async def app(scope, receive, send) -> None:
+                here.extend([await receive(), await receive()])
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+
+            async def receive() -> dict:
+                return messages.pop(0)
+
+            async def send(message: dict) -> None:
+                answers.append(message.get("status") or message["body"])
+
+            def other(origin, target, method, headers, body, timeout) -> tuple:
+                if not reached:
+                    raise middleware._NotReached
+                there.append(body)
+                return (201, [], b"") if body is not None else (500, [], b"gone")
+
+            scope = {"type": "http", "method": "POST", "path": "/", "headers": [(k.encode(), v.encode()) for k, v in headers.items()]}
+            with mock.patch.object(middleware, "_forward_http_sync", other):
+                asyncio.run(middleware.WriteForwardingMiddleware(app, owner_resolver=lambda name: "http://other")(scope, receive, send))
+            return answers, here, there
+
+        parts = lambda: [{"type": "http.request", "body": b"name", "more_body": True}, {"type": "http.request", "body": b"=ada"}, {"type": "http.disconnect"}]  # noqa: E731
+        chunked = {"transfer-encoding": "chunked"}
+        for headers in ({"content-length": "8"}, chunked):
+            self.assertEqual(run(parts(), headers, True), ([201, b""], [], [b"name=ada"]))
+        # Done here: the app gets the body, and after that whatever the server says.
+        self.assertEqual(run(parts(), {"content-length": "8"}, False), ([200], [{"type": "http.request", "body": b"name=ada", "more_body": False}, {"type": "http.disconnect"}], []))
+        # With Starlette, a middleware in front of us that has asked for the form leaves an empty body. An error, and not an empty write.
+        empty = lambda: [{"type": "http.request", "body": b""}, {"type": "http.disconnect"}]  # noqa: E731
+        for headers in ({"content-length": "8"}, chunked):
+            self.assertEqual(run(empty(), headers, True), ([500, b"gone"], [], [None]))
+            self.assertEqual(run(empty(), headers, False)[0], [200])  # as without us
+        for headers in ({}, {"content-length": "0"}):
+            self.assertEqual(run(empty(), headers, True), ([201, b""], [], [b""]))
+        # The client goes away in the middle.
+        for headers in ({"content-length": "8"}, chunked):
+            self.assertEqual(run([parts()[0], {"type": "http.disconnect"}], headers, True), ([], [], []))
 
     def test_the_middlewares_prefix_can_change(self) -> None:
         # v0.8.1 and older looked at it with each request.

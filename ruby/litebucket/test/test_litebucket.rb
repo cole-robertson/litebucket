@@ -1161,36 +1161,30 @@ class LiteBucketTest < Minitest::Test
     saved_dev = ENV["LITEBUCKET_DEV_DEFAULTS"]
     ENV["LITEBUCKET_DEV_DEFAULTS"] = "1"
     begin
-      # 1. Non-idempotent POST must NOT retry on peer reset/EOFError (prevents duplicate writes!)
-      accept_count = 0
-      reset_server = TCPServer.new("127.0.0.1", 0)
-      reset_port = reset_server.addr[1]
-      t_reset = Thread.new do
-        2.times do
-          ready = IO.select([reset_server], nil, nil, 0.5)
-          break unless ready
-
-          sock = reset_server.accept
-          accept_count += 1
-          sock.gets # read request line then abruptly close to trigger EOFError
-          sock.close
-        end
-      end
-
+      # 1. A write must never be sent again if the other server dies after it has heard it: it may have done it. Net::HTTP
+      # repeats a PUT and a DELETE by itself.
       app = ->(_env) { [200, { "content-type" => "text/plain" }, ["local"]] }
-      mw_reset = LiteBucket::WriteForwardingMiddleware.new(
-        app,
-        owner_resolver: -> { "http://127.0.0.1:#{reset_port}" }
-      )
-      st, _h, _b = mw_reset.call(
-        "REQUEST_METHOD" => "POST",
-        "PATH_INFO" => "/charges",
-        "rack.input" => StringIO.new('{"amount":100}')
-      )
-      t_reset.join(2)
-      reset_server.close
-      assert_equal 502, st
-      assert_equal 1, accept_count, "non-idempotent POST must NEVER be retried after EOFError/reset"
+      %w[POST PUT PATCH DELETE].each do |method|
+        heard = []
+        reset_server = TCPServer.new("127.0.0.1", 0)
+        t_reset = Thread.new do
+          while reset_server.wait_readable(heard.empty? ? 5 : 0.5)
+            sock = reset_server.accept
+            request = +""
+            request << sock.gets until request.end_with?("\r\n\r\n")
+            heard << request[/\A\w+/] + " " + sock.read(request[/content-length: (\d+)/i, 1].to_i)
+            sock.close
+          end
+        end
+        mw_reset = LiteBucket::WriteForwardingMiddleware.new(app, owner_resolver: -> { "http://127.0.0.1:#{reset_server.addr[1]}" })
+        body = method == "DELETE" ? "" : '{"amount":100}'
+        st, = mw_reset.call(
+          "REQUEST_METHOD" => method, "PATH_INFO" => "/charges", "CONTENT_LENGTH" => body.bytesize.to_s, "rack.input" => StringIO.new(body)
+        )
+        t_reset.join(10)
+        reset_server.close
+        assert_equal [502, ["#{method} #{body}"]], [st, heard]
+      end
 
       # 2. UTF-8 non-ASCII paths (e.g. /café) must forward cleanly instead of 502 URI::InvalidURIError
       utf8_server = TCPServer.new("127.0.0.1", 0)

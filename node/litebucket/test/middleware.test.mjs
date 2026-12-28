@@ -59,6 +59,7 @@ function startReplicaProcess(envOverrides) {
         prefix,
         forwardSecret: 'test-cluster-secret',
         ownerResolver: () => process.env.TEST_PEER_OWNER || null,
+        timeoutMs: 1500,
       });
 
       server.on('request', async (req, res) => {
@@ -78,6 +79,12 @@ function startReplicaProcess(envOverrides) {
             }
             const parsed = JSON.parse(raw.toString('utf8'));
             db.prepare('INSERT INTO items (body) VALUES (?)').run(parsed.body);
+            if (process.env.TEST_NODE_NAME === 'primary' && parsed.body === 'too-slow') await new Promise((soon) => { setTimeout(soon, 2500); });
+            if (process.env.TEST_NODE_NAME === 'primary' && parsed.body === 'dies-while-it-answers') {
+              res.writeHead(201, { 'content-length': 100 });
+              res.write('half', () => process.kill(process.pid, 'SIGKILL'));
+              return;
+            }
             res.statusCode = 201;
             res.setHeader('content-type', 'application/json');
             res.end(JSON.stringify({ writtenBy: process.env.TEST_NODE_NAME, body: parsed.body }));
@@ -205,7 +212,13 @@ test('Live 2-process Node Primary + Standby cluster: write forwarding, _lb_txid 
     assert.equal(getJson.rows.length, 1);
     assert.equal(getJson.rows[0].body, 'written-via-standby-forward');
 
-    // 3. Hard SIGKILL Primary -> next POST to Standby fails over locally with ZERO 502!
+    // 3. The primary has written, but its answer is missing. Written here as well, the row would be there twice.
+    for (const [body, status] of [['too-slow', 504], ['dies-while-it-answers', 502]]) {
+      const res = await fetch(`${standby.url}/items`, { method: 'POST', body: JSON.stringify({ body }), signal: AbortSignal.timeout(15000) });
+      assert.deepEqual([res.status, (await res.text()).includes('may have been done')], [status, true], body);
+    }
+
+    // 4. The primary is dead now, so it can't be reached, and the next POST is done on the standby
     await primary.kill('SIGKILL');
     const failoverRes = await fetch(`${standby.url}/items`, {
       method: 'POST',
@@ -213,15 +226,14 @@ test('Live 2-process Node Primary + Standby cluster: write forwarding, _lb_txid 
       body: JSON.stringify({ body: 'survived-primary-sigkill' }),
       signal: AbortSignal.timeout(25000),
     });
-    assert.equal(failoverRes.status, 201, `step 3 failed: ${await failoverRes.clone().text()}`);
+    assert.equal(failoverRes.status, 201, `step 4 failed: ${await failoverRes.clone().text()}`);
     const failoverJson = await failoverRes.json();
     assert.equal(failoverJson.writtenBy, 'standby');
 
-    // 4. Verify Standby now has both rows!
+    // 5. Each row is there once.
     const finalRes = await fetch(`${standby.url}/items`, { signal: AbortSignal.timeout(15000) });
     const finalJson = await finalRes.json();
-    assert.equal(finalJson.rows.length, 2);
-    assert.equal(finalJson.rows[1].body, 'survived-primary-sigkill');
+    assert.deepEqual(finalJson.rows.map((row) => row.body), ['written-via-standby-forward', 'too-slow', 'dies-while-it-answers', 'survived-primary-sigkill']);
   } finally {
     if (standby) await standby.kill();
     if (primary) await primary.kill();
