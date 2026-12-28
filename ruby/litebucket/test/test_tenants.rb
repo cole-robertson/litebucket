@@ -279,14 +279,16 @@ class TenantsTest < Minitest::Test
       "rewind fails" => ->(io) { without.(io, :rewind).tap { |input| input.define_singleton_method(:rewind) { raise Errno::ESPIPE } } }
     }
     inputs = inputs.first(1).to_h if Rack.release.to_i < 3 # Rack 2 itself calls `rewind`
-    check = lambda do |address, here|
-      ours = LiteBucket::WriteForwardingMiddleware.new(here, owner_resolver: -> { address }, forward_secret: "secret")
+    check = lambda do |address, here = nil|
+      ours = LiteBucket::WriteForwardingMiddleware.new(here || ->(_) { flunk("it has to be done on the other server") }, owner_resolver: -> { address }, forward_secret: "secret")
       before.to_a.product(inputs.to_a, bodies.to_a, [true, false]) do |(who, stack), (kind, input), ((type, body), row), has_length|
         next if !has_length && who == "somebody else" # then nobody can know that there was something
 
         env = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/", "CONTENT_TYPE" => type, "rack.input" => input.(StringIO.new(body.b)) }
         env["CONTENT_LENGTH"] = body.bytesize.to_s if has_length
         is_gone = !body.empty? && kind != "can be read again" && (who == "somebody else" || (who != "nobody" && type != "application/json"))
+        next if is_gone && here && who == "somebody else" # nor could the app read it without us
+        is_gone &&= !here # Rack has kept the form that it has read
         had = rows.().size
         status, _, answer = stack.(ours).call(env)
         assert_equal [is_gone ? 500 : 201, is_gone ? [] : [row]], [status, rows.().drop(had)], "#{who}, #{kind}, #{type}, length: #{has_length}: #{answer.join[0, 300]}"
@@ -297,7 +299,7 @@ class TenantsTest < Minitest::Test
       before["Rack::MethodOverride"].(ours).call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/", "CONTENT_TYPE" => form, "CONTENT_LENGTH" => body.bytesize.to_s, "rack.input" => StringIO.new(body))
       assert_equal ["PUT|a|"], rows.().drop(had)
     end
-    check.(there, ->(_) { flunk("it has to be done on the other server") })
+    check.(there)
     # That one is gone, so it's done here, with the whole body.
     other.stop(true)
     check.(there, app)

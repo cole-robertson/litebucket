@@ -30,6 +30,7 @@ module LiteBucket
     TXID_COOKIE_TTL_SECS = 15
     POOL_IDLE_TTL_SECS = 5.0
     COMMIT_NOTIFY_PATH = "/_litebucket/notify".freeze
+    NO_ANSWER = "The server that writes gave no answer. This may have been done or not, so look before you send it again.".freeze
     COMMIT_NOTIFY_REPLAY_WINDOW_SECS = 60
     COMMIT_PUSH_DEBOUNCE_SECS = 0.025
     STANDBY_PEER_TTL_SECS = 300
@@ -609,11 +610,12 @@ module LiteBucket
 
         chunks << chunk
       end
+      input.rewind if again
       # Without a length, only what others have found in it says that there was something.
       return :gone if total < env["CONTENT_LENGTH"].to_i || (total.zero? && env["rack.request.form_hash"]&.any?)
 
       body = chunks.join
-      again ? input.rewind : env["rack.input"] = StringIO.new(body)
+      env["rack.input"] = StringIO.new(body) unless again
       body.empty? ? nil : body
     end
 
@@ -646,10 +648,6 @@ module LiteBucket
       if body == :too_large
         return [413, { "content-type" => "text/plain" }, ["Request body exceeds LiteBucket forward limit"]]
       end
-      if body == :gone
-        return [500, { "content-type" => "text/plain" }, ["LiteBucket couldn't forward this request: its body was read before, and can't be read again. " \
-                                                          "Put Rack::RewindableInput::Middleware first in the middleware stack"]]
-      end
 
       method_str = env["REQUEST_METHOD"].to_s.upcase
       idempotent = !MUTATING_METHODS.include?(method_str)
@@ -677,12 +675,19 @@ module LiteBucket
          (peer_hdr = sign_standby_peer_header(my_addr))
         req["X-LiteBucket-Peer"] = peer_hdr
       end
-      req.body = body unless body.nil? || body.empty?
+      req.body = body unless [nil, "", :gone].include?(body)
+      req["Accept-Encoding"] = "identity" if req.decode_content # or Net::HTTP unpacks the answer, and its length says nothing
 
       pool_key, http = begin
         checkout_http(uri, pinned_ip)
       rescue Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH, SocketError, Net::OpenTimeout
         return :peer_unreachable
+      end
+      # Not before: if nobody is there, that's no harm. The app here has what others have found in the form.
+      if body == :gone
+        checkin_http(pool_key, http)
+        return [500, { "content-type" => "text/plain" }, ["LiteBucket couldn't forward this request: its body was read before, and can't be read again. " \
+                                                          "Put Rack::RewindableInput::Middleware first in the middleware stack"]]
       end
       res = begin
         http.request(req)
@@ -694,7 +699,7 @@ module LiteBucket
         # NEVER retry non-idempotent mutations (POST/PUT/PATCH/DELETE) once request bytes may
         # have been transmitted to the primary (prevents duplicate writes on mid-response crash).
         unless idempotent
-          return [502, { "content-type" => "text/plain" }, ["LiteBucket write-forwarding to primary failed"]]
+          return [502, { "content-type" => "text/plain" }, [NO_ANSWER]]
         end
 
         http = Net::HTTP.new(uri.host, uri.port)
@@ -710,6 +715,8 @@ module LiteBucket
         end
         http.request(req)
       end
+      raise EOFError, "half an answer" if res.body && res.body.bytesize < res.content_length.to_i
+
       checkin_http(pool_key, http)
 
       upstream_txid = nil
@@ -735,9 +742,9 @@ module LiteBucket
       # Signal forwarding occurred without leaking internal peer pod IP/URL to public clients.
       headers["x-litebucket-forwarded"] = "1"
       [res.code.to_i, headers, [res.body.to_s], upstream_txid]
-    rescue StandardError
+    rescue StandardError => e
       http.finish rescue nil
-      [502, { "content-type" => "text/plain" }, ["LiteBucket write-forwarding to primary failed"]]
+      [e.is_a?(Timeout::Error) ? 504 : 502, { "content-type" => "text/plain" }, [NO_ANSWER]]
     end
 
     def notify_hmac_key

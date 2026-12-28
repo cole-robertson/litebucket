@@ -1,4 +1,8 @@
 import crypto from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import tls from 'node:tls';
 import {
   librarysName,
   same,
@@ -52,6 +56,7 @@ const FORWARD_SECRET_ENV_KEYS = [
   'SECRET_KEY_BASE',
 ];
 export const COMMIT_NOTIFY_PATH = '/_litebucket/notify';
+const NO_ANSWER = 'The server that writes gave no answer. This may have been done or not, so look before you send it again.';
 
 function resolveForwardSecret(explicit) {
   if (explicit && String(explicit).trim()) return String(explicit).trim();
@@ -181,22 +186,134 @@ function notified(prefix, txid) {
   }
 }
 
-/** Our own headers are only said by us. A client's could name another server as the one that wants to hear of commits. */
-const notPassedOn = (header) => HOP_BY_HOP.has(header.toLowerCase()) || header.toLowerCase().startsWith('x-litebucket-');
+/** Our own headers are only said by us. A client's could name another server as the one that wants to hear of commits. `:` is HTTP/2's. */
+const notPassedOn = (header) => HOP_BY_HOP.has(header.toLowerCase()) || /^(:|x-litebucket-)/i.test(header);
 
-/** Where the request goes on the other server. Null if the path doesn't begin with exactly one slash, or if it could be another server. */
-function forwardAddress(origin, path) {
-  if (!/^\/(?![/\\])/.test(path) || /[\u0000-\u001f\u007f]/.test(path)) return null;
-  const address = new URL(origin + path);
-  return address.origin === origin ? address : null;
+const BODY_IS_GONE =
+  "LiteBucket couldn't forward this request: its body was read before. Put LiteBucket's middleware in front of express.json() and " +
+  'everything else that reads a body, or keep it in req.rawBody, as a Buffer.';
+
+/** What may be asked of the other server: a path that begins with exactly one slash. */
+const isPath = (path) => /^\/(?![/\\])/.test(path) && !/[\u0000-\u001f\u007f]/.test(path);
+
+const plain = (status, text) => ({ status, headers: new Headers({ 'content-type': 'text/plain' }), body: Buffer.from(text) });
+
+/** A connection to the other server, or `null`. It isn't asked anything yet, so the app here can still do the write. */
+function connect(origin, timeoutMs) {
+  return new Promise((done) => {
+    const { protocol, hostname, port } = new URL(origin);
+    const host = hostname.replace(/^\[|\]$/g, ''); // of an IPv6 address
+    const secure = protocol === 'https:';
+    const socket = secure
+      ? tls.connect({ host, port: port || 443, servername: net.isIP(host) ? undefined : host })
+      : net.connect({ host, port: port || 80 });
+    socket.setNoDelay(true);
+    const timer = setTimeout(() => socket.destroy(), timeoutMs);
+    const end = (answer) => {
+      clearTimeout(timer);
+      done(answer);
+    };
+    socket.on('error', () => {});
+    socket.once('close', () => end(null));
+    socket.once(secure ? 'secureConnect' : 'connect', () => end(socket));
+  });
 }
 
-/** The headers of the other server's answer. `fetch` has unpacked its body. */
-function answered({ headers }) {
-  const out = new Headers(headers);
-  for (const name of HOP_BY_HOP) out.delete(name);
-  if (/^[\s,]*(x-gzip|gzip|deflate|br)\b/i.test(out.get('content-encoding') ?? '')) out.delete('content-encoding');
-  return out;
+/** All of the body, or `null` if that isn't sure, because somebody in front of us has read it. An error if the client goes away. */
+async function wholeBody(req) {
+  const { 'content-length': length, 'content-encoding': packed } = req.headers;
+  const parts = [];
+  const isAllOurs = !req.readableDidRead; // also if there is none
+  req.on('data', (part) => parts.push(part)); // each piece, whoever takes it
+  for await (const part of req) void part; // reads on, also if somebody else has paused it
+  if (isAllOurs && !req.readableEncoding) return Buffer.concat(parts);
+  if (isAllOurs) {
+    const text = parts.join(''); // somebody has called `req.setEncoding`
+    return !text || (/^utf-?8$/i.test(req.readableEncoding) && !text.includes('\uFFFD')) ? Buffer.from(text) : null;
+  }
+  // A text can be broken, and a copy can be unpacked.
+  const copy = req.rawBody;
+  const isWhole = copy instanceof Uint8Array && (length === undefined ? copy.length > 0 && packed === undefined : copy.length === Number(length));
+  return isWhole ? Buffer.from(copy) : null;
+}
+
+const MS_PER_BYTE = 1000 / (128 * 1024);
+/** Linux only says that there is room again once a third of its buffer is free. Until then, it looks as if nothing was taken. */
+const UNTIL_ROOM = 1.5 * 1024 * 1024;
+
+/** The other server's answer as it is, also if it's a redirect or an error. */
+function ask(origin, socket, path, { method, headers, body }, timeoutMs) {
+  return new Promise((done, fail) => {
+    const length = body.length > 0 ? { 'content-length': String(body.length) } : {};
+    // With `close`, a server that refuses a large body early closes at once, and its answer gets lost. So we close, after the answer. Not
+    // always, because whoever closes first can't use the port for a minute.
+    const connection = body.length > 65_536 ? 'keep-alive' : 'close';
+    const options = { path, method, headers: { ...headers, ...length, connection }, createConnection: () => socket };
+    const request = (origin.startsWith('https:') ? https : http).request(origin, options, async (res) => {
+      try {
+        const parts = [];
+        for await (const part of res) parts.push(part);
+        const outHeaders = new Headers();
+        for (let i = 0; i < res.rawHeaders.length; i += 2) {
+          if (!HOP_BY_HOP.has(res.rawHeaders[i].toLowerCase())) outHeaders.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
+        }
+        done({ status: res.statusCode, headers: outHeaders, body: Buffer.concat(parts) });
+      } catch (error) {
+        fail(error);
+      }
+    });
+    const late = () => {
+      fail(Object.assign(new Error('no answer in time'), { isLate: true }));
+      request.destroy();
+    };
+    // In all: the time for the body at 128 KB per second comes on top. Before that, it ends if nothing moves any more, so each piece has
+    // a limit of its own. Once the kernel has all of them, nobody can see that: some MB can still be on their way.
+    const inAll = setTimeout(late, timeoutMs + body.length * MS_PER_BYTE);
+    let forPiece;
+    const send = (start) => {
+      clearTimeout(forPiece);
+      if (start >= body.length) return request.end();
+      forPiece = setTimeout(late, timeoutMs + Math.min(body.length, UNTIL_ROOM) * MS_PER_BYTE);
+      request.write(body.subarray(start, start + 65_536), (error) => error || send(start + 65_536));
+    };
+    request.on('close', () => [inAll, forPiece].forEach(clearTimeout));
+    request.on('error', fail);
+    send(0);
+  });
+}
+
+/**
+ * `null` if the other server can't be reached, so the write is done here. After any later error, it may have done the write, and only its
+ * answer is missing. Done here as well, it would be there twice, so the client gets a 504 if there was no answer in time, or else a 502.
+ */
+async function answerOf(origin, path, { method, headers, body }, timeoutMs, prefix) {
+  let socket = await connect(origin, timeoutMs);
+  if (!socket) {
+    if (prefix) invalidateCachedOwner(prefix);
+    return null;
+  }
+  try {
+    const whole = await body().catch(() => undefined);
+    if (!whole) return whole === null ? plain(500, BODY_IS_GONE) : plain(400, "The body didn't arrive whole.");
+    // The client may have been slower than the other server waits. Nothing has been asked yet, so a new connection is safe.
+    if (socket.destroyed || socket.readableLength > 0) {
+      socket.destroy();
+      socket = await connect(origin, timeoutMs);
+      if (!socket) return plain(503, "The server that writes has just gone away. This hasn't been done, so send it again.");
+    }
+    return await ask(origin, socket, path, { method, headers, body: whole }, timeoutMs);
+  } catch (error) {
+    const status = error?.isLate ? 504 : 502;
+    sayOnce(
+      `no answer ${status}`,
+      `a forwarded write was answered with ${status}, because ${origin} was reached and gave no whole answer (${error?.code ?? error?.message}). ` +
+        "The write may have been done there, so it isn't done again. This is only said once."
+    );
+    if (prefix) invalidateCachedOwner(prefix);
+    return plain(status, NO_ANSWER);
+  } finally {
+    socket?.destroy();
+  }
 }
 
 /** A fixed name that is refused stops at the start, unless the app looks up the owner itself. The app can change it later, so nothing is kept. */
@@ -231,7 +348,7 @@ const leftOut = (name, { ownerResolver }, reads) => name === undefined && (reads
 /**
  * Create an Express / Connect / raw Node `http` middleware providing transparent horizontal
  * write forwarding, HMAC-signed `_lb_txid` read-your-writes cookies, `POST /_litebucket/notify`
- * standby invalidation, and zero-502 failover on leader crash.
+ * standby invalidation, and running a write here if the other server can't be reached.
  *
  * @param {object} [options]
  * @param {string | ((req: any) => string)} [options.prefix]
@@ -349,15 +466,12 @@ export function createWriteForwardingMiddleware(options = {}) {
       : null;
 
     if (ownerOrigin && ownerOrigin !== selfOrigin) {
-      const address = forwardAddress(ownerOrigin, String(req.url));
-      if (!address) {
+      const path = String(req.url);
+      if (!isPath(path)) {
         res.statusCode = 400;
         res.end('Invalid request path');
         return false;
       }
-      const chunks = [];
-      for await (const c of req) chunks.push(c);
-      const bodyBuf = Buffer.concat(chunks);
       const headers = {};
       for (const [k, v] of Object.entries(req.headers)) {
         if (notPassedOn(k) || v === undefined) continue;
@@ -370,47 +484,39 @@ export function createWriteForwardingMiddleware(options = {}) {
         headers['x-litebucket-peer'] = selfOrigin;
       }
 
-      try {
-        const upstream = await fetch(address, {
-          method,
-          headers,
-          body: bodyBuf.length > 0 ? bodyBuf : undefined,
-          redirect: 'manual',
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-        if (upstream.status !== 502 && upstream.status !== 503) {
-          const respBuf = Buffer.from(await upstream.arrayBuffer());
-          res.statusCode = upstream.status;
-          const outHeaders = answered(upstream);
-          outHeaders.forEach((val, key) => key !== 'set-cookie' && res.setHeader(key, val));
-          if (outHeaders.has('set-cookie')) res.setHeader('set-cookie', outHeaders.getSetCookie());
-          // Sync local standby immediately if Primary stamped `X-LiteBucket-Txid`
-          const committedTxid = Number(upstream.headers.get('x-litebucket-txid') || 0);
-          if (committedTxid > 0 && prefix) {
+      // Somebody in front of us may be reading the body already. Nothing gets past us, or past the app here, while we look.
+      const [isBeingRead, wasRead] = [req.readableFlowing, req.readableDidRead];
+      if (isBeingRead) req.pause();
+      let answer = await answerOf(ownerOrigin, path, { method, headers, body: () => wholeBody(req) }, timeoutMs, prefix);
+      if (!answer && isBeingRead) req.resume();
+      // `for await` can't be paused. What it has taken meanwhile, the app here would miss.
+      if (!answer && !wasRead && req.readableDidRead) answer = plain(500, BODY_IS_GONE);
+      if (answer) {
+        res.statusCode = answer.status;
+        answer.headers.forEach((val, key) => key !== 'set-cookie' && res.setHeader(key, val));
+        if (answer.headers.has('set-cookie')) res.setHeader('set-cookie', answer.headers.getSetCookie());
+        // Sync local standby immediately if Primary stamped `X-LiteBucket-Txid`
+        const committedTxid = Number(answer.headers.get('x-litebucket-txid') || 0);
+        if (committedTxid > 0 && prefix) {
+          try {
+            catchUpToTxid(prefix, committedTxid, rywMaxWaitMs);
+          } catch {
             try {
-              catchUpToTxid(prefix, committedTxid, rywMaxWaitMs);
+              catchUpPrefix(prefix);
             } catch {
-              try {
-                catchUpPrefix(prefix);
-              } catch {
-                // ignore
-              }
-            }
-            if (secret) {
-              const cookie = `_lb_txid=${signRywCookie(secret, String(given), committedTxid)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax`;
-              res.appendHeader
-                ? res.appendHeader('set-cookie', cookie)
-                : res.setHeader('set-cookie', cookie);
+              // ignore
             }
           }
-          res.end(respBuf);
-          return false;
+          if (secret) {
+            const cookie = `_lb_txid=${signRywCookie(secret, String(given), committedTxid)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax`;
+            res.appendHeader
+              ? res.appendHeader('set-cookie', cookie)
+              : res.setHeader('set-cookie', cookie);
+          }
         }
-      } catch {
-        // Primary died or unreachable -> invalidate cached owner and execute locally (zero-502 failover)!
+        res.end(answer.body);
+        return false;
       }
-      if (prefix) invalidateCachedOwner(prefix);
-      req.rawBody = bodyBuf;
     }
 
     // 4. Local write execution (we are Primary or just failed over): stamp TXID header + RYW cookie + push notify
@@ -486,11 +592,14 @@ export function createFetchWriteForwarding(handler, options = {}) {
       ? validatePeerOrigin(process.env.LITEBUCKET_ADVERTISE_ADDR)
       : null;
 
-    let bufferedBody = null;
     if (ownerOrigin && ownerOrigin !== selfOrigin) {
-      const address = forwardAddress(ownerOrigin, url.pathname + url.search);
-      if (!address) return new Response('Invalid request path', { status: 400 });
-      bufferedBody = await request.arrayBuffer();
+      const path = url.pathname + url.search;
+      if (!isPath(path)) return new Response('Invalid request path', { status: 400 });
+      const body = async () => {
+        if (request.bodyUsed || request.body?.locked) return null;
+        const whole = Buffer.from(await request.arrayBuffer());
+        return whole.length > 0 || !(Number(request.headers.get('content-length')) > 0) ? whole : null;
+      };
       const fwdHeaders = new Headers();
       request.headers.forEach((v, k) => {
         if (!notPassedOn(k)) fwdHeaders.set(k, v);
@@ -500,52 +609,29 @@ export function createFetchWriteForwarding(handler, options = {}) {
       }
       if (selfOrigin) fwdHeaders.set('x-litebucket-peer', selfOrigin);
 
-      try {
-        const upstream = await fetch(address, {
-          method,
-          headers: fwdHeaders,
-          body: bufferedBody.byteLength > 0 ? bufferedBody : undefined,
-          redirect: 'manual',
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-        if (upstream.status !== 502 && upstream.status !== 503) {
-          const outHeaders = answered(upstream);
-          const committedTxid = Number(upstream.headers.get('x-litebucket-txid') || 0);
-          if (committedTxid > 0 && prefix) {
-            try {
-              catchUpToTxid(prefix, committedTxid, rywMaxWaitMs);
-            } catch {
-              // ignore
-            }
-            if (secret) {
-              outHeaders.append(
-                'set-cookie',
-                `_lb_txid=${signRywCookie(secret, String(given), committedTxid)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax`
-              );
-            }
+      const answer = await answerOf(ownerOrigin, path, { method, headers: Object.fromEntries(fwdHeaders), body }, timeoutMs, prefix);
+      if (answer) {
+        const committedTxid = Number(answer.headers.get('x-litebucket-txid') || 0);
+        if (committedTxid > 0 && prefix) {
+          try {
+            catchUpToTxid(prefix, committedTxid, rywMaxWaitMs);
+          } catch {
+            // ignore
           }
-          return new Response(upstream.body && (await upstream.arrayBuffer()), { // a 204 can't have one, not even an empty one
-            status: upstream.status,
-            headers: outHeaders,
-          });
+          if (secret) {
+            answer.headers.append(
+              'set-cookie',
+              `_lb_txid=${signRywCookie(secret, String(given), committedTxid)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax`
+            );
+          }
         }
-      } catch {
-        // failover locally
+        const body = answer.body.length > 0 ? answer.body : null; // a 204 can't have one, not even an empty one
+        return new Response(body, { status: answer.status, headers: answer.headers });
       }
-      if (prefix) invalidateCachedOwner(prefix);
     }
 
-    const reqForLocal =
-      bufferedBody !== null
-        ? new Request(request.url, {
-            method,
-            headers: request.headers,
-            body: bufferedBody.byteLength > 0 ? bufferedBody : undefined,
-          })
-        : request;
-
     const txBefore = prefix ? effectiveTxid(prefix) : 0;
-    const response = await handler(reqForLocal, ...rest);
+    const response = await handler(request, ...rest);
     if (prefix) {
       const txAfter = effectiveTxid(prefix);
       if (txAfter > txBefore) {

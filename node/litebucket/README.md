@@ -126,7 +126,7 @@ Call it first, with the same `dbs` as `startReplicator` gets later. If there is 
 
 ## Multi-Replica Write-Forwarding Middleware (Express / Node `http` & Hono / Fetch)
 
-Serve reads locally from the in-process S3-FIFO L1 cache (~1 µs) on every replica, automatically forward `POST`/`PUT`/`PATCH`/`DELETE` requests to the active lease holder, stamp HMAC-signed `_lb_txid` read-your-writes cookies, and fail over with zero 502s if the primary crashes:
+Serve reads locally from the in-process S3-FIFO L1 cache (~1 µs) on every replica, automatically forward `POST`/`PUT`/`PATCH`/`DELETE` requests to the active lease holder, stamp HMAC-signed `_lb_txid` read-your-writes cookies, and run the write locally if the primary can't be reached. If it was reached but its answer is missing, the client gets a 502, or a 504 after `timeoutMs` (15,000 by default, and longer for a large body), because the write may already be done. **`timeoutMs` has to be longer than your app's slowest write.** Put this middleware in front of `express.json()` and everything else that reads a body. If that's not possible, keep the body in `req.rawBody`, as a Buffer, for example with the `verify` option of `express.json()`. A forwarded body is in memory as a whole, so limit the size of uploads in front of it, for example in your proxy. `LITEBUCKET_ADVERTISE_ADDR` has to be the server's own address: with a load balancer in between, clients get its 503 for a dead server until the lease runs out.
 
 ```js
 import http from 'node:http';
@@ -136,8 +136,7 @@ import { createWriteForwardingMiddleware } from 'litebucket/middleware';
 const db = openDatabase('myapp/primary');
 const forward = createWriteForwardingMiddleware({
   prefix: 'myapp/primary',
-  advertiseAddr: process.env.LITEBUCKET_ADVERTISE_ADDR,
-  secret: process.env.LITEBUCKET_FORWARD_SECRET,
+  forwardSecret: process.env.LITEBUCKET_FORWARD_SECRET,
 });
 
 http.createServer((req, res) => {
