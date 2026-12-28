@@ -776,8 +776,8 @@ pub fn run_write_lease_world(
 mod tests {
     use super::*;
 
-    /// The upload of a commit gets no answer. Another node takes the lease, but writes nothing, so the txid stays
-    /// free. The flush doesn't find the commit and says that it is lost. Then the upload lands.
+    /// The upload of a commit gets no answer. Somebody begins to restore the database, but gives up and writes nothing, so the
+    /// txid stays free. The flush doesn't find the commit and says that it is lost. Then the upload lands.
     #[test]
     fn a_commit_can_land_after_the_flush_that_says_it_is_lost() {
         let quiet = SimFaultConfig::default();
@@ -794,17 +794,17 @@ mod tests {
                 ))
                 .unwrap();
             db.flush().unwrap();
-            let other = open("c1");
 
             s3.set_faults(SimFaultConfig { late_put_per_mille: 1000, ..quiet });
             db.conn().execute("INSERT INTO ledger VALUES (1)", []).unwrap();
             db.flush().unwrap_err();
             // From here on every request gets its answer, but the upload stays on its way.
             s3.set_faults(SimFaultConfig { late_put_per_mille: 1, ..quiet });
-            expire_write_lock_in_s3(&s3);
+            let (oracle, lock) = (s3.oracle_view(), format!("{PREFIX}/write_lock.json"));
+            let mut lease: serde_json::Value = serde_json::from_slice(&oracle.get_object(&lock).unwrap().body).unwrap();
+            lease["owner"] = "__ops_fence__".into();
+            oracle.put_object(&lock, serde_json::to_vec(&lease).unwrap()).unwrap();
             db.expire_local_lease_for_sim();
-            let took_over = (0..8).any(|_| other.conn().execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_ok());
-            assert!(took_over, "seed {seed}");
 
             let mut since = SinceFlush { node: "c0".into(), ids: [1].into(), doubts: 0, needless_reports: 0 };
             let (mut durable_ids, mut rolled_back_ids, mut violations) = Default::default();

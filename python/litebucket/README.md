@@ -57,7 +57,7 @@ In the child, use `litebucket.open_database(os.environ["DATABASE_URL"])`. When `
 
 ## FastAPI: upload the last commits at shutdown
 
-With `sync="batched"`, a commit says OK from memory and is uploaded a moment later. On `SIGTERM`, uvicorn ends with the signal itself, so nothing runs that Python or LiteBucket has registered for the end of the process. Flush in the app's lifespan, otherwise every deploy can lose the last commits:
+With `sync="batched"`, a commit says OK from memory and is uploaded a moment later. **If the process dies during a fault of the bucket, commits that said OK can be lost: with the write lease, up to about 10 seconds of them, and without it, everything since the fault began.** If you can't accept that, use `sync="strict"`. With the write lease, while another process writes to the same database, too, each commit is uploaded before it says OK. On `SIGTERM`, uvicorn ends with the signal itself, so nothing runs that Python or LiteBucket has registered for the end of the process. Flush in the app's lifespan, otherwise every deploy can lose the last commits:
 
 ```python
 # main.py

@@ -40,6 +40,7 @@ If the crate is not yet in `Cargo.toml`, fetch `https://litebucket.dev/llms.txt`
    - Relative offsets use `-10m`, `-2h`, `-7d` (NOT `"10m ago"`).
    - With clap CLI/Artisan flags, always write `--at=-10m` (with `=`) so clap does not parse `-10m` as a short flag.
 6. **Critical writes in Batched mode:**
+   - Up to about 10 seconds of confirmed commits can be lost if the process dies during a fault of the bucket. Where that can't be accepted, use `SyncMode::Strict`.
    - Wrap high-value writes (e.g., payments/signups/org creation) in `laravel_litebucket::with_durable_commit("tenants/acme/main", || async { ... }).await?` (or `laravel_litebucket::flush_prefix("...")` / `flush_staged_dbs()`) for immediate RPO = 0 bucket durability **without releasing the active write lease**.
    - **NEVER call `flush_all_open_dbs()` inside HTTP handlers** — `flush_all_open_dbs()` is for graceful `SIGTERM` shutdown and releases `write_lock.json` on every open DB, forcing 2–4 extra S3 RTTs on the next write.
 7. **Strict multi-writer retries:**

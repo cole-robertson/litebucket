@@ -485,7 +485,7 @@ ${h3('writes', 'Writes: Batched or Strict')}
     <p>Every <code>COMMIT</code> uploads its LTX frame with <code>If-None-Match: *</code> before returning, so a <code>SIGKILL</code> can't take back what it has confirmed. <a href="https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease">The limits, above all without the write lease</a>. Set <code>LITEBUCKET_SYNC_MODE=strict</code>.</p>
   </div>
 </div>
-<p>Batched mode survives deploys, stops and hibernation if the process ends normally: then it uploads what is still in the buffer. <a href="#shutdown">Most servers do that on <code>SIGTERM</code>, some don't.</a> A hard <code>SIGKILL</code>, a power loss, or an end while the bucket can't be reached drops commits that were still staged. When a single write must be durable before you respond, flush just that one:</p>
+<p>Batched mode survives deploys, stops and hibernation if the process ends normally: then it uploads what is still in the buffer. <a href="#shutdown">Most servers do that on <code>SIGTERM</code>, some don't.</a> A hard <code>SIGKILL</code>, a power loss, or an end while the bucket can't be reached drops commits that were still staged. <strong>If the bucket has a fault at that moment, that is up to about 10 seconds of confirmed commits.</strong> After that time, <code>COMMIT</code> gives an error until uploads work again. If you can't accept that, use strict mode. When a single write must be durable before you respond, flush just that one:</p>
 ${code(SNIP_FLUSH, 'rust', 'src/http/checkout.rs')}
 
 ${h3('shutdown', 'Which servers upload the last commits on <code>SIGTERM</code>')}

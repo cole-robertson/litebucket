@@ -19,7 +19,6 @@ NOT_RUN = {
     "litebucket-ext src/bin/litebucket-worker.rs": "has no tests of its own, the languages' tests start it",
     "node/litebucket/test/mock_s3.mjs": "no test, but the bucket of the others",
     "without_a_piece_left_a_large_commit_is_not_made_twice": "a known fault that is still open",
-    "random_deploys_with_failing_requests_lose_no_commit": "finds older faults now and then",
 }
 
 
