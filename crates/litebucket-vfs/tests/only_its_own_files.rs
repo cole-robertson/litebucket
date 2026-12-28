@@ -1906,7 +1906,11 @@ fn with_branches(b: &Arc<Bucket>) -> Vec<&'static str> {
     db.conn().execute("UPDATE t SET v = hex(randomblob(1500))", []).unwrap();
     db.compact_and_gc().unwrap();
     drop(db);
-    vec!["prod/before", "prod/older", "prod/on-its-own", "prod/sandboxes/a", "prod/sandboxes/a/checkpoints/1"]
+    // It reads nothing of `prod` any more, and comes before its parent in the alphabet.
+    branch(b, "prod/on-its-own", "prod/a-second-one");
+    let manifest: SnapshotManifest = serde_json::from_slice(&b.get_object("prod/a-second-one/manifest.json").unwrap().body).unwrap();
+    assert_eq!(manifest.parent_prefixes, ["prod/on-its-own"]);
+    vec!["prod/a-second-one", "prod/before", "prod/older", "prod/on-its-own", "prod/sandboxes/a", "prod/sandboxes/a/checkpoints/1"]
 }
 
 fn others_below(shredded: Result<ShredReport, VfsError>) -> Vec<String> {
@@ -1991,15 +1995,19 @@ fn shred_takes_a_branch_along_whose_own_parent_is_gone() {
     assert!(b.objects.lock().is_empty());
 }
 
-/// Up to v0.8.3, a branch noted its origin as somebody typed it.
+/// Up to v0.8.3, a branch noted its origin as somebody typed it. Once it reads nothing of its parent any more, nothing else says so.
 #[test]
 fn a_branch_of_a_typed_name_is_a_branch_all_the_same() {
     let b = Arc::new(Bucket::default());
     database(&b, "app/production", 1, 1);
     branch(&b, "app/production", "app/production/kid");
+    let db = open(&b, "app/production/kid");
+    db.conn().execute("UPDATE t SET v = hex(randomblob(1500))", []).unwrap();
+    db.compact_and_gc().unwrap();
+    drop(db);
     let key = "app/production/kid/manifest.json";
     let mut manifest: serde_json::Value = serde_json::from_slice(&b.get_object(key).unwrap().body).unwrap();
-    assert_eq!(manifest["fork_parent_prefix"], "app/production");
+    assert_eq!((&manifest["fork_parent_prefix"], manifest.get("parent_prefixes")), (&"app/production".into(), None));
     manifest["fork_parent_prefix"] = "/app//production".into();
     b.put(key, serde_json::to_vec(&manifest).unwrap());
     shred_prefix_with_store(b.clone(), "app/production").unwrap();
