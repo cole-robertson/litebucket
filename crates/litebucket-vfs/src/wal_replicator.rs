@@ -38,7 +38,7 @@ use crate::local_snapshot::{
 };
 use crate::ltx::{
     BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
-    encode_chunk_commit_ltx, encode_ltx_entries_with_key, page_checksum,
+    decode_ltx_pages_with_key, encode_chunk_commit_ltx, encode_ltx_entries_with_key, page_checksum,
 };
 use crate::ops::{discover_remote_head_with_store, list_own_files_after};
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
@@ -92,6 +92,20 @@ struct PersistedWalPosition {
     /// Older releases went on with SQLite's page numbers after a restore, also where the bucket counts in other pages.
     #[serde(default)]
     counts_our_pages: bool,
+    /// Which file this is about, see [`which_file`]. Up to v0.8.3, a position didn't say that. Then it counts as the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<(u64, u64)>,
+}
+
+/// Its number on the disk, and when it was created: a new file often gets the number of one that was just deleted.
+fn which_file(path: &Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    let created = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    #[cfg(unix)]
+    let number = std::os::unix::fs::MetadataExt::ino(&m);
+    #[cfg(not(unix))]
+    let number = 0;
+    Some((number, created.map_or(0, |t| t.as_nanos() as u64)))
 }
 
 /// Optional mutation-testing hooks for [`WalReplicator`] (always all-false in production).
@@ -737,6 +751,7 @@ pub(crate) fn prepare_unnamed_db(
         stamp_is_settled: true,
         follows_links: true,
         counts_our_pages: true,
+        file: which_file(file),
     };
     if let Err(e) = write_persisted_position_atomic(&wal_pos_path_for(db_path), &pos) {
         tracing::warn!(
@@ -1048,6 +1063,11 @@ pub struct WalReplicator {
     config: WalReplicatorConfig,
     current_txid: u64,
     last_commit_pages: u32,
+    /// The file that was uploaded last (`None`: this start doesn't know), and the one that this pass has found.
+    file: Option<(u64, u64)>,
+    found: Option<(u64, u64)>,
+    /// This start has found no position that fits the file. So the file may be another database than the one in the backup.
+    maybe_another: bool,
     last_wal_header: Option<WalHeader>,
     synced_wal_frames: usize,
     running_wal_cksum: (u32, u32),
@@ -1164,6 +1184,9 @@ impl WalReplicator {
             config,
             current_txid: 0,
             last_commit_pages: 0,
+            file: None,
+            found: None,
+            maybe_another: false,
             last_wal_header: None,
             synced_wal_frames: 0,
             running_wal_cksum: (0, 0),
@@ -1355,7 +1378,8 @@ impl WalReplicator {
         }
     }
 
-    fn save_position(&self) {
+    fn save_position(&mut self) {
+        self.file = self.found;
         if !self.config.persist_position || self.current_txid == 0 {
             return;
         }
@@ -1382,6 +1406,7 @@ impl WalReplicator {
             stamp_is_settled: true,
             follows_links: true,
             counts_our_pages: true,
+            file: self.file,
         };
         if let Err(e) = write_persisted_position_atomic(&pos_path, &pos) {
             tracing::warn!(
@@ -2219,6 +2244,7 @@ impl WalReplicator {
         if self.settle_unanswered_puts()? == NextTransaction::SomebodyElses {
             return Err(VfsError::Fenced);
         }
+        self.found = which_file(&self.db_path);
 
         // Discover existing remote head in O(1) S3 calls if we haven't bootstrapped yet (NEVER
         // swallow S3 errors here or a transient network blip could attempt to bootstrap at txid=1!)
@@ -2253,7 +2279,9 @@ impl WalReplicator {
                     }
                     self.current_txid = txid;
                     self.last_commit_pages = commit_pages;
-                    self.try_hydrate_from_persisted_position(txid, commit_pages, &wal_path, header);
+                    let last = read_persisted_position(&self.position_file_path());
+                    self.file = last.filter(|pos| pos.txid == txid && pos.prefix == self.prefix.trim_matches('/')).and_then(|pos| pos.file.or(self.found));
+                    self.maybe_another = !self.try_hydrate_from_persisted_position(txid, commit_pages, &wal_path, header);
                     self.try_load_page_hashes(txid, commit_pages);
                     self.begin_anew_after = cannot_be_restored.then_some(txid);
                 }
@@ -2623,6 +2651,39 @@ impl WalReplicator {
         self.upload_full_frame_inner(target_txid, parsed_wal, mode, true)
     }
 
+    /// Somebody may have copied another database into the same file while nobody looked, for example an older copy of this one. Then most of
+    /// the pages that were uploaded last are others. But if the last two uploads were whole ones, and as different, that is usual here.
+    fn has_the_last_pages_of_the_backup(&self, now: &[(u32, Vec<u8>)]) -> Result<bool, VfsError> {
+        let commits = format!("{}ltx/", prefix_slash(&self.prefix));
+        let before = format!("{commits}{:016x}.ltx", self.current_txid.saturating_sub(16));
+        let commits = list_own_files_after(self.store.as_ref(), &commits, Some(&before))?;
+        let mut commits = commits.iter().rev().map(|commit| {
+            let (header, pages) = decode_ltx_pages_with_key(&self.store.get_object(&commit.key)?.body, self.encryption_key.as_ref())?;
+            Ok::<_, VfsError>((pages.len() == header.commit_pages as usize, pages))
+        });
+        let mostly_the_same = |old: &[(u32, Vec<u8>)], new: &[(u32, Vec<u8>)]| {
+            // Empty tables look the same in every database, so equal pages count once.
+            let mut contents = HashSet::new();
+            let once = old.iter().filter(|(_, page)| contents.insert(page));
+            let same = once.filter(|page| new.binary_search_by_key(&page.0, |new| new.0).is_ok_and(|at| new[at].1 == page.1)).count();
+            same * 2 > contents.len()
+        };
+        let (mut last, mut numbers, mut is_whole) = (Vec::new(), HashSet::new(), false);
+        while last.len() < 16
+            && !is_whole
+            && let Some(commit) = commits.next().transpose()?
+        {
+            is_whole = commit.0;
+            last.extend(commit.1.into_iter().filter(|(pgno, _)| numbers.insert(*pgno)));
+        }
+        last.sort_unstable_by_key(|(pgno, _)| *pgno);
+        if mostly_the_same(&last, now) {
+            return Ok(true);
+        }
+        let earlier = if is_whole { commits.next().transpose()? } else { None };
+        Ok(earlier.is_some_and(|(is_whole, pages)| is_whole && !mostly_the_same(&pages, &last)))
+    }
+
     fn upload_full_frame_inner(
         &mut self,
         target_txid: u64,
@@ -2872,8 +2933,16 @@ impl WalReplicator {
                 );
             }
             pre_upload_stamp = snapshot.finish()?;
+            // If this isn't the file that was uploaded last, it can be another database, which takes the place of the backup. Cleanup never
+            // merges anything with a snapshot, so the state before it can be restored for as long as the retention says. A large database
+            // goes up in pieces anyway, and nothing is merged with those either.
+            let goes_on = || {
+                self.file == which_file(&self.db_path)
+                    && (!self.maybe_another || self.has_the_last_pages_of_the_backup(&entries).unwrap_or(false))
+            };
+            let replaces = self.current_txid > 0 && self.config.retain_duration_secs > 0 && !goes_on();
             let ltx_bytes = encode_ltx_entries_with_key(
-                LTX_FLAG_INCREMENTAL,
+                if replaces { LTX_FLAG_SNAPSHOT } else { LTX_FLAG_INCREMENTAL },
                 page_size as u32,
                 commit_pages,
                 target_txid,
@@ -3189,7 +3258,9 @@ impl WalReplicator {
                 Ok(existing) => {
                     let cur = serde_json::from_slice::<SnapshotManifest>(&existing.body).ok();
                     if target_txid > cur.as_ref().map_or(0, |m| m.snapshot_txid) {
-                        manifest.life = cur.and_then(|m| m.life);
+                        if let Some(cur) = &cur {
+                            manifest.keep_from(cur);
+                        }
                         let body = serde_json::to_vec(&manifest).unwrap();
                         let _ = crate::restore_base::keep(self.store.as_ref(), &mkey, &existing)
                             .and_then(|()| self.store.put_if_match(&mkey, body, &existing.etag));
@@ -3219,6 +3290,7 @@ impl WalReplicator {
             && wal_empty_after_upload
             && file_stamp(&self.db_path) == pre_upload_stamp;
         self.restarted_wal = None;
+        self.maybe_another = false;
         self.full_sync_count += 1;
         self.txids_since_compact += 1;
         if let Some(hashes) = built_hashes
