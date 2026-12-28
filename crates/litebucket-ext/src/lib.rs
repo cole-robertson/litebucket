@@ -594,6 +594,7 @@ struct ReplicateFfiStatus {
     total_checkpoints: u64,
     total_compactions: u64,
     total_errors: u64,
+    total_full_syncs: u64,
     last_error: Option<String>,
 }
 
@@ -794,6 +795,7 @@ unsafe fn replicate_start_here(
         total_checkpoints: 0,
         total_compactions: 0,
         total_errors: 0,
+        total_full_syncs: 0,
         last_error: None,
     }));
 
@@ -1024,6 +1026,7 @@ unsafe fn replicate_start_here(
                 st.total_checkpoints = snap.total_checkpoints;
                 st.total_compactions = snap.total_compactions;
                 st.total_errors = snap.total_errors;
+                st.total_full_syncs = snap.total_full_syncs;
                 if last_err.is_some() {
                     st.last_error = last_err;
                 }
