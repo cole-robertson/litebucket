@@ -2,7 +2,7 @@
 //! it, and has to say which database is busy instead of leaving it out.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,18 +12,20 @@ use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3M
 use litebucket_vfs::{
     S3SqliteDb, S3VfsOptions, SyncMode, all_open_dbs_prometheus_metrics, all_open_dbs_stats, all_open_dbs_stats_within,
     catch_up_prefix, catch_up_to_txid, current_write_owner_addr, current_write_owner_addr_or_probe, effective_txid_for_prefix,
-    flush_prefix, flush_staged_prefix_or_all, notify_remote_commit,
+    begin_shutdown_drain, flush_all_open_dbs, flush_prefix, flush_staged_prefix_or_all, notify_remote_commit, set_draining,
 };
 
 /// The open databases belong to the whole process.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-/// While `silent`, no request gets an answer.
+/// While `silent`, no request gets an answer. While it `refuses`, no commit gets in: 0, or the status that it says.
 #[derive(Default)]
 struct Bucket {
     objects: Mutex<BTreeMap<String, (Bytes, String)>>,
     etags: AtomicUsize,
     silent: AtomicBool,
+    refuses: AtomicU16,
+    tries: AtomicUsize,
     waiting: AtomicUsize,
 }
 
@@ -35,8 +37,17 @@ impl Bucket {
         }
         self.waiting.fetch_sub(1, SeqCst);
     }
+    fn commits(&self) -> usize {
+        self.objects.lock().unwrap().keys().filter(|key| key.contains("/ltx/")).count()
+    }
     fn put(&self, key: &str, body: Vec<u8>, allowed: impl Fn(Option<&str>) -> bool) -> Result<String, S3Error> {
         self.ask();
+        self.tries.fetch_add(usize::from(key.contains("/ltx/")), SeqCst);
+        if let status @ 1.. = self.refuses.load(SeqCst)
+            && key.contains("/ltx/")
+        {
+            return Err(S3Error::Status { status, key: key.into(), body: "no".into() });
+        }
         let mut objects = self.objects.lock().unwrap();
         if !allowed(objects.get(key).map(|(_, e)| e.as_str())) {
             return Err(S3Error::PreconditionFailed(key.into()));
@@ -210,4 +221,91 @@ fn looking_for_a_database_waits_for_no_other_one() {
     status.unwrap_or_else(|e| std::panic::resume_unwind(e));
     assert!(another.is_some(), "nobody could open a database");
     assert_eq!(meanwhile, before);
+}
+
+/// A batched one that nobody uploads in the background.
+fn open_batched(bucket: &Arc<Bucket>, prefix: &str) -> S3SqliteDb {
+    let mut o = S3VfsOptions::new(prefix);
+    (o.disk_cache_bytes, o.sync_mode, o.flush_interval_ms) = (0, SyncMode::Batched, 0);
+    S3SqliteDb::open_with_store(bucket.clone(), o).unwrap()
+}
+
+/// A server that is stopped saves what it can, also if one of its databases is stuck.
+#[test]
+fn a_flush_of_all_databases_waits_for_no_busy_one() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (stuck, fine) = (Arc::new(Bucket::default()), Arc::new(Bucket::default()));
+    let stuck_db = open(&stuck, "shop/stuck");
+    let fine_db = open_batched(&fine, "shop/fine");
+    for db in [&stuck_db, &fine_db] {
+        db.conn().execute_batch("CREATE TABLE t (v); PRAGMA litebucket_flush").unwrap();
+    }
+    let commits = || fine.commits();
+    let before = commits();
+    fine_db.conn().execute_batch("INSERT INTO t VALUES (1)").unwrap();
+    assert_eq!(commits(), before, "it was saved already, so this test shows nothing");
+
+    stuck.silent.store(true, SeqCst);
+    let reader = std::thread::spawn(move || {
+        stuck_db.conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap()
+    });
+    while stuck.waiting.load(SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let busy = within(Duration::from_millis(300), all_open_dbs_stats).is_none();
+    let all = std::thread::spawn(flush_all_open_dbs);
+    let (begun, limit) = (Instant::now(), Duration::from_secs(3));
+    while commits() == before && begun.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let saved = commits() > before;
+    stuck.silent.store(false, SeqCst);
+    assert_eq!(reader.join().unwrap(), 0);
+    all.join().unwrap();
+    assert!(busy, "the database was not busy, so this test shows nothing");
+    assert!(saved, "the other one waits for it");
+}
+
+/// It uploads 16 at a time. If that many can't be saved for a while, the others still get their turn.
+#[test]
+fn a_shutdown_tries_each_database_before_it_tries_one_again() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (refuses, fine) = (Arc::new(Bucket::default()), Arc::new(Bucket::default()));
+    let open = |bucket, n: usize| (0..n).map(|i| open_batched(bucket, &format!("shop/{i}"))).collect::<Vec<_>>();
+    let dbs = [open(&refuses, 20), open(&fine, 2)].map(|dbs| {
+        dbs.iter().for_each(|db| db.conn().execute_batch("CREATE TABLE t (v); PRAGMA litebucket_flush").unwrap());
+        dbs
+    });
+    let before = (refuses.commits(), fine.commits());
+    refuses.refuses.store(503, SeqCst);
+    dbs.iter().flatten().for_each(|db| db.conn().execute_batch("INSERT INTO t VALUES (1)").unwrap());
+    assert_eq!((refuses.commits(), fine.commits()), before, "one was saved already, so this test shows nothing");
+
+    let ends = std::thread::spawn(begin_shutdown_drain);
+    let begun = Instant::now();
+    while fine.commits() < before.1 + 2 && begun.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let saved = fine.commits();
+    refuses.refuses.store(0, SeqCst);
+    ends.join().unwrap();
+    set_draining(false);
+    assert_eq!(saved, before.1 + 2, "they wait behind those that can't be saved");
+    assert_eq!(refuses.commits(), before.0 + 20, "nobody has tried these again");
+}
+
+/// Another try doesn't help if the key isn't allowed.
+#[test]
+fn a_shutdown_tries_only_once_if_the_answer_stays_the_same() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let bucket = Arc::new(Bucket::default());
+    let dbs = [open_batched(&bucket, "shop/a"), open_batched(&bucket, "shop/b")];
+    dbs.iter().for_each(|db| db.conn().execute_batch("CREATE TABLE t (v); PRAGMA litebucket_flush; INSERT INTO t VALUES (1)").unwrap());
+    let before = bucket.tries.load(SeqCst);
+    bucket.refuses.store(403, SeqCst);
+    begin_shutdown_drain();
+    let tries = bucket.tries.load(SeqCst) - before;
+    bucket.refuses.store(0, SeqCst);
+    set_draining(false);
+    assert_eq!(tries, 2, "one for each database");
 }

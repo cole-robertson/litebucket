@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
+use litebucket_cas::{BlockingObjectStore, BlockingS3Client, ListedObject, ObjectData, S3Config, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, begin_shutdown_drain, flush_prefix};
 
 const WORKS: u8 = 0;
@@ -34,18 +34,46 @@ const NO_OLD_LISTS: u8 = 6;
 const NO_OLD_LISTS_LATER: u8 = 7;
 /// What compactions have replaced can't be deleted. They run in the background.
 const SNAPSHOTS_STAY: u8 = 8;
+/// Nothing gets an answer, not even a no.
+const SILENT: u8 = 9;
+/// The next two commits land and get no answer. From then on, nothing works.
+const TWO_LAND: u8 = 10;
+/// Nobody listens at the bucket's address.
+const REFUSED: u8 = 11;
+/// The key isn't valid any more.
+const FORBIDDEN: u8 = 12;
+/// The next commit gets a no, and after that everything works.
+const ONE_NO: u8 = 13;
 /// Whatever is written lands, and gets no answer. Nobody can look for it either.
-const LANDS_UNSEEN: u8 = 9;
+const LANDS_UNSEEN: u8 = 14;
 
 struct Folder {
     path: PathBuf,
     state: AtomicU8,
     /// A commit is on its way.
     uploading: AtomicBool,
+    landed: AtomicU8,
 }
 
 fn no_answer(key: &str) -> S3Error {
     S3Error::Status { status: 503, key: key.into(), body: "no answer".into() }
+}
+
+/// As the real client says it.
+fn refused() -> S3Error {
+    let config = S3Config {
+        endpoint: "http://127.0.0.1:1".into(),
+        bucket: "bucket".into(),
+        region: "us-east-1".into(),
+        access_key: "key".into(),
+        secret_key: "secret".into(),
+        session_token: None,
+        force_path_style: true,
+        connect_timeout_ms: 2_000,
+        request_timeout_ms: 2_000,
+        max_retries: 0,
+    };
+    BlockingS3Client::new(config).unwrap().get_object("app/manifest.json").unwrap_err()
 }
 
 fn etag(body: &[u8]) -> String {
@@ -56,15 +84,38 @@ fn etag(body: &[u8]) -> String {
 
 impl Folder {
     fn new(path: &Path) -> Arc<Self> {
-        Arc::new(Folder { path: path.into(), state: AtomicU8::new(WORKS), uploading: AtomicBool::new(false) })
+        Arc::new(Folder { path: path.into(), state: AtomicU8::new(WORKS), uploading: AtomicBool::new(false), landed: AtomicU8::new(0) })
     }
     fn file(&self, key: &str) -> PathBuf {
         self.path.join(key.replace('/', "%"))
+    }
+    /// As long as a client would wait.
+    fn passes(&self, key: &str) -> Result<(), S3Error> {
+        let limit = Duration::from_secs(30);
+        match self.state.load(SeqCst) {
+            REFUSED => return Err(refused()),
+            FORBIDDEN => return Err(S3Error::Status { status: 403, key: key.into(), body: "AccessDenied".into() }),
+            _ => {}
+        }
+        let began = Instant::now();
+        while self.state.load(SeqCst) == SILENT {
+            if began.elapsed() >= limit {
+                return Err(no_answer(key));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // What was sent into the silence never arrives, but the client goes on waiting.
+        if began.elapsed() >= Duration::from_millis(5) {
+            std::thread::sleep(limit.saturating_sub(began.elapsed()));
+            return Err(no_answer(key));
+        }
+        Ok(())
     }
     fn has_commits(&self, db: &str) -> usize {
         self.list_prefix(&format!("{db}/ltx/")).unwrap().len()
     }
     fn put(&self, key: &str, body: &[u8], allowed: impl Fn(Option<String>) -> bool) -> Result<String, S3Error> {
+        self.passes(key)?;
         self.uploading.fetch_or(key.contains("/ltx/"), SeqCst);
         while self.state.load(SeqCst) == UPLOADS_WAIT && key.contains("/ltx/") {
             std::thread::sleep(Duration::from_millis(2));
@@ -79,6 +130,16 @@ impl Folder {
             return Err(S3Error::PreconditionFailed(key.into()));
         }
         std::fs::write(self.file(key), body).unwrap();
+        if state == ONE_NO && key.contains("/ltx/") {
+            self.state.store(WORKS, SeqCst);
+            return Err(no_answer(key));
+        }
+        if state == TWO_LAND && key.contains("/ltx/") {
+            if self.landed.fetch_add(1, SeqCst) == 1 {
+                self.state.store(DOWN, SeqCst);
+            }
+            return Err(no_answer(key));
+        }
         if state == NO_ANSWER || state == LANDS_UNSEEN { Err(no_answer(key)) } else { Ok(etag(body)) }
     }
 }
@@ -88,6 +149,7 @@ impl BlockingObjectStore for Folder {
         Ok(())
     }
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+        self.passes(key)?;
         if [DOWN, LANDS_UNSEEN].contains(&self.state.load(SeqCst)) {
             return Err(no_answer(key));
         }
@@ -117,6 +179,7 @@ impl BlockingObjectStore for Folder {
         Ok(())
     }
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+        self.passes(prefix)?;
         if self.state.load(SeqCst) == DOWN {
             return Err(no_answer(prefix));
         }
@@ -137,9 +200,13 @@ impl BlockingObjectStore for Folder {
 }
 
 fn open(bucket: &Arc<Folder>, db: &str, flush_interval_ms: u64) -> S3SqliteDb {
+    open_with(bucket, db, flush_interval_ms, true)
+}
+
+fn open_with(bucket: &Arc<Folder>, db: &str, flush_interval_ms: u64, write_lease: bool) -> S3SqliteDb {
     let mut opts = S3VfsOptions::new(db);
     opts.sync_mode = SyncMode::Batched;
-    opts.write_lease = true;
+    opts.write_lease = write_lease;
     opts.flush_interval_ms = flush_interval_ms;
     let db = S3SqliteDb::open_with_store(Arc::clone(bucket) as _, opts).unwrap();
     db.conn().execute_batch("CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY)").unwrap();
@@ -178,6 +245,18 @@ fn child() {
         "a commit gets no answer" => a_commit_gives_up(&bucket),
         "beside a flush, a commit gets no answer" => a_commit_gives_up_beside_a_flush(&bucket, UPLOADS_FAIL),
         "beside a flush, a commit lands without an answer" => a_commit_gives_up_beside_a_flush(&bucket, LANDS_UNSEEN),
+        "closed, and nobody uploads" => closes_without_an_uploader(&bucket),
+        "a no for a while" => ends_while_the_bucket_is_away(&bucket, UPLOADS_FAIL),
+        "a single no" => ends_twice(&bucket, ONE_NO),
+        "a connection is closed in a silence" => closes_in_a_silence(&bucket, true),
+        "a database is dropped in a silence" => closes_in_a_silence(&bucket, false),
+        "one is stuck in a read" => ends_while_one_is_stuck(&bucket),
+        "a no for good" => ends_twice(&bucket, UPLOADS_FAIL),
+        "silent for a while" => ends_while_the_bucket_is_away(&bucket, SILENT),
+        "commits go on meanwhile" => commits_go_on_during_a_flush(&bucket),
+        "nobody is there" => ends_while_the_bucket_is_away(&bucket, REFUSED),
+        "forbidden" => ends_while_the_bucket_is_away(&bucket, FORBIDDEN),
+        "loses one that has waited" => loses_a_commit_that_has_waited(&bucket),
         "commits stay" => compacts(&bucket, COMMITS_STAY, Duration::MAX),
         "commits stay for a moment" => compacts(&bucket, COMMITS_STAY, Duration::from_secs(3)),
         "no old lists" => compacts(&bucket, NO_OLD_LISTS, Duration::MAX),
@@ -206,17 +285,25 @@ fn ends_with_commits_that_wait(bucket: &Arc<Folder>, what: &str) {
     let set = |state| bucket.state.store(state, SeqCst);
     let dbs = ["app", "more"].map(|db| open(bucket, db, if what == "saved in the background" { 10 } else { 0 }));
     let before = bucket.has_commits("app");
-    set(if what.contains("without an answer") { NO_ANSWER } else { UPLOADS_FAIL });
+    set(match what {
+        "landed without an answer, and never found" => TWO_LAND,
+        "landed without an answer, found later" => NO_ANSWER,
+        _ => UPLOADS_FAIL,
+    });
     let write = match what {
         "nothing waits" => 0,
         "only one waits" => 1,
         _ => 2,
     };
     dbs.iter().take(write).for_each(|db| db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap());
-    begin_shutdown_drain();
+    // One that says that it ends goes on trying, for 25 s here.
+    if what.contains("saved") || what.contains("found later") {
+        dbs.iter().for_each(|db| drop(db.flush().unwrap_err()));
+    } else {
+        begin_shutdown_drain();
+    }
     match what {
         "saved at the end" | "landed without an answer, found later" => set(WORKS),
-        "landed without an answer, and never found" => set(DOWN),
         "saved in the background" => {
             set(WORKS);
             while bucket.has_commits("app") == before || dbs.iter().any(|db| db.stats().staged_pages > 0) {
@@ -226,6 +313,123 @@ fn ends_with_commits_that_wait(bucket: &Arc<Folder>, what: &str) {
         }
         _ => {}
     }
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// Without a background uploader, closing is the last try.
+fn closes_without_an_uploader(bucket: &Arc<Folder>) {
+    let dbs = ["app", "more"].map(|db| open(bucket, db, 0));
+    bucket.state.store(UPLOADS_FAIL, SeqCst);
+    dbs[0].conn().execute_batch("INSERT INTO t VALUES(1)").unwrap();
+    drop(dbs);
+    bucket.state.store(WORKS, SeqCst);
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+const AWAY: Duration = Duration::from_secs(7);
+
+fn ends_while_the_bucket_is_away(bucket: &Arc<Folder>, state: u8) {
+    let dbs = ["app", "more"].map(|db| open(bucket, db, 0));
+    bucket.state.store(state, SeqCst);
+    dbs.iter().for_each(|db| db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap());
+    dbs[1].conn().execute_batch("INSERT INTO t VALUES(2)").unwrap();
+    let back = Arc::clone(bucket);
+    std::thread::spawn(move || {
+        std::thread::sleep(AWAY);
+        back.state.store(WORKS, SeqCst);
+    });
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// `connection`: as in Python, which closes its connections before the end. Otherwise as in Rust.
+fn closes_in_a_silence(bucket: &Arc<Folder>, connection: bool) {
+    let db = open(bucket, "app", 0);
+    let one = db.open_pooled_conn().unwrap();
+    bucket.state.store(SILENT, SeqCst);
+    one.execute_batch("INSERT INTO t VALUES(1)").unwrap();
+    tell("ends");
+    if connection {
+        drop(one);
+    } else {
+        std::mem::forget(one);
+        drop(db);
+    }
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// A query of the first database hangs, and holds its lock for as long as that takes.
+fn ends_while_one_is_stuck(bucket: &Arc<Folder>) {
+    drop(open(bucket, "app", 0));
+    let mut opts = S3VfsOptions::new("app");
+    (opts.sync_mode, opts.auto_refresh_on_lock) = (SyncMode::Strict, true);
+    let stuck = S3SqliteDb::open_with_store(Arc::clone(bucket) as _, opts).unwrap();
+    let more = open(bucket, "more", 0);
+    bucket.state.store(SILENT, SeqCst);
+    more.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap();
+    std::thread::spawn(move || stuck.conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(litebucket_vfs::all_open_dbs_stats_within(Duration::ZERO).busy, ["app"], "it isn't stuck, so this shows nothing");
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// As with Puma: its plugin begins, and `at_exit` does it once more.
+fn ends_twice(bucket: &Arc<Folder>, state: u8) {
+    let db = open(bucket, "app", 0);
+    bucket.state.store(state, SeqCst);
+    db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap();
+    tell("ends");
+    begin_shutdown_drain();
+    begin_shutdown_drain();
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// The process doesn't end. Something in it has only asked for an upload. Without the lease, a `COMMIT` says OK for as long as the
+/// bucket is away.
+fn commits_go_on_during_a_flush(bucket: &Arc<Folder>) {
+    let db = open_with(bucket, "app", 0, false);
+    bucket.state.store(SILENT, SeqCst);
+    db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap();
+    let flush = std::thread::spawn(litebucket_vfs::flush_all_open_dbs);
+    let back = Arc::clone(bucket);
+    std::thread::spawn(move || {
+        std::thread::sleep(AWAY * 2);
+        back.state.store(WORKS, SeqCst);
+    });
+    std::thread::sleep(AWAY);
+    let began = Instant::now();
+    db.conn().execute_batch("INSERT INTO t VALUES(2); INSERT INTO t VALUES(3)").unwrap();
+    tell(&format!("said OK after {} s", began.elapsed().as_secs()));
+    flush.join().unwrap();
+    db.flush().unwrap(); // without the lease, and without a background uploader, nobody else does it
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// An upload takes 3 s, and a commit waits behind it. The upload gets through, and then another writer takes the next number.
+fn loses_a_commit_that_has_waited(bucket: &Arc<Folder>) {
+    let db = open_with(bucket, "app", 0, false);
+    db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap();
+    bucket.state.store(UPLOADS_WAIT, SeqCst);
+    bucket.uploading.store(false, SeqCst);
+    std::thread::scope(|s| {
+        let flush = s.spawn(litebucket_vfs::flush_all_open_dbs);
+        while !bucket.uploading.swap(false, SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        db.conn().execute_batch("INSERT INTO t VALUES(2)").unwrap();
+        std::thread::sleep(Duration::from_millis(3_200));
+        bucket.state.store(WORKS, SeqCst);
+        flush.join().unwrap();
+    });
+    let mut opts = S3VfsOptions::new("app");
+    opts.sync_mode = SyncMode::Strict;
+    let other = S3SqliteDb::open_with_store(Arc::clone(bucket) as _, opts).unwrap();
+    other.conn().execute_batch("INSERT INTO t VALUES(3)").unwrap();
+    db.flush().unwrap_err();
     tell("ends");
     std::process::exit(ITS_OWN_CODE);
 }
@@ -427,8 +631,8 @@ impl Process {
 
 fn not_confirmed(db: &str) -> String {
     format!(
-        "[litebucket] {db}: the process ends, and the upload of commits that said OK isn't confirmed. They may be lost. \
-         Look for their rows before you write them again.\n"
+        "[litebucket] {db}: the process ends, and the upload of commits that said OK isn't confirmed: up to 1. They may be \
+         lost. Look for their rows before you write them again.\n"
     )
 }
 
@@ -448,13 +652,14 @@ fn both() -> [String; 2] {
 fn commits_that_were_never_uploaded_are_reported() {
     let (said, saved) = ends("uploads fail until the end");
     assert_eq!(saved, 0, "the test's own outage");
-    assert_eq!(said.len(), both().concat().len(), "once for each database: {said}");
+    assert_eq!(said.lines().count(), 4, "that it goes on trying, and that it has given up, once for each database: {said}");
     assert!(both().iter().all(|line| said.contains(line)), "{said}");
 }
 
 #[test]
 fn only_the_database_with_commits_that_wait_is_named() {
-    assert_eq!(ends("only one waits").0, not_confirmed("app"));
+    let said = ends("only one waits").0;
+    assert!(said.contains(&not_confirmed("app")) && !said.contains("more: "), "{said}");
 }
 
 /// The process can't know that they are saved, and says what is true: it isn't confirmed.
@@ -471,6 +676,122 @@ fn nothing_is_reported_if_everything_is_saved() {
         assert_eq!(ends(what), (String::new(), 2), "{what}");
     }
     assert_eq!(ends("nothing waits"), (String::new(), 0));
+}
+
+/// A server that is stopped is killed after 10 s, by Docker for example. Until then, it goes on trying, and says what a kill would cost.
+#[test]
+fn a_process_that_ends_waits_for_the_bucket_and_says_so() {
+    std::thread::scope(|s| {
+        for (what, why) in [("a no for a while", "the bucket says no ("), ("silent for a while", "an upload gets no answer, ")] {
+            s.spawn(move || {
+                let mut process = Process::start(what, Pipe::IsRead);
+                process.is_about_to_end();
+                let stderr = BufReader::new(process.child.stderr.take().unwrap());
+                let began = Instant::now();
+                let lines: Vec<_> = stderr.lines().map(|line| (began.elapsed(), line.unwrap())).collect();
+                let took = process.ends();
+                // Without an answer, the first try takes 30 s, also if the bucket is back before that.
+                let limit = if what.starts_with("a no") { AWAY + Duration::from_millis(4_500) } else { Duration::from_secs(33) };
+                assert!(took > AWAY - Duration::from_secs(1) && took < limit, "{what}: {took:?}");
+                assert_eq!((process.rows("app"), process.rows("more")), (vec![1], vec![1, 2]), "{what}: {lines:?}");
+                for (db, commits) in [("app", "1 commit that said OK isn't saved yet"), ("more", "2 commits that said OK aren't saved yet")] {
+                    let of: Vec<_> = lines.iter().filter(|(_, line)| line.starts_with(&format!("[litebucket] {db}: "))).collect();
+                    let [(at, first), (_, last)] = of[..] else { panic!("{what}: {lines:?}") };
+                    assert!(first.contains(why) && first.contains(commits) && first.contains("kills this process now loses them"), "{first}");
+                    assert!(*at < Duration::from_secs(if what.starts_with("a no") { 2 } else { 6 }), "{what}: only after {at:?}");
+                    assert_eq!(*last, format!("[litebucket] {db}: its commits are saved now"));
+                }
+            });
+        }
+    });
+}
+
+/// The next try gets through a moment later, so there is nothing to say.
+#[test]
+fn a_single_no_costs_nothing_and_says_nothing() {
+    let mut process = Process::start("a single no", Pipe::IsRead);
+    let said = process.said();
+    process.ends();
+    assert_eq!((process.rows("app"), said.as_str()), (vec![1], ""));
+}
+
+/// A close has only one try. The end of the process has more, and one database that is stuck in a query doesn't keep the others from saying it.
+#[test]
+fn after_five_seconds_of_silence_it_says_what_waits() {
+    std::thread::scope(|s| {
+        for (what, db, goes_on_for) in [
+            ("a connection is closed in a silence", "app", 20..25),
+            ("a database is dropped in a silence", "app", 20..25),
+            ("one is stuck in a read", "more", 45..50),
+        ] {
+            s.spawn(move || {
+                let mut process = Process::start(what, Pipe::IsRead);
+                process.is_about_to_end();
+                let mut first = String::new();
+                let began = Instant::now();
+                BufReader::new(process.child.stderr.take().unwrap()).read_line(&mut first).unwrap();
+                process.child.kill().unwrap();
+                assert!(began.elapsed() < Duration::from_secs(9), "{what}: {:?}: {first}", began.elapsed());
+                let line = format!("{db}: an upload gets no answer, and 1 commit that said OK isn't saved yet.");
+                let says = first.split_once("up to ").and_then(|(_, s)| s.split(' ').next()?.parse::<u64>().ok());
+                assert!(first.contains(&line) && says.is_some_and(|s| goes_on_for.contains(&s)), "{what}: {first}");
+            });
+        }
+    });
+}
+
+/// All databases and all drains of a process together have 25 s from the first error.
+#[test]
+fn it_goes_on_for_25_seconds_after_an_error() {
+    let mut process = Process::start("a no for good", Pipe::IsRead);
+    process.is_about_to_end();
+    let took = process.ends();
+    let said = process.said();
+    assert!(took > Duration::from_secs(22) && took < Duration::from_secs(29), "{took:?}: {said}");
+    assert!(said.contains("up to 24 s") && said.contains(&not_confirmed("app")), "{said}");
+}
+
+/// Waiting doesn't help against these.
+#[test]
+fn a_no_that_stays_a_no_ends_it_at_once() {
+    for what in ["nobody is there", "forbidden"] {
+        let mut process = Process::start(what, Pipe::IsRead);
+        process.is_about_to_end();
+        let took = process.ends();
+        assert!(took < Duration::from_secs(3), "{what}: {took:?}");
+        let said = process.said();
+        assert!(said.lines().count() == 2 && said.contains(&not_confirmed("app")), "{what}: {said}");
+    }
+}
+
+#[test]
+fn the_line_about_lost_commits_says_how_old_they_are() {
+    let mut process = Process::start("loses one that has waited", Pipe::IsRead);
+    let said = process.said();
+    process.ends();
+    assert_eq!(process.rows("app"), [1, 3], "{said}");
+    assert!(said.contains("are lost: up to 1, from the last 4 s."), "{said}");
+}
+
+/// Whoever kills the process reads the last line, and looks for that many.
+#[test]
+fn says_it_again_if_more_commits_wait_by_now() {
+    let mut process = Process::start("commits go on meanwhile", Pipe::IsRead);
+    assert!(process.is_about_to_end().contains(&"said OK after 0 s".to_string()), "they waited, too");
+    let said = process.said();
+    process.ends();
+    assert_eq!(process.rows("app"), [1, 2, 3], "{said}");
+    let numbers: Vec<_> = said.lines().filter_map(|line| line.split_once("answer, and ")?.1.split(' ').next()).collect();
+    assert_eq!(numbers, ["1", "3"], "{said}");
+    assert!(said.ends_with("[litebucket] app: its commits are saved now\n"), "{said}");
+}
+
+/// It was closed, and the only try has failed. Nobody else would ever say it.
+#[test]
+fn a_database_that_is_closed_without_an_uploader_says_what_may_be_lost() {
+    let line = "[litebucket] app: closed, and the upload of commits that said OK isn't confirmed: up to 1. Nobody tries it again, so \
+                they may be lost. Look for their rows before you write them again.\n";
+    assert_eq!(ends("closed, and nobody uploads"), (line.to_string(), 0));
 }
 
 #[test]
@@ -534,8 +855,8 @@ fn a_process_that_loses_commits_goes_on() {
         process.ends();
         assert_eq!(process.rows("app"), [2, 3], "{stderr:?}");
         if stderr == Pipe::IsRead {
-            let lost = "[litebucket] app: commits that had not reached the bucket yet are lost. Look for their rows before you \
-                        write them again.\n";
+            let lost = "[litebucket] app: commits that had not reached the bucket yet are lost: up to 1, from the last 1 s. Look for \
+                        their rows before you write them again.\n";
             assert_eq!(process.said(), lost);
         }
     }

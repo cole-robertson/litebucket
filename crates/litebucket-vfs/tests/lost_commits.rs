@@ -472,7 +472,8 @@ fn a_loss_is_told_on_stderr() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let line = |l: &&str| {
             l.starts_with("[litebucket] lost-")
-                && l.ends_with(": commits that had not reached the bucket yet are lost. Look for their rows before you write them again.")
+                && l.contains(": commits that had not reached the bucket yet are lost: up to ")
+                && l.ends_with(" s. Look for their rows before you write them again.")
         };
         let lines = stderr.lines().filter(line).count();
         if !out.status.success() || lines != want || stderr.matches("are lost").count() != want {
