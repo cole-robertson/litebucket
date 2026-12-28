@@ -1520,9 +1520,12 @@ fn discover_remote_head_txid_with_store(
         Err(litebucket_cas::S3Error::NotFound(_)) => {}
         Err(e) => return Err(e),
     }
-    let ltx_objs = store.list_prefix_after(&format!("{ps}ltx/"), start_after.as_deref())?;
-    for obj in ltx_objs {
-        if let Some(tx) = parse_ltx_txid_from_key(&obj.key) {
+    let folder = format!("{ps}ltx/");
+    for obj in store.list_prefix_after(&folder, start_after.as_deref())? {
+        // Not the commits of a database below it, such as `a/ltx/b`.
+        if !obj.key[folder.len()..].contains('/')
+            && let Some(tx) = parse_ltx_txid_from_key(&obj.key)
+        {
             head_txid = head_txid.max(tx);
         }
     }

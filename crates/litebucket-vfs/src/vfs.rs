@@ -29,6 +29,7 @@ use crate::ltx::{
     encode_ltx_entries_with_key, encode_ltx_with_key, page_checksum, verify_full_ltx,
 };
 use crate::local_snapshot::main_file;
+use crate::ops::{list_own_files, list_own_files_after, name_in_bucket};
 use crate::restore_base::{self, Runs};
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
@@ -187,7 +188,7 @@ pub const DEFAULT_HOTLIST_MAX_PAGES: usize = 16_384;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotManifest {
     pub snapshot_txid: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::ops::names_in_json::one")]
     pub snapshot_key: String,
     pub page_size: u32,
     pub commit_pages: u32,
@@ -218,14 +219,14 @@ pub struct SnapshotManifest {
     /// LZ4-compressed (and AES-256-GCM encrypted when encryption is active) bundle of Page 1,
     /// B-tree interior pages, and hot pages (up to 256 KiB compressed) so cold boots on
     /// 10 MB – 10 GB DBs hydrate the entire B-tree spine in ONE single GET!
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::ops::names_in_json::maybe")]
     pub boot_pack_key: Option<String>,
     /// Ancestor prefixes for instant 1-PUT virtual CoW branches (Neon-style branching).
     /// Chunks or boot packs under `{parent}/snapshots/` are immutable shared parent objects:
     /// reads fetch them with zero copies, compaction rewrites only dirty chunks under this
     /// branch's own prefix, and parent Phase 3 GC preserves any chunk pinned under
     /// `{parent}/branches/*.json`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::ops::names_in_json::many")]
     pub parent_prefixes: Vec<String>,
     /// Optional wall-clock expiration timestamp (Unix epoch ms) for ephemeral PR preview or
     /// AI agent sandbox branches (`litebucket branch --ttl 24h` + `litebucket gc-branches`).
@@ -301,6 +302,7 @@ pub(crate) fn new_life() -> Option<u64> {
 pub(crate) struct BranchPinRecord {
     pub branch_prefix: String,
     pub manifest_txid: u64,
+    #[serde(deserialize_with = "crate::ops::names_in_json::many")]
     pub pinned_keys: Vec<String>,
     pub created_at_ms: i64,
     /// Optional wall-clock expiration timestamp (Unix epoch ms) mirrored from the branch manifest.
@@ -1354,7 +1356,8 @@ pub fn s3_prefix_exists_and_prefetch(
     bucket: &str,
     prefix: &str,
 ) -> Result<bool, VfsError> {
-    let trimmed = prefix.trim_matches('/');
+    let trimmed = name_in_bucket(prefix);
+    let trimmed = trimmed.trim_matches('/');
     if trimmed.is_empty() {
         return Ok(false);
     }
@@ -1365,7 +1368,7 @@ pub fn s3_prefix_exists_and_prefetch(
     let (manifest_res, list_res) = if store.supports_parallel_io() {
         std::thread::scope(|s| {
             let h_manifest = s.spawn(|| store.get_object(&manifest_key));
-            let h_list = s.spawn(|| store.list_prefix(&ltx_prefix));
+            let h_list = s.spawn(|| list_own_files(store, &ltx_prefix));
             (
                 h_manifest.join().expect("prefetch manifest thread panicked"),
                 h_list.join().expect("prefetch list thread panicked"),
@@ -1374,7 +1377,7 @@ pub fn s3_prefix_exists_and_prefetch(
     } else {
         let m = store.get_object(&manifest_key);
         let l = match &m {
-            Ok(_) | Err(S3Error::NotFound(_)) => store.list_prefix(&ltx_prefix),
+            Ok(_) | Err(S3Error::NotFound(_)) => list_own_files(store, &ltx_prefix),
             Err(_) => Ok(Vec::new()),
         };
         (m, l)
@@ -1413,7 +1416,8 @@ pub fn s3_prefix_exists_and_prefetch(
 
 /// Remove any stashed existence/list prefetch entries for `prefix` (called on tenant shred/delete).
 pub fn invalidate_prefetched_prefix(prefix: &str) {
-    let trimmed = prefix.trim_matches('/');
+    let trimmed = name_in_bucket(prefix);
+    let trimmed = trimmed.trim_matches('/');
     if trimmed.is_empty() {
         return;
     }
@@ -2323,7 +2327,7 @@ impl DbInner {
                     warn!(prefix = %self.prefix, %gone, "history moved while loading; starting over");
                     tried = Some(self.last_manifest_etag.clone());
                 }
-                res => return res.map_err(|e| self.no_such_point(e)),
+                res => return res.map_err(|e| with_the_one_below(self.s3.as_ref(), &self.ltx_prefix(), self.no_such_point(e))),
             }
         }
         self.load_index(had_prior_state).map_err(|e| self.no_such_point(e))
@@ -2393,7 +2397,7 @@ impl DbInner {
                     let lk = lock_key.clone();
                     let (m, l, w) = std::thread::scope(|s| {
                         let h_manifest = s.spawn(move || s3_a.get_object(&mk));
-                        let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+                        let h_list = s.spawn(move || list_own_files(s3_b.as_ref(), &lp));
                         let h_lock = s.spawn(move || s3_c.get_object(&lk));
                         (
                             h_manifest.join().expect("manifest thread panicked"),
@@ -2409,7 +2413,7 @@ impl DbInner {
                 } else {
                     std::thread::scope(|s| {
                         let h_manifest = s.spawn(move || s3_a.get_object(&mk));
-                        let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+                        let h_list = s.spawn(move || list_own_files(s3_b.as_ref(), &lp));
                         (
                             h_manifest.join().expect("manifest thread panicked"),
                             h_list.join().expect("list thread panicked"),
@@ -2419,7 +2423,7 @@ impl DbInner {
             } else {
                 let m = self.s3.get_object(&manifest_key);
                 let l = match &m {
-                    Err(S3Error::NotFound(_)) | Ok(_) => self.s3.list_prefix(&ltx_prefix),
+                    Err(S3Error::NotFound(_)) | Ok(_) => list_own_files(self.s3.as_ref(), &ltx_prefix),
                     Err(_) => Ok(Vec::new()),
                 };
                 (m, l)
@@ -2937,9 +2941,7 @@ impl DbInner {
         let old_txid = self.current_txid;
         let ltx_prefix = self.ltx_prefix();
         let start_after = self.current_txid.checked_sub(1).map(|before| self.ltx_key(before));
-        let objects = self
-            .s3
-            .list_prefix_after(&ltx_prefix, start_after.as_deref())?;
+        let objects = list_own_files_after(self.s3.as_ref(), &ltx_prefix, start_after.as_deref())?;
 
         let mut items: Vec<(String, Option<u64>)> = Vec::new();
         let newer = frames_after(objects, self.current_txid, self.pin_txid);
@@ -5586,7 +5588,7 @@ fn gc_and_rollup_ltx_history_with_config(
     // -------------------------------------------------------------------------
     // Phase 1: O(log N) Time-Based PITR Expiration GC
     // -------------------------------------------------------------------------
-    let mut ltx_objs = s3.list_prefix(ltx_prefix)?;
+    let mut ltx_objs = list_own_files(s3.as_ref(), ltx_prefix)?;
     ltx_objs.sort_by(|a, b| a.key.cmp(&b.key));
 
     let mut eligible: Vec<(u64, LtxLevel, String)> = Vec::new();
@@ -5682,7 +5684,7 @@ fn gc_and_rollup_ltx_history_with_config(
         }
     };
 
-    let snap_objs = s3.list_prefix(snapshots_prefix)?;
+    let snap_objs = list_own_files(s3.as_ref(), snapshots_prefix)?;
     let prefix_slash = snapshots_prefix.strip_suffix("snapshots/").unwrap_or_default();
     let whole = || match eligible.first().or(protected.first()) {
         Some((_, _, key)) => Ok(fetch_ltx_header_only_store(s3.as_ref(), key)?.min_txid <= 1),
@@ -8580,7 +8582,7 @@ fn nothing_there(s3: &dyn BlockingObjectStore, ps: &str) -> Result<Option<String
         Err(S3Error::NotFound(_)) => None,
         Err(e) => return Err(VfsError::S3(e)),
     };
-    if !s3.list_prefix(&format!("{ps}ltx/"))?.is_empty() {
+    if !list_own_files(s3, &format!("{ps}ltx/"))?.is_empty() {
         return Err(VfsError::Fenced);
     }
     Ok(empty_manifest)
@@ -8671,10 +8673,10 @@ impl ReplacedDb {
             Err(S3Error::NotFound(_)) => {}
             Err(e) => return Err(VfsError::S3(e)),
         }
-        for o in s3.list_prefix(&format!("{ps}ltx/"))? {
+        for o in list_own_files(s3.as_ref(), &format!("{ps}ltx/"))? {
             head_txid = head_txid.max(parse_txid_from_key(&o.key).unwrap_or(0));
         }
-        let mut unpublished = s3.list_prefix(&format!("{ps}snapshots/"))?;
+        let mut unpublished = list_own_files(s3.as_ref(), &format!("{ps}snapshots/"))?;
         unpublished.retain(|o| parse_txid_from_key(&o.key).is_some_and(|t| t > head_txid));
         let unpublished = unpublished.into_iter().map(|o| o.key).collect();
         Ok(Self { head_txid, key, data_key, unpublished })
@@ -9651,7 +9653,8 @@ fn open_dbs() -> &'static Mutex<Vec<OpenDb>> {
 /// The open databases with this prefix, or all of them. Nobody may wait for a database while the list is locked: whoever
 /// opens one, or asks for the status, needs the list too.
 fn open_dbs_with(prefix: Option<&str>) -> Vec<Arc<Mutex<DbInner>>> {
-    let clean = prefix.map(|p| p.trim_matches('/'));
+    let clean = prefix.map(name_in_bucket);
+    let clean = clean.as_deref().map(|p| p.trim_matches('/'));
     let mut list = open_dbs().lock();
     list.retain(|open| open.strong_count() > 0);
     let wanted = |open: &&OpenDb| clean.is_none_or(|clean| open.prefix.trim_matches('/') == clean);
@@ -11470,7 +11473,35 @@ pub(crate) fn check_follows(key: &str, hdr: &LtxHeader, current_txid: u64) -> Re
         return Ok(());
     }
     let last = hdr.min_txid - 1;
-    Err(VfsError::S3(S3Error::NotFound(format!("no commits for txid {next}..={last}, before {key}"))))
+    Err(VfsError::S3(S3Error::NotFound(format!("{COMMITS_ARE_MISSING} {next}..={last}, before {key}"))))
+}
+
+const COMMITS_ARE_MISSING: &str = "no commits for txid";
+
+/// Up to v0.8.2, a database took the commits of one below its `ltx/` for its own and went on counting after them. Then commits
+/// seem to be missing. SQLite only tells the app that it can't open the file, so stderr says why, once per process.
+fn with_the_one_below(s3: &dyn BlockingObjectStore, ltx_prefix: &str, e: VfsError) -> VfsError {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let VfsError::S3(S3Error::NotFound(what)) = &e else { return e };
+    let last = what.strip_prefix(COMMITS_ARE_MISSING).and_then(|gap| gap.split(['=', ',']).nth(1)?.parse::<u64>().ok());
+    let Some(last) = last else { return e };
+    let folder = name_in_bucket(ltx_prefix);
+    let own = crate::ops::database_of(&folder);
+    let files = s3.list_prefix(&folder).unwrap_or_default();
+    // It has counted up to the newest commit of the other one, so that one has to have come this far.
+    let far = files.iter().filter(|o| parse_txid_from_key(&o.key).is_some_and(|txid| txid >= last));
+    let Some(below) = far.filter_map(|o| crate::ops::database_of(&o.key)).find(|db| Some(*db) != own) else { return e };
+    let (own, below) = (own.unwrap_or_default().trim_end_matches('/'), below.trim_end_matches('/'));
+    let name = crate::ops::in_quotes(own);
+    let why = format!(
+        "{what}. That can come from '{below}', which lies in a folder of '{own}': LiteBucket v0.8.2 or older took such commits \
+         for some of '{own}'. A state from before that can still be good: `litebucket history --prefix {name}`, then \
+         `litebucket pull --prefix {name} --txid <N> -o <file>`"
+    );
+    if !SAID.swap(true, Ordering::Relaxed) {
+        say_on_stderr(&why, Instant::now() + STDERR_WAIT);
+    }
+    VfsError::S3(S3Error::NotFound(why))
 }
 
 /// Build a complete `PreloadedRemoteSnapshot` entirely OFF-LOCK (never holding `DbInner`'s mutex!)
@@ -11495,7 +11526,7 @@ fn fetch_full_index_off_lock(
         let lp = ltx_prefix.to_string();
         std::thread::scope(|s| {
             let h_manifest = s.spawn(move || s3_a.get_object(&mk));
-            let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+            let h_list = s.spawn(move || list_own_files(s3_b.as_ref(), &lp));
             (
                 h_manifest.join().expect("bg reload manifest thread panicked"),
                 h_list.join().expect("bg reload list thread panicked"),
@@ -11504,7 +11535,7 @@ fn fetch_full_index_off_lock(
     } else {
         let m = s3.get_object(manifest_key);
         let l = match &m {
-            Err(S3Error::NotFound(_)) | Ok(_) => s3.list_prefix(ltx_prefix),
+            Err(S3Error::NotFound(_)) | Ok(_) => list_own_files(s3.as_ref(), ltx_prefix),
             Err(_) => Ok(Vec::new()),
         };
         (m, l)
@@ -11777,7 +11808,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             let mut has_gap = force_full_reload;
             let mut keys = Vec::new();
             if !has_gap {
-                let Ok(objects) = s3.list_prefix_after(&ltx_prefix, start_after.as_deref()) else {
+                let Ok(objects) = list_own_files_after(s3.as_ref(), &ltx_prefix, start_after.as_deref()) else {
                     return;
                 };
                 match frames_after(objects, base_txid, pin_txid) {
@@ -12429,7 +12460,7 @@ fn ensure_write_lease_unlocked(
     };
 
     // Has nobody else committed after our state? `None`: no answer, so nobody knows.
-    let look = || match s3.list_prefix_after(&ltx_prefix, start_after.as_deref()) {
+    let look = || match list_own_files_after(s3.as_ref(), &ltx_prefix, start_after.as_deref()) {
         Ok(objs) => {
             let any_newer_ltx = objs.iter().any(|o| {
                 parse_txid_from_key(&o.key).is_some_and(|t| t > base_txid)
@@ -13255,7 +13286,8 @@ pub fn effective_txid_for_prefix(prefix: Option<&str>) -> Option<u64> {
 ///
 /// Compute a deterministic 32-bit hash of a normalized database prefix for causal session bookmarks.
 pub fn bookmark_prefix_hash(prefix: &str) -> u32 {
-    let clean = prefix.trim_matches('/');
+    let clean = name_in_bucket(prefix);
+    let clean = clean.trim_matches('/');
     (page_checksum(0, clean.as_bytes()) & 0xFFFF_FFFF) as u32
 }
 
@@ -13630,7 +13662,8 @@ pub fn all_open_dbs_prometheus_metrics() -> String {
 /// live replica currently holds `write_lock.json` and advertises an `owner_addr`, or `None` if
 /// this process is the active writer (or no peer owner is known).
 pub fn current_write_owner_addr(prefix_filter: Option<&str>) -> Option<String> {
-    let clean = prefix_filter.map(|p| p.trim_matches('/'));
+    let clean = prefix_filter.map(name_in_bucket);
+    let clean = clean.as_deref().map(|p| p.trim_matches('/'));
     let arcs: Vec<Arc<Mutex<DbInner>>> = {
         let mut list = open_dbs().lock();
         list.retain(|w| w.strong_count() > 0);
@@ -13669,7 +13702,8 @@ fn cold_owner_cache() -> &'static Mutex<ColdOwnerCacheMap> {
 /// Remove any cached cold-tenant write-owner entry for `prefix` (called when forwarding to a
 /// cached peer fails with a connection error so subsequent requests fail over immediately).
 pub fn invalidate_cached_write_owner(prefix: &str) {
-    let clean = prefix.trim_matches('/');
+    let clean = name_in_bucket(prefix);
+    let clean = clean.trim_matches('/');
     if clean.is_empty() {
         return;
     }
@@ -13683,7 +13717,8 @@ pub fn invalidate_cached_write_owner(prefix: &str) {
 ///
 /// Completely inert (returns `None` with zero S3 calls) when `LITEBUCKET_ADVERTISE_ADDR` is unset.
 pub fn current_write_owner_addr_or_probe(prefix: &str) -> Option<String> {
-    let clean = prefix.trim_matches('/');
+    let clean = name_in_bucket(prefix);
+    let clean = clean.trim_matches('/');
     if clean.is_empty() {
         return None;
     }
@@ -13745,7 +13780,8 @@ pub fn current_write_owner_addr_or_probe_with_store(
     my_advertise_addr: &str,
     store: &dyn BlockingObjectStore,
 ) -> Option<String> {
-    let clean = prefix.trim_matches('/');
+    let clean = name_in_bucket(prefix);
+    let clean = clean.trim_matches('/');
     if clean.is_empty() {
         return None;
     }
@@ -13867,7 +13903,7 @@ impl DbInner {
             local: None,
             s3,
             s3_bucket,
-            prefix: opts.prefix.clone(),
+            prefix: crate::ops::real_prefix(&opts.prefix),
             page_size: DEFAULT_PAGE_SIZE,
             pin_txid: opts.pin_txid,
             base_manifest_override: opts.base_manifest_override.clone(),
@@ -14607,7 +14643,7 @@ impl S3SqliteDb {
             Err(e) => return Err(VfsError::S3(e)),
         }
 
-        let mut objects = g.s3.list_prefix(&g.ltx_prefix())?;
+        let mut objects = list_own_files(g.s3.as_ref(), &g.ltx_prefix())?;
         objects.sort_by(|a, b| a.key.cmp(&b.key));
         let mut expected_txid: Option<u64> = if snap_txid == 0 { Some(1) } else { None };
         let mut max_verified = snap_txid;

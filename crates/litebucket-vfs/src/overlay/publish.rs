@@ -50,9 +50,19 @@ pub(crate) fn pin_root(owner: &str) -> String {
     )
 }
 pub(crate) fn pins(s: &dyn BlockingObjectStore, owner: &str) -> Result<Vec<ListedObject>, S3Error> {
-    let mut list = s.list_prefix(&format!("{owner}branches/"))?;
+    let folder = crate::ops::name_in_bucket(&format!("{owner}branches/"));
+    // `a/branches/b` is a database. What lies in there is no marker of `a`, and neither are the markers of `a/branches/b`.
+    let direct = |name: &str| crate::ops::is_marker(name) && !name[folder.len()..].contains('/');
+    let mut list = crate::ops::keep_files(&folder, s.list_prefix(&folder)?, direct)?;
     list.extend(s.list_prefix(&format!("{}branches/", pin_root(owner)))?);
     Ok(list)
+}
+/// `branch` cuts the name of a chunk at its first `snapshots/` to find out whose it is. So for `db-snapshots/prod`, the markers
+/// are in `db-branches/`. `None`: they are where they belong.
+pub(crate) fn misplaced_folder(owner: &str) -> Option<String> {
+    let chunks = format!("{owner}snapshots/");
+    let (cut, _) = chunks.split_once("snapshots/")?;
+    (cut != owner).then(|| format!("{cut}branches/"))
 }
 pub(crate) fn pin_key(
     s: &dyn BlockingObjectStore,
@@ -263,7 +273,7 @@ impl OverlaySession {
         let mut last = original.snapshot_txid;
         let mut tail = Vec::new();
         if last < h.base_txid {
-            for obj in s.list_prefix(&format!("{src_ps}ltx/"))? {
+            for obj in crate::ops::list_own_files(s.as_ref(), &format!("{src_ps}ltx/"))? {
                 if let Some(t) = parse_txid_from_key(&obj.key)
                     && t > last
                     && t <= h.base_txid

@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashSet};
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error};
 
 use crate::ltx::{LTX_HEADER_SIZE, LtxHeader};
+use crate::ops::list_own_files;
 use crate::vfs::{SnapshotManifest, VfsError, validate_snapshot_manifest};
 
 pub(crate) fn key(prefix_slash: &str, txid: u64) -> String {
@@ -162,7 +163,7 @@ pub(crate) fn find(
     txid: u64,
     require_encrypted: bool,
 ) -> Result<(Option<SnapshotManifest>, Option<u64>), VfsError> {
-    let mut bases = Bases::new(&s3.list_prefix(&format!("{prefix_slash}snapshots/"))?);
+    let mut bases = Bases::new(&list_own_files(s3, &format!("{prefix_slash}snapshots/"))?);
     let base = bases.newest(s3, prefix_slash, 0, txid)?;
     if let Some(base) = &base {
         validate_snapshot_manifest(base, prefix_slash, require_encrypted)?;

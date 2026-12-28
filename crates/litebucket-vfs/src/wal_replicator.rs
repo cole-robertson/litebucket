@@ -1092,7 +1092,7 @@ impl WalReplicator {
             store,
             db_path: real_path(&given_path),
             given_path,
-            prefix: prefix.into(),
+            prefix: crate::ops::real_prefix(&prefix.into()),
             encryption_key,
             config,
             current_txid: 0,
@@ -3449,9 +3449,11 @@ impl WalReplicatorPool {
             config.auto_restore = false;
         }
         let mut explicit_prefixes = HashSet::new();
-        for d in &config.dbs {
-            let norm = S3Config::validate_and_normalize_prefix(&d.prefix).map_err(VfsError::S3)?;
-            let clean = norm.trim_matches('/').to_string();
+        config.prefix_root = crate::ops::real_prefix(&config.prefix_root);
+        for d in &mut config.dbs {
+            S3Config::validate_and_normalize_prefix(&d.prefix).map_err(VfsError::S3)?;
+            d.prefix = crate::ops::real_prefix(&d.prefix);
+            let clean = d.prefix.trim_matches('/').to_string();
             if clean.is_empty() {
                 return Err(VfsError::S3(S3Error::Config(format!(
                     "invalid empty replication prefix {:?}",
@@ -5381,6 +5383,9 @@ mod tests {
         };
         let line = said();
         assert!(line.contains(" 2 TENANTS") && line.contains(": acme, beta. ") && line.contains("--prefix app/t/<tenant> -o"), "{line}");
+        // The listing has the bucket's names, so the pool needs them, too.
+        let typed = ReplicatePoolConfig { prefix_root: "app//t".into(), ..config.clone() };
+        assert_eq!(WalReplicatorPool::try_new(Arc::new(MemStore::default()), None, typed).unwrap().config.prefix_root, "app/t");
         // They may have been deleted here on purpose.
         std::fs::write(dir.join("gamma.sqlite3"), "").unwrap();
         assert_eq!(said(), "");
