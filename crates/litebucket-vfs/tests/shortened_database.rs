@@ -334,26 +334,33 @@ fn a_new_server_restores_a_replicated_database_that_got_shorter() {
     assert!(refused.is_empty(), "refused after {} of 5 deletes: {refused:?}", refused.len());
 }
 
-/// What v0.4.9 to v0.8.0 leave behind: the cut chunk with fewer pages and its old checksum.
+/// What v0.4.9 to v0.8.0 leave behind if a database gets shorter: its last chunk as it was, with the pages that were cut off and
+/// the checksum over all of them. Only the manifest has the new number of pages.
 fn from_an_older_version(key: &Key) -> (Arc<Bucket>, Connection) {
-    let case = rollback_to();
     let b = Bucket::new();
     let plain = Connection::open_in_memory().unwrap();
     let db = open(&b, key);
     for conn in [db.conn(), &plain] {
-        conn.execute_batch(&case.seed).unwrap();
+        conn.execute_batch(&seed("", 40, 9_000)).unwrap();
     }
     db.compact_and_gc().unwrap();
-    for conn in [db.conn(), &plain] {
-        conn.execute_batch(&case.shorten).unwrap();
-    }
-    let mut m = b.manifest();
-    let (txid, pages) = (db.current_txid(), db.stats().commit_pages);
-    assert!(m.snapshot_txid < txid && m.commit_pages > pages, "nothing was cut off");
-    (m.snapshot_txid, m.commit_pages) = (txid, pages);
-    m.chunks.truncate(pages.div_ceil(CHUNK_PAGES) as usize);
+    let (mut m, file) = (b.manifest(), pull(&b, key).unwrap().1);
+    // The same database with more pages at its end.
+    let longer = b.copy();
+    let db = open(&longer, key);
+    db.conn().execute_batch("CREATE TABLE more (x); INSERT INTO more VALUES (zeroblob(200000))").unwrap();
+    db.compact_and_gc().unwrap();
+    let (longer_m, longer_file) = (longer.manifest(), pull(&longer, key).unwrap().1);
+
     let last = m.chunks.last_mut().unwrap();
-    last.page_count = pages - last.chunk_idx * CHUNK_PAGES;
+    let whole = longer_m.chunks.iter().find(|c| c.chunk_idx == last.chunk_idx).unwrap();
+    assert!(last.chunk_idx > 0 && whole.page_count > last.page_count, "nothing was cut off");
+    let start = (last.chunk_idx * CHUNK_PAGES * 4096) as usize;
+    assert!(longer_file[start..file.len()] == file[start..], "the pages that stay are not the same");
+    let page_count = last.page_count;
+    *last = whole.clone();
+    last.page_count = page_count;
+    b.put(&whole.key, longer.get_object(&whole.key).unwrap().body);
     m.db_checksum = Some(m.chunks.iter().fold(0, |sum, c| sum ^ c.checksum.unwrap()));
     m.boot_pack_key = None;
     b.put_manifest(&m);

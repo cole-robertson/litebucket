@@ -10409,12 +10409,6 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
     if g.pin_txid.is_some() {
         return Err(VfsError::Fenced);
     }
-    if g.sync_mode == SyncMode::Batched && g.fenced {
-        g.dirty_pages.clear();
-        g.pending_truncate_pages = None;
-        g.failed_sync_in_txn = true;
-        return Err(VfsError::Fenced);
-    }
     if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
         if !g.mutant_hooks.skip_dirty_clear_on_fence {
             g.dirty_pages.clear();
@@ -10422,6 +10416,13 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         }
         g.failed_sync_in_txn = false; // `locking_mode=EXCLUSIVE` never unlocks to say so
         return Ok(());
+    }
+    // Only here, never in `xWrite`: that can be a rollback, and SQLite would stop halfway through it.
+    if g.sync_mode == SyncMode::Batched && g.fenced {
+        g.dirty_pages.clear();
+        g.pending_truncate_pages = None;
+        g.failed_sync_in_txn = true;
+        return Err(VfsError::Fenced);
     }
     if g.dirty_pages.is_empty() && g.pending_truncate_pages.is_none() {
         return Ok(());
@@ -10513,8 +10514,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
     if g.pending_truncate_pages.is_none()
         && let Some(hdr_db_size) = new_page1_db_size
         && hdr_db_size < g.effective_pages_for(true)
-        && g.dirty_pages.max_pgno().unwrap_or(0) <= hdr_db_size
     {
+        g.dirty_pages.retain_up_to(hdr_db_size); // written out while the transaction was larger
         g.pending_truncate_pages = Some(hdr_db_size);
     }
 
@@ -16524,11 +16525,9 @@ unsafe extern "C" fn main_write(
         if g.pin_txid.is_some() {
             return ffi::SQLITE_READONLY;
         }
-        if g.sync_mode == SyncMode::Batched && g.fenced {
-            return ffi::SQLITE_READONLY;
-        }
         if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
-            // Ignore rollback page restorations after a failed xSync so local state stays pristine.
+            // Ignore rollback page restorations after a failed xSync so local state stays pristine. In batched mode, that
+            // sync has also fenced us. An error here would end the rollback, and SQLite would keep the failed pages.
             let pgno = (i_ofst as u64 / g.page_size.max(1) as u64) as u32 + 1;
             if g.has_page(pgno, &src) {
                 g.lost_pages.remove(&pgno);
@@ -16603,12 +16602,9 @@ unsafe extern "C" fn main_truncate(
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_TRUNCATE;
         }
-        let should_sync = {
+        {
             let mut g = state.inner.lock();
             if g.pin_txid.is_some() {
-                return ffi::SQLITE_READONLY;
-            }
-            if g.sync_mode == SyncMode::Batched && g.fenced {
                 return ffi::SQLITE_READONLY;
             }
             if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
@@ -16622,19 +16618,14 @@ unsafe extern "C" fn main_truncate(
                 return ffi::SQLITE_IOERR_TRUNCATE;
             }
             let new_pages = (size as usize).div_ceil(g.page_size) as u32;
+            if g.dirty_pages.is_empty() && new_pages <= g.effective_pages_for(false) {
+                // Too late for the last commit, which has taken its size from page 1. Or SQLite takes that commit back, because
+                // the one of another database has failed: then its last pages have to stay.
+                // Not noted either if the size is the same, as with small pages: the next commit would take it for its own.
+                return ffi::SQLITE_OK;
+            }
             g.pending_truncate_pages = Some(new_pages);
             g.dirty_pages.retain_up_to(new_pages);
-            // SQLite `VACUUM` (in rollback-journal mode) writes compacted pages, calls `xSync`,
-            // and THEN calls `xTruncate` right before `xUnlock` WITHOUT a second `xSync`!
-            // Persist post-`xSync` truncations immediately so the database actually shrinks in S3.
-            g.dirty_pages.is_empty() && new_pages < g.effective_pages_for(false)
-        };
-        if should_sync {
-            return match sync_commit_unlocked(&state.inner) {
-                Ok(()) => ffi::SQLITE_OK,
-                Err(VfsError::Fenced | VfsError::Backpressure) => ffi::SQLITE_BUSY,
-                Err(_) => ffi::SQLITE_IOERR_TRUNCATE,
-            };
         }
         ffi::SQLITE_OK
     }))
