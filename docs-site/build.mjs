@@ -884,6 +884,7 @@ litebucket promote --from preview/pr-42 --to prod/main --expect-txid 42
 litebucket gc-branches --prefix prod/main
 
 # 1-PUT O(1) Envelope KEK rotation (0 chunks rewritten even on 100 GB DBs!)
+# Not for a backup that a replicator writes: afterwards, it can't be restored
 LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=$OLD_KEK LITEBUCKET_ENCRYPTION_KEY=$NEW_KEK \\
   litebucket rekey --prefix prod/main --envelope --kek-id kms-v2`,
   },
