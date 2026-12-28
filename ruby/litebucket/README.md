@@ -89,7 +89,7 @@ If yours is the right one, start it once with `--force-overwrite`. **That counts
 3. Only then start the new server. **Don't run step 2 any more after that:** the two servers could replace each other's changes, without a message.
 4. Keep the old server's files until you have checked your data on the new one, and don't start anything there again.
 
-**On the new server, let the app fetch the backup before it creates its databases.** Kamal starts the replicator only after `web` is healthy. By then, `db:prepare` has created empty databases, and the replicator uploads them over your backup. It only refuses that for a tiny new database (up to 256 KB) and a backup of at least 32 KB that is much larger, and only as long as both stay true. A new Rails app with its tables is usually larger than 256 KB. If the old server had been running for more than a week, its state is then gone for good after 64 uploads.
+**On the new server, let the app fetch the backup before it creates its databases.** Kamal starts the replicator only after `web` is healthy. By then, `db:prepare` has created empty databases, and the replicator uploads them over your backup. It only refuses that for a tiny new database (up to 256 KB) and a backup of at least 32 KB that is much larger, and only as long as both stay true. A new Rails app with its tables is usually larger than 256 KB. From v0.8.4 on, the old server's last state can then still be fetched for 7 days. With older versions, it's gone for good after 64 uploads if the old server had been running for more than a week.
 
 Put this into `bin/docker-entrypoint`, directly before `./bin/rails db:prepare`:
 

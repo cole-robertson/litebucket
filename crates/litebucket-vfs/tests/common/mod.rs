@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
@@ -34,6 +34,8 @@ pub struct Bucket {
     etags: AtomicU64,
     /// Runs before every request, and can fail it.
     pub hook: Mutex<Option<Hook>>,
+    /// The next new object arrives, but its answer doesn't.
+    pub loses_an_answer: AtomicBool,
     /// An overlay needs a bucket with a name.
     pub scope: Mutex<Option<String>>,
 }
@@ -152,7 +154,8 @@ impl BlockingObjectStore for Bucket {
         if g.contains_key(key) {
             return Err(S3Error::PreconditionFailed(key.into()));
         }
-        Ok(self.put(&mut g, key, body))
+        let etag = self.put(&mut g, key, body);
+        if self.loses_an_answer.swap(false, Relaxed) { Err(unavailable(key)) } else { Ok(etag) }
     }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
         self.before(Op::Put, key)?;
