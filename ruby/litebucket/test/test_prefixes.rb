@@ -557,6 +557,11 @@ class PrefixesTest < Minitest::Test
     assert_includes outcome(IN_AN_ADDRESS["database_uri"], "#{"x" * 1_000}/").message, %(it's "#{"x" * 1_000}", the same)
   end
 
+  # Its length is looked at first: the pattern for placeholders took 9 seconds for a name of 100 KB.
+  def test_a_template_that_no_key_can_have
+    assert_match(/1,024 bytes/, assert_raises(ArgumentError) { LiteBucket.tenanted_database_uri("a/%{tenant}/" + "b" * 1024) }.message)
+  end
+
   # A second one can come from a name that was put into the template.
   def test_a_template_has_its_placeholder_once
     reached = ->(name) { raise Reached, name }
