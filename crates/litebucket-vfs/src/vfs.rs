@@ -8265,6 +8265,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             encryption_key.as_ref(),
         )?;
         let len = ltx_bytes.len();
+        let tag = LtxHeader::decode(&ltx_bytes)?.tag();
         let key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
         let empty_manifest = nothing_there(client.as_ref(), &prefix_slash)?;
         if encryption_key.is_some() && empty_manifest.is_none() {
@@ -8274,6 +8275,17 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             Ok(_) => {}
             Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
             Err(e) => return Err(VfsError::S3(e)),
+        }
+        // A large push finds out when it replaces the manifest.
+        match first_commit_counts(client.as_ref(), &prefix_slash, tag) {
+            Ok(true) => {}
+            Ok(false) => return Err(VfsError::Fenced),
+            Err(e) => {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "the rows may be in '{prefix}', but the look after the commit failed ({e}). Before you push again, look at \
+                     what is there: `litebucket pull --prefix {prefix} -o <a new file>`"
+                ))));
+            }
         }
         (len, None)
     } else {
@@ -8530,6 +8542,21 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         txid,
         boot_pack_key,
     })
+}
+
+/// Ask this after an upload to `ltx/…01.ltx` that S3 has taken: is it the first commit of its database? `tag` is its [`LtxHeader::tag`].
+/// Others can have created the database while it was on its way, and a cleanup of theirs frees the number again. But first they
+/// publish a snapshot.
+///
+/// `false`: nobody can tell, because a snapshot is past it, and only names its own last commit. So the file has to stay: restore
+/// points can need it. And a DELETE has no condition, so one that arrives late could hit the next database with this name.
+fn first_commit_counts(s3: &dyn BlockingObjectStore, ps: &str, tag: u64) -> Result<bool, VfsError> {
+    match s3.get_object(&format!("{ps}manifest.json")) {
+        Ok(obj) => Ok(serde_json::from_slice::<SnapshotManifest>(&obj.body)
+            .is_ok_and(|m| m.snapshot_txid == 0 || (m.snapshot_txid == 1 && m.last_ltx == Some(tag)))),
+        Err(S3Error::NotFound(_)) => Ok(true),
+        Err(e) => Err(VfsError::S3(e)),
+    }
 }
 
 /// Refuses if there is a database, also one whose first commits were cleaned up. Returns the ETag of a manifest

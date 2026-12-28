@@ -1293,7 +1293,8 @@ fn a_push_that_dies_does_not_use_up_the_name() {
 fn only_a_push_with_a_key_looks_after_the_key() {
     let f = Files::new();
     let commit = "CREATE p/ltx/0000000000000001.ltx";
-    let end = [[None, None], [Some("CREATE p/manifest.json"), Some("REPLACE p/manifest.json")]];
+    let look = Some("GET p/manifest.json");
+    let end = [[look, look], [Some("CREATE p/manifest.json"), Some("REPLACE p/manifest.json")]];
     for (rows, end) in SMALL_AND_LARGE.into_iter().zip(end) {
         let file = f.db(&format!("{rows}"), rows, 4096);
         for (key, end) in [None, Some(main_key())].iter().zip(end) {
@@ -1306,4 +1307,179 @@ fn only_a_push_with_a_key_looks_after_the_key() {
             assert_eq!(who.asked(), want, "{rows} rows, key {}", key.is_some());
         }
     }
+}
+
+/// At which of its steps a `push` that is alone uploads its commit.
+fn commit_step(file: &Path) -> usize {
+    let alone = Client::new(&Arc::default());
+    push_as(&alone, file, Some(&main_key())).unwrap();
+    let asked = alone.asked.lock();
+    let commit = asked.iter().position(|a| a == "CREATE p/ltx/0000000000000001.ltx").unwrap();
+    steps(&asked[..=commit])
+}
+
+/// An app can create the database while the commit of a `push` is on its way. After enough commits, its cleanup deletes
+/// number 1, and then the late commit finds that number free.
+#[test]
+fn a_push_whose_commit_is_late_does_not_say_ok() {
+    let f = Files::new();
+    for rows in SMALL_AND_LARGE {
+        let file = f.db(&format!("{rows}"), rows, 4096);
+        let commit = commit_step(&file);
+        for own_key in [false, true] {
+            let when = format!("{rows} rows, own key {own_key}");
+            let b = Arc::new(Bucket::default());
+            let early = app(&Client::new(&b), App { own_key, ..STRICT }).unwrap();
+            let pusher = Client::new(&b);
+            let act = {
+                let (b, when) = (Arc::clone(&b), when.clone());
+                move || {
+                    let db = app(&Client::new(&b), App { own_key, ..STRICT }).unwrap();
+                    first_write(&db).unwrap();
+                    // As a Rails app does it by itself: it compacts every 16 commits and keeps 32.
+                    for n in 2..=48 {
+                        db.conn().execute_batch("UPDATE t SET v = v || '.'").unwrap();
+                        if n % 16 == 0 {
+                            db.compact_and_gc().unwrap();
+                        }
+                    }
+                    assert!(b.keys("p/ltx/0000000000000001.ltx").is_empty(), "{when}: number 1 is not free");
+                }
+            };
+            *pusher.hook.lock() = Some((commit, Box::new(act)));
+            let push = push_as(&pusher, &file, Some(&main_key()));
+            assert!(pusher.hook.lock().is_none(), "{when}: they never met");
+            assert!(matches!(push, Err(VfsError::Fenced)), "{when}: {push:?}");
+            assert_eq!(found(&b, &when), Some((vec![], true)), "{when}");
+            // Its file stays. A DELETE that arrives late would hit the next database with this name.
+            assert_eq!(b.keys("p/ltx/0000000000000001.ltx").len(), 1, "{when}");
+            assert!(!pusher.asked().iter().any(|a| a.starts_with("DELETE")), "{when}: {:?}", pusher.asked());
+            // Somebody who has opened the name while it was empty must not take the late commit for the first one.
+            let ids: Vec<i64> = rows_of(early.conn()).unwrap().iter().map(|r| r.0).collect();
+            assert_eq!(ids, [9999], "{when}");
+        }
+    }
+}
+
+/// Its commit is the first one. Then an app opens the database, writes and compacts, before the `push` has looked.
+#[test]
+fn a_small_push_that_cannot_tell_leaves_its_commit_there() {
+    let f = Files::new();
+    let file = f.db("small", SMALL_AND_LARGE[0], 4096);
+    let look = commit_step(&file) + 1;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Then {
+        CompactsOurs,
+        CompactsOursAsV080Does,
+        Writes,
+        WritesAndCleansUp,
+    }
+    use Then::*;
+    for then in [CompactsOurs, CompactsOursAsV080Does, Writes, WritesAndCleansUp] {
+        let first = "p/ltx/0000000000000001.ltx";
+        let b = Arc::new(Bucket::default());
+        let pusher = Client::new(&b);
+        let app_writes = !matches!(then, CompactsOurs | CompactsOursAsV080Does);
+        let act = {
+            let b = Arc::clone(&b);
+            move || {
+                let db = app(&Client::new(&b), STRICT).unwrap();
+                if app_writes {
+                    first_write(&db).unwrap();
+                    (0..4).for_each(|_| db.conn().execute_batch("UPDATE t SET v = v || '.' WHERE id = 9999").unwrap());
+                }
+                let mut manifest = db.compact_and_gc().unwrap().manifest;
+                assert_eq!(manifest.snapshot_txid, if app_writes { 6 } else { 1 });
+                if then == CompactsOursAsV080Does {
+                    assert!(manifest.last_ltx.take().is_some());
+                    b.store("p/manifest.json", serde_json::to_vec(&manifest).unwrap()).unwrap();
+                }
+                if then == WritesAndCleansUp {
+                    for n in 7..=48 {
+                        db.conn().execute_batch("UPDATE t SET v = v || '.' WHERE id = 9999").unwrap();
+                        if n % 16 == 0 {
+                            db.compact_and_gc().unwrap();
+                        }
+                    }
+                }
+                let two = b.keys("p/ltx/").iter().any(|k| k.ends_with("/0000000000000002.ltx"));
+                assert_eq!(two, then == Writes, "{:?}", b.keys("p/ltx/"));
+            }
+        };
+        *pusher.hook.lock() = Some((look, Box::new(act)));
+        let push = push_as(&pusher, &file, Some(&main_key()));
+        assert!(pusher.hook.lock().is_none(), "{then:?}: they never met");
+        if then == CompactsOurs {
+            assert_eq!(push.unwrap().txid, 1);
+        } else {
+            assert!(matches!(push, Err(VfsError::Fenced)), "{then:?}: {push:?}");
+        }
+        assert_eq!(found(&b, &format!("{then:?}")), Some((local(&file), app_writes)), "{then:?}");
+        assert!(!pusher.asked().iter().any(|a| a.starts_with("DELETE")), "{then:?}: {:?}", pusher.asked());
+        if then == WritesAndCleansUp {
+            assert!(b.keys(first).is_empty());
+            continue;
+        }
+        // Restore points stand on it.
+        let mut at_first = S3VfsOptions::new("p");
+        at_first.encryption_key = Some(main_key());
+        at_first.pin_txid = Some(1);
+        let at_first = S3SqliteDb::open_with_store(dy(&b), at_first).unwrap_or_else(|e| panic!("{then:?}: {e}"));
+        assert_eq!(rows_of(at_first.conn()).unwrap(), local(&file), "{then:?}");
+    }
+}
+
+#[test]
+fn a_small_push_that_cannot_look_does_not_say_ok() {
+    let f = Files::new();
+    let file = f.db("small", SMALL_AND_LARGE[0], 4096);
+    let b = Arc::new(Bucket::default());
+    let pusher = Client::new(&b);
+    pusher.dead_from.store(commit_step(&file) + 1, Ordering::SeqCst);
+    let said = push_as(&pusher, &file, Some(&main_key())).unwrap_err().to_string();
+    // Without another file name, `pull` would replace the file that the user wants to push.
+    assert!(said.contains("may be in 'p'") && said.contains("`litebucket pull --prefix p -o <a new file>`"), "{said}");
+    assert_eq!(found(&b, "it can't look"), Some((local(&file), false)));
+    let again = push_as(&Client::new(&b), &file, Some(&main_key()));
+    assert!(matches!(again, Err(VfsError::Fenced)), "{again:?}");
+}
+
+/// An app is not a `push`: its late first commit has to go, also if commit 2 is there. Another process that opened the empty
+/// name would take it for the real one, and build on it.
+#[test]
+fn the_late_first_commit_of_an_app_goes() {
+    let first = "p/ltx/0000000000000001.ltx";
+    let mains = App { own_key: false, ..STRICT };
+    let step = {
+        let alone = Client::new(&Arc::default());
+        first_write(&app(&alone, mains).unwrap()).unwrap();
+        let asked = alone.asked.lock();
+        steps(&asked[..=asked.iter().position(|a| *a == format!("CREATE {first}")).unwrap()])
+    };
+    let b = Arc::new(Bucket::default());
+    let late = Client::new(&b);
+    // Checked at the end: this runs inside a `COMMIT`, and SQLite makes an I/O error of a panic there.
+    let there = Arc::new(Mutex::new((true, false)));
+    let act = {
+        let (b, there) = (Arc::clone(&b), Arc::clone(&there));
+        move || {
+            let db = app(&Client::new(&b), mains).unwrap();
+            db.conn().execute_batch(&format!("BEGIN; {TABLE}; INSERT INTO t VALUES (1, 'theirs', x'00'); COMMIT")).unwrap();
+            db.compact_and_gc().unwrap();
+            for _ in 0..33 {
+                db.conn().execute_batch("UPDATE t SET v = v || '.'").unwrap();
+            }
+            db.compact_and_gc().unwrap();
+            let is_there = |n: u64| !b.keys(&format!("p/ltx/{n:016x}.ltx")).is_empty();
+            *there.lock() = (is_there(1), is_there(2));
+        }
+    };
+    *late.hook.lock() = Some((step, Box::new(act)));
+    let db = app(&late, mains).unwrap();
+    let first_try = first_write(&db);
+    assert!(late.hook.lock().is_none(), "they never met");
+    assert_eq!(*there.lock(), (false, true), "only number 1 has to be free");
+    assert!(late.asked().contains(&format!("DELETE {first}")), "{:?}", late.asked());
+    assert!(first_try.is_err());
+    assert!(b.keys(first).is_empty(), "its file is still there");
 }
