@@ -1883,6 +1883,9 @@ struct DbInner {
     said_deleted: u64,
     /// The database has had a `manifest.json`. A healthy one never loses it.
     had_manifest: bool,
+    /// When the next look may begin that starts over, and how many in a row have brought nothing.
+    next_start: Instant,
+    empty_starts: u32,
     stale_pcache_blocks: u64,
     lease_handoffs: u64,
     batched_fences: u64,
@@ -2213,6 +2216,17 @@ impl DbInner {
         self.fenced && !self.write_lease_enabled && self.sync_mode == SyncMode::Batched
     }
 
+    /// Every 100 ms at first, and once a second in a long outage: a process can have hundreds of databases.
+    fn may_start_over_now(&mut self) -> bool {
+        let now = Instant::now();
+        let may = self.starts_over() && now >= self.next_start;
+        if may {
+            self.next_start = now + Duration::from_millis((100 << self.empty_starts.min(4)).min(1_000));
+            self.empty_starts += 1;
+        }
+        may
+    }
+
     /// Whether the database is still there. If it's empty, or its manifest is gone, it was deleted, or somebody is deleting it right
     /// now. Going on would write the old rows back, or create a new one under its name.
     fn was_deleted(&self, now: &PreloadedRemoteSnapshot) -> bool {
@@ -2221,6 +2235,7 @@ impl DbInner {
 
     fn apply_preloaded_snapshot(&mut self, snap: PreloadedRemoteSnapshot) -> bool {
         if snap.starts_over {
+            self.empty_starts = 0;
             // It can be another database, so nothing that we know about the old one counts.
             (self.last_compacted_txid, self.seen_snapshot, self.last_manifest_etag) = (0, None, None);
         } else if snap.current_txid <= self.current_txid && self.current_txid > 0 {
@@ -2451,8 +2466,8 @@ impl DbInner {
     /// Pages in L1 belong to the version before until the new index is complete.
     ///
     /// The manifest and the listing are fetched at the same time, so the manifest can be the older one. Then a cleanup may
-    /// have freed numbers in between, and the listing has a rejected upload under one of them. Whoever deletes commits has
-    /// published a manifest with them first: so one from after the listing tells which of the listed ones still count.
+    /// have freed numbers in between, and the listing has a rejected upload under one of them. A cleanup publishes a manifest
+    /// with the commits before it deletes them: so one from after the listing tells which of the listed ones still count.
     /// If there is a newer one, this fails and leaves it in `newer`, with the listing. That is all the next try needs.
     ///
     /// `true`: this is the first load, v0.8.3 or older has written the newest commit, and others lie below. See [`Self::stop_if_mixed`].
@@ -9324,7 +9339,7 @@ fn pull_file(
     let out_file = Mutex::new(out_file);
 
     let process_span = |span: &PullSpan| -> Result<u64, VfsError> {
-        let raw_bytes = s3.get_range(&span.key, span.fetch_start, span.fetch_end)?;
+        let raw_bytes = span.fetch(s3.as_ref())?;
         let mut span_cs = 0u64;
         // Coalesce contiguous page writes into ~1 MB positional write buffers so a 16 MB chunk
         // completes in ~16 pwrite syscalls instead of 4,096.
@@ -11661,9 +11676,11 @@ fn frames_after(
 /// Fetches the commits that a refresh has listed. `None`: not all of them are surely the ones of the history, so load it all again.
 ///
 /// Once a cleanup has deleted a commit, its number is free, and an upload that was refused can land there. In which order the files of a
-/// delete request go is up to the server, and some can stay. So which others are there proves nothing. But whoever deletes commits has
-/// published a manifest with a snapshot of them first, whichever version they have. So with a manifest from after the listing: a
-/// commit beyond its snapshot was never free. The snapshot's own last commit is known by its tag, and nothing else about those in it.
+/// delete request go is up to the server, and some can stay. So which others are there proves nothing. But a cleanup first publishes a
+/// manifest with a snapshot of the commits, whichever version it is. So with a manifest from after the listing: a commit beyond its
+/// snapshot was never free. The snapshot's own last commit is known by its tag, and nothing else about those in it.
+///
+/// That doesn't go for commands that take a whole database away, like `shred`: apps have to be stopped before those.
 ///
 /// The manifest is asked for at the same time as the files. It costs a request, mostly a `304`, but no time.
 fn fetch_the_real_ones(
@@ -14470,6 +14487,8 @@ impl DbInner {
             seen_snapshot: None,
             said_deleted: 0,
             had_manifest: false,
+            next_start: Instant::now(),
+            empty_starts: 0,
             fenced_events: 0,
             stale_pcache_blocks: 0,
             lease_handoffs: 0,
@@ -16335,8 +16354,8 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     && ((g.sync_mode == SyncMode::Strict && g.auto_refresh_on_lock)
                         || g.write_lease_enabled);
                 // Without the lease, batched mode looks in the background: during an outage, reads must not wait for an answer.
-                let look_after_a_refusal = g.starts_over();
-                let bg = if (g.auto_refresh_on_lock || force_fence_catchup || look_after_a_refusal)
+                let start_over = g.may_start_over_now();
+                let bg = if (g.auto_refresh_on_lock || force_fence_catchup || start_over)
                     && g.pin_txid.is_none()
                     && !g.has_staged()
                     && g.flushing_pages.is_empty()
@@ -16350,16 +16369,14 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                             set_last_vfs_error(format!("refresh before read failed: {e}"));
                             return ffi::SQLITE_BUSY;
                         }
-                        look_after_a_refusal.then(|| Arc::clone(&state.inner))
+                        start_over.then(|| Arc::clone(&state.inner))
                     } else if at_once {
                         // Another reader currently holds SHARED: fetch off-lock and defer swap
                         // until all readers unlock!
                         Some(Arc::clone(&state.inner))
                     } else {
-                        let every = if g.auto_refresh_on_lock { g.refresh_interval_ms } else { 100 };
-                        let every = if look_after_a_refusal { every.min(100) } else { every };
-                        let due = g.last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_millis(every));
-                        if due {
+                        let due = g.last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_millis(g.refresh_interval_ms));
+                        if start_over || due && !g.starts_over() {
                             g.last_refresh = Some(Instant::now());
                             Some(Arc::clone(&state.inner))
                         } else {
@@ -17848,6 +17865,8 @@ fn open_dynamic_uri_state(
         seen_snapshot: None,
         said_deleted: 0,
         had_manifest: false,
+        next_start: Instant::now(),
+        empty_starts: 0,
         fenced_events: 0,
         stale_pcache_blocks: 0,
         lease_handoffs: 0,

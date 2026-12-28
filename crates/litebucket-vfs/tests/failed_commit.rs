@@ -1093,7 +1093,8 @@ fn it_starts_over_whole_or_not_at_all() {
         other.conn().execute_batch("INSERT INTO t VALUES (3, 'x')").unwrap();
         bucket.answers.store(fails, SeqCst);
         for _ in 0..40 {
-            assert!([&[1][..], &[1, 2, 3]].contains(&&ids(&c)[..]), "after {fails} answers");
+            // Each is a version that there was.
+            assert!([&[1][..], &[1, 2], &[1, 2, 3]].contains(&&ids(&c)[..]), "after {fails} answers");
             std::thread::sleep(Duration::from_millis(5));
         }
         bucket.answers.store(i64::MAX, SeqCst);
@@ -1127,4 +1128,34 @@ fn a_loss_is_said_once_when_it_starts_over() {
     case.db.flush().expect("nothing else is lost");
     c.execute_batch("PRAGMA litebucket_flush").unwrap();
     assert_eq!(case.in_bucket(), [1, 3]);
+}
+
+/// `shred` deletes the manifest first, and all commits can still be there. The app mustn't take that for a whole database.
+#[test]
+fn it_writes_nothing_while_somebody_deletes_the_database() {
+    let bucket = Arc::new(Bucket::default());
+    let other = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+    other.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'x')").unwrap();
+    other.compact().unwrap();
+    drop(other);
+    let (db, c) = a_refused_app(&bucket, PREFIX, true);
+    let manifest = format!("{PREFIX}/manifest.json");
+    let was = bucket.get_object(&manifest).unwrap().body;
+    bucket.delete_object(&manifest).unwrap();
+    let before = numbers(&bucket, PREFIX);
+    bucket.down.store(false, SeqCst);
+    for _ in 0..80 {
+        assert!(c.execute_batch("INSERT INTO t VALUES (2, 'mine')").is_err());
+        assert_eq!(ids(&c), [1], "it can still read");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(numbers(&bucket, PREFIX), before);
+    // And if it is there again, it goes on.
+    bucket.put_object(&manifest, was.to_vec()).unwrap();
+    let since = std::time::Instant::now();
+    while c.execute_batch("INSERT INTO t VALUES (2, 'mine')").is_err() {
+        assert!(since.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    db.flush().unwrap();
 }
