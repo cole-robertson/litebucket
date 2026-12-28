@@ -363,38 +363,80 @@ This deletes the files of one database from the bucket, with the older states th
 
 It only asks whether the files are there, not whether somebody can read them. It doesn't notice damaged files, a missing key, or a piece that is missing in the backup of a branch's parent. And if a database over 16 MB was uploaded as a whole and its `manifest.json` didn't arrive, it notices missing pieces only after the next cleanup. `litebucket verify` notices all of this, so run it now and then.
 
-> **The local file is the only complete copy at that moment.** Stop, delete or deploy nothing before there is a second one. In a container without a volume, the file goes away when the container stops.
+> **The local file is the only complete copy at that moment.** Delete nothing before there is a second one. In a container without a volume, the file goes away when the container stops. Stop and deploy nothing there, and begin with "In a container without a volume" below.
 
-**1. Check.** If this ends with exit code 0, the backup can be restored and the line was wrong. Then there is nothing to do. With `--per-tenant-key`, add `--tenant-key-id acme`, here and to every `verify` below.
+**1. Check.** If this ends with exit code 0, the backup can be restored and the line was wrong. Then there is nothing to do. With `--per-tenant-key`, add `--tenant-key-id acme`, here and to every `verify` and `pull` below.
 
 ```bash
 litebucket verify --prefix app/db
 ```
 
-**2. Make a copy under a new name.** You don't have to stop anything. The log has this command with your names and paths:
+**2. Stop `replicate`, and start it again with a new name for the backup.** It uploads the whole database there once, and deletes nothing. The app can keep running: what it writes in between is in the file, and goes up with the rest. Only the part after the `=` changes:
 
 ```bash
-litebucket safe-copy --db '/data/app.db=app/db-copy-20261227-1505'
-litebucket verify --prefix app/db-copy-20261227-1505
+litebucket replicate --db /data/app.db=app/db-20261228
 ```
 
-**What the app writes after this command is not in the copy.** To have that as well, make another copy under another name. `safe-copy` only ever writes the first commit under a name that nothing has used, and never deletes anything, so it can't damage a copy, not even once a server uses it. If the backup is encrypted, the command in the log also has `--encrypted`: then it ends with an error if `LITEBUCKET_ENCRYPTION_KEY` is missing, instead of uploading in clear text.
+**Take a name that nothing has used,** for example with today's date. It must not lie below the old one, such as `app/db/new`.
 
-**Take the path that the app uses.** Under another name for the same file, such as a hard link, the newest rows are missing, and the command still says OK. A symbolic link is fine.
+**If you replicate a whole folder,** one variable gives every database in it a new name, `production.sqlite3` and all customers. Each of them is uploaded once as a whole. For the program, and for the gem's `litebucket-replicate`:
 
-**With a large database, the app can have to wait after the copy.** After 369 MB, an app that kept writing couldn't write for 14 to 34 seconds, and some of its writes failed with `database is locked`. No row was lost. The reason is that `replicate` then moves everything that has piled up in the `-wal` file into the database. If the database isn't in WAL mode, the copy can end with an error while the app writes. Then try again under another name.
+```bash
+LITEBUCKET_PREFIX_ROOT=litebucket-20261228 litebucket replicate /rails/storage
+```
 
-**3. Repair it, if the file is still there after a stop** (a server, or a container with a volume). Stop `replicate`, delete the broken backup, and start `replicate` again. It uploads the whole database:
+```bash
+LITEBUCKET_PREFIX_ROOT=litebucket-20261228 bundle exec litebucket-replicate
+```
+
+With `--tenants-dir`, change `--prefix-root` instead. **It doesn't work for a single customer:** if you name one with `--db` next to the folder, that file is backed up under both names from then on, and the line about the broken one keeps coming.
+
+**With Kamal,** put the variable under `env:` in `config/deploy.yml`, where all roles get it, and deploy. The new replicator waits until the old one has stopped. If `replicate` is an accessory, a deploy doesn't change it: change its `cmd:` and run `kamal accessory reboot <its name>`.
+
+**3. Change the name everywhere else, too, or a new server comes up without your data.** A backup is only read when something goes wrong, so nobody notices the old name until then. With it, `replicate` ends with an error on an empty disk and fetches nothing, and the app can create an empty database there. Look for the old name in:
+
+- the settings of every server that runs `replicate` for this database, also of one that is only started in an emergency
+- [the lines in `bin/docker-entrypoint`](ruby/litebucket/README.md#moving-to-a-new-server) that fetch the backup on a new server
+- the command that fetches the customers' databases on a new server: `replicate` doesn't fetch those from a folder by itself
+- your restore test, and each script or runbook with `pull`, `verify`, `history`, `sql` or `branch`
+- alerts that name the backup
+
+**4. Restore from the new name, and compare it with the live database.** Look for the newest row that your app shows, not only for exit code 0:
+
+```bash
+litebucket verify --prefix app/db-20261228
+litebucket pull --prefix app/db-20261228 -o /tmp/check.db
+```
+
+**5. Keep the old name for as long as you may need its older states.** The new name only goes back to the restart. Every state from before the damage can still be fetched under the old name, and `history` lists them. `pull` with a commit from after the damage ends with an error. **But `--at` with a time after the damage gives the last state before it, without an error.**
+
+```bash
+litebucket history --prefix app/db
+litebucket pull --prefix app/db --txid 12 -o /tmp/older.db
+```
+
+Nobody cleans up there any more, so these states don't expire, and you pay for the storage until you delete them. **Do that only once step 4 was right, and never with the new name by mistake:**
 
 ```bash
 litebucket shred --prefix app/db --yes
 ```
 
-`shred` also deletes all older points in time of this backup. Once the first upload is done, check again as in step 1. The copy can go after that. If the backup has branches, or if other databases lie below its name, such as `app/db/eu`, `shred` ends with an error and deletes nothing. **Don't add `--with-databases-below` then,** or those are gone, too. Instead, give the database a new name in your settings and start `replicate` again: it uploads everything there.
+If the backup has branches, or if other databases lie below its name, such as `app/db/eu`, `shred` ends with an error and deletes nothing. **Don't add `--with-databases-below` then,** or those are gone, too.
 
-**In a container without a volume,** don't stop anything yet. Make a fresh copy as in step 2, put its name into your settings instead of the old name, and deploy. The new container fetches the copy, and from then on that name is its live backup. **What the app has written between that command and the stop is lost.**
+**In a container without a volume,** don't stop anything yet. First make a copy under a new name. The log has this command with your names and paths, and everything can keep running:
 
-**Without the `litebucket` program:** the Ruby gem and the Python and Node packages also replicate, but have no command for step 2. Install the program (newer than v0.8.1: up to that version, it ends with "unknown subcommand" and uploads nothing) with the line at the top of this section. It reads the same `LITEBUCKET_*` and `AWS_*` variables. Don't use the gem's `litebucket-replicate --db` for the copy: that always uploads to `<prefix>/production`, so it writes into your main backup.
+```bash
+litebucket safe-copy --db '/data/app.db=app/db-copy-20261228-1505'
+litebucket verify --prefix app/db-copy-20261228-1505
+```
+
+Then put that name into your settings instead of the old one, also everywhere from step 3, and deploy. The new container fetches the copy, and from then on that name is its live backup. **What the app has written between that command and the stop is lost.** To lose less, make another copy under another name right before the deploy, and use that one.
+
+- `safe-copy` only ever writes the first commit under a name that nothing has used, and never deletes anything, so it can't damage a copy, not even once a server uses it. If the backup is encrypted, the command in the log also has `--encrypted`: then it ends with an error if `LITEBUCKET_ENCRYPTION_KEY` is missing, instead of uploading in clear text.
+- **Take the path that the app uses.** Under another name for the same file, such as a hard link, the newest rows are missing, and the command still says OK. A symbolic link is fine.
+- **With a large database, the app can have to wait after the copy.** After 369 MB, an app that kept writing couldn't write for 14 to 34 seconds, and some of its writes failed with `database is locked`. No row was lost. The reason is that `replicate` then moves everything that has piled up in the `-wal` file into the database. If the database isn't in WAL mode, the copy can end with an error while the app writes. Then try again under another name.
+
+**Without the `litebucket` program:** the Ruby gem and the Python and Node packages can do step 2 alone. In Python and Node, the new name is the `prefix` of that database in `dbs`. For all other steps, install the program (newer than v0.8.1: up to that version, `safe-copy` ends with "unknown subcommand" and uploads nothing) with the line at the top of this section. It reads the same `LITEBUCKET_*` and `AWS_*` variables. Don't use the gem's `litebucket-replicate --db` for a copy: that always uploads to `<prefix>/production`, so it writes into your main backup.
 
 ### A backup that stands still
 
