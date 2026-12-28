@@ -124,6 +124,7 @@ jobs:
           --test rolling_deploy
           --test rollup_bounded_memory
           --test router_temp_files
+          --test same_migration
           --test shortened_database
           --test shutdown_drain
           --test small_branch_mark
