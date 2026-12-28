@@ -71,6 +71,9 @@ fn two_customers() {
     assert_all_share_one_cache(&[keep, open(&format!("{bare}&ram_cache_mb=8&refresh_ms=5&x=1&shared=1")), open(&longer)]);
     let with_its_mark = address("b").replace("file:main?", &format!("file:{}?", full_name(&b)));
     assert!(with_its_mark.contains("main;open="), "{with_its_mark}");
+    // The name of one database, with the address of another one: the address counts.
+    let of_another = address("a").replace("file:main?", &format!("file:{}?", full_name(&b)));
+    assert_eq!(rows(&open(&of_another), "t"), ["a"], "{of_another}");
     assert_all_share_one_cache(&[b, open(&address("b")), open(&with_its_mark)]);
 
     // One connection makes an overlay, and others open it, whatever else they say about it.
