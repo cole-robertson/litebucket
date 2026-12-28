@@ -1475,7 +1475,8 @@ module LiteBucket
     # Multi-writer optimistic concurrency helper for `sync: :strict` (ideal for Kamal rolling
     # overlaps and multi-replica Rails deployments): catches SQLite BUSY / 412 fencing conflicts,
     # runs `PRAGMA litebucket_catch_up;`, and retries cleanly with brief backoff. LostCommitError is no
-    # conflict: the block may have been saved, so it is not repeated.
+    # conflict: the block may have been saved, so it is not repeated. Very rarely, a commit that was "busy" was
+    # saved all the same, so use this only for writes that may run twice.
     def with_retry(max_retries: 6, connection: nil)
       attempt = 0
       retryable = lambda do |error|
