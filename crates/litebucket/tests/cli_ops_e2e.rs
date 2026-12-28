@@ -1336,6 +1336,20 @@ async fn cli_branch_ttl_gc_and_envelope_1put_rekey() {
     let kek_v2 = "2222222222222222222222222222222222222222222222222222222222222222";
     let kek_v3 = "3333333333333333333333333333333333333333333333333333333333333333";
 
+    // Without --prefix, it takes `app/db`, and there is nothing.
+    for more in [&[][..], &["--envelope"]] {
+        let out = cli_cmd(&endpoint)
+            .env("LITEBUCKET_PREVIOUS_ENCRYPTION_KEY", kek_v1)
+            .env("LITEBUCKET_ENCRYPTION_KEY", kek_v2)
+            .arg("rekey")
+            .args(more)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("there is no database at 'app/db'. Nothing was changed"), "{said}");
+    }
+
     // 1. Push encrypted DB, migrate to envelope encryption, then perform a 1-PUT KEK rotation!
     let push_out = cli_cmd(&endpoint)
         .env("LITEBUCKET_ENCRYPTION_KEY", kek_v1)
