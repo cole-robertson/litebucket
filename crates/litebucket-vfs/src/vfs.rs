@@ -15990,6 +15990,31 @@ impl Drop for S3SqliteDb {
 // Raw SQLite C-ABI VFS Implementation (`rusqlite::ffi`)
 // ============================================================================
 
+/// What SQLite has done since it asked for the size of the file. A rollback asks first, and then puts the old pages back. A COMMIT only asks if
+/// the last pages of the transaction are free again. Then it writes one page at the new end, and nothing after that.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum SinceTheSize {
+    #[default]
+    NotAsked,
+    Asked,
+    WroteTheEnd,
+    PutsBack,
+}
+
+impl SinceTheSize {
+    fn write(&mut self, behind_the_end: bool) {
+        *self = match self {
+            Self::NotAsked => Self::NotAsked,
+            Self::Asked if behind_the_end => Self::WroteTheEnd,
+            _ => Self::PutsBack,
+        };
+    }
+
+    fn is_a_rollback(self) -> bool {
+        matches!(self, Self::Asked | Self::PutsBack)
+    }
+}
+
 #[repr(C)]
 struct S3MainFile {
     base: ffi::sqlite3_file,
@@ -16014,6 +16039,10 @@ struct S3MainFile {
     synced_after_failure: bool,
     /// The last `xSync` was taken for the end of a rollback, and dropped pages. If it was a commit after all, phase two refuses it, too.
     taken_for_rollback: bool,
+    since_the_size: SinceTheSize,
+    /// The same COMMIT again has got its I/O error. What comes next is the rollback, whatever it looks like: if that never worked, this
+    /// connection would never read again.
+    refused_again: bool,
     /// An `xSync` has saved the commit, and SQLite hasn't finished it yet. If another `xSync` comes before that, it takes it back.
     waits_for_phase_two: bool,
     /// Change counter of the page 1 that SQLite works from: the last one it read or committed here.
@@ -16579,6 +16608,7 @@ unsafe extern "C" fn main_write(
         if g.pin_txid.is_some() {
             return ffi::SQLITE_READONLY;
         }
+        f.since_the_size.write((i_ofst as u64) >= u64::from(g.effective_pages_for(false)) * g.page_size as u64);
         if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
             // Ignore rollback page restorations after a failed xSync so local state stays pristine. In batched mode, that
             // sync has also fenced us. An error here would end the rollback, and SQLite would keep the failed pages.
@@ -16700,12 +16730,18 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
             return ffi::SQLITE_IOERR_FSYNC;
         }
         // They only say something about this `xSync`.
-        let takes_back_what_is_saved = std::mem::take(&mut f.waits_for_phase_two);
+        let (rolls_back, takes_back_what_is_saved) = (std::mem::take(&mut f.since_the_size).is_a_rollback(), std::mem::take(&mut f.waits_for_phase_two));
         let with_others = std::mem::take(&mut f.has_super_journal) && ONLY_OURS.get() != Some(true);
         let (page1, pages, look) = {
             let mut g = state.inner.lock();
             f.synced_after_failure = g.failed_sync_in_txn;
             f.taken_for_rollback = false;
+            let same_commit_again = g.failed_sync_in_txn && !rolls_back && !g.lost_pages.is_empty();
+            f.refused_again = same_commit_again && !f.refused_again && !g.mutant_hooks.accept_repeated_commit;
+            if f.refused_again {
+                // Its pages are gone. If this one said OK, SQLite would go on and save the other databases. Now it takes all of them back.
+                return ffi::SQLITE_IOERR_FSYNC;
+            }
             // The journal mode, for writing and for reading, and from byte 24 on the change counter.
             let mut bytes = [0; 10];
             let page1 = match g.dirty_pages.copy_slice_into(1, 18, &mut bytes) {
@@ -16734,7 +16770,7 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
                     // Or the page 1 from before the last commit: SQLite can take back a saved part once more before it reads. Its cache is empty
                     // by then. If that failed, too, this connection would never read again.
                     Some((counter, _)) => [counter, counter.wrapping_add(1)].map(Some).contains(&f.page1_counter),
-                    None => !f.committed_since_unlock,
+                    None => !f.committed_since_unlock || rolls_back && !takes_back_what_is_saved,
                 };
             if rollback && !g.mutant_hooks.take_rollback_for_commit {
                 // The end of a rollback: SQLite had written pages out and has put the old ones back.
@@ -16756,7 +16792,7 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         f.waits_for_phase_two = res.is_ok() && !f.synced_after_failure;
         if res.is_err() {
             let mut g = state.inner.lock();
-            let old_size = g.effective_pages_for(false); // page 1 has the size, so new pages need no entry
+            let old_size = g.effective_pages_for(false).max(1); // page 1 has the size, so new pages need no entry
             g.lost_pages = pages.into_iter().filter(|p| *p <= old_size).collect();
         }
         let half_is_saved = PART_IS_SAVED.replace(PART_IS_SAVED.get() || f.waits_for_phase_two);
@@ -16815,6 +16851,7 @@ unsafe extern "C" fn main_file_size(
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_FSTAT;
         }
+        f.since_the_size = SinceTheSize::Asked;
         let g = state.inner.lock();
         let is_writer = g.writer_owner == Some(file_id);
         let bytes = (g.effective_pages_for(is_writer) as i64).saturating_mul(g.page_size as i64);
@@ -17012,6 +17049,7 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
         if e_lock <= ffi::SQLITE_LOCK_SHARED && !f.state.is_null() {
             f.synced_after_failure = false;
             f.taken_for_rollback = false;
+            f.refused_again = false;
             if std::mem::take(&mut f.waits_for_phase_two) {
                 PART_IS_SAVED.set(false);
             }
@@ -17119,7 +17157,8 @@ unsafe extern "C" fn main_file_control(
             return if failed { ffi::SQLITE_IOERR_FSYNC } else { ffi::SQLITE_OK };
         }
         if op == ffi::SQLITE_FCNTL_COMMIT_PHASETWO {
-            f.waits_for_phase_two = false;
+            // (After a commit that makes the database smaller, SQLite has just asked for the size, too.)
+            (f.since_the_size, f.waits_for_phase_two) = (SinceTheSize::NotAsked, false);
             PART_IS_SAVED.set(false);
         }
         if op == ffi::SQLITE_FCNTL_COMMIT_PHASETWO
@@ -17307,13 +17346,12 @@ fn turns_sync_off(value: &str) -> bool {
 /// `locking_mode = EXCLUSIVE`, nothing else tells us that the rollback is over. If an empty transaction came next, its second commit
 /// phase would fail. A commit never asks between its `xSync` and that phase.
 ///
-/// Only for a rollback that we have recognized. After a `COMMIT` that has failed, SQLite may not have put everything back, and there the
-/// next commit has to fail.
+/// After a `COMMIT` that has failed, SQLite puts everything back by then, too: it finds its super-journal, and we refuse none of the pages.
 unsafe extern "C" fn main_sector_size(file: *mut ffi::sqlite3_file) -> c_int {
     if !file.is_null() {
         let f = unsafe { &mut *(file as *mut S3MainFile) };
         // (The last one can have been the commit that takes a saved part back.)
-        (f.taken_for_rollback, f.waits_for_phase_two) = (false, false);
+        (f.synced_after_failure, f.taken_for_rollback, f.waits_for_phase_two) = (false, false, false);
         PART_IS_SAVED.set(false);
     }
     DEFAULT_PAGE_SIZE as c_int
@@ -18915,6 +18953,8 @@ unsafe extern "C" fn vfs_open(
                 f.unclear = ptr::null_mut();
                 f.synced_after_failure = false;
                 f.taken_for_rollback = false;
+                f.since_the_size = SinceTheSize::NotAsked;
+                f.refused_again = false;
                 f.waits_for_phase_two = false;
                 f.page1_counter = None;
                 f.page1_wal = false;
@@ -18989,6 +19029,8 @@ unsafe extern "C" fn vfs_open(
                     f.unclear = unclear.map_or(ptr::null_mut(), |name| Box::into_raw(Box::new(name)));
                     f.synced_after_failure = false;
                     f.taken_for_rollback = false;
+                    f.since_the_size = SinceTheSize::NotAsked;
+                    f.refused_again = false;
                     f.waits_for_phase_two = false;
                     f.page1_counter = None;
                     f.page1_wal = false;
