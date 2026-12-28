@@ -16787,6 +16787,29 @@ where
     }
 }
 
+/// The first connection to a database in a process decides about the lease, also for all others that share its state. Said
+/// once for each database.
+fn say_if_nobody_has_the_lease(open: &Mutex<DbInner>, asked: &ResolvedDynamicKnobs) {
+    static SAID: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
+    let (prefix, database) = {
+        let g = open.lock();
+        if !asked.write_lease_enabled || g.write_lease_enabled || g.pin_txid.is_some() {
+            return;
+        }
+        let prefix = g.prefix.trim_matches('/').to_string();
+        let database = format!("{}/{prefix}", g.s3_bucket);
+        (prefix, database)
+    };
+    if SAID.get_or_init(Mutex::default).lock().insert(database) {
+        let line = format!(
+            "{prefix}: a connection asks for the write lease and doesn't get it, because this process has the database open \
+             without it. If another process writes there, commits can get lost. Write write_lease=1 in all addresses, or set \
+             LITEBUCKET_WRITE_LEASE=1."
+        );
+        say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+    }
+}
+
 fn open_dynamic_uri_state(
     path: &str,
     params: &HashMap<String, String>,
@@ -16903,6 +16926,7 @@ fn open_dynamic_uri_state(
                 .get(&shared_key)
                 .and_then(|w| w.upgrade())
             {
+                say_if_nobody_has_the_lease(&existing, &resolved);
                 return Ok(S3DbState::from_inner(existing));
             }
             let maybe_wait = {
@@ -16914,6 +16938,8 @@ fn open_dynamic_uri_state(
                     .get(&shared_key)
                     .and_then(|w| w.upgrade())
                 {
+                    drop(map); // others open databases, too, and stderr may be slow
+                    say_if_nobody_has_the_lease(&existing, &resolved);
                     return Ok(S3DbState::from_inner(existing));
                 }
                 if let Some(existing_flight) = map.get(&shared_key).cloned() {
