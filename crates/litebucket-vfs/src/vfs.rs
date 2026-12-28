@@ -9604,8 +9604,6 @@ fn pull_file(
         std::fs::create_dir_all(parent)
             .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
     }
-    // Before we need room for another one.
-    crate::wip_copy::sweep_beside(out_path);
     // Goes when this returns, unless it has got its name by then.
     let copy = crate::wip_copy::WipCopy::beside(out_path).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
     let tmp_path = copy.path().to_path_buf();
@@ -9657,6 +9655,8 @@ fn pull_file(
         oo.open(&tmp_path)
             .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?
     };
+    // Before we need room for our own.
+    crate::wip_copy::sweep_beside(out_path, &out_file);
     // Pre-size output file so any missing/sparse zero pages are already zero-filled on disk.
     out_file
         .set_len(bytes_written)
@@ -9811,13 +9811,17 @@ fn pull_file(
     let found = open_existing_local_sqlite(&tmp_path)
         .and_then(|c| c.query_row("PRAGMA integrity_check;", [], |r| r.get::<_, String>(0)))
         .unwrap_or_else(|e| e.to_string());
-    // Then somebody has deleted it meanwhile. That says nothing about the backup.
-    if !tmp_path.exists() {
-        return Err(VfsError::S3(S3Error::Config(format!(
+    // Somebody can delete it meanwhile. That says nothing about the backup, and what SQLite and the system say then helps nobody.
+    let unless_deleted = |e: VfsError| match tmp_path.exists() {
+        true => e,
+        false => VfsError::S3(S3Error::Config(format!(
             "{} was not restored, because its unfinished copy {} was deleted meanwhile. Try again",
             out_path.display(),
             tmp_path.display()
-        ))));
+        ))),
+    };
+    if !tmp_path.exists() {
+        return Err(unless_deleted(VfsError::S3(S3Error::Config(found))));
     }
     let found = with_the_way_back(&s3, prefix, txid, found);
     if refuse_damaged && found != "ok" {
@@ -9838,12 +9842,13 @@ fn pull_file(
     }
 
     if for_replication && found == "ok" {
-        crate::wal_replicator::prepare_unnamed_db(&tmp_path, out_path, prefix, txid, commit_pages)?;
+        crate::wal_replicator::prepare_unnamed_db(&tmp_path, out_path, prefix, txid, commit_pages)
+            .map_err(unless_deleted)?;
     }
 
     settle_replaced_file(out_path)?;
     std::fs::rename(&tmp_path, out_path)
-        .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        .map_err(|e| unless_deleted(VfsError::S3(S3Error::Config(e.to_string()))))?;
 
     Ok(PullReport {
         prefix: prefix.to_string(),

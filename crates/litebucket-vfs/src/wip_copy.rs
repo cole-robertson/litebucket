@@ -14,20 +14,23 @@
 //!   [`only_this_machine_writes`]. `.wip-*` without one is never swept. A restore's goes when nobody
 //!   has written to it for a day.
 //! - Restores of releases up to 0.8.3 write `<db without extension>.sqlite3.tmp.<id>` and take no
-//!   lock. Those go after a day, too.
+//!   lock. If such a copy goes while its writer is only stopped, the writer goes on with an empty
+//!   database and puts that in place. So we never remove them, and only say that they are there.
 //! - Releases up to 0.8.0 use `.tmp-snap-*` and `.tmp-br-*`, and delete all files with those names
 //!   whenever they open a repo. They leave `.wip-*` alone.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 const PREFIX: &str = ".wip-";
 const EXT: &str = ".sqlite3";
 const RESTORING: &str = ".restoring.";
 const A_DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const LOCK_EXT: &str = ".lock";
+/// Short, so that no name of a database is too long for us that older releases could restore.
+const ID_LEN: usize = 16;
 const OLD_PREFIXES: [&str; 2] = [".tmp-snap-", ".tmp-br-"];
 
 /// The right to write one unfinished copy. Dropping it removes the copy, unless it was renamed.
@@ -50,7 +53,7 @@ impl WipCopy {
     }
 
     fn named(dir: &Path, prefix: &str, ext: &str) -> io::Result<Self> {
-        let new_id = || format!("{prefix}{}", uuid::Uuid::new_v4().simple());
+        let new_id = || format!("{prefix}{}", &uuid::Uuid::new_v4().simple().to_string()[..ID_LEN]);
         if only_this_machine_writes(dir) {
             // More than one round only if a sweep hits the instant between create and lock.
             for _ in 0..100 {
@@ -111,33 +114,68 @@ pub(crate) fn sweep(dir: &Path) {
 
 /// Remove what killed restores of `db` have left beside it. Each can be as large as the database, and
 /// a server that is killed while it restores usually tries again at once.
-pub(crate) fn sweep_beside(db: &Path) {
+///
+/// `just_made` is a file that we have just created there. Its time is what the volume calls "now": the clock of a file
+/// server can differ from ours, and some volumes keep no times.
+pub(crate) fn sweep_beside(db: &Path, just_made: &File) {
+    let now = just_made.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+    let of_older_releases = sweep_dead(db, now, only_this_machine_writes(folder_and_name(db).0));
+    if let Some(line) = what_is_left(&of_older_releases) {
+        crate::vfs::say_on_stderr(&line, Instant::now() + Duration::from_secs(1));
+    }
+}
+
+/// Returns the copies of older releases that nobody has written to for a day.
+fn sweep_dead(db: &Path, now: SystemTime, locks_count: bool) -> Vec<PathBuf> {
+    let mut of_older_releases = Vec::new();
     let (dir, name) = folder_and_name(db);
-    let locks_count = only_this_machine_writes(dir);
     let (ours, older) = (format!("{name}{RESTORING}"), folder_and_name(&db.with_extension("sqlite3.tmp.")).1);
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let file = entry.file_name();
         let Some(file) = file.to_str() else { continue };
         let copy = file.strip_suffix(LOCK_EXT).unwrap_or(file);
-        let id = copy.strip_prefix(&ours).or_else(|| copy.strip_prefix(&older));
-        if id.is_none_or(|id| uuid::Uuid::parse_str(id).is_err()) {
-            continue;
-        }
+        let is_ours = copy.strip_prefix(&ours).is_some_and(is_id);
+        let is_older = copy.strip_prefix(&older).is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
         let (copy, lock) = (dir.join(copy), dir.join(format!("{copy}{LOCK_EXT}")));
-        if !lock.exists() {
-            if is_old(&copy) {
-                let _ = remove_copy(&copy);
+        if is_ours && lock.exists() {
+            if locks_count {
+                remove_if_dead(&copy, &lock);
             }
-        } else if locks_count {
-            remove_if_dead(&copy, &lock);
+        } else if (is_ours || is_older) && is_old(&copy, now) {
+            if is_ours {
+                let _ = remove_copy(&copy);
+            } else {
+                of_older_releases.push(copy);
+            }
         }
     }
+    of_older_releases
 }
 
-/// Whether this is a file that nobody has written to for a day.
-fn is_old(path: &Path) -> bool {
-    let age = |m: fs::Metadata| m.modified().ok()?.elapsed().ok();
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && age(m).is_some_and(|age| age > A_DAY))
+/// A line for whoever knows whether an older release is still restoring.
+fn what_is_left(copies: &[PathBuf]) -> Option<String> {
+    let (named, more) = copies.split_at(copies.len().min(3));
+    if named.is_empty() {
+        return None;
+    }
+    let bytes: u64 = copies.iter().filter_map(|copy| copy.metadata().ok()).map(|m| m.len()).sum();
+    let named: Vec<_> = named.iter().map(|copy| crate::ops::in_quotes(&copy.display().to_string())).collect();
+    let more = if more.is_empty() { String::new() } else { format!(" and {} more with such a name", more.len()) };
+    Some(format!(
+        "restores by v0.8.3 or older were stopped and have left {} MB here: {}{more}. If none of them is still running, delete these files",
+        bytes.div_ceil(1 << 20),
+        named.join(", ")
+    ))
+}
+
+fn is_id(id: &str) -> bool {
+    id.len() == ID_LEN && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether nobody has written to this for a day.
+fn is_old(path: &Path, now: SystemTime) -> bool {
+    let written = fs::symlink_metadata(path).and_then(|m| m.modified());
+    written.is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > A_DAY))
 }
 
 fn folder_and_name(db: &Path) -> (&Path, String) {
@@ -238,7 +276,6 @@ fn is_open_somewhere(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
 
     struct Dir(PathBuf);
     impl Dir {
@@ -316,17 +353,18 @@ mod tests {
     fn a_restore_removes_only_what_killed_restores_of_the_same_database_left() {
         let dir = Dir::new();
         let db = dir.0.join("app.sqlite3");
-        let write = |name: &str, age: Duration| {
+        let now = SystemTime::now();
+        let write = |name: &str, at: SystemTime| {
             let file = File::create(dir.0.join(name)).unwrap();
-            file.set_modified(std::time::SystemTime::now() - age).unwrap();
+            file.set_modified(at).unwrap();
+            file
         };
+        let ours = |db: &str| format!("{db}.restoring.{}", &uuid::Uuid::new_v4().simple().to_string()[..ID_LEN]);
+        let older = |db: &str| format!("{db}.sqlite3.tmp.{}", uuid::Uuid::new_v4());
         let live = WipCopy::beside(&db).unwrap();
-        fs::write(live.path(), b"live").unwrap();
         // The check of a large database can take long, and nothing is written meanwhile.
-        File::options().write(true).open(live.path()).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
-        let other = die(WipCopy::beside(&dir.0.join("other-app.sqlite3")).unwrap());
-        fs::write(&other, b"another database").unwrap();
-        let id = uuid::Uuid::new_v4();
+        fs::write(live.path(), b"live").unwrap();
+        File::options().write(true).open(live.path()).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
         for name in [
             "app.sqlite3",
             "app.sqlite3-wal",
@@ -335,33 +373,66 @@ mod tests {
             "app.sqlite3.tmp.mine",
             "app.sqlite3.restoring.notes",
             "app.sqlite3.restoring.notes.lock",
-            &format!("other-app.sqlite3.tmp.{id}"),
-            &format!("app.sqlite3.tmp.{id}.gz"),
+            &format!("{}.gz", older("app")),
+            // Of other databases.
+            &ours("other-app.sqlite3"),
+            &older("other-app"),
         ] {
-            write(name, 9 * A_DAY);
+            write(name, now - 9 * A_DAY);
         }
-        // A server with an older release may be writing these, or one that sees none of our locks.
-        write(&format!("app.sqlite3.tmp.{id}"), A_DAY / 2);
-        write(&format!("app.sqlite3.restoring.{}", id.simple()), A_DAY / 2);
+        // Somebody may be writing these: an older release, or a server that sees none of our locks. Or its clock is wrong.
+        for at in [now - A_DAY / 2, now + A_DAY] {
+            write(&older("app"), at);
+            write(&ours("app.sqlite3"), at);
+        }
         let before = dir.names();
 
-        for _ in 0..2 {
+        // A restore was killed: its lock is free, whenever it was.
+        let dead = || {
             let dead = die(WipCopy::beside(&db).unwrap());
             for suffix in ["", "-wal", "-shm"] {
                 fs::write(with_suffix(&dead, suffix), b"dead").unwrap();
             }
-        }
-        let id = uuid::Uuid::new_v4();
-        write(&format!("app.sqlite3.tmp.{id}"), 2 * A_DAY);
-        write(&format!("app.sqlite3.restoring.{}", id.simple()), 2 * A_DAY);
-        assert_eq!(dir.names().len(), before.len() + 2 * 4 + 2);
-        sweep_beside(&db);
+        };
+        dead();
+        dead();
+        let without_a_lock = || drop(write(&ours("app.sqlite3"), now - 2 * A_DAY));
+        without_a_lock();
+        assert_eq!(dir.names().len(), before.len() + 2 * 4 + 1);
+        let of_older_releases = sweep_dead(&db, now, true);
+        assert_eq!(dir.names(), before);
+        assert!(of_older_releases.is_empty(), "{of_older_releases:?}");
+
+        // Where locks say nothing, a free one doesn't either.
+        let copy = die(WipCopy::beside(&db).unwrap());
+        fs::write(&copy, b"written on another server").unwrap();
+        without_a_lock();
+        sweep_dead(&db, now, false);
+        assert_eq!(dir.names().len(), before.len() + 2);
+        sweep_dead(&db, now, true);
         assert_eq!(dir.names(), before);
 
-        // Releases up to 0.8.3 have left out the ending of the database.
-        write(&format!("shop.sqlite3.tmp.{id}"), 2 * A_DAY);
-        sweep_beside(&dir.0.join("shop.db"));
-        assert_eq!(dir.names(), before);
+        // A restore of an older release may only be stopped. Without its copy, it would go on with an empty database and
+        // put that in the place of ours. Those releases have left out the ending of the database.
+        let shop = dir.0.join("my shop.db");
+        let mut left: Vec<_> = (0..5).map(|_| older("my shop")).collect();
+        left.iter().for_each(|name| drop(write(name, now - 9 * A_DAY)));
+        write(&older("my shop"), now - A_DAY / 2);
+        for locks_count in [true, false] {
+            let mut said = sweep_dead(&shop, now, locks_count);
+            said.sort();
+            left.sort();
+            assert_eq!(said, left.iter().map(|name| dir.0.join(name)).collect::<Vec<_>>());
+            assert_eq!(dir.names().len(), before.len() + 6);
+        }
+        fs::write(dir.0.join(&left[0]), vec![0; (2 << 20) + 1]).unwrap();
+        let all: Vec<_> = left.iter().map(|name| dir.0.join(name)).collect();
+        let named = |n: usize| format!("'{}'", all[n].display());
+        assert_eq!(what_is_left(&[]), None);
+        let line = what_is_left(&all[..1]).unwrap();
+        assert!(line.contains(&format!("left 3 MB here: {}. If", named(0))), "{line}");
+        let line = what_is_left(&all).unwrap();
+        assert!(line.contains(&format!("3 MB here: {}, {}, {} and 2 more", named(0), named(1), named(2))), "{line}");
     }
 
     #[test]
