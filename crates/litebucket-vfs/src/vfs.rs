@@ -17578,7 +17578,7 @@ unsafe fn address_with_shared_cache(z_name: *const c_char) -> Option<Vec<u8>> {
         if at.addr().is_multiple_of(4096) && !can_be_read(at) {
             return None;
         }
-        let (byte, key_starts) = (unsafe { *at } as u8, !in_value && address.ends_with(&[0]));
+        let (byte, key_starts) = (unsafe { *at.cast::<u8>() }, !in_value && address.ends_with(&[0]));
         if byte == 0 && key_starts {
             let all: Vec<_> = address[name..].split(|byte| *byte == 0).collect();
             let shared = all.chunks(2).any(|parameter| parameter == [&b"cache"[..], b"shared"]);
