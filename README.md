@@ -263,9 +263,11 @@ litebucket diff --from litebucket/production --to litebucket/pr-42 --tables
 litebucket ttl --prefix litebucket/pr-42 --ttl 48h
 litebucket promote --from litebucket/pr-42 --to litebucket/production --expect-txid 42
 litebucket gc-branches --prefix litebucket/production
-LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=$OLD_KEK LITEBUCKET_ENCRYPTION_KEY=$NEW_KEK \
-  litebucket rekey --prefix litebucket/production --envelope --kek-id kms-v2
 litebucket pull --prefix litebucket/production --at=-10m -o restored.sqlite3
+# A new main key, for a database that your app opens in the bucket itself. Don't run it on a backup that a replicator
+# writes (`litebucket replicate`, or the gem's `litebucket-replicate`): afterwards, that backup can't be restored
+LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=$OLD_KEK LITEBUCKET_ENCRYPTION_KEY=$NEW_KEK \
+  litebucket rekey --prefix prod/main --envelope --kek-id kms-v2
 ```
 
 > **How far back a restore reaches:** through the whole retention period: `LITEBUCKET_RETAIN_HOURS` (7 days by default) with `replicate`, and the last 32 commits in the Cloud VFS unless you set more. Older commits are merged into one point per 5 minutes, and later into one per hour. `litebucket history` lists what is left. In batched mode, the time of a commit is the time of its upload, so `--at` with the moment right after a commit can give the state before it. A listed point can go away a moment later, when a cleanup merges it with its neighbours. Then the restore stops with an error that names the last point before it. After an upgrade from v0.8.1 or older, the period fills up from then on: what the older version has deleted doesn't come back. If an older version writes to the bucket again, it shortens the period again. For states older than that, keep copies made with `litebucket pull`.

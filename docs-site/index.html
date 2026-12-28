@@ -1205,6 +1205,7 @@ kbd { font: 500 11px/1 var(--mono); color: var(--muted); border: 1px solid var(-
 <span class="line"><span style="color:#80A665">litebucket</span><span style="color:#C98A7D"> gc-branches</span><span style="color:#C99076"> --prefix</span><span style="color:#C98A7D"> prod/main</span></span>
 <span class="line"></span>
 <span class="line"><span style="color:#758575DD"># 1-PUT O(1) Envelope KEK rotation (0 chunks rewritten even on 100 GB DBs!)</span></span>
+<span class="line"><span style="color:#758575DD"># Not for a backup that a replicator writes: afterwards, it can't be restored</span></span>
 <span class="line"><span style="color:#BD976A">LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</span><span style="color:#666666">=</span><span style="color:#BD976A">$OLD_KEK</span><span style="color:#BD976A"> LITEBUCKET_ENCRYPTION_KEY</span><span style="color:#666666">=</span><span style="color:#BD976A">$NEW_KEK</span><span style="color:#80A665"> \</span></span>
 <span class="line"><span style="color:#C98A7D">  litebucket</span><span style="color:#C98A7D"> rekey</span><span style="color:#C99076"> --prefix</span><span style="color:#C98A7D"> prod/main</span><span style="color:#C99076"> --envelope</span><span style="color:#C99076"> --kek-id</span><span style="color:#C98A7D"> kms-v2</span></span></code></pre></figure></div></div>
 
