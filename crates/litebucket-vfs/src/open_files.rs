@@ -3,9 +3,12 @@
 #[cfg(unix)]
 use std::{io::Error, sync::OnceLock};
 
-/// What a database costs from its first commit on, while the replicator runs: the file, its `-wal` and `-shm`, and one more.
-/// See `WalReplicator::release_read_mark`.
-const PER_DATABASE: u64 = 4;
+/// What a database costs between two passes: the file, its `-wal` and `-shm` for the connection that stays open (see
+/// `WalReplicator::release_read_mark`), and the file three times more. Closing a file gives up all locks that the process has on it, so
+/// while that connection has one, SQLite keeps the files of all others that we close, and only uses them again for the same purpose: one
+/// for reading, and two for writing, because a checkpoint needs two connections at once. `tests/open_files.rs` counts them.
+#[doc(hidden)]
+pub const PER_DATABASE: u64 = 6;
 /// For the bucket, the endpoints, a command that we start, and the databases that are being uploaded. That was 52 at most with 8 uploads
 /// at a time, and 16 are possible.
 const FOR_THE_REST: u64 = 200;

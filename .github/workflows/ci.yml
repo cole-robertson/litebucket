@@ -103,6 +103,7 @@ jobs:
           --test one_file_one_name
           --test one_version
           --test only_its_own_files
+          --test open_files
           --test open_race
           --test other_page_sizes
           --test overtaken_compaction

@@ -1792,7 +1792,7 @@ impl WalReplicator {
         self.read_mark_conn.is_some() && self.side_files.is_some_and(|files| files.were_exchanged(&self.db_path))
     }
 
-    /// The connection stays open, although that costs about four files for each database (see [`crate::open_files`]). As long as we have
+    /// The connection stays open, although that costs six files for each database (see [`crate::open_files`]). As long as we have
     /// one, an app that closes its database isn't the last to do so. Otherwise SQLite deletes the WAL then, and the next pass has to upload
     /// the whole database instead of one row. If there are too few files for all databases, [`WalReplicatorPool::sync_pass`] closes it.
     fn release_read_mark(&mut self) {
