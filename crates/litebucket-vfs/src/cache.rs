@@ -269,7 +269,7 @@ impl LruPageCache {
             return;
         }
         self.ghost.push_back(pgno);
-        while self.ghost_set.len() > g_cap {
+        while self.ghost.len() > g_cap {
             let Some(old) = self.ghost.pop_front() else {
                 break;
             };
@@ -473,7 +473,7 @@ impl SharedRamInner {
             return;
         }
         self.ghost.push_back(key);
-        while self.ghost_set.len() > g_cap {
+        while self.ghost.len() > g_cap {
             let Some(old) = self.ghost.pop_front() else {
                 break;
             };
@@ -1288,6 +1288,25 @@ mod tests {
             db.contains(77),
             "ghost-recalled page must enter Main and survive subsequent sequential scans"
         );
+    }
+
+    /// A database a little larger than the cache: its pages are dropped and come back for as long as the process runs.
+    #[test]
+    fn the_list_of_dropped_pages_stays_small_when_they_come_back() {
+        let (mut one, pool) = (LruPageCache::new(1_024), SharedRamCache::new(1_024 * 4096));
+        let mut shared = pool.handle();
+        for pg in (0..50).flat_map(|_| 1..=1_500u32) {
+            if one.get(pg).is_none() {
+                one.insert(pg, vec![0; 4096]);
+            }
+            if shared.get_vec(pg).is_none() {
+                shared.insert(pg, vec![0; 4096]);
+            }
+        }
+        let shared = pool.inner.read();
+        for (list, set) in [(one.ghost.len(), one.ghost_set.len()), (shared.ghost.len(), shared.ghost_set.len())] {
+            assert!(list <= 1_024 && (1..=list).contains(&set), "{list} in the list, {set} in the set");
+        }
     }
 
     #[test]
