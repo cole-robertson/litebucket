@@ -3,7 +3,7 @@
 //! the same time. The bucket is on the disk, so it doesn't count.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -150,24 +150,26 @@ fn restore_and_rekey_let_go_of_the_cache_before_they_build() {
     let (txid, before) = (db.current_txid(), rows(&db));
     drop(db);
 
-    let peak = |what: &str, run: &dyn Fn()| {
+    let peak = |what: &str, builders: usize, run: &dyn Fn()| {
         let already = IN_USE.load(Relaxed);
         PEAK.store(already, Relaxed);
         run();
         let peak = PEAK.load(Relaxed) - already;
-        // Freed memory stays with the thread that needed it. So no other one may need much, or it adds up when a process does this again.
+        // Freed memory stays with the thread that needed it. So only the threads that build chunks may need much, or it adds up when a
+        // process does this again.
         let large = std::mem::take(&mut *disk.large.lock().unwrap());
-        assert!(large.len() >= 4 && large.iter().all(|by| *by == std::thread::current().id()), "{what}: {large:?}");
+        let by: HashSet<_> = large.iter().collect();
+        assert!(large.len() >= 4 && by.len() <= builders, "{what}: {large:?}");
         eprintln!("{what} of {} MB: at most {} MB at once", size / MB, peak / MB);
         assert!(peak < size + 6 * MB, "{what}: {} MB at once, for a database of {} MB", peak / MB, size / MB);
     };
-    peak("restore", &|| drop(restore_in_place_with_store(Arc::clone(&store), "app", txid, None).unwrap()));
+    peak("restore", 2, &|| drop(restore_in_place_with_store(Arc::clone(&store), "app", txid, None).unwrap()));
 
     // Whoever starts next downloads these pages at once.
     let manifest: serde_json::Value = serde_json::from_slice(&store.get_object("app/manifest.json").unwrap().body).unwrap();
     let hot: u64 = manifest["hot_page_ranges"].as_array().unwrap().iter().map(|range| range[1].as_u64().unwrap()).sum();
     assert!((1..=1_200).contains(&hot), "{hot} hot pages of {}", size / 1024);
 
-    peak("rekey", &|| drop(rekey_prefix_with_store(Arc::clone(&store), "app", key.clone(), None).unwrap()));
+    peak("rekey", 1, &|| drop(rekey_prefix_with_store(Arc::clone(&store), "app", key.clone(), None).unwrap()));
     assert_eq!(rows(&open(Some(key))), before);
 }

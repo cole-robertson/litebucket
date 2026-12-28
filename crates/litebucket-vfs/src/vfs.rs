@@ -15537,7 +15537,7 @@ impl S3SqliteDb {
             &g.manifest_hot_ranges,
             &g.structural_pages,
             &live_hot,
-            1,
+            2, // four need 800 MB with pages of 16 KB
         )?;
         Ok(manifest)
     }

@@ -10,7 +10,8 @@ use std::time::Instant;
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::{
-    EncryptionKey, S3SqliteDb, S3VfsOptions, push_sqlite_file_with_store, rekey_prefix_with_store, restore_in_place_with_store,
+    EncryptionKey, S3SqliteDb, S3VfsOptions, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store, rekey_prefix_with_store,
+    restore_in_place_with_store, rusqlite::Connection,
 };
 use parking_lot::{Mutex, RwLock};
 
@@ -242,4 +243,60 @@ fn rekey_goes_on_when_somebody_cleans_up_meanwhile() {
     rekey_prefix_with_store(Arc::clone(&store), "t/main", key.clone(), None).unwrap();
     assert!(bucket.before_chunk.lock().is_none(), "nobody has cleaned up");
     assert_eq!(rows(&open(Some(key))), before);
+}
+
+/// A table that is made, emptied and dropped in one commit leaves free pages that were never written. (Without the `DELETE`, SQLite writes
+/// them.) In its own file they are zeros, and no commit in the bucket has them. `restore` and `rekey` build whole chunks, so they have to
+/// fill them in.
+#[test]
+fn pages_that_were_never_written_are_zeros_after_a_restore_or_a_rekey() {
+    for what in ["restore", "rekey"] {
+        let bucket = Arc::new(Bucket::default());
+        let store = Arc::clone(&bucket) as Arc<dyn BlockingObjectStore>;
+        let file = std::env::temp_dir().join(format!("never-written-{}.db", uuid::Uuid::new_v4()));
+        let plain = Connection::open(&file).unwrap();
+        // More than 4,096 pages. `restore` puts a smaller database into one file, without building chunks.
+        plain
+            .execute_batch(
+                "PRAGMA page_size = 512; PRAGMA journal_mode = MEMORY; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4500) INSERT INTO t SELECT i, printf('%0400d', i) FROM n",
+            )
+            .unwrap();
+        push_sqlite_file_with_store(Arc::clone(&store), "t/main", &file, false).unwrap();
+        let app = S3SqliteDb::open_with_store(Arc::clone(&store), S3VfsOptions::new("t/main")).unwrap();
+        // The same bytes in both, because a few of the freed pages are written, with what was in them.
+        let bytes: Vec<u8> = plain.query_row("SELECT randomblob(300 * 400)", [], |r| r.get(0)).unwrap();
+        for db in [&plain, app.conn()] {
+            db.execute_batch("BEGIN; CREATE TABLE gone(v BLOB);").unwrap();
+            for row in bytes.chunks(400) {
+                db.execute("INSERT INTO gone VALUES (?1)", [row]).unwrap();
+            }
+            db.execute_batch("INSERT INTO t VALUES (5000, printf('%02000d', 7)); DELETE FROM gone; DROP TABLE gone; COMMIT;").unwrap();
+        }
+        drop(plain);
+        let right = std::fs::read(&file).unwrap();
+        let never_written = right.chunks(512).filter(|page| page.iter().all(|byte| *byte == 0)).count();
+        let stored: usize = bucket.objects.read().iter().filter(|(key, _)| key.contains("/ltx/")).map(|(_, (body, _))| body.len()).sum();
+        assert!(never_written > 250 && stored < 250 * 512, "{never_written} pages were never written, but the commits have {stored} bytes");
+
+        let key = (what == "rekey").then(|| EncryptionKey::from_bytes([7; 32]));
+        if let Some(key) = key.clone() {
+            drop(app);
+            rekey_prefix_with_store(Arc::clone(&store), "t/main", key, None).unwrap();
+        } else {
+            let txid = app.current_txid();
+            app.conn().execute("UPDATE t SET v = 'later' WHERE id = 5000", []).unwrap();
+            drop(app);
+            restore_in_place_with_store(Arc::clone(&store), "t/main", txid, None).unwrap();
+        }
+        pull_sqlite_file_with_store_opts(Arc::clone(&store), "t/main", &file, None, key).unwrap();
+        let mut pulled = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(pulled.len(), right.len(), "{what}");
+        for at in [18..20, 24..28, 92..100] {
+            pulled[at.clone()].copy_from_slice(&right[at]); // WAL mode, and how often it was changed
+        }
+        let wrong: Vec<usize> = (0..right.len() / 512).filter(|p| pulled[p * 512..][..512] != right[p * 512..][..512]).map(|p| p + 1).collect();
+        assert!(wrong.is_empty(), "{what}: these pages are wrong: {wrong:?}");
+    }
 }
