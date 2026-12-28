@@ -4971,10 +4971,16 @@ mod tests {
             let modes: Vec<_> = pool.sync_pass().into_iter().map(|r| r.unwrap().mode).collect();
             (modes, pool.replicators.values().filter(|r| r.read_mark_conn.is_some()).count())
         };
-        // They all fit. So an app that closes its database costs one whole upload, and then no more.
-        for expected in ["bootstrap", "wal_reset_sync", "incremental_wal", "incremental_wal"] {
+        // Each time that an app closes its database costs a whole upload, as in v0.8.1. SQLite deletes the WAL then, and we keep no connection.
+        for expected in ["bootstrap", "wal_reset_sync", "wal_reset_sync"] {
             (0..3).for_each(|n| drop(write(n)));
-            assert_eq!(pass(&mut pool).0, [expected; 3]);
+            assert_eq!(pass(&mut pool), (vec![expected.to_string(); 3], 0));
+        }
+        // These apps keep theirs open, and they all fit. So each pass only uploads the new rows, and each database has its connection.
+        let mut apps: Vec<_> = (0..3).map(write).collect();
+        for _ in 0..3 {
+            assert_eq!(pass(&mut pool), (vec!["incremental_wal".to_string(); 3], 3));
+            apps.iter().for_each(|app| app.execute_batch("INSERT INTO t VALUES (4)").unwrap());
         }
         // Too many: those without a WAL keep nothing, and pay with whole uploads.
         for expected in ["bootstrap", "wal_reset_sync", "wal_reset_sync"] {
@@ -4983,7 +4989,7 @@ mod tests {
             assert_eq!((&modes[3..], open), ([expected; 4].map(String::from).as_slice(), 3));
         }
         // All are written to at the same time, and their apps keep them open. Some start their WAL over, some close.
-        let mut apps: Vec<_> = (0..7).map(write).collect();
+        apps.extend((3..7).map(write));
         for round in 0..6 {
             assert!(pass(&mut pool).1 <= 3);
             apps[round].execute_batch("INSERT INTO t VALUES (2); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES (3)").unwrap(); // or it's busy
@@ -6941,7 +6947,7 @@ mod tests {
                 assert_eq!(conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
             }
             let config = WalReplicatorConfig { passive_shadow, ..Default::default() };
-            let mut replicator = WalReplicator::with_config(store.clone(), &path, "t", None, config);
+            let mut replicator = WalReplicator::with_config(store.clone(), &path, "t", None, config.clone());
             replicator.sync_once().unwrap();
             other.execute_batch("PRAGMA cache_size = 1; BEGIN; INSERT INTO t SELECT hex(randomblob(1500)) FROM t, t, t").unwrap();
             let header = || read_wal_header_and_len(&wal_path_for(&path)).unwrap().0;
@@ -6952,6 +6958,9 @@ mod tests {
             let after = header();
             assert!((before.salt1, before.salt2) == (after.salt1, after.salt2) && before != after);
             assert_eq!(replicator.sync_once().unwrap().mode, "incremental_wal");
+            // The position has the new header, too. So the next start doesn't upload the whole database.
+            let mut next = WalReplicator::with_config(store.clone(), &path, "t", None, config);
+            assert_eq!(next.sync_once().unwrap().mode, "noop");
             let out = dir.join("back");
             crate::pull_sqlite_file_with_store(store, "t", &out, None).unwrap();
             assert_eq!(count_rows(&out), 4);
