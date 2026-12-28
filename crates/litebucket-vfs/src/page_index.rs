@@ -14,6 +14,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::AES_GCM_OVERHEAD;
+use crate::files::FileId;
 use crate::ltx::LTX_HEADER_SIZE;
 
 /// Default pages per immutable snapshot chunk: `4096 × 4096 B = 16 MB`.
@@ -54,6 +55,8 @@ pub(crate) struct PageLocation {
     pub min_txid: u64,
     pub txid: u64,
     pub is_snapshot: bool,
+    /// Which file it has to be: another one can be under its name by now. `None` for chunks, whose names are random.
+    pub file: Option<FileId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -76,6 +79,8 @@ pub(crate) struct PageIndex {
     chunks: Vec<SnapshotChunk>,
     chunk_keys: Vec<Arc<str>>,
     interned_keys: Vec<Arc<str>>,
+    /// For each of `interned_keys`.
+    files: Vec<Option<FileId>>,
     key_to_id: HashMap<Arc<str>, u32>,
     overlay: HashMap<u32, CompactOverlayLoc>,
 }
@@ -89,6 +94,7 @@ impl PageIndex {
             chunks: Vec::new(),
             chunk_keys: Vec::new(),
             interned_keys: Vec::new(),
+            files: Vec::new(),
             key_to_id: HashMap::new(),
             overlay: HashMap::new(),
         }
@@ -146,8 +152,16 @@ impl PageIndex {
         let arc: Arc<str> = Arc::from(key);
         let id = self.interned_keys.len() as u32;
         self.interned_keys.push(Arc::clone(&arc));
+        self.files.push(None);
         self.key_to_id.insert(arc, id);
         id
+    }
+
+    /// Which file the pages under `key` are in.
+    pub fn set_file(&mut self, key: &str, file: FileId) {
+        if let Some(&id) = self.key_to_id.get(key) {
+            self.files[id as usize] = Some(file);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -202,6 +216,7 @@ impl PageIndex {
                 min_txid: ov.min_txid,
                 txid: ov.txid,
                 is_snapshot,
+                file: self.files[ov.key_id as usize],
             });
         }
         if self.chunk_pages == 0 || self.chunks.is_empty() {
@@ -228,6 +243,7 @@ impl PageIndex {
             min_txid: 1,
             txid: chunk.txid,
             is_snapshot: true,
+            file: None,
         })
     }
 
@@ -274,9 +290,11 @@ impl PageIndex {
         self.overlay.retain(|_, loc| loc.txid > max_txid);
         if self.overlay.is_empty() {
             self.interned_keys.clear();
+            self.files.clear();
             self.key_to_id.clear();
         } else if self.interned_keys.len() > self.overlay.len().max(64).saturating_mul(2) {
             let mut new_keys: Vec<Arc<str>> = Vec::with_capacity(self.overlay.len().min(256));
+            let mut new_files = Vec::with_capacity(new_keys.capacity());
             let mut new_map: HashMap<Arc<str>, u32> = HashMap::with_capacity(new_keys.capacity());
             for loc in self.overlay.values_mut() {
                 if let Some(old_key) = self.interned_keys.get(loc.key_id as usize) {
@@ -286,6 +304,7 @@ impl PageIndex {
                         let id = new_keys.len() as u32;
                         let cloned = Arc::clone(old_key);
                         new_keys.push(Arc::clone(&cloned));
+                        new_files.push(self.files[loc.key_id as usize]);
                         new_map.insert(cloned, id);
                         id
                     };
@@ -293,6 +312,7 @@ impl PageIndex {
                 }
             }
             self.interned_keys = new_keys;
+            self.files = new_files;
             self.key_to_id = new_map;
         }
     }

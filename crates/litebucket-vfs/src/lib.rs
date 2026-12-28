@@ -2,6 +2,7 @@ pub mod cache;
 pub mod crypto;
 pub mod dirty_buf;
 pub mod disk_cache;
+mod files;
 pub mod group_commit;
 pub mod litestream;
 pub mod local_branch;

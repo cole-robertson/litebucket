@@ -2508,6 +2508,16 @@ impl BlockingS3Client {
     }
 
     pub fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+        self.get_range_with_etag(key, start, end_inclusive).map(|(bytes, _)| bytes)
+    }
+
+    /// `get_range`, and the ETag of the answer: empty if it had none.
+    pub fn get_range_with_etag(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<(Bytes, String), S3Error> {
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
@@ -2528,7 +2538,12 @@ impl BlockingS3Client {
         }
     }
 
-    fn get_range_once(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+    fn get_range_once(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<(Bytes, String), S3Error> {
         let creds = self.request_creds()?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
@@ -2575,7 +2590,8 @@ impl BlockingS3Client {
         self.metrics
             .bytes_downloaded
             .fetch_add(validated.len() as u64, Ordering::Relaxed);
-        Ok(validated)
+        let etag = headers.get(ETAG).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        Ok((validated, etag.to_string()))
     }
 
     fn put_internal(
