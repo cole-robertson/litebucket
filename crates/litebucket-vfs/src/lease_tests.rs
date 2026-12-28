@@ -20,6 +20,7 @@ struct Store {
     uploads_fail: AtomicBool,
     /// So many writes of the lease's file get a 503, and are not stored.
     lease_fails: AtomicUsize,
+    lists_fail: AtomicBool,
     hook: Mutex<Option<(&'static str, Hook)>>,
 }
 
@@ -98,6 +99,9 @@ impl BlockingObjectStore for Store {
     }
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
         self.asks(format!("list {prefix}"));
+        if self.lists_fail.load(Ordering::SeqCst) {
+            return Err(S3Error::Status { status: 503, key: prefix.into(), body: "try later".into() });
+        }
         let objects = self.objects.lock();
         let found = objects.iter().filter(|(key, _)| key.starts_with(prefix));
         Ok(found.map(|(key, (body, etag))| ListedObject { key: key.clone(), size: body.len() as u64, etag: etag.clone() }).collect())
@@ -126,14 +130,19 @@ fn owner_on(store: Arc<Store>) -> (Arc<Store>, S3SqliteDb, Arc<Mutex<DbInner>>) 
     let inner = Arc::clone(&db.state.inner);
     assert!(inner.lock().has_staged() && inner.lock().lease_held_until.is_some());
     inner.lock().lease_unused_since = None;
+    leave_alone(&inner);
+    (store, db, inner)
+}
+
+fn leave_alone(inner: &Arc<Mutex<DbInner>>) {
     // Other tests flush all databases that are open in this process, and give their leases back.
-    open_dbs().lock().retain(|open| !open.db.ptr_eq(&Arc::downgrade(&inner)));
+    open_dbs().lock().retain(|open| !open.db.ptr_eq(&Arc::downgrade(inner)));
     // The regular check looks busy from now on, so it stays away.
     let regular = Arc::clone(&inner.lock().lease_poll_in_flight);
     while regular.swap(true, Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(1));
     }
-    (store, db, inner)
+    inner.lock().last_lease_poll = None; // or it would look like one that never comes back
 }
 
 /// Others wait. The owner has 70 % of its time left: it begins now, as it can take several tries. What it writes down stays
@@ -912,4 +921,193 @@ fn an_app_that_uploads_by_itself_has_all_the_time() {
         g.lease_held_until = Some(Instant::now() + Duration::from_secs(60));
     }
     assert!(insert(&db, 2) && inner.lock().commits_that_wait() == 2);
+}
+
+/// What happens between our look what others wrote and the renewal of our claim.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Between {
+    Nothing,
+    SomebodyWaits,
+    TheyWrote,
+    TheyHadItAndGaveItBack,
+    TheyHadItAndGaveItToUs,
+    TheFileIsGone,
+    /// It was gone, and the new one counts from 1 again, too.
+    TheyBeganANewFile,
+    TheRenewalFails,
+    /// It has landed all the same.
+    TheAnswerGetsLost,
+    TheRenewalIsTooSlow,
+}
+
+/// Nobody has the lease, so the next commit claims it. Whatever `asked` holds after that belongs to it.
+fn before_a_claim(ttl_ms: i64) -> (Arc<Store>, S3SqliteDb, Arc<Mutex<DbInner>>) {
+    let (store, db, inner) = owner_with_a_waiting_commit();
+    db.flush().unwrap();
+    store.change(|lease| (lease.owner, lease.epoch, lease.expires_at_ms) = (String::new(), lease.epoch + 1, 0));
+    {
+        let mut g = inner.lock();
+        (g.lease_held_until, g.lease_etag, g.write_lease_ttl_ms, g.auto_refresh_on_lock) = (None, None, ttl_ms, false);
+    }
+    db.conn().busy_timeout(Duration::ZERO).unwrap();
+    store.asked.lock().clear();
+    (store, db, inner)
+}
+
+/// The bucket is so slow that our claim is over before we have looked what others wrote. It still counts if nobody else has had the lease
+/// in between, and only then. Whatever isn't sure begins again.
+#[test]
+fn a_look_that_takes_longer_than_the_lease() {
+    use Between::*;
+    let still_ours = [Nothing, SomebodyWaits];
+    let all = [
+        Nothing, SomebodyWaits, TheyWrote, TheyHadItAndGaveItBack, TheyHadItAndGaveItToUs, TheFileIsGone, TheyBeganANewFile,
+        TheRenewalFails, TheAnswerGetsLost, TheRenewalIsTooSlow,
+    ];
+    let ttl_ms = 2_000;
+    let too_long = lease_use(ttl_ms) + Duration::from_millis(50);
+    let case = |between: Between| {
+        let (store, db, inner) = before_a_claim(ttl_ms);
+        let mut o = S3VfsOptions::new("app");
+        (o.sync_mode, o.write_lease) = (SyncMode::Strict, true);
+        let other = S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap();
+        leave_alone(&other.state.inner);
+        store.asked.lock().clear();
+        let mut writes = 0;
+        *store.hook.lock() = Some(("app/", Box::new(move |store| {
+            let what = store.asked.lock().last().cloned().unwrap();
+            writes += usize::from(what == "put app/write_lock.json");
+            if what == "get app/manifest.json" && writes == 1 {
+                std::thread::sleep(too_long);
+            }
+            if what != "put app/write_lock.json" || writes != 2 {
+                return;
+            }
+            match between {
+                Nothing => {}
+                SomebodyWaits => store.change(|lease| lease.yield_to = Some("other".into())),
+                TheyWrote => {
+                    std::thread::sleep(Duration::from_millis((store.lease().expires_at_ms - now()).max(0) as u64 + 5));
+                    other.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(insert(&other, 100));
+                    release_write_lease_unlocked(&other.state.inner);
+                }
+                TheyHadItAndGaveItBack => {
+                    store.change(|lease| (lease.owner, lease.epoch, lease.expires_at_ms) = (String::new(), lease.epoch + 2, 0));
+                }
+                TheyHadItAndGaveItToUs => store.change(|lease| (lease.epoch, lease.given) = (lease.epoch + 2, true)),
+                TheFileIsGone => drop(store.objects.lock().remove(LOCK)),
+                TheyBeganANewFile => store.change(|lease| lease.owner = "other".into()),
+                TheRenewalFails => store.lease_fails.store(1, Ordering::SeqCst),
+                TheAnswerGetsLost => {
+                    store.change(|lease| lease.expires_at_ms = now() + ttl_ms);
+                    store.lease_fails.store(1, Ordering::SeqCst);
+                }
+                TheRenewalIsTooSlow => std::thread::sleep(too_long),
+            }
+        })));
+        let ok = insert(&db, 2);
+        let asked = std::mem::take(&mut *store.asked.lock());
+        assert_eq!(ok, still_ours.contains(&between), "{between:?}: {asked:?}");
+        let held_until = inner.lock().lease_held_until;
+        assert_eq!(held_until.is_some(), ok, "{between:?}");
+        assert_eq!(inner.lock().commits_that_wait(), 0, "{between:?}: it said OK, and isn't uploaded");
+        *store.hook.lock() = None;
+        if let Some(until) = held_until {
+            let (theirs, ours) = (store.lease().expires_at_ms - now(), until.saturating_duration_since(Instant::now()).as_millis() as i64);
+            assert!(ours > 0 && theirs - ours >= 750, "{between:?}: ours ends in {ours} ms, for the others in {theirs} ms");
+            assert_eq!(store.lease().yield_to.is_some(), between == SomebodyWaits);
+            assert_eq!(inner.lock().lease_etag.is_none(), between == SomebodyWaits, "the next check has to see who waits");
+        } else {
+            db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+            assert!(insert(&db, 2), "{between:?}: never again");
+        }
+        db.flush().unwrap();
+        assert_eq!(stored(&store), if between == TheyWrote { vec![1, 2, 100] } else { vec![1, 2] }, "{between:?}");
+    };
+    std::thread::scope(|s| all.map(|between| s.spawn(move || case(between))).map(|case| case.join().unwrap()));
+}
+
+/// Without an answer, we couldn't use the lease. So we don't keep it from others.
+#[test]
+fn a_claim_is_not_renewed_while_nobody_answers() {
+    let (store, db, inner) = before_a_claim(1_000);
+    *store.hook.lock() = Some(("list app/ltx/", Box::new(|_| std::thread::sleep(lease_use(1_000) + Duration::from_millis(50)))));
+    store.lists_fail.store(true, Ordering::SeqCst);
+    assert!(!insert(&db, 2));
+    assert!(inner.lock().lease_held_until.is_none());
+    assert_eq!(*store.asked.lock(), ["get app/write_lock.json", "put app/write_lock.json", "list app/ltx/"]);
+}
+
+/// Fast enough: a claim is two requests, and the look another two, as ever.
+#[test]
+fn a_claim_in_time_is_not_renewed() {
+    let (store, db, _inner) = before_a_claim(TTL);
+    assert!(insert(&db, 2));
+    let claim = ["get app/write_lock.json", "put app/write_lock.json", "list app/ltx/", "get app/manifest.json"];
+    assert_eq!(*store.asked.lock(), claim);
+}
+
+/// The bucket has become slow, and the first sign is a check of the lease that doesn't come back. Its renewal may come too late, so from
+/// then on OK means uploaded. With an ordinary bucket, every check is back long before that.
+#[test]
+fn while_a_check_of_the_lease_does_not_come_back_ok_means_uploaded() {
+    let (store, db, inner) = owner_with_a_waiting_commit();
+    db.flush().unwrap();
+    for (row, under_way, for_ms, uploads_itself) in [(2, true, 600, false), (3, true, 1_300, true), (4, false, 1_300, false)] {
+        {
+            let mut g = inner.lock();
+            g.lease_held_until = Some(Instant::now() + Duration::from_secs(60));
+            g.lease_poll_in_flight.store(under_way, Ordering::SeqCst);
+            g.last_lease_poll = Instant::now().checked_sub(Duration::from_millis(for_ms));
+        }
+        assert!(insert(&db, row));
+        assert_eq!(inner.lock().commits_that_wait() == 0, uploads_itself, "row {row}: under way {under_way}, for {for_ms} ms");
+    }
+    assert_eq!(stored(&store).last(), Some(&3));
+}
+
+/// Claiming the lease and loading what others wrote takes most of the time that we may use it. The next renewal can come too late then, so OK
+/// means uploaded. Nothing else says so here: this process never had the lease, and the one before gave it back.
+///
+/// A direct call: SQLite always has a read lock first, and then the lease is claimed without loading.
+#[test]
+fn a_claim_that_loads_what_others_wrote_can_be_slow_too() {
+    const TTL: i64 = 6_000; // too slow is more than 3.6 s, and after 4.5 s the claim is over
+    for slow in [true, false] {
+        let (store, other, _) = owner_with_a_waiting_commit();
+        other.flush().unwrap();
+        let mut o = S3VfsOptions::new("app");
+        (o.sync_mode, o.write_lease, o.write_lease_ttl_ms, o.flush_interval_ms) = (SyncMode::Batched, true, TTL, 0);
+        let db = S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap();
+        let inner = Arc::clone(&db.state.inner);
+        leave_alone(&inner);
+        assert!(insert(&other, 100));
+        other.flush().unwrap();
+        release_write_lease_unlocked(&other.state.inner);
+
+        let (commits, version) = {
+            let mut g = inner.lock();
+            g.slow_lease = !slow; // what an earlier claim has left
+            (g.commits, g.pager_reset_gen)
+        };
+        let mut waits = slow;
+        *store.hook.lock() = Some(("list app/ltx/", Box::new(move |_| {
+            if std::mem::take(&mut waits) {
+                std::thread::sleep(Duration::from_millis(3_700));
+            }
+        })));
+        let claim = ensure_write_lease_unlocked(&inner, 1, ffi::SQLITE_LOCK_NONE, commits, version, version);
+        assert_eq!(claim, Err(ffi::SQLITE_BUSY), "it has loaded a newer version, so SQLite has to read again");
+        {
+            let mut g = inner.lock();
+            assert!(g.lease_held_until.is_some() && !g.lease_is_shared(), "slow: {slow}");
+            g.lease_held_until = Some(Instant::now() + Duration::from_secs(60));
+        }
+        db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+        assert!(insert(&db, 2));
+        assert_eq!(inner.lock().commits_that_wait() == 0, slow, "slow: {slow}");
+        db.flush().unwrap();
+        assert_eq!(stored(&store), [1, 2, 100]);
+    }
 }

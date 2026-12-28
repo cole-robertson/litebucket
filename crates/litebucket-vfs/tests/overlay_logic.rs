@@ -197,6 +197,26 @@ fn additive_migration_preserves_live_edits_and_indexes() {
 }
 
 #[test]
+fn an_overlay_brings_user_version() {
+    let f = Fixture::new();
+    let version = || f.live.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap();
+    let session = f.branch();
+    session.conn().execute_batch("UPDATE accounts SET cents=7 WHERE id=2; PRAGMA user_version=-3").unwrap();
+    let review = freeze_overlay(&session, &[]).unwrap();
+    assert!(review.is_clean(), "{:?}", review.apply_blockers);
+    assert_eq!((review.diff.schema.len(), review.diff.schema[0].name.as_str()), (1, "user_version"));
+    // Another migration has run on the target since.
+    f.live.execute_batch("PRAGMA user_version=5").unwrap();
+    let error = apply_overlay_changeset(&f.path, &review).unwrap_err().to_string();
+    assert!(error.contains("user_version changed since the overlay was pinned"), "{error}");
+    assert_eq!(version(), 5);
+    f.verify_rollback();
+    f.live.execute_batch("PRAGMA user_version=0").unwrap();
+    apply_overlay_changeset(&f.path, &review).unwrap();
+    assert_eq!(version(), -3);
+}
+
+#[test]
 fn dropped_table_rejects_unreviewed_insert() {
     let f = Fixture::new();
     let session = f.branch();

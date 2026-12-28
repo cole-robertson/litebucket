@@ -200,6 +200,10 @@ fn schema(conn: &Connection) -> Result<Schema, VfsError> {
     Ok(result)
 }
 
+fn user_version(conn: &Connection) -> Result<i32, VfsError> {
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
 fn schema_digest(schema: &Schema) -> Result<String, VfsError> {
     digest(&schema.iter().collect::<Vec<_>>())
 }
@@ -240,6 +244,7 @@ fn analyze(session: &OverlaySession) -> Result<Analysis, VfsError> {
     let mut all = list_user_tables_meta(base)?;
     all.extend(list_user_tables_meta(current)?);
     let logical = LogicalDiffResult {
+        schema_changes: Vec::new(), // see `OverlayDiff::schema`
         total_tables_compared: all.len(),
         tables_skipped: tables.map_or(0, |filter| {
             all.keys().filter(|t| !filter.contains(*t)).count()
@@ -260,6 +265,16 @@ fn analyze(session: &OverlaySession) -> Result<Analysis, VfsError> {
                 after: new.get(key).cloned(),
             });
         }
+    }
+    let versions = (user_version(base)?, user_version(current)?);
+    if versions.0 != versions.1 {
+        schema.push(SchemaDelta {
+            kind: "user_version".into(),
+            name: "user_version".into(),
+            table: String::new(),
+            before: Some(versions.0.to_string()),
+            after: Some(versions.1.to_string()),
+        });
     }
     Ok(Analysis {
         before,
@@ -337,7 +352,7 @@ pub fn freeze_overlay(
     let mut blockers = Vec::new();
     for delta in analysis.diff.schema.clone() {
         match delta.kind.as_str() {
-            "index" => {}
+            "index" | "user_version" => {}
             "table" if delta.before.is_none() || delta.after.is_none() => {}
             "table" if project_add_column(&mut analysis, session.conn(), &delta)? => {}
             _ => blockers.push(format!(
@@ -549,6 +564,13 @@ fn prepare_schema(conn: &Connection, artifact: &OverlayChangeset) -> Result<(), 
                     ),
                     [],
                 )?;
+            }
+            "user_version" => {
+                if Some(user_version(conn)?.to_string()) != delta.before {
+                    return Err(reject("schema conflict: user_version changed since the overlay was pinned"));
+                }
+                let after: i32 = delta.after.as_ref().and_then(|v| v.parse().ok()).ok_or_else(|| reject("unexpected user_version"))?;
+                conn.pragma_update(None, "user_version", after)?;
             }
             _ => {}
         }
