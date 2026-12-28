@@ -1073,7 +1073,7 @@ fn while_a_check_of_the_lease_does_not_come_back_ok_means_uploaded() {
 /// A direct call: SQLite always has a read lock first, and then the lease is claimed without loading.
 #[test]
 fn a_claim_that_loads_what_others_wrote_can_be_slow_too() {
-    const TTL: i64 = 6_000; // too slow is more than 3.6 s, and after 4.5 s the claim is over
+    const TTL: i64 = 6_000; // too slow is more than 2.93 s, and after 4.5 s the claim is over
     for slow in [true, false] {
         let (store, other, _) = owner_with_a_waiting_commit();
         other.flush().unwrap();
@@ -1094,7 +1094,7 @@ fn a_claim_that_loads_what_others_wrote_can_be_slow_too() {
         let mut waits = slow;
         *store.hook.lock() = Some(("list app/ltx/", Box::new(move |_| {
             if std::mem::take(&mut waits) {
-                std::thread::sleep(Duration::from_millis(3_700));
+                std::thread::sleep(Duration::from_millis(3_040));
             }
         })));
         let claim = ensure_write_lease_unlocked(&inner, 1, ffi::SQLITE_LOCK_NONE, commits, version, version);
@@ -1110,4 +1110,31 @@ fn a_claim_that_loads_what_others_wrote_can_be_slow_too() {
         db.flush().unwrap();
         assert_eq!(stored(&store), [1, 2, 100]);
     }
+}
+
+/// A claim is in time, but the first renewal may not be, if somebody writes their wish in between: each request takes 0.51 s, all of it before
+/// the bucket acts. With 0.42 s it still is, so there OK comes from memory, as with a fast bucket.
+#[test]
+fn a_claim_just_in_time_can_be_too_slow_for_the_next_renewal() {
+    let case = |per_request_ms: u64, slow: bool| {
+        // Everything takes twice as long as with the usual lease, so a busy machine doesn't matter.
+        let (store, db, inner) = before_a_claim(2 * TTL);
+        let mut of_the_claim = 4;
+        *store.hook.lock() = Some(("app/", Box::new(move |_| {
+            if of_the_claim > 0 {
+                of_the_claim -= 1;
+                std::thread::sleep(Duration::from_millis(2 * per_request_ms));
+            }
+        })));
+        assert!(insert(&db, 2));
+        let asked = store.asked.lock();
+        assert_eq!(asked[..4], ["get app/write_lock.json", "put app/write_lock.json", "list app/ltx/", "get app/manifest.json"]);
+        assert_eq!(asked.iter().filter(|what| *what == "put app/write_lock.json").count(), 1, "it wasn't in time");
+        assert_eq!(inner.lock().commits_that_wait() == 0, slow, "{per_request_ms} ms per request");
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| case(420, false));
+        s.spawn(|| case(510, true));
+        s.spawn(|| case(550, true));
+    });
 }

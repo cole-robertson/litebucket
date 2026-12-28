@@ -11046,7 +11046,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
             || g.slow_lease
             // Or the bucket has only just become slow: the check that would renew the lease hasn't come back for too long.
             || (g.lease_poll_in_flight.load(Ordering::SeqCst)
-                && g.last_lease_poll.is_some_and(|at| is_too_slow(g.write_lease_ttl_ms, at, 2)))
+                && g.last_lease_poll.is_some_and(|at| is_too_slow(g.write_lease_ttl_ms, at, SLOW_RENEWAL)))
             // Whatever the lease says: the app must not go on hearing OK while nothing gets out of here.
             || g.is_stuck()
             || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages)
@@ -13063,10 +13063,17 @@ fn lease_use(ttl_ms: i64) -> Duration {
     Duration::from_millis(((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64)
 }
 
-/// So many requests in a row have taken more than a fifth of that time each: 0.6 s with the usual lease. The next renewal needs two, and
-/// two more if somebody writes their wish in between. Then it can come too late.
-fn is_too_slow(ttl_ms: i64, since: Instant, requests: u32) -> bool {
-    since.elapsed() > lease_use(ttl_ms) * requests / 5
+/// Percent of that time that a claim may take, which is four requests: 1.95 s with the usual lease. The first renewal is two requests, and
+/// two more if somebody writes their wish in between. The last of them has to reach the bucket before the lease ends there, after 4 s. So
+/// if each request takes its time on the way there, eight of them have to fit into 4 s.
+const SLOW_CLAIM: u32 = 65;
+/// The same for a renewal, which is two requests: 1.2 s. With just below 0.6 s each, the next one can still come too late if somebody
+/// writes their wish in between. A lower limit would cost nearly all commits there.
+const SLOW_RENEWAL: u32 = 40;
+
+/// It took so long that the next renewal can come too late.
+fn is_too_slow(ttl_ms: i64, since: Instant, percent: u32) -> bool {
+    since.elapsed() > lease_use(ttl_ms) * percent / 100
 }
 
 /// While somebody waits, there is none: with it, the next check would only say "unchanged", and miss them.
@@ -13266,7 +13273,7 @@ fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
                         // It can be over by the time the answer is here. In the bucket the lease is still ours, so the next
                         // check has to go on from there.
                         g.lease_held_until = Some(req_started + lease_use(ttl_ms));
-                        g.slow_lease = is_too_slow(ttl_ms, started, 2);
+                        g.slow_lease = is_too_slow(ttl_ms, started, SLOW_RENEWAL);
                         // With the ETag, the next check would only say "unchanged", and forget who waits.
                         g.lease_etag = asked.is_none().then(|| etag.clone());
                     }
@@ -13798,7 +13805,7 @@ fn ensure_write_lease_unlocked(
                     // Record the newly claimed lease so the immediate retry after `SHARED` unlocks
                     // catches up via `force_fence_catchup` and re-enters `RESERVED` in ~50 ns!
                     g.lease_held_until = Some(candidate);
-                    g.slow_lease = is_too_slow(ttl_ms, req_started, 4);
+                    g.slow_lease = is_too_slow(ttl_ms, req_started, SLOW_CLAIM);
                     g.lease_etag = etag_to_ask_with(written);
                     g.lease_epoch = epoch;
                     g.known_owner_id = Some(g.node_id.clone());
@@ -13909,7 +13916,7 @@ fn ensure_write_lease_unlocked(
             }
             g.lease_held_until = Some(candidate);
             // Loading what others wrote takes more than four requests. Rather upload once too often.
-            g.slow_lease = is_too_slow(ttl_ms, req_started, 4);
+            g.slow_lease = is_too_slow(ttl_ms, req_started, SLOW_CLAIM);
             g.lease_etag = etag_to_ask_with(written);
             g.lease_epoch = epoch;
             g.known_owner_id = Some(g.node_id.clone());
