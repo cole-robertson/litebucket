@@ -130,6 +130,8 @@ enum Cause {
     Outage,
 }
 
+const PAGE_SIZES: [u32; 3] = [1024, 4096, 8192];
+
 struct Case {
     cause: Cause,
     bucket: Arc<Bucket>,
@@ -163,6 +165,12 @@ impl Case {
         db.conn().execute_batch("INSERT INTO t VALUES (1, 'first')").unwrap();
         db.flush().unwrap();
         Self { cause, bucket, db }
+    }
+    /// SQLite's pages can be smaller or larger than ours.
+    fn with_pages_of(self, bytes: u32) -> Self {
+        self.db.conn().execute_batch(&format!("PRAGMA page_size = {bytes}; VACUUM")).unwrap();
+        self.db.flush().unwrap();
+        self
     }
     /// Called with the transaction open, right before its COMMIT.
     fn spoil(&self) {
@@ -311,6 +319,61 @@ fn a_library_that_sends_its_own_rollback_can_run_the_transaction_again() {
             case.recover();
             assert_eq!(case.in_bucket(), [1, 2], "{what}");
         }
+    }
+}
+
+/// With exclusive locking, SQLite never unlocks after the rollback. An empty transaction is no repeated COMMIT, and the app goes on. (In
+/// batched mode, later rows said OK, and only this connection ever saw them.) We only know that the rollback is over because SQLite asks for
+/// the sector size there. If a later SQLite didn't, this test would be red.
+#[test]
+fn an_empty_transaction_after_a_failed_commit() {
+    for (journal, page_size) in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"].into_iter().flat_map(|j| PAGE_SIZES.map(|p| (j, p))) {
+        let empty = ["BEGIN IMMEDIATE; COMMIT", "DELETE FROM t WHERE id > 100", "BEGIN IMMEDIATE; ROLLBACK"];
+        for (empty, cause) in empty.into_iter().flat_map(|e| [(e, Cause::Outage), (e, Cause::Backpressure)]) {
+            let what = format!("{cause:?} {journal} {page_size} {empty}");
+            let case = Case::new(cause).with_pages_of(page_size);
+            let c = case.db.conn();
+            pragma(c, "locking_mode", "EXCLUSIVE");
+            pragma(c, "journal_mode", journal);
+            case.begin(c, "BEGIN; INSERT INTO t VALUES (2, 'refused')");
+            case.spoil();
+            c.execute_batch("COMMIT").unwrap_err();
+            if !c.is_autocommit() {
+                c.execute_batch("ROLLBACK").unwrap();
+            }
+            case.recover();
+            c.execute_batch(empty).unwrap_or_else(|e| panic!("{what}: {e}"));
+            for id in 3..6 {
+                c.execute_batch(&format!("INSERT INTO t VALUES ({id}, 'later')")).unwrap_or_else(|e| panic!("{what}, row {id}: {e}"));
+                case.recover();
+            }
+            assert_eq!(case.in_bucket(), [1, 3, 4, 5], "{what}");
+        }
+    }
+}
+
+/// Two servers start with a new database, and both create their tables. The slower one runs its COMMIT again.
+#[test]
+fn the_first_commit_of_a_database_again() {
+    for (journal, locking) in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"].into_iter().flat_map(|j| ["NORMAL", "EXCLUSIVE"].map(|l| (j, l))) {
+        let what = format!("{journal} {locking}");
+        let bucket = Arc::new(Bucket::default());
+        let mut opts = S3VfsOptions::new(PREFIX);
+        opts.auto_refresh_on_lock = true;
+        let start = || S3SqliteDb::open_with_store(bucket.clone(), opts.clone()).unwrap();
+        let (slower, faster) = (start(), start());
+        let c = slower.conn();
+        pragma(c, "locking_mode", locking);
+        pragma(c, "journal_mode", journal);
+        c.execute_batch("BEGIN; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (2, 'lost')").unwrap();
+        faster.conn().execute_batch("BEGIN; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'first'); COMMIT").unwrap();
+        c.execute_batch("COMMIT").unwrap_err();
+        assert!(!c.is_autocommit(), "{what}");
+        assert!(c.execute_batch("COMMIT").is_err(), "{what}: the same COMMIT again says OK");
+        assert!(c.is_autocommit(), "{what}: the transaction is still open");
+        let next = c.execute_batch("INSERT INTO t VALUES (3, 'next')");
+        assert!(next.is_ok() || locking == "EXCLUSIVE", "{what}: {next:?}");
+        assert_eq!(ids(start().conn()), if next.is_ok() { vec![1, 3] } else { vec![1] }, "{what}");
     }
 }
 
@@ -1158,4 +1221,453 @@ fn it_writes_nothing_while_somebody_deletes_the_database() {
         std::thread::sleep(Duration::from_millis(5));
     }
     db.flush().unwrap();
+}
+
+/// Batched, and every commit uploads itself.
+fn uploads_itself(o: &mut S3VfsOptions) {
+    (o.sync_mode, o.flush_interval_ms, o.flush_max_pages) = (SyncMode::Batched, 0, 1);
+}
+
+/// One transaction changes two databases, and only one of the two uploads works. SQLite takes both back, and first cuts the file of the
+/// one that is already saved. That cut may not get into the bucket: without its last pages, nobody can read the database.
+#[test]
+fn a_commit_over_two_databases_where_one_fails() {
+    let settings = [SyncMode::Batched, SyncMode::Strict].into_iter().flat_map(|m| ["NORMAL", "EXCLUSIVE"].map(|l| (m, l)));
+    let settings: Vec<_> = settings.flat_map(|(m, l)| ["DELETE", "PERSIST", "MEMORY"].map(|j| (m, l, j))).collect();
+    let wrong: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = settings.into_iter().map(|(m, l, j)| scope.spawn(move || two_databases(m, l, j))).collect();
+        runs.into_iter().flat_map(|run| run.join().unwrap()).collect()
+    });
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+fn two_databases(mode: SyncMode, locking: &str, journal: &str) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let grows = "UPDATE {}.t SET v = v || printf('%0300d', id) WHERE id >= 100";
+    let more_rows = "INSERT INTO {}.t SELECT id + 1000, v FROM {}.t WHERE id >= 100";
+    let cases = [(grows, true, false), (grows, true, true), (grows, false, false), (grows, false, true), (more_rows, true, true), (more_rows, false, true)];
+    for (change, main_fails, repeat) in cases {
+        let what = format!("{mode:?} {locking} {journal}, main fails: {main_fails}, COMMIT again: {repeat}, {change}");
+        let new = || Case::with(Cause::Outage, |o| if mode == SyncMode::Batched { uploads_itself(o) });
+        let (main, other) = (new(), new());
+        for case in [&main, &other] {
+            let fill = "WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 299) INSERT INTO t SELECT i, printf('%0500d', i) FROM n";
+            case.db.conn().execute_batch(fill).unwrap();
+            case.db.flush().unwrap();
+        }
+        let c = main.db.open_pooled_conn().unwrap();
+        c.busy_timeout(Duration::from_millis(50)).unwrap();
+        c.execute("ATTACH ?1 AS other", [other.db.conn().path().unwrap()]).unwrap();
+        c.execute_batch("PRAGMA main.cache_size = 8; PRAGMA other.cache_size = 8").unwrap();
+        pragma(&c, "locking_mode", locking);
+        pragma(&c, "main.journal_mode", journal);
+        pragma(&c, "other.journal_mode", journal);
+        c.execute_batch(&format!("BEGIN IMMEDIATE; {}; {}", change.replace("{}", "main"), change.replace("{}", "other"))).unwrap();
+        let failing = if main_fails { &main } else { &other };
+        failing.bucket.down.store(true, SeqCst);
+        c.execute_batch("COMMIT").unwrap_err();
+        for _ in 0..if repeat { 3 } else { 0 } {
+            if !c.is_autocommit() && c.execute_batch("COMMIT").is_ok() {
+                wrong.push(format!("{what}: a repeated COMMIT said OK"));
+            }
+        }
+        if !c.is_autocommit() {
+            let _ = c.execute_batch("ROLLBACK");
+        }
+        failing.bucket.down.store(false, SeqCst);
+        for (name, id) in [("main", 3), ("other", 3), ("main", 4), ("other", 4)] {
+            let _ = c.execute_batch(&format!("INSERT INTO {name}.t VALUES ({id}, 'later')"));
+        }
+        drop(c);
+        for (name, case) in [("main", &main), ("other", &other)] {
+            let _ = case.db.flush();
+            if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| case.in_bucket())) {
+                let e = e.downcast_ref::<String>().map_or("?", |e| e);
+                wrong.push(format!("{what}: {name} is damaged: {}", e.chars().take(90).collect::<String>()));
+            }
+        }
+    }
+    wrong
+}
+
+/// SQLite cuts the file after the `xSync` of a commit that makes the database smaller. By then the commit has to have the new size:
+/// also if the transaction has grown first, and written those pages out.
+#[test]
+fn a_transaction_that_grows_and_then_shrinks() {
+    let settings = [SyncMode::Batched, SyncMode::Strict].into_iter().flat_map(|m| ["NORMAL", "EXCLUSIVE"].map(|l| (m, l)));
+    let settings = settings.flat_map(|(m, l)| [0, 1, 2].map(|a| (m, l, a)));
+    for ((mode, locking, auto_vacuum), page_size) in settings.flat_map(|s| [1024, 4096, 8192].map(|p| (s, p))) {
+        let what = format!("{mode:?} {locking} auto_vacuum {auto_vacuum} page_size {page_size}");
+        let case = Case::with(Cause::Outage, |o| if mode == SyncMode::Batched { uploads_itself(o) });
+        let c = case.db.open_pooled_conn().unwrap();
+        c.execute_batch(&format!("PRAGMA cache_size = 8; PRAGMA page_size = {page_size}; PRAGMA auto_vacuum = {auto_vacuum}; VACUUM")).unwrap();
+        pragma(&c, "locking_mode", locking);
+        let grow = "WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 499) INSERT INTO t SELECT i, printf('%0900d', i) FROM n";
+        for (step, sql) in [
+            ("grows and shrinks", format!("BEGIN; {grow}; DELETE FROM t WHERE id >= 100; PRAGMA incremental_vacuum; COMMIT")),
+            ("grows", grow.to_string()),
+            // Small pages don't always fill one of ours, and then SQLite cuts to the size that we have already.
+            ("shrinks", "DELETE FROM t WHERE id >= 450; PRAGMA incremental_vacuum(1)".to_string()),
+            ("shrinks by a page", "PRAGMA incremental_vacuum(1)".to_string()),
+            ("shrinks by another page", "PRAGMA incremental_vacuum(1)".to_string()),
+            ("shrinks further", "DELETE FROM t WHERE id >= 151".to_string()),
+            ("vacuum", "VACUUM".to_string()),
+            ("small", "INSERT INTO t VALUES (3, 'small')".to_string()),
+        ] {
+            c.execute_batch(&sql).unwrap_or_else(|e| panic!("{what}, {step}: {e}"));
+            case.db.flush().unwrap();
+            let count = |c: &Connection| c.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0)).unwrap();
+            let cold = S3SqliteDb::open_with_store(case.bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+            let pages = (count(&c) * page_size + 4095) / 4096;
+            assert_eq!(pages, i64::from(cold.stats().commit_pages), "{what}, {step}: pages here and in the bucket");
+            assert_eq!(ids(&c), case.in_bucket(), "{what}, {step}");
+        }
+    }
+}
+
+/// The app is in the middle of a result. Its COMMIT is locked, and it rolls back. SQLite lets it read on, so we must not throw its pages away.
+#[test]
+fn an_open_query_goes_on_after_the_rollback() {
+    let settings = CAUSES.into_iter().flat_map(|c| ["NORMAL", "EXCLUSIVE"].map(|l| (c, l))).flat_map(|x| ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"].map(|j| (x, j)));
+    for (((cause, locking), journal), page_size) in settings.flat_map(|s| PAGE_SIZES.map(|p| (s, p))) {
+        let what = format!("{cause:?}, {locking}, {journal}, pages of {page_size}");
+        let case = Case::new(cause).with_pages_of(page_size);
+        let c = case.db.conn();
+        c.execute_batch("WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 400) INSERT INTO t SELECT i, printf('%0400d', i) FROM n").unwrap();
+        case.db.flush().unwrap();
+        c.execute_batch(&format!("PRAGMA cache_size = 8; PRAGMA locking_mode = {locking}; PRAGMA journal_mode = {journal}")).unwrap();
+        case.begin(c, "BEGIN");
+        let mut query = c.prepare("SELECT id FROM t ORDER BY id").unwrap();
+        let mut result = query.query([]).unwrap();
+        let mut seen = vec![result.next().unwrap().unwrap().get::<_, i64>(0).unwrap()];
+        c.execute_batch("UPDATE u SET id = id; INSERT INTO u SELECT id FROM t").unwrap();
+        case.spoil();
+        assert_eq!(c.execute_batch("COMMIT").unwrap_err().sqlite_error_code(), Some(ErrorCode::DatabaseBusy), "{what}");
+        c.execute_batch("ROLLBACK").unwrap();
+        while let Some(row) = result.next().unwrap_or_else(|e| panic!("{what}: after {} rows: {e}", seen.len())) {
+            seen.push(row.get(0).unwrap());
+        }
+        assert_eq!(seen.len(), 302, "{what}");
+    }
+}
+
+/// SQLite has written pages of a large transaction out, and puts the old ones back. With exclusive locking, it only touches page 1 in the first
+/// commit, so nothing in the pages says that this isn't one. It must not upload anything, and never hear "locked".
+#[test]
+fn a_large_rollback_with_exclusive_locking_uploads_nothing() {
+    for (journal, page_size) in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"].into_iter().flat_map(|j| PAGE_SIZES.map(|p| (j, p))) {
+        for (batched, faster) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("{journal}, pages of {page_size}, batched {batched}, another one was faster {faster}");
+            let case = Case::with(Cause::Rival, |o| {
+                if batched {
+                    (o.sync_mode, o.flush_interval_ms, o.flush_max_pages) = (SyncMode::Batched, 0, 1);
+                }
+            })
+            .with_pages_of(page_size);
+            let c = case.db.conn();
+            c.execute_batch("WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 400) INSERT INTO t SELECT i, printf('%0400d', i) FROM n").unwrap();
+            c.execute_batch(&format!("PRAGMA cache_size = 8; PRAGMA locking_mode = EXCLUSIVE; PRAGMA journal_mode = {journal}")).unwrap();
+            for id in 1000..1003 {
+                c.execute_batch(&format!("INSERT INTO t VALUES ({id}, 'before'); DELETE FROM t WHERE id = {id}")).unwrap();
+            }
+            case.db.flush().unwrap();
+            let before = ids(c);
+            if faster {
+                case.spoil();
+            }
+            let objects = || case.bucket.objects.lock().unwrap().len();
+            let there = objects();
+            c.execute_batch("BEGIN; UPDATE t SET v = v || 'failed'; ROLLBACK").unwrap();
+            assert_eq!(objects(), there, "{what}: something was uploaded");
+            assert_eq!(ids(c), before, "{what}");
+            let next = c.execute_batch("UPDATE t SET v = 'next' WHERE id = 1").map_err(|e| e.sqlite_error_code().unwrap());
+            assert_eq!(next, if faster { Err(ErrorCode::DatabaseBusy) } else { Ok(()) }, "{what}: the next commit");
+        }
+    }
+}
+
+/// A batched commit has made the database larger, and then it's lost. With exclusive locking, SQLite still goes by the old size. If the next
+/// change is taken back, it writes behind our end, as a COMMIT can do. The connection must be able to read after that.
+#[test]
+fn a_rollback_after_a_commit_that_was_lost() {
+    let steps = ["INSERT INTO t VALUES (5001, 'next')", "BEGIN; UPDATE t SET v = v || 'next'; ROLLBACK", "BEGIN; UPDATE t SET v = v || 'next'; COMMIT", "DROP TABLE more", "SAVEPOINT s; DELETE FROM t; RELEASE s"];
+    for (locking, journal) in ["NORMAL", "EXCLUSIVE"].into_iter().flat_map(|l| ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"].map(|j| (l, j))) {
+        for ((step, page_size), cache) in steps.into_iter().flat_map(|s| [1024, 4096, 8192].map(|p| (s, p))).flat_map(|x| [8, -2000].map(|c| (x, c))) {
+            let what = format!("{locking} {journal}, pages of {page_size}, cache {cache}, {step}");
+            let case = Case::with(Cause::Rival, |o| (o.sync_mode, o.flush_interval_ms, o.flush_max_pages) = (SyncMode::Batched, 0, 0)).with_pages_of(page_size);
+            let c = case.db.conn();
+            c.execute_batch("WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 400) INSERT INTO t SELECT i, printf('%0400d', i) FROM n").unwrap();
+            case.db.flush().unwrap();
+            c.execute_batch(&format!("PRAGMA cache_size = {cache}; PRAGMA locking_mode = {locking}; PRAGMA journal_mode = {journal}")).unwrap();
+            c.execute_batch("CREATE TABLE more AS SELECT * FROM t").unwrap();
+            case.spoil();
+            case.db.flush().unwrap_err();
+            let _ = c.execute_batch(step);
+            if !c.is_autocommit() {
+                c.execute_batch("ROLLBACK").unwrap();
+            }
+            let read = || c.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).err().and_then(|e| e.sqlite_error_code());
+            read();
+            // Old rows, or a mix of old and new ones, that's what exclusive locking is like. But not an error that never ends.
+            assert!(matches!(read(), None | Some(ErrorCode::DatabaseCorrupt)), "{what}: {:?}", read());
+            let _ = case.db.flush();
+            if locking == "EXCLUSIVE" {
+                pragma(c, "locking_mode", "NORMAL");
+                read();
+                c.execute_batch("PRAGMA litebucket_catch_up").unwrap_or_else(|e| panic!("{what}: catching up: {e}"));
+            }
+            assert_eq!(ids(c), case.in_bucket(), "{what}");
+            c.execute_batch("INSERT INTO t VALUES (6001, 'later')").unwrap_or_else(|e| panic!("{what}: later: {e}"));
+            case.db.flush().unwrap();
+            assert_eq!(ids(c), case.in_bucket(), "{what}");
+        }
+    }
+}
+
+/// An app goes through a result and changes something on the same connection. The change fails, so the rest of the result is
+/// what it was. SQLite still has the changed pages in its cache, all or some of them, and has to put the old ones back.
+#[test]
+fn an_open_query_does_not_see_the_change_that_failed() {
+    let changes = ["UPDATE t SET v = v || 'failed'", "DELETE FROM t WHERE id % 2 = 0", "INSERT INTO t SELECT id + 1000, v FROM t"];
+    for (cause, mode) in [Cause::Outage, Cause::Rival].into_iter().flat_map(|c| [(c, SyncMode::Batched), (c, SyncMode::Strict)]) {
+        for (cache, change) in [8, -2000].into_iter().flat_map(|cache| changes.map(|change| (cache, change))) {
+            let what = format!("{mode:?}, {cause:?}, cache {cache}, {change}");
+            let case = Case::with(cause, |o| {
+                (o.sync_mode, o.flush_interval_ms, o.flush_max_pages) = (mode, 0, 1); // every commit uploads itself
+            });
+            let c = case.db.conn();
+            c.execute_batch(&format!("PRAGMA cache_size = {cache}")).unwrap();
+            c.execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+                 INSERT INTO t SELECT i, printf('%0500d', i) FROM n; UPDATE t SET v = printf('%0500d', id)",
+            )
+            .unwrap();
+            let mut query = c.prepare("SELECT id, v FROM t ORDER BY id").unwrap();
+            let mut rows = query.query([]).unwrap();
+            rows.next().unwrap().unwrap();
+            case.spoil();
+            c.execute_batch(change).unwrap_err();
+            for id in 2..=400 {
+                let row = rows.next().unwrap_or_else(|e| panic!("{what}: row {id}: {e}")).expect(&what);
+                let got: (i64, String) = (row.get(0).unwrap(), row.get(1).unwrap());
+                assert_eq!(got, (id, format!("{id:0500}")), "{what}");
+            }
+            assert!(rows.next().unwrap().is_none(), "{what}");
+            drop(rows);
+            case.bucket.down.store(false, SeqCst);
+            c.execute_batch("PRAGMA litebucket_catch_up").unwrap();
+            c.execute_batch("INSERT INTO t VALUES (5000, 'next')").unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(case.in_bucket(), (1..=400).chain([5000]).collect::<Vec<_>>(), "{what}");
+        }
+    }
+}
+
+/// The change has failed, the query is still open, and the app begins something new. Then the database catches up through
+/// another handle. The new transaction was never saved, so nothing may say OK to it.
+#[test]
+fn a_new_transaction_under_the_open_query_is_not_ignored() {
+    let mut wrong = Vec::new();
+    for (cause, lease) in [(Cause::Rival, false), (Cause::Rival, true), (Cause::Outage, false), (Cause::Outage, true)] {
+        let mut case = Case::with(cause, |o| {
+            (o.sync_mode, o.flush_interval_ms, o.flush_max_pages, o.write_lease) = (SyncMode::Batched, 0, 1, lease);
+        });
+        let c = case.db.open_pooled_conn().unwrap();
+        c.busy_timeout(Duration::from_millis(50)).unwrap();
+        let mut query = c.prepare("SELECT t.id FROM t, (VALUES (1), (2), (3))").unwrap();
+        let mut rows = query.query([]).unwrap();
+        rows.next().unwrap().unwrap();
+        case.spoil();
+        c.execute_batch("INSERT INTO t VALUES (2, 'failed')").unwrap_err();
+        // It may be refused at once, or at its end.
+        c.execute_batch("BEGIN").unwrap();
+        let begun = c.execute_batch("INSERT INTO t VALUES (3, 'new')").is_ok();
+        assert!(!(begun && c.execute_batch("COMMIT").is_ok()), "{cause:?} lease={lease}: COMMIT said OK while fenced");
+        case.bucket.down.store(false, SeqCst);
+        if !begun {
+            continue; // the transaction is empty, and its COMMIT may say OK
+        }
+        case.db.catch_up().unwrap(); // it doesn't wait for a writer
+        let said_ok = !c.is_autocommit() && c.execute_batch("COMMIT").is_ok();
+        if said_ok && !case.in_bucket().contains(&3) {
+            wrong.push(format!("{cause:?} lease={lease}: COMMIT said OK, in the bucket: {:?}", case.in_bucket()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// rusqlite's `savepoint()` sends `ROLLBACK TO` and `RELEASE` after a failed `RELEASE`. If one of them fails, the transaction
+/// stays open, and every later savepoint is only a part of it: its `RELEASE` says OK, and nothing is saved.
+#[test]
+fn savepoints_after_a_failed_batched_release() {
+    for cause in [Cause::Rival, Cause::Outage] {
+        for (journal, lease) in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"].into_iter().flat_map(|j| [(j, false), (j, true)]) {
+            let what = format!("{cause:?} {journal} lease={lease}");
+            let mut case = Case::with(cause, |o| {
+                uploads_itself(o);
+                o.write_lease = lease;
+            });
+            pragma(case.db.conn(), "journal_mode", journal);
+            let mut said_ok = vec![1];
+            for id in 2..=6 {
+                let bucket = case.bucket.clone();
+                let savepoint = case.db.conn_mut().savepoint().unwrap();
+                savepoint.execute("INSERT INTO t VALUES (?1, 'x')", [id]).unwrap();
+                if id == 2 && cause == Cause::Rival {
+                    rival_commit(&bucket);
+                }
+                bucket.down.store(id == 2 && cause == Cause::Outage, SeqCst);
+                if savepoint.commit().is_ok() {
+                    said_ok.push(id);
+                }
+                bucket.down.store(false, SeqCst);
+                assert!(case.db.conn().is_autocommit(), "{what}: row {id} left its transaction open");
+                let _ = case.db.conn().execute_batch("PRAGMA litebucket_catch_up");
+            }
+            assert_eq!(said_ok, [1, 3, 4, 5, 6], "{what}: said OK");
+            assert_eq!(case.in_bucket(), said_ok, "{what}: in the bucket");
+        }
+    }
+}
+
+/// Commits of ours wait. The next transaction has already written pages out when their upload finds a rival's commit.
+/// How it goes on: `end`, and what others do before that.
+fn fenced_in_the_middle(locking: &str, catch_up: bool, end: &str) {
+    // One that keeps the size, and one that grows: for its rollback, SQLite first cuts the file.
+    let changes = ["UPDATE t SET v = replace(v, '0', 'y') WHERE id >= 100", "UPDATE t SET v = v || printf('%0300d', id) WHERE id >= 100"];
+    let settings = ["DELETE", "PERSIST", "MEMORY"].into_iter().flat_map(|j| [8, -2000].map(|cache| (j, cache)));
+    for ((journal, cache), change) in settings.flat_map(|s| changes.map(|change| (s, change))) {
+        let what = format!("{locking} {journal} cache {cache} catch_up={catch_up} {end}, {change}");
+        let mut case = Case::with(Cause::Rival, |o| (o.sync_mode, o.flush_interval_ms, o.flush_max_pages) = (SyncMode::Batched, 0, 0));
+        let c = case.db.open_pooled_conn().unwrap();
+        c.busy_timeout(Duration::from_millis(50)).unwrap();
+        c.execute_batch(&format!("PRAGMA cache_size = {cache}")).unwrap();
+        c.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 499)
+             INSERT INTO t SELECT i, printf('%0500d', i) FROM n",
+        )
+        .unwrap();
+        case.db.flush().unwrap();
+        pragma(&c, "locking_mode", locking);
+        pragma(&c, "journal_mode", journal);
+        c.execute_batch("INSERT INTO u VALUES (1)").unwrap(); // waits for its upload
+        let mut query = c.prepare("SELECT id, v FROM t WHERE id >= 100 ORDER BY id").unwrap();
+        let mut rows = query.query([]).unwrap();
+        rows.next().unwrap().unwrap();
+        c.execute_batch(&format!("BEGIN; {change}; INSERT INTO t VALUES (2, 'x')")).unwrap();
+        rival_commit(&case.bucket);
+        case.db.flush().unwrap_err();
+        assert!(case.db.was_fenced(), "{what}: this has to happen in the middle");
+        if catch_up {
+            case.db.catch_up().unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+        let said_ok = c.execute_batch(end).is_ok();
+        assert_eq!(said_ok, end == "ROLLBACK", "{what}");
+        if !c.is_autocommit() {
+            c.execute_batch("ROLLBACK").unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+        // After catching up, the query may end with an error. It may never show the change that was undone.
+        for id in 101..=499 {
+            match rows.next() {
+                Ok(row) => {
+                    let row = row.expect(&what);
+                    assert_eq!((row.get(0).unwrap(), row.get(1).unwrap()), (id, format!("{id:0500}")), "{what}");
+                }
+                Err(_) if catch_up => break,
+                Err(e) => panic!("{what}: row {id}: {e}"),
+            }
+        }
+        drop(rows);
+        drop(query);
+        // Nothing may say OK now and be gone, and an error has to end some time.
+        let mut later = vec![];
+        for id in 3..=8 {
+            let _ = c.execute_batch("PRAGMA litebucket_catch_up"); // without the lease, nothing else lifts the fence
+            if c.execute("INSERT INTO t VALUES (?1, 'later')", [id]).is_ok() && case.db.flush().is_ok() {
+                later.push(id);
+            }
+        }
+        drop(c);
+        let there: Vec<i64> = case.in_bucket().into_iter().filter(|id| (2..100).contains(id)).collect();
+        assert_eq!(there, later, "{what}: in the bucket, and what said OK");
+        // With exclusive locking, this connection can't load what the rival wrote.
+        assert!(locking == "EXCLUSIVE" || later.contains(&8), "{what}: no later write goes through");
+    }
+}
+
+/// The rollback's own first write comes right after the upload failed. If that is refused, SQLite stops halfway.
+#[test]
+fn a_rollback_after_a_failed_upload_goes_through() {
+    fenced_in_the_middle("NORMAL", false, "ROLLBACK");
+    fenced_in_the_middle("EXCLUSIVE", false, "ROLLBACK");
+}
+
+#[test]
+fn a_transaction_on_top_of_lost_commits_is_refused() {
+    fenced_in_the_middle("NORMAL", false, "COMMIT");
+    fenced_in_the_middle("EXCLUSIVE", false, "COMMIT");
+}
+
+/// Catching up through another handle lifts the fence. The open transaction was still made on the old version.
+#[test]
+fn catching_up_does_not_let_an_open_transaction_through() {
+    fenced_in_the_middle("NORMAL", true, "COMMIT");
+    fenced_in_the_middle("NORMAL", true, "ROLLBACK");
+}
+
+/// With `locking_mode = EXCLUSIVE`, SQLite may commit without writing page 1, once it has committed before. A big rollback
+/// that has left page 1 alone looks the same to us. Nothing may be lost or mixed then, whether a query is open or not.
+#[test]
+fn a_big_rollback_that_leaves_page_1_alone_after_a_commit() {
+    for (journal, open, fence) in ["DELETE", "PERSIST", "MEMORY"]
+        .into_iter()
+        .flat_map(|j| [(j, false, false), (j, false, true), (j, true, false), (j, true, true)])
+    {
+        let what = format!("{journal} query open: {open}, upload fails: {fence}");
+        let case = Case::with(Cause::Rival, |o| (o.sync_mode, o.flush_interval_ms, o.flush_max_pages) = (SyncMode::Batched, 0, 0));
+        let c = case.db.open_pooled_conn().unwrap();
+        c.execute_batch(
+            "PRAGMA cache_size = 8;
+             WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 499)
+             INSERT INTO t SELECT i, printf('%0500d', i) FROM n",
+        )
+        .unwrap();
+        case.db.flush().unwrap();
+        pragma(&c, "locking_mode", "EXCLUSIVE");
+        pragma(&c, "journal_mode", journal);
+        c.execute_batch("INSERT INTO u VALUES (1)").unwrap(); // the first commit since the lock, waits for its upload
+        let mut query = c.prepare("SELECT id, v FROM t WHERE id >= 100 ORDER BY id").unwrap();
+        let mut rows = query.query([]).unwrap();
+        if open {
+            rows.next().unwrap().unwrap();
+        }
+        // The same size, so page 1 stays as it is. Far more pages than the cache holds, so they are written out.
+        c.execute_batch("BEGIN; UPDATE t SET v = replace(v, '0', 'y') WHERE id >= 100").unwrap();
+        if fence {
+            rival_commit(&case.bucket);
+            case.db.flush().unwrap_err();
+            assert!(case.db.was_fenced(), "{what}: this has to happen in the middle");
+        }
+        c.execute_batch("ROLLBACK").unwrap_or_else(|e| panic!("{what}: {e}"));
+        if open {
+            for id in 101..=499 {
+                let row = rows.next().unwrap_or_else(|e| panic!("{what}: row {id}: {e}")).expect(&what);
+                assert_eq!((row.get(0).unwrap(), row.get(1).unwrap()), (id, format!("{id:0500}")), "{what}");
+            }
+        }
+        let mut said_ok = vec![];
+        for id in 3..=6 {
+            if c.execute("INSERT INTO t VALUES (?1, 'later')", [id]).is_ok() && case.db.flush().is_ok() {
+                said_ok.push(id);
+            }
+        }
+        drop(rows);
+        drop(query);
+        drop(c);
+        let there: Vec<i64> = case.in_bucket().into_iter().filter(|id| (2..100).contains(id)).collect();
+        assert_eq!(there, said_ok, "{what}: in the bucket, and what said OK");
+        assert!(fence || said_ok == [3, 4, 5, 6], "{what}: nothing has failed, but only {said_ok:?} said OK");
+        let cold = S3SqliteDb::open_with_store(case.bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+        let changed: i64 = cold.conn().query_row("SELECT count(*) FROM t WHERE v LIKE 'y%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(changed, 0, "{what}: the bucket has rows of the undone change");
+    }
 }
