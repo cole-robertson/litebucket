@@ -15,6 +15,7 @@ test = false
 cc = "1"
 
 [dependencies]
+chrono.workspace = true
 litebucket-cas = { path = "../litebucket-cas" }
 litebucket-vfs = { path = "../litebucket-vfs" }
 libc = "0.2"

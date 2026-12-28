@@ -60,6 +60,25 @@ servers:
 
 That's it — `bundle exec litebucket-replicate` boots with zero Rails overhead (~32 MiB RAM), replicates `/rails/storage/production.sqlite3` + `/rails/storage/tenants/*.sqlite3` every 1s with 5m L1 / 1h L2 rollups, and drains cleanly on `SIGTERM`.
 
+**So that somebody hears of it if the backup stands still,** let the replicator open a port. Off by default, and only the address you name is opened:
+
+```yaml
+  replicator:
+    hosts: [your-server-ip]
+    cmd: bundle exec litebucket-replicate --metrics-addr 127.0.0.1:9100
+```
+
+`/ready` says 200 as long as the last good pass was at most 60 seconds ago (`--max-lag-secs`), and 503 otherwise, for example if the bucket can't be reached and there is something to upload. Let your monitoring ask it, or cron on the server every minute:
+
+```sh
+docker exec "$(docker ps -q -f label=service=<your app> -f label=role=replicator | tail -1)" curl -fsS http://127.0.0.1:9100/ready || <tell somebody>
+```
+
+- **Don't use `/ready` as the container's health check in Kamal, or every deploy fails:** the new replicator is only ready once the old one has ended, and Kamal ends the old one only once the new one is healthy. If you want a health check there, use `/healthz`: it says 200 while the new one waits. Without one, Kamal's deploy works as before.
+- `/ready` also says 503 if one of your databases can't be uploaded, or if nobody can restore its backup any more. The databases in `storage/tenants` are different: one that fails alone leaves `/ready` at 200, so that one customer can't set off the alarm for all. `/metrics` has `litebucket_wal_prefix_failing` and `litebucket_wal_prefix_broken` for each of them: tell somebody if one is 1.
+- `/metrics` has the names of all databases, and so of your customers. With `LITEBUCKET_METRICS_TOKEN`, it needs `Authorization: Bearer <token>`.
+- If the port is taken, the backup goes on, and stderr says so.
+
 The replicator refuses to upload a very small database (up to 64 pages, usually 256 KB) if its backup has at least 8 pages (usually 32 KB) and is more than four times as large. If the backup is a single upload, it also refuses a database of up to 16 pages that is only a little smaller. It says so on stderr every five minutes. **Then stop it and your app at once.** The replicator looks again at every pass. As soon as the database has grown past one of these limits, at 65 pages at the latest, it's uploaded and replaces the backup. A file that is replaced while the replicator runs isn't refused at all.
 
 **If a smaller database takes the place of a backup, or one that was refused before, stderr says `THIS BACKUP IS BEING REPLACED`,** with the whole command that fetches the old state, and until when that works. That is 7 days by default, as `retain_hours` says. With 0, the next cleanup deletes it, so be quick. The line also comes if that is what you want, for example after a migration that makes the database less than half as large while the replicator is stopped. It doesn't come for a new database that is as large as the backup at the first look.

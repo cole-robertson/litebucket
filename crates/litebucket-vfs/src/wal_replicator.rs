@@ -4635,6 +4635,18 @@ impl ReplicatePoolStatus {
         &self.pool.fenced_prefixes
     }
 
+    /// What `/metrics`, `/healthz` and `/ready` answer: the HTTP status, the type of the text, and the text. `None`: there is no such path.
+    pub fn answer(&self, path: &str, max_lag_secs: u64, is_draining: bool) -> Option<(u16, &'static str, String)> {
+        let either = |is_well, yes: &str, no: &str| (if is_well { 200 } else { 503 }, "text/plain; charset=utf-8", if is_well { yes } else { no }.to_string());
+        Some(match path {
+            "/metrics" => (200, "text/plain; version=0.0.4; charset=utf-8", self.prometheus_metrics()),
+            "/healthz" => either(self.fenced_prefixes().is_empty(), "ok\n", "fenced\n"),
+            "/ready" if is_draining => either(false, "", "draining\n"),
+            "/ready" => either(self.is_healthy(max_lag_secs), "ready\n", "unhealthy\n"),
+            _ => return None,
+        })
+    }
+
     /// Render Prometheus metrics (`text/plain; version=0.0.4`) for Gear 1 WAL replication.
     pub fn prometheus_metrics(&self) -> String {
         let mut out = String::with_capacity(2048);

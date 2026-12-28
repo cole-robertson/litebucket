@@ -48,6 +48,8 @@ parser = OptionParser.new do |o|
       LITEBUCKET_REPLICATE_DBS   Comma-separated `path=prefix` overrides (overrides auto-discovery)
       LITEBUCKET_DB              Explicit single SQLite DB path override. It is backed up as <prefix>/production,
                                  whatever the file is called. For another database, use LITEBUCKET_REPLICATE_DBS
+      LITEBUCKET_METRICS_ADDR    Same as --metrics-addr
+      LITEBUCKET_METRICS_TOKEN   /metrics then needs "Authorization: Bearer <token>"
       STORAGE_ROOT               Local SQLite storage directory (default: /rails/storage or ./storage)
 
     OPTIONS:
@@ -67,6 +69,12 @@ parser = OptionParser.new do |o|
   end
   o.on("--retain-hours HOURS", Integer, "Wall-clock PITR retention in hours") do |v|
     cli[:retain_hours] = v
+  end
+  o.on("--metrics-addr ADDR", "Open /metrics, /healthz and /ready there, e.g. 127.0.0.1:9100", "(overrides LITEBUCKET_METRICS_ADDR; off by default)") do |v|
+    cli[:metrics_addr] = v
+  end
+  o.on("--max-lag-secs SECS", Integer, "/ready says 503 if the last good pass was longer ago (default: 60; 0: however long ago)") do |v|
+    cli[:max_lag_secs] = v
   end
   o.on("--once", "Run a single replication pass and exit") do
     cli[:once] = true
@@ -198,6 +206,8 @@ opts = {
   compact_every: parse_env_int("LITEBUCKET_COMPACT_EVERY", 64),
   retain_txids: parse_env_int("LITEBUCKET_RETAIN_TXIDS", 32),
   retain_hours: cli[:retain_hours] || parse_env_int("LITEBUCKET_RETAIN_HOURS", 168),
+  metrics_addr: cli[:metrics_addr] || LiteBucket.env_present("LITEBUCKET_METRICS_ADDR"),
+  max_lag_secs: cli[:max_lag_secs],
   auto_restore: !%w[0 false no].include?(auto_restore_raw&.downcase),
   once: cli[:once] || LiteBucket.truthy_env?("LITEBUCKET_REPLICATE_ONCE"),
   replace_larger_backup: cli[:force_overwrite]
@@ -259,8 +269,10 @@ begin
         last_fenced = cur_fenced
         last_error_log_at = now
         last_log_at = now
-      elsif cur_errors > 0 && (now - last_error_log_at) >= (refused ? 300.0 : 10.0)
+      # Only as long as it goes on. After a single error, a line every ten seconds for good would hide the next one.
+      elsif (cur_errors != last_errors || !cur_fenced.empty?) && (now - last_error_log_at) >= (refused ? 300.0 : 10.0)
         warn "[litebucket-replicate] ERROR heartbeat #{JSON.generate(st)}"
+        last_errors = cur_errors
         last_error_log_at = now
         last_log_at = now
       elsif st["total_syncs"] != last_syncs && (now - last_log_at) >= 10.0
