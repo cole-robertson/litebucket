@@ -1103,6 +1103,18 @@ impl LocalBranchRepo {
                     "local branch '{clean}' cannot be replaced by a copy of itself"
                 ))));
             }
+            // If neither branch has its file, only one of our own says whether this folder folds capitals. And if we can't write here,
+            // nothing changes.
+            let probe = fs::create_dir_all(self.branches_dir()).and_then(|()| WipCopy::new_in(&self.branches_dir())).and_then(|probe| {
+                fs::write(probe.path(), b"").map(|()| probe) // raw open: a file of our own
+            });
+            let probe = probe.map_err(|e| {
+                VfsError::S3(S3Error::Config(format!("cannot write in '{}': {e}", self.branches_dir().display())))
+            })?;
+            if let Some(other) = self.shares_its_file_with(&self.open_catalog()?, &clean, Some(probe.path()))? {
+                return Err(same_file(&clean, &other));
+            }
+            drop(probe);
             // Take the snapshot before the old branch goes. If the source is missing or damaged, or the
             // disk is full, the old branch is still there.
             snapshot = match from_rev_id {
