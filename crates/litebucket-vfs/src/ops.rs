@@ -439,19 +439,19 @@ fn check_backup_key(
         let stored = store.get_range(&object, start, end)?;
         let pgno = pgnos.first().copied().unwrap_or(0);
         if key.decrypt_page(hdr.min_txid, hdr.max_txid, pgno, hdr.page_size, hdr.is_snapshot(), &stored).is_err() {
-            return refused(
+            return refused(&format!(
                 "this backup is encrypted, and the key that is set here doesn't open it. Set LITEBUCKET_ENCRYPTION_KEY to the key that \
-                 it was made with. If another key was set here for a while, set that one as LITEBUCKET_PREVIOUS_ENCRYPTION_KEY, too, or \
-                 use a new name. To change the key, run `litebucket rekey` first",
-            );
+                 it was made with, or start the replicator under a new name. To change the key, run `litebucket rekey --prefix {prefix}` \
+                 first, with the old key as LITEBUCKET_PREVIOUS_ENCRYPTION_KEY"
+            ));
         }
     }
     if key.is_some() && has_plain_text {
-        return refused(
+        return refused(&format!(
             "a key is set here, and this backup isn't encrypted, or not all of it. Start the replicator under a new name, with the key: \
-             then the whole database is uploaded there. If none of it is encrypted, you can also stop the replicator and run `litebucket \
-             rekey` with only the new key",
-        );
+             then the whole database is uploaded there. After that, delete the old backup with `litebucket shred --prefix {prefix}`, \
+             because its rows can be read in the bucket. That deletes everything below the old name, so the new name must not be below it"
+        ));
     }
     Ok(())
 }
