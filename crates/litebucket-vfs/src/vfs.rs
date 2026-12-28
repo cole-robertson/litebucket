@@ -20820,11 +20820,13 @@ mod tests {
         assert_eq!(m.put_requests, 1, "expected only 1 LTX frame PUT, no lease thrashing");
         assert!(db.state.inner.lock().lease_held_until.is_some());
 
-        // Shutdown `flush_all_open_dbs` DOES release the lease cleanly.
-        let _ = flush_all_open_dbs();
+        // This is what `flush_all_open_dbs` does with every database. Here it would take the leases of the tests that run beside this
+        // one. That it gives back all of them is in `tests/shutdown_drain.rs` and `tests/rolling_deploy.rs`.
+        let _ = flush_and_confirm(&db.state.inner, None);
+        release_write_lease_unless_needed(&db.state.inner);
         assert!(
             db.state.inner.lock().lease_held_until.is_none(),
-            "flush_all_open_dbs must release write lease for graceful shutdown handoff"
+            "nobody needs the lease any more, and it wasn't given back"
         );
     }
 

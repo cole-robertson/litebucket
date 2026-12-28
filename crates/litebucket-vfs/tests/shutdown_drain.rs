@@ -368,10 +368,33 @@ fn a_database_closed_during_an_outage_still_uploads_its_commits_and_gives_back_t
     assert_eq!(rows(&store, "app"), 1, "the outage did not work");
     store.fail_puts.store(false, Ordering::SeqCst);
     wait_for("a commit that said OK never reached the bucket", || rows(&store, "app") == 2);
-    wait_for("the next process has to wait for the lease", || {
-        let lease = store.objects.lock()["app/write_lock.json"].0.clone();
-        serde_json::from_slice::<serde_json::Value>(&lease).unwrap()["expires_at_ms"] == 0
-    });
+    wait_for("the next process has to wait for the lease", || nobody_has_the_lease(&store, "app"));
+}
+
+fn nobody_has_the_lease(store: &InMemStore, db: &str) -> bool {
+    let lease = store.objects.lock()[&format!("{db}/write_lock.json")].0.clone();
+    serde_json::from_slice::<serde_json::Value>(&lease).unwrap()["expires_at_ms"] == 0
+}
+
+/// Here, the process goes on. That one gives them back when it is stopped is in `rolling_deploy`.
+#[test]
+fn a_flush_of_all_databases_gives_back_every_lease() {
+    let _alone = ONE_AT_A_TIME.lock();
+    let store = Arc::new(InMemStore::default());
+    let mut dbs = Vec::new();
+    for name in ["one", "two"] {
+        dbs.push((name, open_batched(&store, name, true)));
+        for flush in [flush_all_open_dbs, || try_flush_all_open_dbs().unwrap()] {
+            for (name, db) in &dbs {
+                db.conn().execute("INSERT INTO t SELECT max(id) + 1 FROM t", []).unwrap();
+                assert!(!nobody_has_the_lease(&store, name), "{name}: it writes without the lease");
+            }
+            flush();
+            for (name, _) in &dbs {
+                assert!(nobody_has_the_lease(&store, name), "{name} of {}", dbs.len());
+            }
+        }
+    }
 }
 
 /// Nobody would ever upload them, so they must not wait, or no commit would work until a restart.
