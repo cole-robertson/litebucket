@@ -147,7 +147,7 @@ impl Listing {
         }
         // If one matches the listing now, but not before, it is another file. If the ETags of all others were right, too.
         // Else they don't help on this server. Then every file has to be there still, and nobody else may have compacted
-        // since: whoever deletes commits has done that first.
+        // since: a cleanup does that before it deletes anything.
         let other = |(key, etag): &(&str, &str)| now.get(*key).is_some_and(|now| ETag::new(etag).proves(ETag::new(now)));
         let etags_help = doubtful.len() < comparable.len() || doubtful.iter().any(|read| other(read));
         let manifest = format!("{}manifest.json", ltx_prefix.strip_suffix("ltx/").unwrap_or(ltx_prefix));

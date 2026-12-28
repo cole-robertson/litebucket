@@ -43,12 +43,22 @@ jobs:
             END { exit $bad }'
       - name: Clippy (-D warnings)
         run: cargo clippy -p litebucket-cas -p litebucket-vfs -p litebucket-ext -p litebucket-node -p litebucket --all-targets -- -D warnings
+      - name: No parking_lot in an app's process
+        # Its table of waiting threads survives a fork, and the child hangs or crashes (crates/litebucket-vfs/src/sync.rs).
+        run: |
+          tree=$(cargo tree -p litebucket-ext -p litebucket-node -p litebucket -e normal --target all --prefix none)
+          grep -q '^litebucket-vfs ' <<< "$tree"
+          ! grep '^parking_lot' <<< "$tree"
       - name: Unit tests
         run: cargo test -p litebucket-vfs --lib
-      - name: Run the unit test that forks, alone
+      - name: Run the unit tests that fork or start programs, each one alone
         run: |
-          cargo test -p litebucket-vfs --lib -- --ignored --exact \
-            vfs::tests::an_inherited_connection_never_waits_for_a_lock_of_the_parent | tee /dev/stderr | grep -q "1 passed"
+          for test in vfs::tests::an_inherited_connection_never_waits_for_a_lock_of_the_parent \
+                      sync::tests::a_child_is_woken_up_at_every_lock_although_threads_of_its_parent_were_waiting \
+                      wal_replicator::tests::a_line_on_stderr_says_it_once \
+                      wal_replicator::tests::the_command_in_the_line_copies_every_row; do
+            cargo test -p litebucket-vfs --lib -- --ignored --exact $test | tee /dev/stderr | grep -q "1 passed"
+          done
       - name: Integration, torture, roadmap, local-ops, shutdown drain & OS chaos tests
         # One test per line, sorted: two pull requests that each add a test then rarely conflict.
         run: >-
@@ -76,6 +86,7 @@ jobs:
           --test killed_shred
           --test late_flush
           --test lease_keeps_commits
+          --test lease_handover
           --test linked_database
           --test live_upload_consistency
           --test local_branch_copied
@@ -120,6 +131,7 @@ jobs:
           --test tables_after_a_replacement
           --test takeover
           --test ttl_while_open
+          --test two_databases
           --test verify_deep
           --test writer_without_lease
       - name: Rustdoc (-D warnings)
@@ -178,7 +190,7 @@ jobs:
         run: seq 1000 125 2375 | xargs -P 4 -I{} sh -c './target/release/litebucket-sim run --world batched --seeds {}..$(({}+124))'
       - name: Replay the seeds that once found a bug
         run: ./target/release/litebucket-sim regressions
-      - name: Verify 29/29 fault-injection mutants killed
+      - name: Verify 30/30 fault-injection mutants killed
         run: ./target/release/litebucket-sim mutate --seeds 10
 
   test-mac-branches:

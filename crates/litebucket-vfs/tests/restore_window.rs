@@ -15,10 +15,10 @@ use litebucket_vfs::ltx::LtxHeader;
 use litebucket_vfs::{
     EncryptionKey, S3SqliteDb, S3VfsOptions, WalReplicator, WalReplicatorConfig,
     branch_sqlite_prefix_with_store_keys, clone_sqlite_prefix_with_store_keys,
-    list_ltx_history_with_store, promote_branch_with_store,
-    push_sqlite_file_with_store_opts, rekey_envelope_with_store, rekey_prefix_with_store,
+    MergeConflictPolicy, gc_expired_branches_with_store, list_ltx_history_with_store, merge_branch_with_store, promote_branch_with_store,
+    pull_sqlite_file_for_replication, push_sqlite_file_with_store_opts, rekey_envelope_with_store, rekey_prefix_with_store,
     repair_prefix_with_store, resolve_txid_at_timestamp_with_store, restore_in_place_with_store,
-    shred_prefix_with_store, verify_prefix_streaming_with_store,
+    set_branch_ttl_with_store, shred_prefix_with_store, verify_prefix_streaming_with_store,
 };
 use rusqlite::Connection;
 
@@ -67,6 +67,452 @@ fn cloud_vfs_restores_every_point_after_the_first_commits_expired() {
     assert!(*frames.first().unwrap() > 1, "the first commit should have expired");
     assert!((head - 32..=head).all(|t| frames.contains(&t)), "32 transactions must be kept");
     assert_restores(&s, "app", None, &wrote, frames);
+}
+
+/// A start whose disk has a database, but no position. Commits about once an hour, and says what each looks like.
+struct Server {
+    s: Arc<Bucket>,
+    key: Option<EncryptionKey>,
+    path: std::path::PathBuf,
+    app: Connection,
+    r: WalReplicator,
+    step: u64,
+}
+
+impl Server {
+    fn start(s: &Arc<Bucket>, key: Option<EncryptionKey>, app: impl FnOnce(&std::path::Path) -> Connection) -> Self {
+        let path = tmp("app");
+        let app = app(&path);
+        let mut cfg = WalReplicatorConfig::production();
+        cfg.async_compact = false;
+        let r = WalReplicator::with_config(s.clone(), &path, "app", key.clone(), cfg);
+        Self { s: s.clone(), key, path, app, r, step: 0 }
+    }
+    fn hours(&mut self, hours: u64) {
+        for _ in 0..hours {
+            self.commit();
+            self.s.age(HOUR);
+        }
+    }
+    /// If it is the last one, whoever comes next does so in the same minute. That is what cleanup merges.
+    fn commit(&mut self) {
+        write(&self.app, self.step);
+        self.step += 1;
+        self.r.sync_once().unwrap();
+    }
+    fn gets_another_file(&mut self, tables: u32) {
+        self.app = Connection::open_in_memory().unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
+        }
+        self.app = new_database(&self.path, tables);
+    }
+    /// The next start has an empty disk, and fetches the backup.
+    fn restarts(self) -> Self {
+        let Self { s, key, r, app, .. } = self;
+        drop((r, app));
+        Self::start(&s, key.clone(), |path| {
+            pull_sqlite_file_for_replication(s.clone(), "app", path, key).unwrap();
+            Connection::open(path).unwrap()
+        })
+    }
+}
+
+/// What a new release creates if it doesn't find the old database.
+fn new_database(path: &std::path::Path, tables: u32) -> Connection {
+    let c = Connection::open(path).unwrap();
+    c.execute_batch(&format!("PRAGMA journal_mode = WAL; {SCHEMA}")).unwrap();
+    for i in 0..tables {
+        c.execute_batch(&format!("CREATE TABLE t{i} (id INTEGER PRIMARY KEY)")).unwrap();
+    }
+    c
+}
+
+/// A server whose database has a week behind it.
+fn old_server(s: &Arc<Bucket>, key: Option<EncryptionKey>) -> Server {
+    let mut old = Server::start(s, key, |path| new_database(path, 30));
+    old.app.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) INSERT INTO items SELECT 1000 + i, 0, hex(zeroblob(200)) FROM n").unwrap();
+    old.hours(7 * 24);
+    assert_eq!(whole_ones(s), 0, "nothing has been replaced yet");
+    old
+}
+
+/// How many commits have the mark that they are a whole database. Cleanup merges nothing with those.
+fn whole_ones(s: &Bucket) -> usize {
+    s.objects.lock().iter().filter(|(key, (body, _))| key.starts_with("app/ltx/") && body[7] & 1 != 0).count()
+}
+
+/// Whether the last state of the old database is there: under its own name, and with every row.
+fn still_there(new: &Server, txid: u64, rows: u64) -> bool {
+    let named = new.s.frames("app").contains(&txid);
+    match restore(&new.s, "app", txid, new.key.as_ref()) {
+        Ok(got) => assert!(named && got == rows, "txid {txid}: named {named}, all rows {}", got == rows),
+        Err(e) => assert!(!named, "{e}"),
+    }
+    named
+}
+
+/// Another database replaces a backup, and it is not small enough for a refusal. Then somebody has the whole retention period to
+/// notice. A start that has fetched the backup replaces nothing, so it uploads only what is new.
+#[test]
+fn a_replaced_backup_can_be_fetched_for_the_whole_period() {
+    for (key, tables) in [(None, 30), (Some(key(7)), 30), (None, 400)] {
+        let s = Bucket::new();
+        let mut old = old_server(&s, key.clone());
+
+        old = old.restarts();
+        old.hours(8);
+        old.commit();
+        assert_eq!(old.r.full_sync_count(), 0, "an ordinary start");
+
+        let (last, rows, before) = (old.r.current_txid(), digest(&old.app), whole_ones(&s));
+        let mut new = Server::start(&s, key, |path| new_database(path, tables));
+        let pages = |app: &Connection| app.query_row("PRAGMA page_count", [], |r| r.get::<_, u32>(0)).unwrap();
+        assert_eq!(pages(&new.app) < pages(&old.app), tables == 30, "with and without fewer pages");
+        new.r.sync_once().unwrap();
+        assert_eq!((new.r.current_txid(), whole_ones(&s)), (last + 1, before + 1), "the start that replaces it");
+        for day in 1..7 {
+            new.hours(24);
+            assert!(still_there(&new, last, rows), "day {day}");
+        }
+        // As any commit, it goes with the first snapshot after that. There is one every 64 commits.
+        new.hours(24 + 2 * 64);
+        assert!(!still_there(&new, last, rows), "it stays for good");
+        assert_eq!(restore(&s, "app", new.r.current_txid(), new.key.as_ref()), Ok(digest(&new.app)));
+    }
+}
+
+/// Without days of retention there is nothing to keep, so the upload is the usual one.
+#[test]
+fn a_replaced_backup_is_not_kept_without_retention() {
+    let s = Bucket::new();
+    drop(old_server(&s, None));
+    for (days, more) in [(0, 0), (7, 1)] {
+        let (path, before) = (tmp("app"), whole_ones(&s));
+        let _app = new_database(&path, 30);
+        let mut cfg = WalReplicatorConfig::production();
+        (cfg.async_compact, cfg.retain_duration_secs) = (false, days * 24 * 3_600);
+        WalReplicator::with_config(s.clone(), &path, "app", None, cfg).sync_once().unwrap();
+        assert_eq!(whole_ones(&s), before + more, "{days} days");
+    }
+}
+
+/// Somebody replaces the file while the replicator goes on. The last upload before that may still have no answer.
+#[test]
+fn a_backup_that_is_replaced_without_a_start_can_be_fetched_as_well() {
+    for no_answer in [false, true] {
+        let s = Bucket::new();
+        let mut server = old_server(&s, None);
+        server.commit();
+        write(&server.app, 1_000_000);
+        s.loses_an_answer.store(no_answer, Relaxed);
+        assert_eq!(server.r.sync_once().is_err(), no_answer);
+        let (last, rows) = (server.r.current_txid() + u64::from(no_answer), digest(&server.app));
+        server.gets_another_file(30);
+        server.hours(5 * 24);
+        assert!(still_there(&server, last, rows), "no answer: {no_answer}");
+    }
+}
+
+/// Many starts find no position that fits, for example `--once` from cron beside an app that closes its database each time. As long as it is
+/// the same file, that costs no copy. Another database can also get into the same file.
+#[test]
+fn a_start_goes_on_if_it_is_the_same_file_with_the_same_last_pages() {
+    type Then = fn(&std::path::Path);
+    const MIGRATION: &str = "BEGIN; CREATE TABLE plans (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO plans VALUES (1, 'free'), (2, 'pro'); PRAGMA user_version = 7; COMMIT";
+    const NOTHING: &[&str] = &[];
+    let run = |file: &std::path::Path, sql: &str| Connection::open(file).unwrap().execute_batch(sql).unwrap();
+    fn position(file: &std::path::Path, change: fn(&mut serde_json::Map<String, serde_json::Value>)) {
+        let pos = litebucket_vfs::wal_pos_path_for(file);
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&pos).unwrap()).unwrap();
+        change(json.as_object_mut().unwrap());
+        std::fs::write(pos, json.to_string()).unwrap();
+    }
+    fn into_the_same_file(from: &std::path::Path, file: &std::path::Path) {
+        std::fs::write(file, std::fs::read(from).unwrap()).unwrap();
+    }
+    fn of_v0_8_1(file: &std::path::Path) {
+        position(file, |json| assert!(json.remove("file").is_some()));
+    }
+    // Both were made from the same template, with as many rows. And the last thing was the same in both.
+    fn another_customer(file: &std::path::Path, last: &str) -> std::path::PathBuf {
+        let other = file.with_extension("older");
+        Connection::open(&other).unwrap().execute_batch("UPDATE big SET v = hex(randomblob(700)) WHERE id % 40 < 30").unwrap();
+        Connection::open(&other).unwrap().execute_batch(last).unwrap();
+        other
+    }
+    // Most tables are empty. Without `secure_delete`, some of those pages still have old bytes.
+    fn with_big() -> String {
+        let empty: String = (0..400).map(|i| format!("CREATE TABLE empty{i} (id INTEGER PRIMARY KEY);")).collect();
+        format!("PRAGMA secure_delete = ON; {empty} CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT)")
+    }
+    // Whether the copy before it is kept if each commit was one of its own, and if each upload had the whole database. Then the last uploads.
+    let cases: [(&str, [bool; 2], &[&str], Then); 20] = [
+        ("a few commits", [false, false], NOTHING, |file| (0..5).for_each(|step| write(&Connection::open(file).unwrap(), 5_000 + step))),
+        ("nothing", [false, false], NOTHING, |_| {}),
+        ("fewer pages", [false, false], NOTHING, |file| Connection::open(file).unwrap().execute_batch("DELETE FROM big WHERE id > 380; PRAGMA incremental_vacuum").unwrap()),
+        ("a position of v0.8.1", [false, false], NOTHING, of_v0_8_1),
+        ("an older copy in the same file", [true, true], NOTHING, |file| into_the_same_file(&file.with_extension("older"), file)),
+        ("another one with the same tables in the same file", [true, true], NOTHING, |file| {
+            let other = file.with_extension("other");
+            Connection::open(file).unwrap().backup("main", &other, None::<fn(rusqlite::backup::Progress)>).unwrap();
+            Connection::open(&other).unwrap().execute_batch("UPDATE big SET v = hex(randomblob(700)); PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            into_the_same_file(&other, file);
+        }),
+        ("a new one with the same tables in the same file", [true, true], NOTHING, |file| {
+            let new = file.with_extension("new");
+            Connection::open(&new).unwrap().execute_batch(&format!("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; {SCHEMA}; {}", with_big())).unwrap();
+            into_the_same_file(&new, file);
+        }),
+        ("another customer in the same file, after the same three migrations", [true, true], &[MIGRATION, "ALTER TABLE items ADD COLUMN y", "CREATE TABLE more (x)"], |file| {
+            into_the_same_file(&another_customer(file, &format!("{MIGRATION}; ALTER TABLE items ADD COLUMN y; CREATE TABLE more (x)")), file);
+        }),
+        ("one from just before in the same file, and a flag has gone back since", [true, false], &["UPDATE flag SET x = 1", "UPDATE flag SET x = 0"], |file| {
+            into_the_same_file(&file.with_extension("before"), file);
+        }),
+        // If every upload has everything, this looks as if the app had changed the same pages again. Then it is as before.
+        ("one from just before in the same file", [true, false], NOTHING, |file| into_the_same_file(&file.with_extension("before"), file)),
+        ("VACUUM", [true, true], NOTHING, |file| Connection::open(file).unwrap().execute_batch("DELETE FROM big WHERE id % 3 = 0; VACUUM").unwrap()),
+        // Until v0.8.3, a position didn't say which file it was about.
+        ("a position of v0.8.1, another customer", [true, true], NOTHING, |file| {
+            of_v0_8_1(file);
+            std::fs::rename(another_customer(file, ""), file).unwrap();
+        }),
+        ("the same, after the same three migrations", [true, true], &[MIGRATION, "ALTER TABLE items ADD COLUMN y", "CREATE TABLE more (x)"], |file| {
+            of_v0_8_1(file);
+            std::fs::rename(another_customer(file, &format!("{MIGRATION}; ALTER TABLE items ADD COLUMN y; CREATE TABLE more (x)")), file).unwrap();
+        }),
+        ("the same, after VACUUM in both", [true, true], &["VACUUM"], |file| {
+            of_v0_8_1(file);
+            std::fs::rename(another_customer(file, "VACUUM"), file).unwrap();
+        }),
+        ("a position of v0.8.1, one from just before, and a flag has gone back since", [true, false], &["UPDATE flag SET x = 1", "UPDATE flag SET x = 0"], |file| {
+            of_v0_8_1(file);
+            std::fs::rename(file.with_extension("before"), file).unwrap();
+        }),
+        // In another file, it can always be another one.
+        ("the same in a new file", [true, true], NOTHING, |file| {
+            std::fs::rename(file, file.with_extension("aside")).unwrap();
+            std::fs::copy(file.with_extension("aside"), file).unwrap();
+        }),
+        ("another customer, after the same migration", [true, true], &[MIGRATION], |file| std::fs::rename(another_customer(file, MIGRATION), file).unwrap()),
+        // Without a position, or with one of an earlier commit, too.
+        ("no position", [true, true], NOTHING, |file| std::fs::remove_file(litebucket_vfs::wal_pos_path_for(file)).unwrap()),
+        ("a position in another backup", [true, true], NOTHING, |file| position(file, |json| assert!(json.insert("prefix".into(), "other".into()).is_some()))),
+        ("the disk of yesterday, with its position", [true, true], &["UPDATE flag SET x = 1", "UPDATE flag SET x = 0"], |file| {
+            into_the_same_file(&file.with_extension("before"), file);
+            std::fs::copy(file.with_extension("before-pos"), litebucket_vfs::wal_pos_path_for(file)).unwrap();
+        }),
+    ];
+    for (what, kept, last, then) in cases {
+        for (whole_uploads, is_kept) in [false, true].into_iter().zip(kept) {
+            let (s, file) = (Bucket::new(), tmp("app"));
+            let start = || WalReplicator::with_config(s.clone(), &file, "app", None, WalReplicatorConfig { async_compact: false, ..WalReplicatorConfig::production() });
+            let app = Connection::open(&file).unwrap();
+            app.execute_batch(&format!(
+                "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; {SCHEMA}; {}; CREATE TABLE flag (x); INSERT INTO flag VALUES (0);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) INSERT INTO big SELECT i, hex(randomblob(700)) FROM n;
+                 PRAGMA wal_checkpoint(TRUNCATE)",
+                with_big()
+            ))
+            .unwrap();
+            std::fs::copy(&file, file.with_extension("older")).unwrap();
+            let mut r = start();
+            r.sync_once().unwrap();
+            let rows = (0..30).map(|step| format!("UPDATE big SET v = hex(randomblob(700)) WHERE id % 40 = {step}"));
+            for (step, sql) in rows.chain(last.iter().map(|sql| sql.to_string())).enumerate() {
+                app.execute_batch(&sql).unwrap();
+                if whole_uploads {
+                    run(&file, "PRAGMA wal_checkpoint(TRUNCATE)");
+                    r = start();
+                }
+                r.sync_once().unwrap();
+                if step == 25 {
+                    app.backup("main", file.with_extension("before"), None::<fn(rusqlite::backup::Progress)>).unwrap();
+                    std::fs::copy(litebucket_vfs::wal_pos_path_for(&file), file.with_extension("before-pos")).unwrap();
+                }
+            }
+            let before = whole_ones(&s);
+            drop((r, app));
+            then(&file);
+            // So that no position fits.
+            run(&file, "CREATE TABLE IF NOT EXISTS since (x); INSERT INTO since VALUES (1)");
+            // Another database can be named below its commits.
+            s.objects.lock().insert("app/ltx/below/ltx/0000000000000001.ltx".into(), (b"of another one".to_vec(), "\"1\"".into()));
+            let mut r = start();
+            r.sync_once().unwrap();
+            assert_eq!((r.full_sync_count(), whole_ones(&s)), (1, before + usize::from(is_kept)), "{what}, whole uploads: {whole_uploads}");
+        }
+    }
+}
+
+/// A start that fetches the backup itself has the newest state in a new file. Another one may have been there before.
+#[test]
+fn a_fetched_database_goes_on_with_its_backup() {
+    let s = Bucket::new();
+    let path = old_server(&s, None).path;
+    pull_sqlite_file_for_replication(s.clone(), "app", &path, None).unwrap();
+    Connection::open(&path).unwrap().execute_batch("PRAGMA user_version = 9").unwrap();
+    let mut r = WalReplicator::with_config(s.clone(), &path, "app", None, WalReplicatorConfig { async_compact: false, ..WalReplicatorConfig::production() });
+    r.sync_once().unwrap();
+    assert_eq!((r.full_sync_count(), whole_ones(&s)), (1, 0));
+}
+
+/// In some databases, most of the pages change between two uploads. Beside an app that closes its database each time, every start would keep a
+/// copy then.
+#[test]
+fn a_start_goes_on_if_that_many_changes_are_usual() {
+    let everything_changes = "UPDATE big SET v = hex(randomblob(700))";
+    for rows in [20, 100] {
+        let (s, file) = (Bucket::new(), tmp("app"));
+        // Whoever closes it copies everything into the file, so that no position fits.
+        let opens_and_closes = |sql: &str| Connection::open(&file).unwrap().execute_batch(sql).unwrap();
+        let start = || {
+            let mut r = WalReplicator::with_config(s.clone(), &file, "app", None, WalReplicatorConfig { async_compact: false, ..WalReplicatorConfig::production() });
+            r.sync_once().unwrap();
+            assert_eq!(r.full_sync_count(), 1);
+            (r, whole_ones(&s))
+        };
+        opens_and_closes(&format!(
+            "PRAGMA journal_mode = WAL; CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) INSERT INTO big SELECT i, '' FROM n"
+        ));
+        // The second upload has nothing to be compared with but the first.
+        for kept in [0, 1, 1, 1, 1] {
+            opens_and_closes(everything_changes);
+            assert_eq!(start().1, kept, "{rows} rows");
+        }
+
+        // It is another matter if single commits have changed little, and only the upload of the last start had everything.
+        opens_and_closes("UPDATE big SET v = 'y' WHERE id = 1");
+        let (mut r, _) = start();
+        let app = Connection::open(&file).unwrap();
+        for id in 1..20 {
+            app.execute("UPDATE big SET v = 'x' WHERE id = ?1", [id]).unwrap();
+            r.sync_once().unwrap();
+        }
+        drop((r, app));
+        opens_and_closes("UPDATE big SET v = 'y' WHERE id = 19");
+        assert_eq!(start().1, 1, "{rows} rows");
+        opens_and_closes(everything_changes);
+        let (mut r, kept) = start();
+        assert_eq!(kept, 2, "{rows} rows");
+
+        // Or if the last commit was large, but hadn't everything.
+        if rows == 20 {
+            continue;
+        }
+        let app = Connection::open(&file).unwrap();
+        app.execute("UPDATE big SET v = hex(randomblob(700)) WHERE id > 40", []).unwrap();
+        r.sync_once().unwrap();
+        drop((r, app));
+        opens_and_closes(everything_changes);
+        assert_eq!(start().1, 3, "{rows} rows");
+    }
+}
+
+/// While it goes on, only the file counts. A database that gets shorter again and again is the same one, and a larger file isn't.
+#[test]
+fn another_file_counts_while_the_replicator_goes_on() {
+    let (s, file) = (Bucket::new(), tmp("app"));
+    let app = Connection::open(&file).unwrap();
+    app.execute_batch(&format!("PRAGMA auto_vacuum = FULL; {SCHEMA}")).unwrap();
+    let mut r = WalReplicator::with_config(s.clone(), &file, "app", None, WalReplicatorConfig { async_compact: false, ..WalReplicatorConfig::production() });
+    for step in 0..20 {
+        let sql = ["INSERT INTO items SELECT 9000 + value, 0, hex(zeroblob(900)) FROM (WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < 99) SELECT * FROM n)", "DELETE FROM items WHERE id > 9000"];
+        app.execute_batch(sql[step % 2]).unwrap();
+        r.sync_once().unwrap();
+    }
+    assert_eq!((r.full_sync_count(), whole_ones(&s)), (20, 0));
+
+    // After a start whose position doesn't fit, only the first upload is compared.
+    app.execute_batch("INSERT INTO items SELECT 8000 + value, 0, hex(randomblob(900)) FROM (WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < 99) SELECT * FROM n)").unwrap();
+    r.sync_once().unwrap();
+    app.execute_batch("UPDATE items SET body = hex(randomblob(900)) WHERE id = 8050").unwrap();
+    let mut r = WalReplicator::with_config(s.clone(), &file, "app", None, WalReplicatorConfig { async_compact: false, ..WalReplicatorConfig::production() });
+    r.sync_once().unwrap();
+    app.execute_batch("UPDATE items SET body = hex(randomblob(900))").unwrap();
+    r.sync_once().unwrap();
+    assert_eq!((r.full_sync_count(), whole_ones(&s)), (2, 0));
+    drop(app);
+    std::fs::rename(&file, file.with_extension("aside")).unwrap();
+    drop(new_database(&file, 200));
+    r.sync_once().unwrap();
+    assert_eq!((r.full_sync_count(), whole_ones(&s)), (3, 1), "a larger one, and nothing has started");
+}
+
+/// The start that replaces a backup dies before one of its writes.
+#[test]
+fn a_replaced_backup_survives_a_killed_start() {
+    let whole = Bucket::new();
+    let mut old = old_server(&whole, None);
+    old.commit();
+    let (last, rows) = (old.r.current_txid(), digest(&old.app));
+    for dies_at in 0.. {
+        let s = whole.fork();
+        let mut new = Server::start(&s, None, |path| new_database(path, 30));
+        let writes = AtomicU64::new(0);
+        s.on_request(move |op, key| {
+            let dead = op != Op::Read && writes.fetch_add(1, Relaxed) >= dies_at;
+            if dead { Err(unavailable(key)) } else { Ok(()) }
+        });
+        let died = new.r.sync_once().is_err();
+        *s.hook.lock() = None;
+        let mut cfg = WalReplicatorConfig::production();
+        cfg.async_compact = false;
+        new.r = WalReplicator::with_config(s.clone(), &new.path, "app", None, cfg);
+        new.hours(5 * 24);
+        assert!(still_there(&new, last, rows), "killed at write {dies_at}");
+        assert_eq!(restore(&s, "app", new.r.current_txid(), None), Ok(digest(&new.app)));
+        if !died {
+            assert!(dies_at >= 1, "the commit itself");
+            return;
+        }
+    }
+}
+
+/// A branch has a server of its own. If that starts without a position that fits, it uploads everything again. It is the same branch then: it
+/// still ends when it should, and `merge` still knows where it comes from.
+#[test]
+fn a_branch_stays_a_branch_when_its_server_uploads_everything_again() {
+    // In one piece, and in many, as a large database.
+    for snapshot_chunk_pages in [0, 8] {
+        let (s, main, copy) = (Bucket::new(), tmp("app"), tmp("copy"));
+        let replicate = |file: &std::path::Path, name: &str| {
+            let cfg = WalReplicatorConfig { async_compact: false, snapshot_chunk_pages, ..WalReplicatorConfig::production() };
+            WalReplicator::with_config(s.clone(), file, name, None, cfg)
+        };
+        let _app = new_database(&main, 30);
+        replicate(&main, "app").sync_once().unwrap();
+        branch_sqlite_prefix_with_store_keys(s.clone(), "app", "copy", None, false, None, None, true).unwrap();
+        set_branch_ttl_with_store(s.clone(), "copy", Some(24 * 3_600)).unwrap();
+        let manifest = || serde_json::from_slice::<serde_json::Value>(&s.objects.lock()["copy/manifest.json"].0).unwrap();
+        let of_the_branch = || ["expires_at_ms", "fork_parent_prefix", "fork_txid", "life"].map(|field| manifest()[field].clone());
+        let before = of_the_branch();
+        assert!(before.iter().all(|value| !value.is_null()), "{before:?}");
+
+        pull_sqlite_file_for_replication(s.clone(), "copy", &copy, None).unwrap();
+        let mut r = replicate(&copy, "copy");
+        let on_branch = Connection::open(&copy).unwrap();
+        write(&on_branch, 1);
+        r.sync_once().unwrap();
+        // The replicator stops first, then the app.
+        drop(r);
+        write(&on_branch, 2);
+        drop(on_branch);
+        let mut r = replicate(&copy, "copy");
+        r.sync_once().unwrap();
+        let new_manifest = manifest()["snapshot_txid"].as_u64() == Some(r.current_txid());
+        assert_eq!((r.full_sync_count(), new_manifest), (1, snapshot_chunk_pages > 0));
+        assert_eq!(of_the_branch(), before, "{snapshot_chunk_pages}");
+
+        merge_branch_with_store(s.clone(), "copy", "app", None, MergeConflictPolicy::Fail, true, None, None).unwrap();
+        let in_hours = |hours: i64| Some(chrono::Utc::now().timestamp_millis() + hours * HOUR);
+        gc_expired_branches_with_store(s.clone(), None, in_hours(23), false).unwrap();
+        assert!(!s.keys("copy/").is_empty());
+        gc_expired_branches_with_store(s.clone(), None, in_hours(25), false).unwrap();
+        assert_eq!(s.keys("copy/"), Vec::<String>::new());
+    }
 }
 
 /// 16-page chunks, so that a small database has many and `churn` commits some chunks directly.

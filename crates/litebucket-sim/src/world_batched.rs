@@ -63,6 +63,17 @@ fn reports_a_loss_after_a_later_commit(
     Ok(by_pragma.is_err() && ours.flush().is_err())
 }
 
+/// What a new process finds, if the database is whole.
+fn ids_in_the_bucket(s3: &Arc<SimulatedS3>, hooks: VfsMutantHooks) -> Result<BTreeSet<i64>, String> {
+    let cold = open_batched(s3, "after-the-zombie", false, hooks, 0, 0).map_err(|e| e.to_string())?;
+    cold.verify_ltx_chain().map_err(|e| e.to_string())?;
+    let check = cold.conn().query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0));
+    match check.map_err(|e| e.to_string())?.as_str() {
+        "ok" => read_all_ids(&cold),
+        damage => Err(damage.to_string()),
+    }
+}
+
 fn read_all_ids(db: &S3SqliteDb) -> Result<BTreeSet<i64>, String> {
     let mut stmt = db
         .conn()
@@ -394,7 +405,7 @@ pub fn run_batched_world(
             let takeover_id = next_id;
             next_id += 1;
             match open_batched(&s3, &node_name, true, hooks, compact_every, retain_txids) {
-                Ok(new_primary) => {
+                Ok(mut new_primary) => {
                     let _ = new_primary.conn().execute(
                         "INSERT INTO items (id, val) VALUES (?1, 'takeover')",
                         [takeover_id],
@@ -434,7 +445,9 @@ pub fn run_batched_world(
                                     "INSERT INTO items (id, val) VALUES (?1, 'post-fence')",
                                     [zombie_id + 100_000],
                                 );
-                                if extra_write.is_ok() {
+                                // Unless it has loaded the new primary's commit by now: it looks in the background.
+                                let caught_up = read_all_ids(&primary).is_ok_and(|ids| ids.contains(&takeover_id));
+                                if extra_write.is_ok() && !caught_up {
                                     violations.push(format!(
                                         "step {step}: FENCED_ZOMBIE_ACCEPTED_WRITE_AFTER_412"
                                     ));
@@ -451,16 +464,25 @@ pub fn run_batched_world(
                             // Without a write lease, a writer whose commit failed can stay locked.
                             // Then the zombie wrote nothing, and has nothing to flush.
                             Ok(_) if zombie_wrote.is_err() => {}
-                            Ok(_) => {
-                                violations.push(format!(
-                                    "step {step}: ZOMBIE_FLUSH_SUCCEEDED_OVER_NEW_PRIMARY"
-                                ));
-                            }
+                            // If its last commit failed, it looks into the bucket in the background. Once that has shown
+                            // it the new primary's commit, it may write after it, and then its row counts like any other.
+                            // It may never write over it (kills Mutant #30!)
+                            Ok(_) => match ids_in_the_bucket(&s3, hooks) {
+                                Ok(there) if there.contains(&zombie_id) && durable_ids.is_subset(&there) => {
+                                    durable_ids.insert(zombie_id);
+                                    let _ = new_primary.catch_up();
+                                }
+                                there => violations.push(format!(
+                                    "step {step}: ZOMBIE_FLUSH_SUCCEEDED_OVER_NEW_PRIMARY takeover={takeover_id} zombie={zombie_id} there={there:?}"
+                                )),
+                            },
                             Err(e) => {
                                 violations.push(format!("step {step}: ZOMBIE_FLUSH_UNEXPECTED_ERR {e}"));
                             }
                         }
-                        rolled_back_ids.insert(zombie_id);
+                        if !durable_ids.contains(&zombie_id) {
+                            rolled_back_ids.insert(zombie_id);
+                        }
                         primary = new_primary;
                     }
                 }

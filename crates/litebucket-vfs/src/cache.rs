@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use litebucket_cas::fork::{MadeIn, PerProcess};
 
-use parking_lot::RwLock;
+use crate::sync::RwLock;
 
 /// Default process-wide shared L1 RAM cache budget across all open LiteBucket databases:
 /// **64 MiB** (16,384 × 4 KB pages). Override via `LITEBUCKET_RAM_CACHE_MB` or
@@ -591,7 +591,7 @@ impl SharedRamInner {
 /// LiteBucket databases (e.g., 1 large DB can use the full 64 MiB RAM pool for nanosecond hits,
 /// while 500 tenant DBs stay strictly capped under the exact same 64 MiB ceiling!).
 ///
-/// Backed by scan-resistant **S3-FIFO** + `parking_lot::RwLock` + per-entry 2-bit `AtomicU8`
+/// Backed by scan-resistant **S3-FIFO** + `RwLock` + per-entry 2-bit `AtomicU8`
 /// counters so concurrent readers across all databases & tenants hit L1 in parallel with zero
 /// exclusive mutex contention and zero queue-compaction pauses.
 #[derive(Debug, Clone)]

@@ -247,7 +247,7 @@ fn a_commit_does_not_take_the_same_change_of_another_process_for_ours() {
         })));
         // Both wait for the gate, and the flush was there first.
         let gate = Arc::clone(&inner.lock().flush_gate);
-        let held = gate.acquire();
+        let held = gate.lock();
         let flush = spawn({ let inner = Arc::clone(&inner); move || flush_staged_unlocked(&inner) });
         sleep(Duration::from_millis(20));
         let commit = spawn(move || (ours.conn().execute_batch(ADD_ONE), ours));

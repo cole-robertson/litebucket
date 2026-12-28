@@ -34,13 +34,16 @@ use crate::ops::{list_own_files, list_own_files_after, name_in_bucket, own_files
 use crate::restore_base::{self, Runs};
 use crate::wal_replicator::normalize_page1_for_vfs;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
-use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 #[path = "overlay.rs"]
 pub mod overlay;
 #[cfg(test)]
 #[path = "own_upload_tests.rs"]
 mod own_upload_tests;
+#[cfg(test)]
+#[path = "lease_tests.rs"]
+mod lease_tests;
 #[cfg(test)]
 #[path = "push_tests.rs"]
 mod push_tests;
@@ -55,22 +58,19 @@ thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+/// A thread can end with a connection that is still open. SQLite then calls us when this is gone already, and `with` would panic.
 pub(crate) fn set_last_vfs_error(msg: impl Into<String>) {
-    LAST_VFS_ERROR.with(|slot| {
-        *slot.borrow_mut() = Some(msg.into());
-    });
+    let _ = LAST_VFS_ERROR.try_with(|slot| slot.replace(Some(msg.into())));
 }
 
 fn clear_last_vfs_error() {
-    LAST_VFS_ERROR.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
+    let _ = LAST_VFS_ERROR.try_with(|slot| slot.take());
 }
 
 /// Return the last thread-local LiteBucket VFS error message (if any), e.g. why `vfs_open`
 /// returned `SQLITE_CANTOPEN` (missing S3 credentials, 403 AccessDenied, wrong encryption key).
 pub fn last_vfs_error() -> Option<String> {
-    LAST_VFS_ERROR.with(|slot| slot.borrow().clone())
+    LAST_VFS_ERROR.try_with(|slot| slot.borrow().clone()).ok().flatten()
 }
 
 pub const VFS_NAME: &str = "litebucket";
@@ -1199,6 +1199,10 @@ pub struct VfsStats {
     pub fenced_events: u64,
     pub stale_pcache_blocks: u64,
     pub lease_handoffs: u64,
+    /// For how long writes here have been waiting for the write lease of another process. 0: they aren't.
+    pub lease_wait_ms: u64,
+    /// For how long another process has been waiting for the write lease that we have. 0: nobody is.
+    pub lease_wanted_ms: u64,
     /// How often batched commits that had said OK were lost to another writer. [`number_of_lost_commits`] says how many.
     pub batched_fences: u64,
     pub s3: S3MetricsSnapshot,
@@ -1373,6 +1377,77 @@ struct WriteLockRecord {
     yield_to: Option<String>,
     #[serde(default)]
     owner_addr: Option<String>,
+    /// How many commits said OK at the owner and aren't uploaded yet, while others wait for the lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsaved: Option<u64>,
+    /// `owner` was given the lease and hasn't claimed it yet, so nobody has written anything with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    given: bool,
+    /// Whoever is in `yield_to`, or was given the lease, takes it even if somebody wants it back already. Up to v0.8.3,
+    /// nobody does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    takes_turn: bool,
+}
+
+/// Somebody waits for the write lease: we do, or others wait for ours.
+#[derive(Clone, Copy)]
+struct Wait {
+    since: Instant,
+    last: Instant,
+    told: bool,
+    insisted: Instant,
+}
+
+impl Wait {
+    /// It goes on. `true` once: it has become so long that people should know. Until then, it's an ordinary deploy.
+    fn goes_on(wait: &mut Option<Wait>, ttl_ms: i64) -> bool {
+        let now = Instant::now();
+        let wait = match wait {
+            Some(wait) if !wait.is_over() => wait,
+            _ => wait.insert(Wait { since: now, last: now, told: false, insisted: now }),
+        };
+        wait.last = now;
+        let long = now - wait.since >= Duration::from_millis(ttl_ms.max(0) as u64);
+        long && !std::mem::replace(&mut wait.told, true)
+    }
+
+    /// Whether to write our wish over somebody else's: not at first, and then once per quarter of the lease's time.
+    fn insists(wait: &mut Option<Wait>, ttl_ms: i64) -> bool {
+        let pause = Duration::from_millis(ttl_ms.max(0) as u64 / 4);
+        let wait = wait.as_mut().filter(|wait| !wait.is_over() && wait.insisted.elapsed() >= pause);
+        wait.map(|wait| wait.insisted = Instant::now()).is_some()
+    }
+
+    /// Nobody has tried for a while.
+    fn is_over(&self) -> bool {
+        self.last.elapsed() > Duration::from_secs(5)
+    }
+
+    fn ms(wait: &Option<Wait>) -> u64 {
+        wait.filter(|wait| !wait.is_over()).map_or(0, |wait| wait.since.elapsed().as_millis() as u64)
+    }
+}
+
+/// With the write lease: how long commits may wait without a single upload getting through until each COMMIT uploads itself, so
+/// that the app hears it. And until somebody else who has asked for the lease gets it. If the process dies during a fault of the
+/// bucket, this much is lost. The docs say so, too.
+const OK_WITHOUT_UPLOADS: Duration = Duration::from_secs(10);
+/// As long as another process shares the write lease, each COMMIT uploads itself, so OK means that it is in the bucket. This long
+/// after the last sign of one: it waited for the lease, or has had it.
+const SHARED_FOR: Duration = Duration::from_secs(10);
+
+/// Commits began to wait, and since then none of our uploads has got through. It goes on if those commits are lost: the app must
+/// not hear OK for another ten seconds then.
+struct NoUpload {
+    since: Instant,
+    /// One has failed, so they don't only wait for the app.
+    failed: bool,
+}
+
+impl NoUpload {
+    fn from_now() -> Self {
+        NoUpload { since: Instant::now(), failed: false }
+    }
 }
 
 struct PrefetchedPrefixList {
@@ -1536,6 +1611,9 @@ struct PreloadedRemoteSnapshot {
     page_index: PageIndex,
     object_tags: HashMap<Arc<str>, u64>,
     warm_pages: Vec<(u32, Vec<u8>)>,
+    has_manifest: bool,
+    /// It counts whatever its number is, see [`DbInner::starts_over`].
+    starts_over: bool,
 }
 
 enum PendingRemoteRefresh {
@@ -1596,7 +1674,7 @@ impl PageFlight {
     fn wait(&self) {
         let mut done = self.done.lock();
         while !*done {
-            self.cvar.wait(&mut done);
+            done = self.cvar.wait(done);
         }
     }
 
@@ -1736,6 +1814,7 @@ struct LoadedIndex {
     manifest_wrapped_dek: Option<WrappedDek>,
     manifest_dek_persisted: bool,
     last_manifest_etag: Option<(String, u64)>,
+    life: Option<u64>,
     last_manifest_db_checksum: Option<(u64, u64)>,
     base_manifest_override: Option<SnapshotManifest>,
 }
@@ -1754,6 +1833,7 @@ impl LoadedIndex {
             manifest_wrapped_dek: db.manifest_wrapped_dek.clone(),
             manifest_dek_persisted: db.manifest_dek_persisted,
             last_manifest_etag: db.last_manifest_etag.clone(),
+            life: db.life,
             last_manifest_db_checksum: db.last_manifest_db_checksum,
             base_manifest_override: db.base_manifest_override.clone(),
         }
@@ -1773,6 +1853,7 @@ impl LoadedIndex {
         db.manifest_wrapped_dek = self.manifest_wrapped_dek;
         db.manifest_dek_persisted = self.manifest_dek_persisted;
         db.last_manifest_etag = self.last_manifest_etag;
+        db.life = self.life;
         db.last_manifest_db_checksum = self.last_manifest_db_checksum;
         db.base_manifest_override = self.base_manifest_override;
         db.sync_fast_read();
@@ -1820,7 +1901,8 @@ struct DbInner {
     ra_streams: [RaStream; 4],
     ra_seq: u64,
     compacting_in_flight: Arc<AtomicBool>,
-    flush_gate: Arc<FlushGate>,
+    /// Held during an upload. Whoever waits for it gets its turn, also while new commits keep the background busy.
+    flush_gate: Arc<Mutex<()>>,
     bg_flush_queued: Arc<AtomicBool>,
     lease_poll_in_flight: Arc<AtomicBool>,
     refresh_in_flight: Arc<AtomicBool>,
@@ -1846,6 +1928,8 @@ struct DbInner {
     cold_scatter_warnings: u64,
     range_latency: RangeLatencyStats,
     last_manifest_etag: Option<(String, u64)>,
+    /// Which life of the database we have loaded, see [`SnapshotManifest::life`].
+    life: Option<u64>,
     /// See [`SCHEMA_SHIFT`].
     schema_shift: u32,
     /// `(snapshot_txid, db_checksum)` recorded from the latest loaded `SnapshotManifest` for
@@ -1863,6 +1947,7 @@ struct DbInner {
     /// Fates of the commits in `staged_pages` and `flushing_pages`, oldest first, each with the
     /// `commits` count of its newest commit, and how many share it. Empty exactly when both buffers are.
     unsettled_commits: Vec<(u64, u64, CommitFate)>,
+    no_upload: Option<NoUpload>,
     /// The batched commits that each open connection answers for, by `S3MainFile` address.
     connection_commits: HashMap<usize, OwnCommits>,
     /// Commits were lost, and no flush has said so yet.
@@ -1881,6 +1966,13 @@ struct DbInner {
     /// From the last look of a load, a refresh or an upload.
     seen_snapshot: Option<SeenSnapshot>,
     fenced_events: u64,
+    /// After so many of them, we have said last that the database was deleted.
+    said_deleted: u64,
+    /// The database has had a `manifest.json`. A healthy one never loses it.
+    had_manifest: bool,
+    /// When the next look may begin that starts over, and how many in a row have brought nothing.
+    next_start: Instant,
+    empty_starts: u32,
     stale_pcache_blocks: u64,
     lease_handoffs: u64,
     batched_fences: u64,
@@ -1936,12 +2028,22 @@ struct DbInner {
     lease_held_until: Option<Instant>,
     lease_etag: Option<String>,
     lease_epoch: u64,
+    /// We have claimed the lease, and nobody has begun to write with it since.
+    lease_unused_since: Option<Instant>,
+    /// A handover has uploaded everything, and is about to write the lease's file. A process that ends waits for that.
+    handing_over: bool,
     /// We hold the write lease, but others may have written after our state. The next write looks before it goes on.
     look_again: bool,
     /// True while `poll_write_lease_unlocked` is actively draining & handing off `write_lock.json`
     /// to another peer. Local writers immediately return `SQLITE_BUSY` so they cannot re-claim
     /// the lease or commit new `staged_pages` mid-handoff.
     yielding: bool,
+    /// Our writes wait for the lease of others.
+    lease_wait: Option<Wait>,
+    /// Others wait for our lease.
+    lease_wanted: Option<Wait>,
+    /// The last sign of another process that writes: see [`SHARED_FOR`].
+    lease_shared_at: Option<Instant>,
     last_write_at: Option<Instant>,
     last_activity_at: Instant,
     last_lease_poll: Option<Instant>,
@@ -2204,8 +2306,36 @@ impl DbInner {
         }
     }
 
+    /// After a refused commit, such an app starts over: it loads everything again in the background, and goes on from there. What it
+    /// has proves nothing any more: others may have written, or even deleted or replaced the database. With the lease, or in
+    /// strict mode, the next transaction looks itself.
+    fn starts_over(&self) -> bool {
+        self.fenced && !self.write_lease_enabled && self.sync_mode == SyncMode::Batched
+    }
+
+    /// Every 100 ms at first, and once a second in a long outage: a process can have hundreds of databases.
+    fn may_start_over_now(&mut self) -> bool {
+        let now = Instant::now();
+        let may = self.starts_over() && now >= self.next_start;
+        if may {
+            self.next_start = now + Duration::from_millis((100 << self.empty_starts.min(4)).min(1_000));
+            self.empty_starts += 1;
+        }
+        may
+    }
+
+    /// Whether the database is still there. If it's empty, or its manifest is gone, it was deleted, or somebody is deleting it right
+    /// now. Going on would write the old rows back, or create a new one under its name.
+    fn was_deleted(&self, now: &PreloadedRemoteSnapshot) -> bool {
+        self.current_txid > 0 && (now.current_txid == 0 || self.had_manifest && !now.has_manifest)
+    }
+
     fn apply_preloaded_snapshot(&mut self, snap: PreloadedRemoteSnapshot) -> bool {
-        if snap.current_txid <= self.current_txid && self.current_txid > 0 {
+        if snap.starts_over {
+            self.empty_starts = 0;
+            // It can be another database, so nothing that we know about the old one counts.
+            (self.last_compacted_txid, self.seen_snapshot, self.last_manifest_etag) = (0, None, None);
+        } else if snap.current_txid <= self.current_txid && self.current_txid > 0 {
             self.last_refresh = Some(Instant::now());
             return false;
         }
@@ -2216,6 +2346,7 @@ impl DbInner {
         self.current_txid = snap.current_txid;
         self.last_compacted_txid = self.last_compacted_txid.max(snap.last_compacted_txid);
         self.object_tags = snap.object_tags;
+        self.had_manifest = snap.has_manifest;
         self.shift_schema();
         if !self.mutant_hooks.skip_cache_invalidation {
             self.cache.clear();
@@ -2287,6 +2418,7 @@ impl DbInner {
             (None, _) => {
                 self.pending_refresh = Some(incoming);
             }
+            (_, PendingRemoteRefresh::Snapshot(new)) if new.starts_over => self.pending_refresh = Some(incoming),
             (_, PendingRemoteRefresh::NeedsReload) => {
                 self.pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
             }
@@ -2431,13 +2563,14 @@ impl DbInner {
     /// Pages in L1 belong to the version before until the new index is complete.
     ///
     /// The manifest and the listing are fetched at the same time, so the manifest can be the older one. Then a cleanup may
-    /// have freed numbers in between, and the listing has a rejected upload under one of them. Whoever deletes commits has
-    /// published a manifest with them first: so one from after the listing tells which of the listed ones still count.
+    /// have freed numbers in between, and the listing has a rejected upload under one of them. A cleanup publishes a manifest
+    /// with the commits before it deletes them: so one from after the listing tells which of the listed ones still count.
     /// If there is a newer one, this fails and leaves it in `newer`, with the listing. That is all the next try needs.
     ///
     /// `true`: this is the first load, v0.8.3 or older has written the newest commit, and others lie below. See [`Self::stop_if_mixed`].
     fn load_index(&mut self, had_prior_state: bool, newer: &mut Option<Wave1>) -> Result<bool, VfsError> {
-        let unsaved_key = self.has_unsaved_key();
+        self.life = None;
+        let unsaved_key = self.has_open_key() && self.manifest_wrapped_dek.is_some();
         self.page_index = PageIndex::new(self.page_size);
         self.last_committed_change_counter = None;
         self.current_txid = 0;
@@ -2551,7 +2684,13 @@ impl DbInner {
                     self.last_manifest_etag = Some((obj.etag.clone(), parsed.snapshot_txid));
                 }
                 live_txid = parsed.snapshot_txid;
+                self.had_manifest = true;
                 self.seen_snapshot = Some(SeenSnapshot { etag: obj.etag.clone(), txid: parsed.snapshot_txid, last_ltx: parsed.last_ltx });
+                self.life = parsed.life;
+                if let Some(tag) = parsed.last_ltx {
+                    let last = self.ltx_key(parsed.snapshot_txid);
+                    self.object_tags.insert(Arc::from(last.as_str()), tag);
+                }
                 Some(parsed)
                     .filter(|m| self.pin_txid.map(|pin| m.snapshot_txid <= pin).unwrap_or(true))
             }
@@ -2600,6 +2739,8 @@ impl DbInner {
             self.encryption_key = self.kek_encryption_key.clone();
             self.manifest_wrapped_dek = None;
         }
+        // It says so also by not having one: then the database uses the main key.
+        self.manifest_dek_persisted |= usable_manifest.is_some();
 
         // Brand-new envelope-encrypted DB (no manifest.json and no LTX frames yet):
         // generate a random 256-bit DEK wrapped by the user's KEK so all future KEK rotations take 1 PUT!
@@ -3066,14 +3207,10 @@ impl DbInner {
         Ok(())
     }
 
-    /// The database is new, and its envelope key is only in this process. If the bucket has the database
-    /// after all, somebody else has created it, with another key.
-    fn has_unsaved_key(&self) -> bool {
-        self.current_txid == 0 && self.manifest_wrapped_dek.is_some() && !self.manifest_dek_persisted
-    }
-
-    fn unsaved_key(&self) -> Option<WrappedDek> {
-        self.manifest_wrapped_dek.clone().filter(|_| self.has_unsaved_key())
+    /// The database is new and encrypted, and `manifest.json` doesn't say yet which key it has. If the bucket has the database
+    /// after all, somebody else has created it, and maybe with another key.
+    fn has_open_key(&self) -> bool {
+        self.current_txid == 0 && self.encryption_key.is_some() && !self.manifest_dek_persisted
     }
 
     /// Incrementally discover and index all LTX files with `txid > current_txid` (up to `pin_txid`).
@@ -3114,7 +3251,7 @@ impl DbInner {
         let mut listed = Vec::new();
         let newer = frames_after(objects, self.current_txid, self.pin_txid);
         // Frames under another key don't fit onto ours either: a reload loads both.
-        let mut has_gap = newer.as_ref().is_none_or(|n| !n.is_empty() && self.has_unsaved_key());
+        let mut has_gap = newer.as_ref().is_none_or(|n| !n.is_empty() && self.has_open_key());
         let mut inline_budget_used: u64 = 0;
         for obj in newer.unwrap_or_default() {
             let inline_sz = if obj.size > 0
@@ -3156,7 +3293,7 @@ impl DbInner {
                 if !obj.etag.is_empty() {
                     self.last_manifest_etag = Some((obj.etag.clone(), m.snapshot_txid));
                 }
-                if m.snapshot_txid > self.current_txid || self.has_unsaved_key() {
+                if m.snapshot_txid > self.current_txid || self.has_open_key() {
                     has_gap = true;
                 }
             }
@@ -3959,7 +4096,24 @@ impl DbInner {
         }
         let fate = Arc::new(AtomicU8::new(COMMIT_PENDING));
         self.unsettled_commits.push((self.commits, 1, Arc::clone(&fate)));
+        self.no_upload.get_or_insert_with(NoUpload::from_now);
         fate
+    }
+
+    /// For how long none of our uploads has got through since commits began to wait. Without a background uploader, it is up to
+    /// the app when they are uploaded, unless one has failed.
+    fn time_without_uploads(&self) -> Duration {
+        let counts = |none: &&NoUpload| self.write_lease_enabled && (none.failed || self.flush_interval_ms > 0);
+        self.no_upload.as_ref().filter(counts).map_or(Duration::ZERO, |none| none.since.elapsed())
+    }
+
+    /// None of our uploads gets through any more.
+    fn is_stuck(&self) -> bool {
+        self.time_without_uploads() >= OK_WITHOUT_UPLOADS
+    }
+
+    fn lease_is_shared(&self) -> bool {
+        self.lease_shared_at.is_some_and(|at| at.elapsed() < SHARED_FOR)
     }
 
     /// An upload succeeded: every commit is in the bucket except those staged since it started.
@@ -3972,6 +4126,8 @@ impl DbInner {
             }
             waiting
         });
+        // One got through. If others wait, their time begins now.
+        self.no_upload = (!self.unsettled_commits.is_empty()).then(NoUpload::from_now);
     }
 
     /// Another writer took over, and every staged commit counted after `kept` was dropped from RAM.
@@ -4028,6 +4184,12 @@ impl DbInner {
         }
     }
 
+    /// How many commits said OK and aren't known to be in the bucket.
+    fn commits_that_wait(&self) -> u64 {
+        let said_ok = |fate: &CommitFate| fate.load(Ordering::Acquire) != COMMIT_UPLOADS_ITSELF;
+        self.unsettled_commits.iter().filter(|(_, _, fate)| said_ok(fate)).map(|(_, commits, _)| commits).sum()
+    }
+
     /// Whether an upload of this process, or of the one before it, can still land.
     fn upload_in_doubt(&self) -> bool {
         self.unclean_takeover
@@ -4052,9 +4214,36 @@ impl DbInner {
         (self.has_staged() || !self.flushing_pages.is_empty()) && !self.mutant_hooks.catch_up_under_staged
     }
 
-    /// Nobody has it open, and no commit that said OK still waits for its upload. Only work in the background holds it.
+    /// Whether this is still the database with our last commit: `last` is its key, and `tag` tells it from any other file. One that
+    /// was made by a push, a clone or a branch has a number for its life. In any other, that commit has to be there, in the
+    /// snapshot or as its file. `false`, too, if we don't know its tag.
+    fn is_the_same_database(
+        s3: &dyn BlockingObjectStore,
+        manifest: Option<&SnapshotManifest>,
+        life: Option<u64>,
+        last: &str,
+        tag: Option<u64>,
+    ) -> Result<bool, VfsError> {
+        let life_now = manifest.and_then(|m| m.life);
+        if life.is_some() || life_now.is_some() {
+            return Ok(life == life_now);
+        }
+        let Some(tag) = tag else { return Ok(false) };
+        if manifest.is_some_and(|m| Some(m.snapshot_txid) == parse_txid_from_key(last) && m.last_ltx == Some(tag)) {
+            return Ok(true);
+        }
+        match fetch_ltx_header_and_index_store(s3, last) {
+            Ok((hdr, _)) => Ok(hdr.tag() == tag),
+            Err(VfsError::S3(S3Error::NotFound(_))) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Nobody has it open, and no commit that said OK still waits for its upload. Only work in the background holds it: a look at
+    /// the lease, a refresh, a page that is being loaded, a compaction. None of it needs the lease. A handover that is about to write
+    /// the lease's file gives it back itself.
     fn is_left_behind(&self) -> bool {
-        Arc::strong_count(&self.connections) == 1 && self.unsettled_commits.is_empty() && !self.has_unflushed()
+        Arc::strong_count(&self.connections) == 1 && self.unsettled_commits.is_empty() && !self.has_unflushed() && !self.handing_over
     }
 
     /// Whether the compacted snapshot already contains `txid`. Once its LTX is cleaned up, the key is free
@@ -7197,17 +7386,20 @@ fn build_chunked_manifest_and_upload(
             Mutex<Option<Result<(SnapshotChunk, Option<String>, Vec<u32>), VfsError>>>;
         let workers = dirty_list.len().min(4);
         let next_pos = AtomicUsize::new(0);
-        let results: Vec<ChunkUploadSlot> =
+        let mut results: Vec<ChunkUploadSlot> =
             (0..dirty_list.len()).map(|_| Mutex::new(None)).collect();
         let dirty_lock = Mutex::new(&mut dirty_override);
+        let first_failed = OnceLock::new();
         std::thread::scope(|scope| {
             for _ in 0..workers {
+                let first_failed = &first_failed;
                 let next_pos = &next_pos;
                 let dirty_list = &dirty_list;
                 let results = &results;
                 let dirty_lock = &dirty_lock;
                 let upload_one_chunk = &upload_one_chunk;
-                scope.spawn(move || loop {
+                // Without all its chunks a snapshot is useless: after an error no new upload starts.
+                scope.spawn(move || while first_failed.get().is_none() {
                     let pos = next_pos.fetch_add(1, Ordering::Relaxed);
                     if pos >= dirty_list.len() {
                         break;
@@ -7229,10 +7421,16 @@ fn build_chunked_manifest_and_upload(
                         Ok(slice) => upload_one_chunk(cidx, slice),
                         Err(e) => Err(e),
                     };
+                    if res.is_err() {
+                        let _ = first_failed.set(pos);
+                    }
                     *results[pos].lock() = Some(res);
                 });
             }
         });
+        if let Some(&pos) = first_failed.get() {
+            results.swap(0, pos); // the error to report, and before all that never started
+        }
         for (pos, slot) in results.into_iter().enumerate() {
             let (chunk, b64, chunk_struct) = slot.into_inner().expect("chunk worker result")?;
             if b64.is_some() {
@@ -7441,13 +7639,9 @@ struct CompactionJob {
 }
 
 /// Jobs for a pool of worker threads.
-///
-/// With `std` locks, because `parking_lot` lists every waiting thread of the process in one table. In a
-/// forked child that table points to the stacks of our idle workers, which don't exist there, and
-/// starting enough threads walks it and crashes.
 struct JobQueue<T> {
-    jobs: std::sync::Mutex<VecDeque<T>>,
-    added: std::sync::Condvar,
+    jobs: Mutex<VecDeque<T>>,
+    added: Condvar,
 }
 
 impl<T> JobQueue<T> {
@@ -7456,18 +7650,18 @@ impl<T> JobQueue<T> {
     }
 
     fn push(&self, job: T) {
-        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+        self.jobs.lock().push_back(job);
         self.added.notify_one();
     }
 
     /// Waits for a job.
     fn pop(&self) -> T {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jobs = self.jobs.lock();
         loop {
             if let Some(job) = jobs.pop_front() {
                 return job;
             }
-            jobs = self.added.wait(jobs).unwrap_or_else(|e| e.into_inner());
+            jobs = self.added.wait(jobs);
         }
     }
 }
@@ -7562,7 +7756,7 @@ impl PrefetchPermitGuard {
         let pool = prefetch_permit_pool();
         let mut avail = pool.avail.lock();
         while *avail == 0 {
-            pool.cvar.wait(&mut avail);
+            avail = pool.cvar.wait(avail);
         }
         *avail -= 1;
         Self
@@ -8061,6 +8255,7 @@ fn compact_and_gc_detached(
             g.page_index.retain_up_to(cp);
             g.last_compacted_txid = g.last_compacted_txid.max(txid);
             g.compactions += 1;
+            g.had_manifest = true;
             if hotlist_enabled {
                 g.structural_pages = discovered_structural;
                 g.manifest_hot_ranges = applied_manifest.hot_page_ranges.clone();
@@ -8618,22 +8813,32 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             let workers = (total_chunks as usize).min(4);
             let next_c = AtomicUsize::new(0);
             type ChunkUploadSlot = Mutex<Option<Result<PushChunkOutput, VfsError>>>;
-            let results: Vec<ChunkUploadSlot> =
+            let mut results: Vec<ChunkUploadSlot> =
                 (0..total_chunks).map(|_| Mutex::new(None)).collect();
+            let first_failed = OnceLock::new();
             std::thread::scope(|scope| {
                 for _ in 0..workers {
+                    let first_failed = &first_failed;
                     let next_c = &next_c;
                     let results = &results;
                     let upload_push_chunk = &upload_push_chunk;
-                    scope.spawn(move || loop {
+                    // Without all its chunks a push is useless: after an error no new upload starts.
+                    scope.spawn(move || while first_failed.get().is_none() {
                         let c = next_c.fetch_add(1, Ordering::Relaxed) as u32;
                         if c >= total_chunks {
                             break;
                         }
-                        *results[c as usize].lock() = Some(upload_push_chunk(c));
+                        let res = upload_push_chunk(c);
+                        if res.is_err() {
+                            let _ = first_failed.set(c as usize);
+                        }
+                        *results[c as usize].lock() = Some(res);
                     });
                 }
             });
+            if let Some(&c) = first_failed.get() {
+                results.swap(0, c); // the error to report, and before all that never started
+            }
             for slot in results {
                 let (ch, sz, st, pri_bp, st_bp) = slot.into_inner().expect("push worker result")?;
                 chunks.push(ch);
@@ -8797,7 +9002,7 @@ fn nothing_there(s3: &dyn BlockingObjectStore, ps: &str) -> Result<Option<String
 /// What `push` encrypts, it encrypts with the main key. So it takes the place where an app with envelope encryption
 /// saves the key of a new database, before it uploads its commit: whoever comes second finds out while nothing is
 /// lost. In the other order, that app could save its key after our look, and nobody could read the pushed commit.
-/// Apps take the same two steps in the same order, see [`save_envelope_key`]. Returns the ETag.
+/// Apps take the same two steps in the same order, see [`settle_first_key`]. Returns the ETag.
 fn put_empty_manifest(
     s3: &dyn BlockingObjectStore,
     ps: &str,
@@ -9319,7 +9524,7 @@ fn pull_file(
     let out_file = Mutex::new(out_file);
 
     let process_span = |span: &PullSpan| -> Result<u64, VfsError> {
-        let raw_bytes = s3.get_range(&span.key, span.fetch_start, span.fetch_end)?;
+        let raw_bytes = span.fetch(s3.as_ref())?;
         let mut span_cs = 0u64;
         // Coalesce contiguous page writes into ~1 MB positional write buffers so a 16 MB chunk
         // completes in ~16 pwrite syscalls instead of 4,096.
@@ -9818,7 +10023,7 @@ impl OpenFlight {
     fn wait(&self) {
         let mut done = self.done.lock();
         while !*done {
-            self.cvar.wait(&mut done);
+            done = self.cvar.wait(done);
         }
     }
 
@@ -9934,11 +10139,15 @@ fn let_go_if_saved(inner: &Arc<Mutex<DbInner>>) {
     };
     // Only now that it is off the list: somebody may open it, commit and close it again at any time, and
     // relies on the list if it is on it.
-    let (waiting, lost, place) = {
+    let waiting = {
         let mut g = inner.lock();
         let waiting = !g.unsettled_commits.is_empty();
-        let lost = !waiting && std::mem::take(&mut g.loss_unreported);
-        (waiting, lost, place(&g))
+        if !waiting && g.loss_unreported {
+            // Still with the lock: a flush in between would find the report in neither place, and say OK.
+            lost_while_closed().lock().insert(place(&g));
+            g.loss_unreported = false;
+        }
+        waiting
     };
     if waiting {
         // Nobody has it open, and the upload doesn't need its page cache. A shared cache has one limit for
@@ -9951,56 +10160,14 @@ fn let_go_if_saved(inner: &Arc<Mutex<DbInner>>) {
         hold_unsaved(inner);
         return;
     }
-    if lost {
-        lost_while_closed().lock().insert(place);
-    }
     drop(db);
-    if Arc::strong_count(inner) == 1 {
-        release_write_lease_unlocked(inner);
-    }
+    release_write_lease_if_nobody_is_there(inner);
 }
 
 struct AtomicClearGuard(Arc<AtomicBool>);
 impl Drop for AtomicClearGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
-    }
-}
-
-struct FlushGate {
-    active: Mutex<bool>,
-    cvar: Condvar,
-}
-
-impl FlushGate {
-    fn new() -> Self {
-        Self {
-            active: Mutex::new(false),
-            cvar: Condvar::new(),
-        }
-    }
-
-    fn acquire(self: &Arc<Self>) -> FlushGateGuard {
-        let mut active = self.active.lock();
-        while *active {
-            self.cvar.wait(&mut active);
-        }
-        *active = true;
-        FlushGateGuard(Arc::clone(self))
-    }
-
-    #[cfg(test)]
-    fn is_active(&self) -> bool {
-        *self.active.lock()
-    }
-}
-
-struct FlushGateGuard(Arc<FlushGate>);
-impl Drop for FlushGateGuard {
-    fn drop(&mut self) {
-        let mut active = self.0.active.lock();
-        *active = false;
-        self.0.cvar.notify_all();
     }
 }
 
@@ -10032,24 +10199,44 @@ pub fn flush_error_message(error: &VfsError) -> String {
     }
 }
 
-/// Copies a text into memory that SQLite can free.
-pub type SqliteText = unsafe extern "C" fn(*const c_char) -> *mut c_char;
+/// Functions of the SQLite that uses the VFS. Memory that it frees has to come from it, and only it knows its connections.
+#[derive(Clone, Copy)]
+pub struct HostSqlite {
+    /// Copies a text into memory that SQLite can free.
+    pub text: unsafe extern "C" fn(*const c_char) -> *mut c_char,
+    /// `sqlite3_db_filename`.
+    pub db_filename: unsafe extern "C" fn(*mut ffi::sqlite3, *const c_char) -> *const c_char,
+    /// `sqlite3_txn_state`, or -2 before SQLite 3.34, which doesn't have it.
+    pub txn_state: unsafe extern "C" fn(*mut ffi::sqlite3, *const c_char) -> c_int,
+}
 
-/// The SQLite that loaded this library as an extension: the VFS it was given, and its allocator.
-static HOST: RwLock<Option<(usize, SqliteText)>> = RwLock::new(None);
+/// The SQLite that loaded this library as an extension: the VFS it was given, and its functions. No lock: a child that is forked
+/// while the parent writes this would wait for it for good.
+static HOST: std::sync::atomic::AtomicPtr<(usize, HostSqlite)> = std::sync::atomic::AtomicPtr::new(ptr::null_mut());
 
-/// Call this before `vfs` is registered in another SQLite than the one linked in here. Memory that SQLite
-/// frees has to come from the same SQLite.
-pub fn set_host_sqlite(vfs: *mut ffi::sqlite3_vfs, text: SqliteText) {
-    *HOST.write() = Some((vfs as usize, text));
+/// Call this before `vfs` is registered in another SQLite than the one linked in here.
+pub fn set_host_sqlite(vfs: *mut ffi::sqlite3_vfs, host: HostSqlite) {
+    HOST.store(Box::into_raw(Box::new((vfs as usize, host))), Ordering::Release); // once per load, and never freed
 }
 
 unsafe extern "C" fn own_sqlite_text(text: *const c_char) -> *mut c_char {
     unsafe { ffi::sqlite3_mprintf(c"%s".as_ptr(), text) }
 }
 
-fn sqlite_text_for(vfs: *mut ffi::sqlite3_vfs) -> SqliteText {
-    HOST.read().filter(|(host, _)| *host == vfs as usize).map_or(own_sqlite_text, |(_, text)| text)
+unsafe extern "C" fn own_db_filename(db: *mut ffi::sqlite3, name: *const c_char) -> *const c_char {
+    unsafe { ffi::sqlite3_db_filename(db, name) }
+}
+
+unsafe extern "C" fn own_txn_state(db: *mut ffi::sqlite3, name: *const c_char) -> c_int {
+    unsafe { ffi::sqlite3_txn_state(db, name) }
+}
+
+fn sqlite_for(vfs: *mut ffi::sqlite3_vfs) -> HostSqlite {
+    let own = HostSqlite { text: own_sqlite_text, db_filename: own_db_filename, txn_state: own_txn_state };
+    // Somebody can register a copy of our VFS under another name. Only what is registered in our own SQLite belongs to it.
+    let is_own = || [c"litebucket", c"litebucket-router"].iter().any(|name| unsafe { ffi::sqlite3_vfs_find(name.as_ptr()) } == vfs);
+    let host = unsafe { HOST.load(Ordering::Acquire).as_ref() };
+    host.filter(|(host, _)| *host == vfs as usize || !is_own()).map_or(own, |(_, host)| *host)
 }
 
 /// How often this process lost commits of a database, and how many that had said OK, by prefix. Outlives the open
@@ -10229,12 +10416,6 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
     if g.pin_txid.is_some() {
         return Err(VfsError::Fenced);
     }
-    if g.sync_mode == SyncMode::Batched && g.fenced {
-        g.dirty_pages.clear();
-        g.pending_truncate_pages = None;
-        g.failed_sync_in_txn = true;
-        return Err(VfsError::Fenced);
-    }
     if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
         if !g.mutant_hooks.skip_dirty_clear_on_fence {
             g.dirty_pages.clear();
@@ -10242,6 +10423,13 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         }
         g.failed_sync_in_txn = false; // `locking_mode=EXCLUSIVE` never unlocks to say so
         return Ok(());
+    }
+    // Only here, never in `xWrite`: that can be a rollback, and SQLite would stop halfway through it.
+    if g.sync_mode == SyncMode::Batched && g.fenced {
+        g.dirty_pages.clear();
+        g.pending_truncate_pages = None;
+        g.failed_sync_in_txn = true;
+        return Err(VfsError::Fenced);
     }
     if g.dirty_pages.is_empty() && g.pending_truncate_pages.is_none() {
         return Ok(());
@@ -10333,8 +10521,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
     if g.pending_truncate_pages.is_none()
         && let Some(hdr_db_size) = new_page1_db_size
         && hdr_db_size < g.effective_pages_for(true)
-        && g.dirty_pages.max_pgno().unwrap_or(0) <= hdr_db_size
     {
+        g.dirty_pages.retain_up_to(hdr_db_size); // written out while the transaction was larger
         g.pending_truncate_pages = Some(hdr_db_size);
     }
 
@@ -10366,7 +10554,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let chunk_pages = g.snapshot_chunk_pages;
         let s3 = Arc::clone(&g.s3);
         let enc_key = g.encryption_key.clone();
-        let unsaved_key = g.unsaved_key();
+        let own_key = g.manifest_wrapped_dek.clone();
         let disk_cache = g.disk_cache.clone();
         let index_snap = g.page_index.clone();
         let object_tags_snap = g.object_tags.clone();
@@ -10453,7 +10641,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
 
         let tag = LtxHeader::decode(&ltx_bytes)?.tag();
         let mut seen = None;
-        let verified_res: Result<(), VfsError> = save_envelope_key(inner, unsaved_key).and_then(|()| {
+        let verified_res: Result<(), VfsError> = settle_first_key(inner, Some(own_key)).and_then(|()| {
             match put_commit_ltx_resolving_ambiguity(s3.as_ref(), &prefix, &ltx_key, ltx_bytes) {
                 Ok(_) => DbInner::check_not_behind_compacted_snapshot(
                     s3.as_ref(),
@@ -10618,7 +10806,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             let cvar = Arc::clone(&g.readers_drained);
             let writer = g.writer_owner;
             while g.shared_readers.iter().any(|&id| Some(id) != writer) {
-                cvar.wait_for(&mut g, Duration::from_millis(50));
+                g = cvar.wait_for(g, Duration::from_millis(50));
             }
             g.publishing_commit = false;
         }
@@ -10666,6 +10854,12 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             || (g.failed_commit_in_doubt == Some(g.current_txid + 1)
                 && !g.mutant_hooks.acknowledge_over_failed_commit)
             || g.unclean_takeover
+            // It was there when the transaction got its lock, which SQLite asks for only once.
+            || (g.write_lease_enabled && g.lease_held_until.is_none_or(|t| t <= Instant::now()))
+            // They get the lease as soon as they ask for it, and if this upload failed then, it would have no place any more.
+            || g.lease_is_shared()
+            // Whatever the lease says: the app must not go on hearing OK while nothing gets out of here.
+            || g.is_stuck()
             || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages)
             // Acknowledged from RAM, a commit is lost if a peer takes the lease over before it is
             // uploaded. So only one database may wait for a thread, and then commits upload themselves.
@@ -10696,7 +10890,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 let cvar = Arc::clone(&g.readers_drained);
                 let writer = g.writer_owner;
                 while g.shared_readers.iter().any(|&id| Some(id) != writer) {
-                    cvar.wait_for(&mut g, Duration::from_millis(50));
+                    g = cvar.wait_for(g, Duration::from_millis(50));
                 }
                 g.publishing_commit = false;
             }
@@ -10849,13 +11043,13 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let s3 = Arc::clone(&g.s3);
         let prefix = g.prefix.clone();
         let mut seen = g.seen_snapshot.clone();
-        let unsaved_key = g.unsaved_key();
+        let own_key = g.manifest_wrapped_dek.clone();
         drop(g);
 
         // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
         // Then the upload has to turn out to be part of the history, whatever the write lease says.
         let mut etag = ETag::default();
-        let verified_res: Result<(), VfsError> = match save_envelope_key(inner, unsaved_key) {
+        let verified_res: Result<(), VfsError> = match settle_first_key(inner, Some(own_key)) {
             Err(e) => Err(e),
             Ok(()) => match put_commit_ltx_resolving_ambiguity(
                 s3.as_ref(),
@@ -10923,6 +11117,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.writer_base_commits = Some(g.commits);
                 g.flushes += 1;
                 g.fenced = false;
+                g.had_manifest |= seen.is_some();
                 g.seen_snapshot = seen;
                 g.last_write_at = Some(Instant::now());
                 g.standby_unchanged_polls = 0;
@@ -10997,33 +11192,39 @@ fn commit_put_timeout(ltx_len: usize) -> Duration {
     Duration::from_millis(base_ms.saturating_add(per_mib_ms))
 }
 
-/// Save the key of a new envelope-encrypted database in `manifest.json`. Every upload path calls this
-/// before the first upload: if the process ended in between, nobody could ever read the database.
+/// Before the first upload of a new encrypted database, `manifest.json` says which key it has: one of its own, wrapped, or none,
+/// and then it is the main key. Every upload path calls this. Whoever comes second finds out while nothing is lost: with
+/// two keys, nobody could open the database. And if the process ended before its own key was saved, nobody could ever read
+/// what it had uploaded.
 ///
-/// `Fenced` if somebody else has created the database meanwhile. Their key counts, and the next query
-/// loads it. `used`: the unsaved key that the upload is encrypted with already. Another connection may have
-/// loaded the database since, and then this one doesn't count any more.
-fn save_envelope_key(inner: &Arc<Mutex<DbInner>>, used: Option<WrappedDek>) -> Result<(), VfsError> {
-    let (s3, mkey, seed) = {
+/// `Fenced` if somebody else has chosen another key. Theirs counts, and the next query loads it. `used`: the own key that the
+/// upload is encrypted with already, if it has one. Another connection may have loaded the database since, and then this one
+/// doesn't count any more.
+fn settle_first_key(inner: &Arc<Mutex<DbInner>>, used: Option<Option<WrappedDek>>) -> Result<(), VfsError> {
+    let (s3, prefix, mkey, seed) = {
         let g = inner.lock();
-        if used.is_some() && used != g.manifest_wrapped_dek {
+        if g.current_txid > 0 {
+            return Ok(()); // `rekey` may have wrapped the same key anew
+        }
+        if used.is_some_and(|used| used != g.manifest_wrapped_dek) {
             return Err(VfsError::Fenced);
         }
-        if !g.has_unsaved_key() {
+        if !g.has_open_key() {
             return Ok(());
         }
         let seed =
             manifest_without_commits(g.page_size as u32, g.snapshot_chunk_pages.max(1), g.manifest_wrapped_dek.clone());
-        (Arc::clone(&g.s3), g.manifest_key(), seed)
+        (Arc::clone(&g.s3), g.prefix.clone(), g.manifest_key(), seed)
     };
-    match s3.put_if_none_match(&mkey, serde_json::to_vec(&seed).unwrap()) {
+    // It is a part of the commit, so it gets the same tries.
+    match put_commit_ltx_resolving_ambiguity(s3.as_ref(), &prefix, &mkey, serde_json::to_vec(&seed).unwrap()) {
         Ok(_) => {}
         Err(S3Error::PreconditionFailed(_)) => {
-            // It is our own if the answer to an earlier try got lost.
+            // It is our own if an earlier commit has failed after this step. And the main key is the same for everybody.
             let there = s3.get_object(&mkey).map_err(VfsError::S3)?;
-            let ours = serde_json::from_slice::<SnapshotManifest>(&there.body)
+            let same = serde_json::from_slice::<SnapshotManifest>(&there.body)
                 .is_ok_and(|m| m.wrapped_dek == seed.wrapped_dek);
-            if !ours {
+            if !same {
                 inner.lock().stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
                 return Err(VfsError::Fenced);
             }
@@ -11035,7 +11236,7 @@ fn save_envelope_key(inner: &Arc<Mutex<DbInner>>, used: Option<WrappedDek>) -> R
 }
 
 /// Publish a synchronous commit LTX with `PUT If-None-Match: *`, resolving transient S3 errors
-/// instead of failing the SQLite commit with `SQLITE_IOERR_FSYNC`.
+/// instead of failing the SQLite commit with `SQLITE_IOERR_FSYNC`. The first `manifest.json` goes the same way.
 ///
 /// Conditional PUTs are deliberately never blind-retried by the S3 client: a lost response to a
 /// PUT that actually landed would turn the retry into a false `412` fence. Instead, after a
@@ -11173,7 +11374,7 @@ fn wait_for_readers_but(
             g.sync_fast_read();
             return None;
         }
-        cvar.wait_for(&mut g, Duration::from_millis(50));
+        g = cvar.wait_for(g, Duration::from_millis(50));
     }
 }
 
@@ -11189,7 +11390,7 @@ fn drain_all_staged_unlocked(
 ) -> Result<bool, VfsError> {
     let mut flushed_any = false;
     loop {
-        let did_flush = flush_staged_unlocked_impl(inner, lease_already_verified)?;
+        let did_flush = flush_staged_once(inner, lease_already_verified)?;
         if did_flush {
             flushed_any = true;
         }
@@ -11201,7 +11402,15 @@ fn drain_all_staged_unlocked(
 }
 
 fn flush_staged_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<bool, VfsError> {
-    flush_staged_unlocked_impl(inner, false)
+    flush_staged_once(inner, false)
+}
+
+fn flush_staged_once(inner: &Arc<Mutex<DbInner>>, lease_already_verified: bool) -> Result<bool, VfsError> {
+    let res = flush_staged_unlocked_impl(inner, lease_already_verified);
+    if res.is_err() {
+        inner.lock().no_upload.get_or_insert_with(NoUpload::from_now).failed = true;
+    }
+    res
 }
 
 fn flush_staged_unlocked_impl(
@@ -11209,15 +11418,15 @@ fn flush_staged_unlocked_impl(
     lease_already_verified: bool,
 ) -> Result<bool, VfsError> {
     let flush_gate = Arc::clone(&inner.lock().flush_gate);
-    let _guard = flush_gate.acquire();
+    let _guard = flush_gate.lock();
 
-    // Lease fence guard (for `write_lease = true`):
-    // Steady-state flushes pass the 50 ns in-RAM `lease_held_until > Instant::now()` check with
-    // ZERO extra S3 requests. If a SIGSTOP zombie wakes up AFTER its local lease deadline expired,
-    // verify `write_lock.json` still belongs to us BEFORE uploading `ltx/{next_txid}` so a zombie
-    // can NEVER race ahead of a new live Batched lease holder and steal `ltx/{next_txid}`!
-    // Nor may it upload to a txid that others have used and cleaned up while the lease was away. Having
-    // the lease back says nothing about that: `fenced` and `look_again` do.
+    // While we have the lease, there is nothing to check. If our time is over, somebody else can have it. That alone doesn't
+    // cost us the commits that wait here: they may not be able to upload either. Only once a commit of theirs has our number,
+    // ours have no place any more. Two uploads can't get the same number, and whoever takes the lease over from a process that
+    // hasn't given it up says OK only after an upload of their own has landed.
+    // But we mustn't upload to a number that others have used and cleaned up meanwhile: the manifest covers that one. Having the
+    // lease back says nothing about it: `fenced` and `look_again` do. Nor into another database: somebody may be restoring this
+    // one, or have deleted it and made a new one with the same name, whose numbers begin again. If we can't tell, it is one.
     let verify_lease = {
         let g = inner.lock();
         if !g.has_staged() {
@@ -11231,18 +11440,26 @@ fn flush_staged_unlocked_impl(
         if g.write_lease_enabled && (lapsed || g.fenced || g.look_again) {
             let next_txid = g.current_txid + 1;
             let key = g.ltx_key(next_txid);
-            Some((Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone(), g.manifest_key(), key, next_txid, g.failed_commits))
+            let last = g.ltx_key(g.current_txid);
+            let ours = (g.life, g.object_tags.get(last.as_str()).copied(), last);
+            Some((Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone(), g.manifest_key(), key, next_txid, g.failed_commits, ours))
         } else {
             None
         }
     };
-    if let Some((s3_l, lock_key, my_node_id, mkey, key, next_txid, failed_commits)) = verify_lease {
+    if let Some((s3_l, lock_key, my_node_id, mkey, key, next_txid, failed_commits, (life, tag, last))) = verify_lease {
         match s3_l.get_object(&lock_key) {
             Ok(obj) => {
-                let stolen = serde_json::from_slice::<WriteLockRecord>(&obj.body)
-                    .map(|rec| !rec.owner.is_empty() && rec.owner != my_node_id)
-                    .unwrap_or(false);
-                if stolen || DbInner::snapshot_contains(s3_l.as_ref(), &mkey, next_txid)? {
+                let owner = serde_json::from_slice::<WriteLockRecord>(&obj.body).map(|rec| rec.owner).unwrap_or_default();
+                let manifest = match s3_l.get_object(&mkey) {
+                    Ok(obj) => serde_json::from_slice::<SnapshotManifest>(&obj.body).ok(),
+                    Err(S3Error::NotFound(_)) => None,
+                    Err(e) => return Err(VfsError::S3(e)),
+                };
+                let used = manifest.as_ref().is_some_and(|m| m.snapshot_txid >= next_txid);
+                let theirs = !owner.is_empty() && owner != my_node_id;
+                let is_ours = || DbInner::is_the_same_database(s3_l.as_ref(), manifest.as_ref(), life, &last, tag);
+                if used || owner == "__ops_fence__" || theirs && next_txid > 1 && !is_ours()? {
                     let in_doubt = inner.lock().pending_ambiguous_flush.clone();
                     let landed = in_doubt.is_some_and(|flush| flush.landed(s3_l.as_ref(), &mkey, &key));
                     let mut g = wait_for_commit_publish_slot(inner);
@@ -11285,7 +11502,7 @@ fn flush_staged_unlocked_impl(
     }
 
     // If this fails, the commits wait. If somebody else has created the database, they are lost (below).
-    let key_saved = match save_envelope_key(inner, None) {
+    let key_saved = match settle_first_key(inner, None) {
         Err(e) if !matches!(e, VfsError::Fenced) => return Err(e),
         saved => saved,
     };
@@ -11694,9 +11911,11 @@ fn frames_after(
 /// Fetches the commits that a refresh has listed. `None`: not all of them are surely the ones of the history, so load it all again.
 ///
 /// Once a cleanup has deleted a commit, its number is free, and an upload that was refused can land there. In which order the files of a
-/// delete request go is up to the server, and some can stay. So which others are there proves nothing. But whoever deletes commits has
-/// published a manifest with a snapshot of them first, whichever version they have. So with a manifest from after the listing: a
-/// commit beyond its snapshot was never free. The snapshot's own last commit is known by its tag, and nothing else about those in it.
+/// delete request go is up to the server, and some can stay. So which others are there proves nothing. But a cleanup first publishes a
+/// manifest with a snapshot of the commits, whichever version it is. So with a manifest from after the listing: a commit beyond its
+/// snapshot was never free. The snapshot's own last commit is known by its tag, and nothing else about those in it.
+///
+/// That doesn't go for commands that take a whole database away, like `shred`: apps have to be stopped before those.
 ///
 /// The manifest is asked for at the same time as the files. It costs a request, mostly a `304`, but no time.
 fn fetch_the_real_ones(
@@ -12223,6 +12442,8 @@ fn fetch_full_index_off_lock(
         page_index,
         object_tags,
         warm_pages,
+        has_manifest: used_manifest.is_some(),
+        starts_over: false,
     })
 }
 
@@ -12242,6 +12463,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 allow_plaintext_read,
                 force_full_reload,
                 failed_commits,
+                starts_over,
             ) = {
                 let g = inner.lock();
                 if g.has_staged() || !g.flushing_pages.is_empty() {
@@ -12263,9 +12485,10 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     g.allow_plaintext_read,
                     force_reload,
                     g.failed_commits,
+                    g.starts_over(),
                 )
             };
-            let mut has_gap = force_full_reload;
+            let mut has_gap = force_full_reload || starts_over;
             let mut items = Vec::new();
             let mut listed = Vec::new();
             let mut fetched = Vec::new();
@@ -12292,7 +12515,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             }
             if has_gap || !items.is_empty() {
                 let mut g = inner.lock();
-                if g.has_unsaved_key() {
+                if g.has_open_key() {
                     // Only a reload under the lock brings the key too.
                     g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
                     return;
@@ -12302,7 +12525,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 // Fetch the full compacted snapshot + tail LTX OFF-LOCK, then apply immediately
                 // ONLY if no SQLite connection currently holds `SHARED`; otherwise defer until
                 // `shared_readers` drops to 0 so active B-tree scans NEVER see torn pages!
-                let Ok(snap) = fetch_full_index_off_lock(
+                let Ok(mut snap) = fetch_full_index_off_lock(
                     &s3,
                     &prefix_slash,
                     &manifest_key,
@@ -12318,6 +12541,32 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 if g.has_staged() || !g.flushing_pages.is_empty() {
                     return;
                 }
+                if starts_over {
+                    // Refused again meanwhile: the next look starts over once more.
+                    if !g.starts_over() || g.failed_commits != failed_commits {
+                        return;
+                    }
+                    if g.was_deleted(&snap) {
+                        let line = format!(
+                            "{}: this app can't write any more. Its last COMMIT failed, and the database has been deleted since, or \
+                             somebody is deleting it. If there is a new one under this name, restart the app, or close all its connections.",
+                            g.prefix.trim_matches('/')
+                        );
+                        // Once for each refused commit: it looks again up to ten times a second.
+                        let refusal = g.fenced_events;
+                        let said = std::mem::replace(&mut g.said_deleted, refusal) == refusal;
+                        drop(g);
+                        if !said {
+                            say_on_stderr(&line, Instant::now());
+                        }
+                        return;
+                    }
+                    if snap.current_txid == 0 {
+                        g.fenced = false; // it was never written
+                        return;
+                    }
+                    snap.starts_over = true;
+                }
                 // After a gap, it can't have seen the number. But it also comes here for `NeedsReload`.
                 if g.failed_commits != failed_commits {
                     return g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
@@ -12331,7 +12580,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     } else {
                         g.standby_unchanged_polls = g.standby_unchanged_polls.saturating_add(1).min(3);
                     }
-                } else if snap.current_txid > g.current_txid {
+                } else if starts_over || snap.current_txid > g.current_txid {
                     g.standby_unchanged_polls = 0;
                     g.stash_pending_refresh(PendingRemoteRefresh::Snapshot(Box::new(snap)));
                 } else {
@@ -12398,22 +12647,44 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
 }
 
 enum LeaseClaim {
-    /// `clean`: nobody had the lease, or its last owner gave it up with everything uploaded.
-    Claimed { etag: String, epoch: u64, clean: bool },
+    Claimed {
+        etag: Option<String>,
+        epoch: u64,
+        /// Somebody else has had it since we did, or waits for it.
+        shared: bool,
+    },
     Busy {
         owner_id: Option<String>,
         owner_addr: Option<String>,
+        unsaved: Option<u64>,
+        /// It was given the lease and hasn't claimed it yet.
+        given: bool,
     },
     Error,
 }
 
+/// Who wants the write lease.
+struct Claimant<'a> {
+    node_id: &'a str,
+    advertise_addr: Option<&'a str>,
+    ttl_ms: i64,
+    /// The last epoch we had it with.
+    last_epoch: u64,
+    /// Write our wish over somebody else's: whoever is in there may be gone.
+    insist: bool,
+    /// None of our uploads gets through, so whoever has asked for the lease gets it, even if ours has run out.
+    stuck: bool,
+}
+
+/// `unclean` runs before a claim is sent that takes the lease from an owner who hasn't given it up with everything
+/// uploaded. Not after it: a claim can land without an answer, and the next one only finds our own name.
 fn try_claim_or_request_yield(
     s3: &Arc<dyn BlockingObjectStore>,
     lock_key: &str,
-    node_id: &str,
-    advertise_addr: Option<&str>,
-    ttl_ms: i64,
+    claimant: Claimant<'_>,
+    unclean: impl FnOnce(Option<&WriteLockRecord>),
 ) -> LeaseClaim {
+    let Claimant { node_id, advertise_addr, ttl_ms, last_epoch, insist, stuck } = claimant;
     let now = Utc::now().timestamp_millis();
     let addr_opt = advertise_addr.map(|s| s.to_string());
     match s3.get_object(lock_key) {
@@ -12424,13 +12695,18 @@ fn try_claim_or_request_yield(
                 expires_at_ms: now + ttl_ms,
                 yield_to: None,
                 owner_addr: addr_opt,
+                unsaved: None,
+                given: false,
+                takes_turn: false,
             };
             let body = serde_json::to_vec(&rec).unwrap();
             match s3.put_if_none_match(lock_key, body) {
-                Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1, clean: true },
+                Ok(etag) => LeaseClaim::Claimed { etag: Some(etag), epoch: 1, shared: false },
                 Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                     owner_id: None,
                     owner_addr: None,
+                    unsaved: None,
+                    given: false,
                 },
                 Err(_) => LeaseClaim::Error,
             }
@@ -12444,43 +12720,63 @@ fn try_claim_or_request_yield(
                     expires_at_ms: now + ttl_ms,
                     yield_to: None,
                     owner_addr: addr_opt,
+                    unsaved: None,
+                    given: false,
+                    takes_turn: false,
                 };
+                unclean(None);
                 return match s3.put_if_match(lock_key, serde_json::to_vec(&fresh).unwrap(), &obj.etag) {
-                    Ok(etag) => LeaseClaim::Claimed { etag, epoch: 1, clean: false },
+                    Ok(etag) => LeaseClaim::Claimed { etag: Some(etag), epoch: 1, shared: false },
                     Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                         owner_id: None,
                         owner_addr: None,
+                        unsaved: None,
+                        given: false,
                     },
                     Err(_) => LeaseClaim::Error,
                 };
             };
 
-            // Already handed off to us (with NO pending yield request from another peer),
-            // or free, or expired (e.g., old container SIGKILLed)!
-            let own_without_pending_yield = rec.owner == node_id
-                && rec
-                    .yield_to
-                    .as_deref()
-                    .map(|t| t == node_id)
-                    .unwrap_or(true);
-            if own_without_pending_yield || rec.owner.is_empty() || rec.expires_at_ms <= now {
+            // Already handed off to us, or free, or expired (e.g., old container SIGKILLed)!
+            // Others may want it back before we have claimed it. It's still our turn, and they get it after that: if
+            // we left it, nobody could write until it has expired.
+            let asked = rec.yield_to.take_if(|other| other.as_str() != node_id);
+            let ours = rec.owner == node_id && (asked.is_none() || rec.epoch != last_epoch);
+            // Unless it was just given to us: then it's our turn to find out whether uploads work again. And whoever has asked may be
+            // gone. They have as long as another lease lasts to fetch it: without an upload, we would leave it to them for good.
+            let time_to_fetch = rec.expires_at_ms.saturating_add(ttl_ms) > now;
+            let leaves_it = stuck && !rec.given && rec.owner == node_id && asked.is_some() && time_to_fetch;
+            if !leaves_it && (ours || rec.owner.is_empty() || rec.expires_at_ms <= now) {
                 let next_epoch = rec.epoch.saturating_add(1);
+                // Giving it back is one more, too. So with two more, there was another owner in between.
+                let shared = asked.is_some()
+                    || rec.owner != node_id && !rec.owner.is_empty()
+                    || last_epoch > 0 && rec.epoch > last_epoch.saturating_add(1);
                 let claimed = WriteLockRecord {
                     owner: node_id.to_string(),
                     epoch: next_epoch,
                     expires_at_ms: now + ttl_ms,
-                    yield_to: None,
+                    takes_turn: rec.takes_turn && ours && asked.is_some(),
+                    yield_to: asked.filter(|_| ours),
                     owner_addr: addr_opt,
+                    unsaved: None,
+                    given: false,
                 };
+                if rec.owner != node_id && !rec.owner.is_empty() {
+                    unclean(Some(&rec));
+                }
                 match s3.put_if_match(lock_key, serde_json::to_vec(&claimed).unwrap(), &obj.etag) {
                     Ok(etag) => LeaseClaim::Claimed {
-                        etag,
+                        // With the ETag, the next check would only say "unchanged", and miss who waits.
+                        etag: claimed.yield_to.is_none().then_some(etag),
                         epoch: next_epoch,
-                        clean: own_without_pending_yield || rec.owner.is_empty(),
+                        shared,
                     },
                     Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                         owner_id: None,
                         owner_addr: None,
+                        unsaved: None,
+                        given: false,
                     },
                     Err(_) => LeaseClaim::Error,
                 }
@@ -12490,18 +12786,27 @@ fn try_claim_or_request_yield(
                 LeaseClaim::Busy {
                     owner_id: Some(rec.owner),
                     owner_addr: sanitize_owner_addr(rec.owner_addr),
+                    unsaved: None,
+                    given: false,
                 }
             } else {
                 let owner_id = Some(rec.owner.clone());
                 let owner_addr = sanitize_owner_addr(rec.owner_addr.clone());
                 // Another live container currently owns the lease: request cooperative handoff!
-                if rec.yield_to.as_deref() != Some(node_id) {
+                // One wish is enough. Each one changes the file, so if all who wait wrote over each other's, the owner
+                // could hardly renew the lease. And the new owner has to claim it first, if it would leave it otherwise.
+                let mine = rec.yield_to.is_some();
+                let leaves_it = rec.given && !rec.takes_turn;
+                if !leaves_it && if asked.is_some() { insist } else { !mine } {
                     rec.yield_to = Some(node_id.to_string());
+                    rec.takes_turn = true;
                     let _ = s3.put_if_match(lock_key, serde_json::to_vec(&rec).unwrap(), &obj.etag);
                 }
                 LeaseClaim::Busy {
                     owner_id,
                     owner_addr,
+                    unsaved: rec.unsaved,
+                    given: rec.given,
                 }
             }
         }
@@ -12509,10 +12814,17 @@ fn try_claim_or_request_yield(
     }
 }
 
-/// Single cooperative lease poll/handoff/renewal step shared by the `s3ltx-lease` background
-/// thread and deterministic simulation (`litebucket-sim`). Returns `true` if the lease was
-/// handed off to another waiting container.
+/// Single cooperative lease poll/handoff/renewal step for deterministic simulation (`litebucket-sim`). Returns `true`
+/// if the lease was handed off to another waiting container.
 fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
+    poll_write_lease(arc).is_some_and(Handover::run)
+}
+
+/// How often a renewal, or giving the lease back, is tried again at once.
+const RENEWAL_TRIES: u32 = 8;
+
+/// Renews the lease in time. `Some`: another container waits for it, and the handover has to run.
+fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
     let (held, epoch, prev_held_until, prev_etag, s3, lock_key, node_id, advertise_addr, ttl_ms) = {
         let g = arc.lock();
         (
@@ -12528,18 +12840,18 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
         )
     };
     if !held {
-        return false;
+        return None;
     }
 
     // Fast path: when our lease still has > half of its TTL left and we know the last ETag,
     // send `If-None-Match: <etag>` so an unchanged lease returns HTTP `304 Not Modified` (0 bytes!).
     let needs_renewal = prev_held_until
         .is_none_or(|until| until.saturating_duration_since(Instant::now()) <= Duration::from_millis((ttl_ms.max(1_000) / 2) as u64));
-    let obj = if !needs_renewal
+    let mut obj = if !needs_renewal
         && let Some(ref etag) = prev_etag
     {
         match s3.get_object_if_none_match(&lock_key, etag) {
-            Ok(None) => return false, // 304 Not Modified: lease unchanged, nobody asked us to yield!
+            Ok(None) => return None, // 304 Not Modified: lease unchanged, nobody asked us to yield!
             Ok(Some(o)) => o,
             Err(S3Error::NotFound(_)) => {
                 {
@@ -12550,9 +12862,9 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
                     g.known_owner_addr = None;
                 }
                 spawn_background_catch_up(Arc::clone(arc));
-                return false;
+                return None;
             }
-            Err(_) => return false,
+            Err(_) => return None,
         }
     } else {
         match s3.get_object(&lock_key) {
@@ -12568,201 +12880,324 @@ fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
                     g.known_owner_addr = None;
                 }
                 spawn_background_catch_up(Arc::clone(arc));
-                return false;
+                return None;
             }
-            Err(_) => return false,
+            Err(_) => return None,
         }
     };
-    let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body) else {
-        return false;
-    };
-    if rec.owner != node_id {
-        let is_ops_fence = rec.owner == "__ops_fence__" || rec.owner.is_empty();
-        {
-            let mut g = arc.lock();
-            g.lease_held_until = None;
-            g.lease_etag = None;
-            if is_ops_fence {
-                g.known_owner_id = None;
-                g.known_owner_addr = None;
-            } else {
-                g.known_owner_id = Some(rec.owner);
-                g.known_owner_addr = sanitize_owner_addr(rec.owner_addr);
-            }
-        }
-        if is_ops_fence {
-            spawn_background_catch_up(Arc::clone(arc));
-        }
-        return false;
-    }
-    if let Some(ref target) = rec.yield_to
-        && target != &node_id {
-            // Another container requested write handoff!
-            // 1. Mark `yielding = true` (guarded by RAII drop) so NEW writers immediately return
-            //    `SQLITE_BUSY` and cannot start new transactions or re-claim `write_lock.json`
-            //    mid-handoff, while keeping `lease_held_until` intact briefly so any ALREADY-ACTIVE
-            //    `RESERVED` writer finishes its `RESERVED -> EXCLUSIVE` commit in milliseconds
-            //    instead of livelocking!
-            struct YieldingGuard(Arc<Mutex<DbInner>>);
-            impl Drop for YieldingGuard {
-                fn drop(&mut self) {
-                    self.0.lock().yielding = false;
-                }
-            }
+    let mut tries = 0;
+    let (rec, asked, etag) = loop {
+        let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body) else {
+            return None;
+        };
+        if rec.owner != node_id {
+            let is_ops_fence = rec.owner == "__ops_fence__" || rec.owner.is_empty();
             {
                 let mut g = arc.lock();
-                g.yielding = true;
-            }
-            let _yield_guard = YieldingGuard(Arc::clone(arc));
-            // 2. Wait briefly for any active in-flight SQLite commit to finish.
-            for _ in 0..80 {
-                if arc.lock().writer_owner.is_none() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            if arc.lock().writer_owner.is_some() {
-                // Active SQLite write transaction is still open — NEVER hand off `write_lock.json`
-                // while a local writer holds `RESERVED`/`EXCLUSIVE`; retry on next poll tick!
-                return false;
-            }
-            // 3. Unconditionally drain ALL staged AND in-flight `flushing_pages` commits so
-            //    the target container gets 100% of our writes before handoff!
-            match drain_all_staged_unlocked(arc, true) {
-                // Forget the lease before its record is written: the write can land, and its answer get lost.
-                Ok(_) => arc.lock().lease_held_until = None,
-                Err(VfsError::Fenced) => {
-                    let mut g = arc.lock();
-                    g.lease_held_until = None;
-                    g.lease_etag = None;
-                    return false;
-                }
-                Err(_) => {
-                    // Transient 503 during pre-handoff drain: the next tick retries it. Leave the lease in memory
-                    // as it is: if it is gone, a shutdown has given it back meanwhile.
-                    return false;
+                g.lease_held_until = None;
+                g.lease_etag = None;
+                if is_ops_fence {
+                    g.known_owner_id = None;
+                    g.known_owner_addr = None;
+                } else {
+                    g.known_owner_id = Some(rec.owner);
+                    g.known_owner_addr = sanitize_owner_addr(rec.owner_addr);
                 }
             }
-            // 4. Hand off write_lock.json directly to target container (with bounded retry on
-            //    transient S3 503 so a single blip never leaves the peer waiting for full TTL).
-            // CRITICAL: Abort handoff if local `writer_owner` or `staged_pages` became active or
-            // if the remote lease epoch changed mid-handoff!
-            let initial_epoch = rec.epoch;
-            let mut cur_etag = obj.etag.clone();
-            let mut cur_epoch = rec.epoch;
-            let mut cur_target = target.clone();
-            let mut ok = false;
-            for attempt in 0..4 {
-                let in_doubt = {
-                    let g = arc.lock();
-                    if g.needs_write_lease() {
-                        return false;
-                    }
-                    g.upload_in_doubt()
-                };
-                if attempt > 0 {
-                    match s3.get_object(&lock_key) {
-                        Ok(fresh) => {
-                            if let Ok(fresh_rec) = serde_json::from_slice::<WriteLockRecord>(&fresh.body) {
-                                if fresh_rec.owner != node_id {
-                                    // Ambiguous earlier PUT already succeeded (or peer took over)!
-                                    ok = true;
-                                    break;
-                                }
-                                if fresh_rec.epoch != initial_epoch {
-                                    // Lease epoch changed mid-handoff: abort and let next tick re-drain!
-                                    return false;
-                                }
-                                cur_etag = fresh.etag;
-                                cur_epoch = fresh_rec.epoch;
-                                if let Some(t) = fresh_rec.yield_to
-                                    && t != node_id {
-                                        cur_target = t;
-                                    }
-                            } else {
-                                break;
-                            }
-                        }
-                        Err(_) => continue,
-                    }
-                }
-                let now = Utc::now().timestamp_millis();
-                let handoff = WriteLockRecord {
-                    // In doubt: let it expire under our name, as in `release_write_lease_unlocked`.
-                    owner: if in_doubt { node_id.clone() } else { cur_target.clone() },
-                    epoch: cur_epoch.saturating_add(1),
-                    expires_at_ms: if in_doubt { 0 } else { now + ttl_ms },
-                    yield_to: None,
-                    owner_addr: None,
-                };
-                if s3
-                    .put_if_match(
-                        &lock_key,
-                        serde_json::to_vec(&handoff).unwrap(),
-                        &cur_etag,
-                    )
-                    .is_ok()
-                {
-                    ok = true;
-                    break;
-                }
+            if is_ops_fence {
+                spawn_background_catch_up(Arc::clone(arc));
             }
-            let mut g = arc.lock();
-            g.lease_held_until = None;
-            g.lease_etag = None;
-            if ok {
-                g.lease_handoffs += 1;
-            }
-            return ok;
+            return None;
         }
-
-    // Renew lease if less than half of TTL remains.
-    let now = Utc::now().timestamp_millis();
-    if rec.expires_at_ms - now <= ttl_ms / 2 {
-        if rec.epoch != epoch {
-            // Another node had the lease since our last renewal, and may have committed. The next
-            // write has to claim it again, which loads those commits.
+        let asked = rec.yield_to.clone().filter(|target| target != &node_id);
+        // Renew lease if less than half of TTL remains. While others wait for it, only for commits that said OK and aren't
+        // uploaded yet: a transaction that is still open must not keep them out for good, and neither must uploads that never
+        // get through. For those commits, begin earlier: it
+        // can take several tries.
+        let now = Utc::now().timestamp_millis();
+        let (unsaved, tell, stuck) = {
             let mut g = arc.lock();
-            g.lease_held_until = None;
-            g.lease_etag = None;
-            g.known_owner_id = None;
-            g.known_owner_addr = None;
-            return false;
-        }
-        let req_started = Instant::now();
-        let renewed = WriteLockRecord {
-            owner: node_id.clone(),
-            epoch: rec.epoch,
-            expires_at_ms: now + ttl_ms,
-            yield_to: None,
-            owner_addr: advertise_addr,
+            // One that uploads itself hasn't said OK. Its app hears whether it got through, so nobody has to wait for that.
+            let unsaved = g.commits_that_wait();
+            let long = asked.is_some() && Wait::goes_on(&mut g.lease_wanted, ttl_ms);
+            if asked.is_some() {
+                g.lease_shared_at = Some(Instant::now());
+            }
+            (unsaved, long && (unsaved > 0 || g.writer_owner.is_some()), g.is_stuck())
         };
-        if let Ok(new_etag) = s3.put_if_match(
-            &lock_key,
-            serde_json::to_vec(&renewed).unwrap(),
-            &obj.etag,
-        ) {
-            let mut g = arc.lock();
-            if !g.yielding && g.lease_held_until.is_some() {
-                let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
-                let candidate = req_started + Duration::from_millis(safety_ms);
-                g.lease_held_until = (candidate > Instant::now()).then_some(candidate);
-                g.lease_etag = Some(new_etag);
+        if tell && let Some(ref other) = asked {
+            let why = match unsaved {
+                0 => "a transaction is still open here".to_string(),
+                n => format!("commits that said OK here aren't uploaded yet ({n})"),
+            };
+            let line = format!(
+                "{}: another process ({other}) has been waiting for the write lease for {} s, because {why}. It can read, but \
+                 not write. If this process ends, it can write a few seconds later at the latest.",
+                arc.lock().prefix.trim_matches('/'),
+                ttl_ms / 1000,
+            );
+            say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+        }
+        let renew_at = if asked.is_some() { ttl_ms * 3 / 4 } else { ttl_ms / 2 };
+        let mut etag = obj.etag;
+        if rec.expires_at_ms - now <= renew_at && (asked.is_none() || unsaved > 0 && !stuck) {
+            if rec.epoch != epoch {
+                // Another node had the lease since our last renewal, and may have committed. The next
+                // write has to claim it again, which loads those commits.
+                let mut g = arc.lock();
+                g.lease_held_until = None;
+                g.lease_etag = None;
+                g.known_owner_id = None;
+                g.known_owner_addr = None;
+                return None;
             }
+            // Not `now`: the lock and the line on stderr can have taken a second, and that is all there is between our time
+            // and the one in the bucket.
+            let req_started = Instant::now();
+            let renewed = WriteLockRecord {
+                owner: node_id.clone(),
+                epoch: rec.epoch,
+                expires_at_ms: Utc::now().timestamp_millis() + ttl_ms,
+                yield_to: asked.clone(),
+                owner_addr: advertise_addr.clone(),
+                unsaved: asked.as_ref().map(|_| unsaved),
+                given: false,
+                takes_turn: rec.takes_turn && asked.is_some(),
+            };
+            match s3.put_if_match(&lock_key, serde_json::to_vec(&renewed).unwrap(), &etag) {
+                Ok(new_etag) => {
+                    etag = new_etag;
+                    let mut g = arc.lock();
+                    if g.lease_held_until.is_some() {
+                        let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
+                        // It can be over by the time the answer is here. In the bucket the lease is still ours, so the next
+                        // check has to go on from there.
+                        g.lease_held_until = Some(req_started + Duration::from_millis(safety_ms));
+                        // With the ETag, the next check would only say "unchanged", and forget who waits.
+                        g.lease_etag = asked.is_none().then(|| etag.clone());
+                    }
+                }
+                // Somebody has written their wish into it meanwhile, or it is no longer ours. Not only at the next check:
+                // with several who wait, that would be too late every time.
+                Err(S3Error::PreconditionFailed(_)) if tries < RENEWAL_TRIES => {
+                    tries += 1;
+                    obj = s3.get_object(&lock_key).ok()?;
+                    continue;
+                }
+                Err(_) => {}
+            }
+        }
+        break (rec, asked, etag);
+    };
+    let target = asked?;
+    // Another container requested write handoff! From now on, NEW writers immediately get `SQLITE_BUSY` and cannot start
+    // new transactions or re-claim `write_lock.json` mid-handoff, while `lease_held_until` stays, so any ALREADY-ACTIVE
+    // `RESERVED` writer finishes its `RESERVED -> EXCLUSIVE` commit in milliseconds instead of livelocking!
+    // If it is under way already, it waits for an upload. Then there is only the lease to renew.
+    {
+        let mut g = arc.lock();
+        // Whoever has just claimed it has to load what others wrote, and SQLite asks again only up to 100 ms later. If it
+        // were gone by then, that was no turn at all.
+        if g.lease_unused_since.is_some_and(|since| since.elapsed() < Duration::from_millis(250)) {
+            return None;
+        }
+        if std::mem::replace(&mut g.yielding, true) {
+            return None;
         }
     }
-    false
+    Some(Handover { db: Arc::clone(arc), target, takes_turn: rec.takes_turn, etag, epoch: rec.epoch })
+}
+
+/// Another container waits for the write lease, and gets it once everything here is uploaded. That can take long, so the
+/// lease goes on being renewed meanwhile: if it ran out, commits that said OK would be lost to whoever takes it.
+struct Handover {
+    db: Arc<Mutex<DbInner>>,
+    target: String,
+    takes_turn: bool,
+    etag: String,
+    epoch: u64,
+}
+
+impl Drop for Handover {
+    fn drop(&mut self) {
+        let mut g = self.db.lock();
+        g.yielding = false;
+        g.handing_over = false;
+    }
+}
+
+impl Handover {
+    /// Returns `true` if the lease was handed off.
+    fn run(self) -> bool {
+        let arc = &self.db;
+        let (s3, lock_key, node_id, ttl_ms) = {
+            let g = arc.lock();
+            (Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone(), g.write_lease_ttl_ms)
+        };
+        // Wait briefly for any active in-flight SQLite commit to finish.
+        for _ in 0..80 {
+            if arc.lock().writer_owner.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if arc.lock().writer_owner.is_some() {
+            // Active SQLite write transaction is still open — NEVER hand off `write_lock.json`
+            // while a local writer holds `RESERVED`/`EXCLUSIVE`; retry on next poll tick!
+            return false;
+        }
+        // Unconditionally drain ALL staged AND in-flight `flushing_pages` commits so
+        // the target container gets 100% of our writes before handoff!
+        match drain_all_staged_unlocked(arc, false) {
+            // Forget the lease before its record is written: the write can land, and its answer get lost.
+            Ok(_) => {
+                let mut g = arc.lock();
+                g.lease_held_until = None;
+                g.handing_over = true;
+            }
+            Err(VfsError::Fenced) => {
+                let mut g = arc.lock();
+                g.lease_held_until = None;
+                g.lease_etag = None;
+                return false;
+            }
+            Err(_) => {
+                // Transient 503 during pre-handoff drain: the next tick retries it. Leave the lease in memory
+                // as it is: if it is gone, a shutdown has given it back meanwhile.
+                return false;
+            }
+        }
+        // Hand off write_lock.json directly to target container (with bounded retry on
+        // transient S3 503 so a single blip never leaves the peer waiting for full TTL).
+        // CRITICAL: Abort handoff if local `writer_owner` or `staged_pages` became active or
+        // if the remote lease epoch changed mid-handoff!
+        let initial_epoch = self.epoch;
+        let mut cur_etag = self.etag.clone();
+        let mut cur_epoch = self.epoch;
+        let mut cur_target = self.target.clone();
+        let mut takes_turn = self.takes_turn;
+        let mut ok = false;
+        for attempt in 0..4 {
+            let in_doubt = {
+                let g = arc.lock();
+                if g.needs_write_lease() {
+                    return false;
+                }
+                g.upload_in_doubt()
+            };
+            if attempt > 0 {
+                match s3.get_object(&lock_key) {
+                    Ok(fresh) => {
+                        if let Ok(fresh_rec) = serde_json::from_slice::<WriteLockRecord>(&fresh.body) {
+                            if fresh_rec.owner != node_id {
+                                // Ambiguous earlier PUT already succeeded (or peer took over)!
+                                ok = true;
+                                break;
+                            }
+                            if fresh_rec.epoch != initial_epoch {
+                                // Lease epoch changed mid-handoff: abort and let next tick re-drain!
+                                return false;
+                            }
+                            cur_etag = fresh.etag;
+                            cur_epoch = fresh_rec.epoch;
+                            if let Some(t) = fresh_rec.yield_to
+                                && t != node_id {
+                                    cur_target = t;
+                                    takes_turn = fresh_rec.takes_turn;
+                                }
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(_) => continue,
+                }
+            }
+            let now = Utc::now().timestamp_millis();
+            let handoff = WriteLockRecord {
+                // In doubt: let it expire under our name, as in `release_write_lease_unlocked`.
+                owner: if in_doubt { node_id.clone() } else { cur_target.clone() },
+                epoch: cur_epoch.saturating_add(1),
+                expires_at_ms: if in_doubt { 0 } else { now + ttl_ms },
+                yield_to: None,
+                owner_addr: None,
+                unsaved: None,
+                given: !in_doubt,
+                takes_turn: takes_turn && !in_doubt,
+            };
+            if s3
+                .put_if_match(
+                    &lock_key,
+                    serde_json::to_vec(&handoff).unwrap(),
+                    &cur_etag,
+                )
+                .is_ok()
+            {
+                ok = true;
+                break;
+            }
+        }
+        let mut g = arc.lock();
+        g.lease_held_until = None;
+        g.lease_etag = None;
+        if ok {
+            g.lease_handoffs += 1;
+            g.lease_wanted = None;
+        }
+        ok
+    }
 }
 
 /// Immediately release `{prefix}/write_lock.json` if owned by this process (called on graceful
 /// shutdown / `flush_all_open_dbs`) so an overlapping container takes over without waiting for TTL.
 fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
+    let_a_handover_end(inner);
     release_write_lease(inner.lock());
+}
+
+/// The last connection was closed, so another container shouldn't have to wait until the lease runs out.
+fn release_write_lease_if_nobody_is_there(inner: &Arc<Mutex<DbInner>>) {
+    if Arc::strong_count(inner) == 1 || inner.lock().is_left_behind() {
+        release_write_lease_unlocked(inner);
+    }
+}
+
+/// Everything is uploaded, and it gives the lease back itself. If the process ended before that, the others would have to
+/// wait until the lease runs out, and would take us for killed.
+///
+/// A shutdown comes here for every database, and once more for each of its hooks. All of them share the two seconds.
+fn let_a_handover_end(inner: &Arc<Mutex<DbInner>>) {
+    static LIMIT: PerProcess<SharedLimit> = PerProcess::new();
+    if !inner.lock().handing_over {
+        return;
+    }
+    let until = LIMIT.get_or_init(SharedLimit::default).until(Duration::from_secs(2), is_draining());
+    while inner.lock().handing_over && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// One time limit for whatever comes one after another. A process that ends has only one, however late a hook comes.
+#[derive(Default)]
+struct SharedLimit(Mutex<Option<(Instant, bool)>>);
+
+impl SharedLimit {
+    /// In a process that goes on: whoever comes this soon after its end still belongs to it, and gets no time any more.
+    const BELONGS: Duration = Duration::from_secs(2);
+
+    fn until(&self, limit: Duration, ends: bool) -> Instant {
+        let mut last = self.0.lock();
+        let now = Instant::now();
+        *last = last.filter(|(until, ended)| *ended == ends && (ends || now < *until + Self::BELONGS));
+        last.get_or_insert((now + limit, ends)).0
+    }
 }
 
 /// After a flush in a process that goes on. Others may have committed meanwhile, or be about to: they keep the lease
 /// until the next release, or a handover, which waits for them and uploads first.
 fn release_write_lease_unless_needed(inner: &Arc<Mutex<DbInner>>) {
+    if is_draining() {
+        let_a_handover_end(inner);
+    }
     let g = inner.lock();
     if is_draining() || !g.needs_write_lease() {
         release_write_lease(g);
@@ -12794,23 +13229,35 @@ fn release_write_lease(mut g: MutexGuard<'_, DbInner>) {
     if !held {
         return;
     }
-    if let Ok(obj) = s3.get_object(&lock_key)
-        && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
-            // With another epoch, a transaction has claimed the lease again since, and needs it.
-            && rec.owner == node_id && rec.epoch == epoch {
-                // In doubt: let it expire under our name, so the next owner sees an unclean takeover.
-                let has_yield = rec.yield_to.is_some() && !in_doubt;
-                let next_owner = if in_doubt { node_id } else { rec.yield_to.unwrap_or_default() };
-                let now = Utc::now().timestamp_millis();
-                let released = WriteLockRecord {
-                    owner: next_owner,
-                    epoch: rec.epoch.saturating_add(1),
-                    expires_at_ms: if has_yield { now + 4_000 } else { 0 },
-                    yield_to: None,
-                    owner_addr: None,
-                };
-                let _ = s3.put_if_match(&lock_key, serde_json::to_vec(&released).unwrap(), &obj.etag);
-            }
+    let started = Instant::now();
+    for _ in 0..RENEWAL_TRIES {
+        let Ok(obj) = s3.get_object(&lock_key) else { return };
+        let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body) else { return };
+        // With another epoch, a transaction has claimed the lease again since, and needs it.
+        if rec.owner != node_id || rec.epoch != epoch {
+            return;
+        }
+        // In doubt: let it expire under our name, so the next owner sees an unclean takeover.
+        let has_yield = rec.yield_to.is_some() && !in_doubt;
+        let next_owner = if in_doubt { node_id.clone() } else { rec.yield_to.unwrap_or_default() };
+        let now = Utc::now().timestamp_millis();
+        let released = WriteLockRecord {
+            owner: next_owner,
+            epoch: rec.epoch.saturating_add(1),
+            expires_at_ms: if has_yield { now + 4_000 } else { 0 },
+            yield_to: None,
+            owner_addr: None,
+            unsaved: None,
+            given: has_yield,
+            takes_turn: rec.takes_turn && has_yield,
+        };
+        match s3.put_if_match(&lock_key, serde_json::to_vec(&released).unwrap(), &obj.etag) {
+            // Somebody has written their wish into it meanwhile. Without another try, all of them would wait until it runs out.
+            Err(S3Error::PreconditionFailed(_)) => {}
+            Err(_) if started.elapsed() < Duration::from_secs(1) => {}
+            _ => return,
+        }
+    }
 }
 
 /// Acquire (or verify in-RAM ownership of) the distributed `{prefix}/write_lock.json` inside
@@ -12838,7 +13285,7 @@ fn ensure_write_lease_unlocked(
             g.writer_base_reset_gen = None;
         }
     };
-    let (s3, lock_key, node_id, advertise_addr, ttl_ms, ltx_prefix, start_after, base_txid, manifest_key, last_manifest_etag, pin_txid, held, look_first) = {
+    let (s3, lock_key, node_id, advertise_addr, ttl_ms, ltx_prefix, start_after, base_txid, manifest_key, last_manifest_etag, pin_txid, held, look_first, last_epoch, insist, stuck) = {
         let mut g = inner.lock();
         if let Some(owner) = g.writer_owner
             && owner != file_id {
@@ -12884,6 +13331,7 @@ fn ensure_write_lease_unlocked(
             g.writer_lock_level = g.writer_lock_level.max(ffi::SQLITE_LOCK_RESERVED);
             g.writer_base_commits = Some(g.commits);
             g.writer_base_reset_gen = Some(g.pager_reset_gen);
+            g.lease_unused_since = None;
             return Ok(());
         }
         let lease_is_valid = g.lease_held_until.is_some_and(|t| t > Instant::now());
@@ -12892,6 +13340,7 @@ fn ensure_write_lease_unlocked(
             g.writer_lock_level = g.writer_lock_level.max(ffi::SQLITE_LOCK_RESERVED);
             g.writer_base_commits = Some(g.commits);
             g.writer_base_reset_gen = Some(g.pager_reset_gen);
+            g.lease_unused_since = None;
             return Ok(());
         }
         if g.fenced && prev_lock >= ffi::SQLITE_LOCK_SHARED {
@@ -12905,6 +13354,8 @@ fn ensure_write_lease_unlocked(
             return Err(ffi::SQLITE_BUSY);
         }
         let look_again = g.look_again && prev_lock >= ffi::SQLITE_LOCK_SHARED;
+        let ttl_ms = g.write_lease_ttl_ms;
+        let insist = Wait::insists(&mut g.lease_wait, ttl_ms);
         // Reserve local writer slot while acquiring remote lease lock-free.
         g.writer_owner = Some(file_id);
         g.writer_lock_level = g.writer_lock_level.max(ffi::SQLITE_LOCK_RESERVED);
@@ -12928,6 +13379,9 @@ fn ensure_write_lease_unlocked(
             // Still ours: a look is enough. Another claim would get in the way of the renewal.
             (look_again && lease_is_valid).then_some(g.lease_epoch),
             look_again && !lease_is_valid,
+            g.lease_epoch,
+            insist,
+            g.is_stuck(),
         )
     };
 
@@ -12975,14 +13429,44 @@ fn ensure_write_lease_unlocked(
     }
 
     let req_started = Instant::now();
+    let claimant = Claimant { node_id: &node_id, advertise_addr: advertise_addr.as_deref(), ttl_ms, last_epoch, insist, stuck };
     let claim = match held {
-        Some(epoch) => LeaseClaim::Claimed { etag: String::new(), epoch, clean: true },
-        None => try_claim_or_request_yield(&s3, &lock_key, &node_id, advertise_addr.as_deref(), ttl_ms),
+        Some(epoch) => LeaseClaim::Claimed { etag: None, epoch, shared: false },
+        None => try_claim_or_request_yield(&s3, &lock_key, claimant, |last| {
+            let mut g = inner.lock();
+            g.unclean_takeover = true;
+            let db = g.prefix.trim_matches('/').to_string();
+            // It has run out, and the owner itself wrote down that commits wait there. Without that, a healthy process can
+            // just have been too slow. One that ends gives the lease back, even if it isn't sure about its last upload.
+            let last = last.filter(|last| last.expires_at_ms != 0 && g.sync_mode == SyncMode::Batched);
+            drop(g);
+            if let Some((last, unsaved)) = last.and_then(|last| Some((last, last.unsaved.filter(|n| *n > 0)?))) {
+                let line = format!(
+                    "{db}: the process that had the write lease before ({}) hasn't given it back in time. It was \
+                     killed, can't reach the bucket, has had a transaction open for too long, or its clock is seconds \
+                     behind ours. Commits that said OK there and weren't uploaded may be lost. As far as we know: {unsaved}.",
+                    last.owner
+                );
+                say_on_stderr(&line, Instant::now());
+            }
+        }),
     };
     match claim {
-        LeaseClaim::Claimed { etag, epoch, clean } => {
-            if !clean {
-                inner.lock().unclean_takeover = true;
+        LeaseClaim::Claimed { etag, epoch, shared } => {
+            {
+                let mut g = inner.lock();
+                if shared {
+                    g.lease_shared_at = Some(Instant::now());
+                }
+                g.lease_wait = None;
+                // Even if it is over before it can be used. If somebody waits, that was our turn: claiming again and again
+                // would keep the lease from them for good.
+                g.lease_epoch = epoch;
+                if held.is_none() {
+                    g.lease_unused_since = Some(Instant::now());
+                    // Whoever waits has begun to only now: they may have had it in between.
+                    g.lease_wanted = None;
+                }
             }
             if prev_lock >= ffi::SQLITE_LOCK_SHARED {
                 // This connection ALREADY holds `SHARED` (or `RESERVED`) — e.g., an autocommit
@@ -13011,7 +13495,7 @@ fn ensure_write_lease_unlocked(
                     // Record the newly claimed lease so the immediate retry after `SHARED` unlocks
                     // catches up via `force_fence_catchup` and re-enters `RESERVED` in ~50 ns!
                     g.lease_held_until = Some(candidate);
-                    g.lease_etag = Some(etag);
+                    g.lease_etag = etag;
                     g.lease_epoch = epoch;
                     g.known_owner_id = Some(g.node_id.clone());
                     g.known_owner_addr = g.advertise_addr.clone();
@@ -13047,6 +13531,7 @@ fn ensure_write_lease_unlocked(
                 g.last_write_at = Some(Instant::now());
                 g.writer_base_commits = Some(g.commits);
                 g.writer_base_reset_gen = Some(g.pager_reset_gen);
+                g.lease_unused_since = None;
                 return Ok(());
             }
             let mut g = inner.lock();
@@ -13120,7 +13605,7 @@ fn ensure_write_lease_unlocked(
                 return Err(ffi::SQLITE_BUSY);
             }
             g.lease_held_until = Some(candidate);
-            g.lease_etag = Some(etag);
+            g.lease_etag = etag;
             g.lease_epoch = epoch;
             g.known_owner_id = Some(g.node_id.clone());
             g.known_owner_addr = g.advertise_addr.clone();
@@ -13144,18 +13629,42 @@ fn ensure_write_lease_unlocked(
             }
             g.writer_base_commits = Some(g.commits);
             g.writer_base_reset_gen = Some(g.pager_reset_gen);
+            g.lease_unused_since = None;
             Ok(())
         }
         LeaseClaim::Busy {
             owner_id,
             owner_addr,
+            unsaved,
+            given,
         } => {
             let mut g = inner.lock();
-            if owner_id.is_some() {
-                g.known_owner_id = owner_id;
+            let mut line = None;
+            if let Some(owner) = owner_id {
+                if owner != node_id {
+                    g.lease_shared_at = Some(Instant::now());
+                }
+                if owner != node_id && Wait::goes_on(&mut g.lease_wait, ttl_ms) {
+                    let why = match unsaved {
+                        _ if given => "it was given the lease and hasn't used it yet".to_string(),
+                        Some(n) if n > 0 => format!("commits that said OK there aren't uploaded yet ({n})"),
+                        _ => "it still writes, or has a transaction open".to_string(),
+                    };
+                    line = Some(format!(
+                        "{}: writes have been waiting for {} s for the write lease of another process ({owner}): {why}. \
+                         Reading goes on. Stopping that process ends the wait.",
+                        g.prefix.trim_matches('/'),
+                        ttl_ms / 1000,
+                    ));
+                }
+                g.known_owner_id = Some(owner);
                 g.known_owner_addr = owner_addr;
             }
             release_tentative_writer(&mut g);
+            drop(g);
+            if let Some(line) = line {
+                say_on_stderr(&line, Instant::now());
+            }
             Err(ffi::SQLITE_BUSY)
         }
         LeaseClaim::Error => {
@@ -13303,7 +13812,11 @@ fn ensure_global_bg_workers_started() {
                             }
                             GlobalBgTask::LeasePoll(arc, flag) => {
                                 let _guard = AtomicClearGuard(flag);
-                                let _ = poll_write_lease_unlocked(&arc);
+                                if let Some(handover) = poll_write_lease(&arc) {
+                                    // It waits for uploads. This thread has other leases to renew, and this one.
+                                    let thread = std::thread::Builder::new().name("litebucket-bg-handover".into());
+                                    let _ = thread.spawn(move || handover.run());
+                                }
                             }
                             GlobalBgTask::StandbyPeerProbe(arc, flag) => {
                                 let _guard = AtomicClearGuard(flag);
@@ -13375,7 +13888,7 @@ fn ensure_global_scheduler_started() {
                     ) = {
                         // One database that keeps its lock during a slow request must not hold up
                         // the lease renewals of all others. Its own turn comes with the next pass.
-                        let Some(mut g) = arc.try_lock_for(Duration::from_millis(1)) else {
+                        let Some(mut g) = arc.try_lock_until(Instant::now() + Duration::from_millis(1)) else {
                             continue;
                         };
                         if g.paused_bg.load(Ordering::SeqCst) {
@@ -14341,6 +14854,8 @@ fn stats_from_inner(g: &DbInner) -> VfsStats {
         fenced_events: g.fenced_events,
         stale_pcache_blocks: g.stale_pcache_blocks,
         lease_handoffs: g.lease_handoffs,
+        lease_wait_ms: Wait::ms(&g.lease_wait),
+        lease_wanted_ms: Wait::ms(&g.lease_wanted),
         batched_fences: g.batched_fences,
         s3: g.s3.metrics_snapshot(),
     }
@@ -14354,6 +14869,9 @@ fn ensure_vfs_registered() {
 
 /// High-level handle to a SQLite database backed directly by S3/R2 LTX files with
 /// synchronous `If-None-Match: *` TXID fencing and lazy HTTP Range page faulting.
+///
+/// A forked child can't use a handle from before the fork. SQL on its connections returns an error there, but `flush`,
+/// `stats` and the other methods can wait forever, for a lock that a thread of the parent held. Open the database again.
 pub struct S3SqliteDb {
     reg_key: String,
     state: S3DbState,
@@ -14413,7 +14931,7 @@ impl DbInner {
             ra_streams: std::array::from_fn(|_| RaStream::default()),
             ra_seq: 0,
             compacting_in_flight: Arc::new(AtomicBool::new(false)),
-            flush_gate: Arc::new(FlushGate::new()),
+            flush_gate: Arc::default(),
             bg_flush_queued: Arc::new(AtomicBool::new(false)),
             lease_poll_in_flight: Arc::new(AtomicBool::new(false)),
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
@@ -14442,6 +14960,7 @@ impl DbInner {
             cold_scatter_warnings: 0,
             range_latency: RangeLatencyStats::default(),
             last_manifest_etag: None,
+            life: None,
             schema_shift: 0,
             last_manifest_db_checksum: None,
             dirty_pages: {
@@ -14459,6 +14978,7 @@ impl DbInner {
             staged_commits: 0,
             staged_since: None,
             unsettled_commits: Vec::new(),
+            no_upload: None,
             connection_commits: HashMap::new(),
             loss_unreported: false,
             max_unflushed_pages: opts.max_unflushed_pages,
@@ -14471,6 +14991,10 @@ impl DbInner {
             fenced: false,
             may_be_behind: false,
             seen_snapshot: None,
+            said_deleted: 0,
+            had_manifest: false,
+            next_start: Instant::now(),
+            empty_starts: 0,
             fenced_events: 0,
             stale_pcache_blocks: 0,
             lease_handoffs: 0,
@@ -14498,7 +15022,12 @@ impl DbInner {
             lease_held_until: None,
             lease_etag: None,
             lease_epoch: 0,
+            lease_unused_since: None,
+            handing_over: false,
             yielding: false,
+            lease_wait: None,
+            lease_wanted: None,
+            lease_shared_at: None,
             last_write_at: None,
             last_activity_at: Instant::now(),
             last_lease_poll: None,
@@ -15480,6 +16009,31 @@ impl Drop for S3SqliteDb {
 // Raw SQLite C-ABI VFS Implementation (`rusqlite::ffi`)
 // ============================================================================
 
+/// What SQLite has done since it asked for the size of the file. A rollback asks first, and then puts the old pages back. A COMMIT only asks if
+/// the last pages of the transaction are free again. Then it writes one page at the new end, and nothing after that.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum SinceTheSize {
+    #[default]
+    NotAsked,
+    Asked,
+    WroteTheEnd,
+    PutsBack,
+}
+
+impl SinceTheSize {
+    fn write(&mut self, behind_the_end: bool) {
+        *self = match self {
+            Self::NotAsked => Self::NotAsked,
+            Self::Asked if behind_the_end => Self::WroteTheEnd,
+            _ => Self::PutsBack,
+        };
+    }
+
+    fn is_a_rollback(self) -> bool {
+        matches!(self, Self::Asked | Self::PutsBack)
+    }
+}
+
 #[repr(C)]
 struct S3MainFile {
     base: ffi::sqlite3_file,
@@ -15494,14 +16048,22 @@ struct S3MainFile {
     schema_given: u32,
     /// The list of tables in it, see [`tables_on_page_1`]. `None`: SQLite has no page 1 yet.
     tables: Option<Option<u64>>,
-    sqlite_text: SqliteText,
     /// `PRAGMA locking_mode = EXCLUSIVE`
     exclusive: bool,
+    sqlite: HostSqlite,
+    /// Until SQLite tells whose file this is. Null if there is nothing to say about its name.
+    unclear: *mut UnclearName,
     /// SQLite synced again after a failed commit: to roll back, or because COMMIT was run again.
     /// Only a commit goes on to `SQLITE_FCNTL_COMMIT_PHASETWO`, which refuses it.
     synced_after_failure: bool,
     /// The last `xSync` was taken for the end of a rollback, and dropped pages. If it was a commit after all, phase two refuses it, too.
     taken_for_rollback: bool,
+    since_the_size: SinceTheSize,
+    /// The same COMMIT again has got its I/O error. What comes next is the rollback, whatever it looks like: if that never worked, this
+    /// connection would never read again.
+    refused_again: bool,
+    /// An `xSync` has saved the commit, and SQLite hasn't finished it yet. If another `xSync` comes before that, it takes it back.
+    waits_for_phase_two: bool,
     /// Change counter of the page 1 that SQLite works from: the last one it read or committed here.
     /// A commit writes page 1 with a higher one, and a rollback puts this one back.
     page1_counter: Option<u32>,
@@ -15511,13 +16073,17 @@ struct S3MainFile {
     /// This connection has committed since it last unlocked: `locking_mode = EXCLUSIVE`. Only then
     /// does SQLite commit without writing page 1.
     committed_since_unlock: bool,
+    /// See [`OpenDatabases`].
+    name: u64,
+    /// The next upload is a part of a commit with a super-journal.
+    has_super_journal: bool,
 }
 
 impl S3MainFile {
     /// Fail a `PRAGMA` with [`LOST_COMMIT`]. `az` is the argument of `SQLITE_FCNTL_PRAGMA`: SQLite shows
     /// the text in its first element, and frees it.
     unsafe fn lost_commit(&self, az: *mut *mut c_char) -> c_int {
-        unsafe { *az = (self.sqlite_text)(LOST_COMMIT.as_ptr()) };
+        unsafe { *az = (self.sqlite.text)(LOST_COMMIT.as_ptr()) };
         ffi::SQLITE_ABORT_ROLLBACK
     }
 }
@@ -15540,7 +16106,57 @@ fn flush_connection(file_id: usize, inner: &Arc<Mutex<DbInner>>) -> Result<bool,
 #[repr(C)]
 struct MemFile {
     base: ffi::sqlite3_file,
-    data: *mut Vec<u8>,
+    data: *mut MemData,
+}
+
+/// A journal or a temporary file.
+#[derive(Default)]
+struct MemData {
+    bytes: Vec<u8>,
+    /// SQLite has written the name of a super-journal into it. A rollback reads no further than that.
+    has_name: bool,
+    /// It is a super-journal.
+    is_super: bool,
+}
+
+/// The databases that SQLite has open through us, by their full names, and how often.
+struct OpenDatabases;
+
+impl OpenDatabases {
+    fn all() -> &'static Mutex<HashMap<u64, usize>> {
+        static ALL: PerProcess<Mutex<HashMap<u64, usize>>> = PerProcess::new();
+        ALL.get_or_init(Default::default)
+    }
+
+    fn key(name: &[u8]) -> u64 {
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(name, &mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    }
+
+    /// Returns its key.
+    fn opened(z_name: *const c_char) -> u64 {
+        let key = Self::key(unsafe { CStr::from_ptr(z_name) }.to_bytes());
+        *Self::all().lock().entry(key).or_default() += 1;
+        key
+    }
+
+    fn closed(key: u64) {
+        if let std::collections::hash_map::Entry::Occupied(mut times) = Self::all().lock().entry(key) {
+            *times.get_mut() -= 1;
+            if *times.get() == 0 {
+                times.remove();
+            }
+        }
+    }
+
+    /// Whether this is what SQLite writes into a super-journal for one of them: the full name of its journal. A local file can have the same name.
+    /// Then its journal is on the disk now, and ours never is. In doubt: no.
+    fn has_journal(written: &[u8]) -> bool {
+        let Some(name) = written.strip_suffix(b"-journal\0") else { return false };
+        let on_disk = || std::str::from_utf8(&written[..written.len() - 1]).map_or(true, |journal| Path::new(journal).try_exists().unwrap_or(true));
+        Self::all().lock().contains_key(&Self::key(name)) && !on_disk()
+    }
 }
 
 static MAIN_IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
@@ -15594,7 +16210,11 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let file_id = file as usize;
         let f = unsafe { &mut *(file as *mut S3MainFile) };
+        if !f.unclear.is_null() {
+            drop(unsafe { Box::from_raw(std::mem::replace(&mut f.unclear, ptr::null_mut())) });
+        }
         if !f.state.is_null() {
+            OpenDatabases::closed(f.name);
             let state = unsafe { Box::from_raw(f.state) };
             f.state = ptr::null_mut();
             if !state.made_in.is_this_process() {
@@ -15640,11 +16260,10 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
             } else {
                 let_go_if_saved(&state.inner);
             }
-            // If this was the last open handle referencing this DB state, release `write_lock.json`
-            // immediately so another container doesn't wait for lease TTL!
-            if Arc::strong_count(&state.inner) == 1 {
-                release_write_lease_unlocked(&state.inner);
-            }
+            // Without this connection.
+            let inner = Arc::clone(&state.inner);
+            drop(state);
+            release_write_lease_if_nobody_is_there(&inner);
         }
         ffi::SQLITE_OK
     }))
@@ -15670,6 +16289,10 @@ unsafe extern "C" fn main_read(
             return ffi::SQLITE_IOERR_READ;
         }
         let state = unsafe { &*f.state };
+        // Otherwise its lock has been checked. SQLite takes none with `?nolock=1`.
+        if f.lock_level == ffi::SQLITE_LOCK_NONE && unsafe { may_not_use(f) } {
+            return ffi::SQLITE_CANTOPEN;
+        }
         let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, i_amt as usize) };
         let is_header_version_probe = i_ofst == 24 && i_amt == 16;
 
@@ -15980,6 +16603,10 @@ unsafe extern "C" fn main_write(
             return ffi::SQLITE_IOERR_WRITE;
         }
         let state = unsafe { &*f.state };
+        // With a shared cache and `locking_mode = EXCLUSIVE`, the lock can be that of another connection.
+        if unsafe { may_not_use(f) } {
+            return ffi::SQLITE_CANTOPEN;
+        }
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_WRITE;
         }
@@ -16000,11 +16627,10 @@ unsafe extern "C" fn main_write(
         if g.pin_txid.is_some() {
             return ffi::SQLITE_READONLY;
         }
-        if g.sync_mode == SyncMode::Batched && g.fenced {
-            return ffi::SQLITE_READONLY;
-        }
+        f.since_the_size.write((i_ofst as u64) >= u64::from(g.effective_pages_for(false)) * g.page_size as u64);
         if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
-            // Ignore rollback page restorations after a failed xSync so local state stays pristine.
+            // Ignore rollback page restorations after a failed xSync so local state stays pristine. In batched mode, that
+            // sync has also fenced us. An error here would end the rollback, and SQLite would keep the failed pages.
             let pgno = (i_ofst as u64 / g.page_size.max(1) as u64) as u32 + 1;
             if g.has_page(pgno, &src) {
                 g.lost_pages.remove(&pgno);
@@ -16079,12 +16705,9 @@ unsafe extern "C" fn main_truncate(
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_TRUNCATE;
         }
-        let should_sync = {
+        {
             let mut g = state.inner.lock();
             if g.pin_txid.is_some() {
-                return ffi::SQLITE_READONLY;
-            }
-            if g.sync_mode == SyncMode::Batched && g.fenced {
                 return ffi::SQLITE_READONLY;
             }
             if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
@@ -16098,19 +16721,14 @@ unsafe extern "C" fn main_truncate(
                 return ffi::SQLITE_IOERR_TRUNCATE;
             }
             let new_pages = (size as usize).div_ceil(g.page_size) as u32;
+            if g.dirty_pages.is_empty() && new_pages <= g.effective_pages_for(false) {
+                // Too late for the last commit, which has taken its size from page 1. Or SQLite takes that commit back, because
+                // the one of another database has failed: then its last pages have to stay.
+                // Not noted either if the size is the same, as with small pages: the next commit would take it for its own.
+                return ffi::SQLITE_OK;
+            }
             g.pending_truncate_pages = Some(new_pages);
             g.dirty_pages.retain_up_to(new_pages);
-            // SQLite `VACUUM` (in rollback-journal mode) writes compacted pages, calls `xSync`,
-            // and THEN calls `xTruncate` right before `xUnlock` WITHOUT a second `xSync`!
-            // Persist post-`xSync` truncations immediately so the database actually shrinks in S3.
-            g.dirty_pages.is_empty() && new_pages < g.effective_pages_for(false)
-        };
-        if should_sync {
-            return match sync_commit_unlocked(&state.inner) {
-                Ok(()) => ffi::SQLITE_OK,
-                Err(VfsError::Fenced | VfsError::Backpressure) => ffi::SQLITE_BUSY,
-                Err(_) => ffi::SQLITE_IOERR_TRUNCATE,
-            };
         }
         ffi::SQLITE_OK
     }))
@@ -16130,10 +16748,19 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_FSYNC;
         }
+        // They only say something about this `xSync`.
+        let (rolls_back, takes_back_what_is_saved) = (std::mem::take(&mut f.since_the_size).is_a_rollback(), std::mem::take(&mut f.waits_for_phase_two));
+        let with_others = std::mem::take(&mut f.has_super_journal) && ONLY_OURS.get() != Some(true);
         let (page1, pages, look) = {
             let mut g = state.inner.lock();
             f.synced_after_failure = g.failed_sync_in_txn;
             f.taken_for_rollback = false;
+            let same_commit_again = g.failed_sync_in_txn && !rolls_back && !g.lost_pages.is_empty();
+            f.refused_again = same_commit_again && !f.refused_again && !g.mutant_hooks.accept_repeated_commit;
+            if f.refused_again {
+                // Its pages are gone. If this one said OK, SQLite would go on and save the other databases. Now it takes all of them back.
+                return ffi::SQLITE_IOERR_FSYNC;
+            }
             // The journal mode, for writing and for reading, and from byte 24 on the change counter.
             let mut bytes = [0; 10];
             let page1 = match g.dirty_pages.copy_slice_into(1, 18, &mut bytes) {
@@ -16147,12 +16774,22 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
                     return ffi::SQLITE_IOERR_FSYNC;
                 }
             };
+            if takes_back_what_is_saved && page1.is_some() {
+                // This part of the `COMMIT` is saved, but another database's isn't, and SQLite takes both back. A page 1 with an older counter
+                // can't be saved. With an I/O error, SQLite forgets its cache and reads again. (After "locked" it would go on with half of it, and
+                // crash.) Without page 1, below, the old pages are a commit like any other.
+                g.dirty_pages.clear();
+                g.pending_truncate_pages = None;
+                return ffi::SQLITE_IOERR_FSYNC;
+            }
             // (After a failed commit nothing is buffered, so nothing can be told from it.)
             let rollback = !g.failed_sync_in_txn
                 && !f.page1_wal
                 && match page1 {
-                    Some((counter, _)) => Some(counter) == f.page1_counter,
-                    None => !f.committed_since_unlock,
+                    // Or the page 1 from before the last commit: SQLite can take back a saved part once more before it reads. Its cache is empty
+                    // by then. If that failed, too, this connection would never read again.
+                    Some((counter, _)) => [counter, counter.wrapping_add(1)].map(Some).contains(&f.page1_counter),
+                    None => !f.committed_since_unlock || rolls_back && !takes_back_what_is_saved,
                 };
             if rollback && !g.mutant_hooks.take_rollback_for_commit {
                 // The end of a rollback: SQLite had written pages out and has put the old ones back.
@@ -16171,11 +16808,13 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
             warn_if_others_use_the_lease(s3.as_ref(), &lock_key);
         }
         let res = sync_commit_unlocked(&state.inner);
+        f.waits_for_phase_two = res.is_ok() && !f.synced_after_failure;
         if res.is_err() {
             let mut g = state.inner.lock();
-            let old_size = g.effective_pages_for(false); // page 1 has the size, so new pages need no entry
+            let old_size = g.effective_pages_for(false).max(1); // page 1 has the size, so new pages need no entry
             g.lost_pages = pages.into_iter().filter(|p| *p <= old_size).collect();
         }
+        let half_is_saved = PART_IS_SAVED.replace(PART_IS_SAVED.get() || f.waits_for_phase_two);
         match res {
             Ok(()) => {
                 if !f.synced_after_failure {
@@ -16186,8 +16825,16 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
                 }
                 ffi::SQLITE_OK
             }
-            Err(VfsError::Fenced | VfsError::Backpressure) => ffi::SQLITE_BUSY,
-            Err(_) => ffi::SQLITE_IOERR_FSYNC,
+            Err(e) => {
+                set_last_vfs_error(if half_is_saved { format!("{HALF_IS_SAVED} ({e})") } else { e.to_string() });
+                match e {
+                    // If a part is saved, the transaction must not stay open: the app would go on with that part, and save it again.
+                    // Neither if a local file can be a part of it. The name of the super-journal is in its journal by now, and what the app
+                    // changes there after that is never rolled back.
+                    VfsError::Fenced | VfsError::Backpressure if !half_is_saved && !with_others => ffi::SQLITE_BUSY,
+                    _ => ffi::SQLITE_IOERR_FSYNC,
+                }
+            }
         }
     }))
     .unwrap_or(ffi::SQLITE_IOERR_FSYNC)
@@ -16223,6 +16870,7 @@ unsafe extern "C" fn main_file_size(
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_FSTAT;
         }
+        f.since_the_size = SinceTheSize::Asked;
         let g = state.inner.lock();
         let is_writer = g.writer_owner == Some(file_id);
         let bytes = (g.effective_pages_for(is_writer) as i64).saturating_mul(g.page_size as i64);
@@ -16250,6 +16898,9 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
         }
         let prev = f.lock_level;
         let state = unsafe { &*f.state };
+        if unsafe { may_not_use(f) } {
+            return ffi::SQLITE_CANTOPEN;
+        }
         if state.is_inherited() {
             return ffi::SQLITE_MISUSE;
         }
@@ -16320,7 +16971,9 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     if g.apply_pending_refresh_if_idle() {
                         needs_reload_sync = true;
                     }
-                    if needs_reload_sync && g.pin_txid.is_none() {
+                    // After a refused commit it does that in the background, unless only this way brings the key, too.
+                    let new_key = g.starts_over() && g.has_open_key();
+                    if needs_reload_sync && g.pin_txid.is_none() && (new_key || !g.starts_over()) {
                         g.pending_refresh = None;
                         if let Err(e) = g.load_initial_index() {
                             set_last_vfs_error(format!("refresh before read failed: {e}"));
@@ -16328,17 +16981,21 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                             g.sync_fast_read();
                             return ffi::SQLITE_BUSY;
                         }
+                        g.fenced &= !new_key;
                     }
                 }
                 let force_fence_catchup = g.fenced
                     && ((g.sync_mode == SyncMode::Strict && g.auto_refresh_on_lock)
                         || g.write_lease_enabled);
-                let bg = if (g.auto_refresh_on_lock || force_fence_catchup)
+                // Without the lease, batched mode looks in the background: during an outage, reads must not wait for an answer.
+                let start_over = g.may_start_over_now();
+                let bg = if (g.auto_refresh_on_lock || force_fence_catchup || start_over)
                     && g.pin_txid.is_none()
                     && !g.has_staged()
                     && g.flushing_pages.is_empty()
                 {
-                    if (force_fence_catchup || g.refresh_interval_ms == 0) && idle_for_swap {
+                    let at_once = force_fence_catchup || (g.auto_refresh_on_lock && g.refresh_interval_ms == 0);
+                    if at_once && idle_for_swap {
                         if !needs_reload_sync
                             && let Err(e) = g.catch_up_inner_opts(force_fence_catchup)
                             && g.pending_refresh.is_some()
@@ -16346,17 +17003,14 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                             set_last_vfs_error(format!("refresh before read failed: {e}"));
                             return ffi::SQLITE_BUSY;
                         }
-                        None
-                    } else if force_fence_catchup || g.refresh_interval_ms == 0 {
+                        start_over.then(|| Arc::clone(&state.inner))
+                    } else if at_once {
                         // Another reader currently holds SHARED: fetch off-lock and defer swap
                         // until all readers unlock!
                         Some(Arc::clone(&state.inner))
                     } else {
-                        let due = g
-                            .last_refresh
-                            .map(|t| t.elapsed() >= Duration::from_millis(g.refresh_interval_ms))
-                            .unwrap_or(true);
-                        if due {
+                        let due = g.last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_millis(g.refresh_interval_ms));
+                        if start_over || due && !g.starts_over() {
                             g.last_refresh = Some(Instant::now());
                             Some(Arc::clone(&state.inner))
                         } else {
@@ -16414,6 +17068,10 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
         if e_lock <= ffi::SQLITE_LOCK_SHARED && !f.state.is_null() {
             f.synced_after_failure = false;
             f.taken_for_rollback = false;
+            f.refused_again = false;
+            if std::mem::take(&mut f.waits_for_phase_two) {
+                PART_IS_SAVED.set(false);
+            }
             let state = unsafe { &*f.state };
             if !state.made_in.is_this_process() {
                 return ffi::SQLITE_OK;
@@ -16421,6 +17079,9 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
             let trigger_bg = {
                 let mut g = state.inner.lock();
                 if g.writer_owner == Some(file_id) {
+                    // Its own commits don't make its pages stale, and nobody else could commit since it became the writer. With its
+                    // query still open, it may write again.
+                    f.shared_commits = g.commits;
                     g.writer_owner = None;
                     g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
                     g.writer_base_commits = None;
@@ -16495,19 +17156,32 @@ unsafe extern "C" fn main_file_control(
         {
             return ffi::SQLITE_MISUSE;
         }
-        // The connection has its file. In a shared cache, another connection can have opened it, which decides how all commit.
-        // Whoever wants `sync=strict` must not hear OK before the commit is uploaded. Not in a forked child that gets its
-        // parent's file: a thread of the parent may hold the lock. The child hears why at its first statement.
-        if op == ffi::SQLITE_FCNTL_PDB && SHARED_AND_STRICT.try_with(std::cell::Cell::take).unwrap_or(false) && !f.state.is_null() {
-            let state = unsafe { &*f.state };
-            if state.made_in.is_this_process() {
-                state.inner.lock().flush_max_pages = 1;
+        if op == ffi::SQLITE_FCNTL_PDB && !p_arg.is_null() {
+            unsafe { opened_by(f, p_arg.cast()) };
+            // The connection has its file. In a shared cache, another connection can have opened it, which decides how all commit.
+            // Whoever wants `sync=strict` must not hear OK before the commit is uploaded. Not in a forked child that gets its
+            // parent's file: a thread of the parent may hold the lock. The child hears why at its first statement.
+            if SHARED_AND_STRICT.try_with(std::cell::Cell::take).unwrap_or(false) && !f.state.is_null() {
+                let state = unsafe { &*f.state };
+                if state.made_in.is_this_process() {
+                    state.inner.lock().flush_max_pages = 1;
+                }
             }
+            return ffi::SQLITE_OK;
         }
         if op == ffi::SQLITE_FCNTL_SYNC && !p_arg.is_null() && !f.state.is_null() {
             // With a super-journal it is a commit, and SQLite ignores what phase two says.
+            f.has_super_journal = true;
             let failed = unsafe { &*f.state }.inner.lock().failed_sync_in_txn;
+            if failed && PART_IS_SAVED.get() {
+                set_last_vfs_error(HALF_IS_SAVED);
+            }
             return if failed { ffi::SQLITE_IOERR_FSYNC } else { ffi::SQLITE_OK };
+        }
+        if op == ffi::SQLITE_FCNTL_COMMIT_PHASETWO {
+            // (After a commit that makes the database smaller, SQLite has just asked for the size, too.)
+            (f.since_the_size, f.waits_for_phase_two) = (SinceTheSize::NotAsked, false);
+            PART_IS_SAVED.set(false);
         }
         if op == ffi::SQLITE_FCNTL_COMMIT_PHASETWO
             && std::mem::take(&mut f.synced_after_failure) | std::mem::take(&mut f.taken_for_rollback)
@@ -16694,11 +17368,13 @@ fn turns_sync_off(value: &str) -> bool {
 /// `locking_mode = EXCLUSIVE`, nothing else tells us that the rollback is over. If an empty transaction came next, its second commit
 /// phase would fail. A commit never asks between its `xSync` and that phase.
 ///
-/// Only for a rollback that we have recognized. After a `COMMIT` that has failed, SQLite may not have put everything back, and there the
-/// next commit has to fail.
+/// After a `COMMIT` that has failed, SQLite puts everything back by then, too: it finds its super-journal, and we refuse none of the pages.
 unsafe extern "C" fn main_sector_size(file: *mut ffi::sqlite3_file) -> c_int {
     if !file.is_null() {
-        unsafe { (*(file as *mut S3MainFile)).taken_for_rollback = false };
+        let f = unsafe { &mut *(file as *mut S3MainFile) };
+        // (The last one can have been the commit that takes a saved part back.)
+        (f.synced_after_failure, f.taken_for_rollback, f.waits_for_phase_two) = (false, false, false);
+        PART_IS_SAVED.set(false);
     }
     DEFAULT_PAGE_SIZE as c_int
 }
@@ -16720,8 +17396,11 @@ unsafe extern "C" fn mem_close(file: *mut ffi::sqlite3_file) -> c_int {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let f = unsafe { &mut *(file as *mut MemFile) };
         if !f.data.is_null() {
-            let _ = unsafe { Box::from_raw(f.data) };
+            let data = unsafe { Box::from_raw(f.data) };
             f.data = ptr::null_mut();
+            if data.is_super {
+                ONLY_OURS.set(None); // SQLite has asked for all uploads of this commit
+            }
         }
         ffi::SQLITE_OK
     }))
@@ -16745,7 +17424,7 @@ unsafe extern "C" fn mem_read(
         if f.data.is_null() {
             return ffi::SQLITE_IOERR_READ;
         }
-        let data = unsafe { &*f.data };
+        let data = &unsafe { &*f.data }.bytes;
         let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, i_amt as usize) };
         let start = i_ofst as usize;
         if start >= data.len() {
@@ -16781,9 +17460,23 @@ unsafe extern "C" fn mem_write(
         if f.data.is_null() {
             return ffi::SQLITE_IOERR_WRITE;
         }
-        let data = unsafe { &mut *f.data };
+        let journal = unsafe { &mut *f.data };
         let src = unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) };
         let start = i_ofst as usize;
+        if journal.is_super {
+            ONLY_OURS.set(Some(ONLY_OURS.get() != Some(false) && OpenDatabases::has_journal(src)));
+        }
+        if start == 0 {
+            journal.has_name = false; // the next transaction, or the end of this one
+        }
+        if SuperJournals::name_is_written(src) {
+            journal.has_name = true;
+        } else if journal.has_name && src.len() >= 512 {
+            // `COMMIT` has said "locked", and the app changes another page in the same transaction. A rollback wouldn't put that one back.
+            // With this error, SQLite rolls back now, and the page hasn't changed yet.
+            return ffi::SQLITE_IOERR_WRITE;
+        }
+        let data = &mut journal.bytes;
         let Some(end) = start.checked_add(src.len()) else {
             return ffi::SQLITE_IOERR_WRITE;
         };
@@ -16808,7 +17501,8 @@ unsafe extern "C" fn mem_truncate(
         if f.data.is_null() {
             return ffi::SQLITE_IOERR_TRUNCATE;
         }
-        let data = unsafe { &mut *f.data };
+        let journal = unsafe { &mut *f.data };
+        let data = &mut journal.bytes;
         data.truncate(size as usize);
         // Reclaim oversized heap allocations from large rollback journals / temp sorters so
         // pooled connections never pin 50-200 MB of dead `Vec` capacity in RSS forever.
@@ -16836,7 +17530,7 @@ unsafe extern "C" fn mem_file_size(
         if f.data.is_null() {
             return ffi::SQLITE_IOERR_FSTAT;
         }
-        let data = unsafe { &*f.data };
+        let data = &unsafe { &*f.data }.bytes;
         unsafe { *p_size = data.len() as i64 };
         ffi::SQLITE_OK
     }))
@@ -16960,6 +17654,8 @@ static DEFAULT_VFS_EXPLICIT: AtomicBool = AtomicBool::new(false);
 /// Register `"litebucket"` as the **default** SQLite VFS for this process (`make_default = 1`),
 /// so drivers like `sqlx-sqlite` / `laravel-rust` (which pass `vfs = NULL` to `sqlite3_open_v2`)
 /// transparently run all queries, transactions, and migrations directly over `litebucket` on S3/R2!
+///
+/// In `ATTACH` and `VACUUM INTO`, a local file then needs `file:/data/import.db?vfs=unix`.
 pub fn register_default_vfs() {
     static DEFAULT_INIT: Once = Once::new();
     DEFAULT_VFS_EXPLICIT.store(true, Ordering::Release);
@@ -17059,6 +17755,11 @@ unsafe extern "C" fn router_delete(
     if unsafe { is_litebucket_routed_path(z_name) } {
         return unsafe { vfs_delete(vfs, z_name, sync_dir) };
     }
+    if sync_dir != 0 {
+        // The first database is a local file, and this ends the commit. (Without `sync_dir`, the local one has rolled back, and one of ours
+        // still has to.)
+        SuperJournals::forget(z_name);
+    }
     let parent = unsafe { (*vfs).pAppData as *mut ffi::sqlite3_vfs };
     if !parent.is_null()
         && let Some(x_delete) = unsafe { (*parent).xDelete }
@@ -17076,6 +17777,10 @@ unsafe extern "C" fn router_access(
 ) -> c_int {
     if unsafe { is_litebucket_routed_path(z_name) } {
         return unsafe { vfs_access(vfs, z_name, flags, p_res_out) };
+    }
+    if !p_res_out.is_null() && SuperJournals::is_there(z_name) {
+        unsafe { *p_res_out = 1 };
+        return ffi::SQLITE_OK;
     }
     let parent = unsafe { (*vfs).pAppData as *mut ffi::sqlite3_vfs };
     if !parent.is_null()
@@ -17916,7 +18621,7 @@ fn open_dynamic_uri_state(
         ra_streams: std::array::from_fn(|_| RaStream::default()),
         ra_seq: 0,
         compacting_in_flight: Arc::new(AtomicBool::new(false)),
-        flush_gate: Arc::new(FlushGate::new()),
+        flush_gate: Arc::default(),
         bg_flush_queued: Arc::new(AtomicBool::new(false)),
         lease_poll_in_flight: Arc::new(AtomicBool::new(false)),
         refresh_in_flight: Arc::new(AtomicBool::new(false)),
@@ -17945,6 +18650,7 @@ fn open_dynamic_uri_state(
         cold_scatter_warnings: 0,
         range_latency: RangeLatencyStats::default(),
         last_manifest_etag: None,
+        life: None,
         schema_shift: 0,
         last_manifest_db_checksum: None,
         dirty_pages: DirtyPageBuffer::new_with_key(
@@ -17958,6 +18664,7 @@ fn open_dynamic_uri_state(
         staged_commits: 0,
         staged_since: None,
         unsettled_commits: Vec::new(),
+        no_upload: None,
         connection_commits: HashMap::new(),
         loss_unreported: false,
         max_unflushed_pages,
@@ -17970,6 +18677,10 @@ fn open_dynamic_uri_state(
         fenced: false,
         may_be_behind: false,
         seen_snapshot: None,
+        said_deleted: 0,
+        had_manifest: false,
+        next_start: Instant::now(),
+        empty_starts: 0,
         fenced_events: 0,
         stale_pcache_blocks: 0,
         lease_handoffs: 0,
@@ -17997,7 +18708,12 @@ fn open_dynamic_uri_state(
         lease_held_until: None,
         lease_etag: None,
         lease_epoch: 0,
+        lease_unused_since: None,
+        handing_over: false,
         yielding: false,
+        lease_wait: None,
+        lease_wanted: None,
+        lease_shared_at: None,
         last_write_at: None,
         last_activity_at: Instant::now(),
         last_lease_poll: None,
@@ -18155,6 +18871,196 @@ fn open_dynamic_uri_state(
     Ok(state)
 }
 
+/// `ATTACH '/data/import.db'` and `VACUUM INTO` use the VFS of their connection, so a local file ended up in the bucket,
+/// or was even taken for the database in `LITEBUCKET_PREFIX`: a `DELETE` meant for the file emptied production. So there
+/// the name has to say what is meant. An app may go on opening its own database by any name.
+///
+/// `xOpen` gets the same flags for both. Which one it is shows only right after it, see [`opened_by`].
+struct UnclearName {
+    /// All that SQLite gave us, and where it keeps that. No other file has the same address.
+    name: CString,
+    address: *const c_char,
+    /// What `ATTACH` and `VACUUM INTO` say: why they don't open it, or that it is a new database.
+    line: String,
+    is_refused: bool,
+    /// Where SQLite writes down which connection is using this file. Null if everybody may.
+    user: *const *mut ffi::sqlite3,
+    /// The one that has opened it as its own database, if it wasn't `ATTACH`.
+    opener: *mut ffi::sqlite3,
+}
+
+/// SQLite hands over the connection once the file is open, before it takes a lock (`SQLITE_FCNTL_PDB`). If this file isn't what
+/// the connection is being opened for, it comes from `ATTACH` or `VACUUM INTO`. If SQLite never tells, or a VFS on top of ours
+/// keeps it to itself, the file is open like any other.
+///
+/// Only the first call is about the connection that has opened the file. With a shared cache, others can get it later, and at that
+/// moment SQLite still has the one before them there. Asking about that one can wait for another thread for good.
+unsafe fn opened_by(f: &mut S3MainFile, user: *const *mut ffi::sqlite3) {
+    let Some(this) = (unsafe { f.unclear.as_mut() }).filter(|this| this.user.is_null()) else { return };
+    let db = unsafe { *user };
+    if db.is_null() {
+        return;
+    }
+    let is_own = unsafe { is_being_opened(&f.sqlite, db, &this.name) };
+    if this.is_refused {
+        (this.user, this.opener) = (user, if is_own { db } else { ptr::null_mut() });
+        return;
+    }
+    if !is_own {
+        say_again_after(A_MINUTE, &this.line);
+    }
+    drop(unsafe { Box::from_raw(std::mem::replace(&mut f.unclear, ptr::null_mut())) });
+}
+
+/// Whether the connection that is using this file now has got it from `ATTACH` or `VACUUM INTO`, with a name that isn't clear enough.
+/// Only while SQLite takes a lock, reads or writes: then it holds that connection. With a shared cache, the next one to use the file
+/// can be an app whose own database it is, so a refusal never holds for longer than this.
+unsafe fn may_not_use(f: &mut S3MainFile) -> bool {
+    let Some(this) = (unsafe { f.unclear.as_mut() }).filter(|this| !this.user.is_null()) else { return false };
+    let db = unsafe { *this.user };
+    if db.is_null() || unsafe { main_name(&f.sqlite, db) } == this.address {
+        return false;
+    }
+    if db == this.opener {
+        this.user = ptr::null(); // a VFS on top of ours has handed on a copy of the name, so nothing tells its connections apart
+        return false;
+    }
+    say_again_after(A_MINUTE, &this.line);
+    set_last_vfs_error(this.line.clone());
+    true
+}
+
+/// SQLite takes no lock for this answer.
+unsafe fn main_name(sqlite: &HostSqlite, db: *mut ffi::sqlite3) -> *const c_char {
+    unsafe { (sqlite.db_filename)(db, c"main".as_ptr()) }
+}
+
+/// SQLite gives the databases of a connection their names only once the first one is open, so until then it doesn't know "temp".
+/// Before 3.34, it can't be asked. There, the connection's main database has the name of this file, or none yet.
+unsafe fn is_being_opened(sqlite: &HostSqlite, db: *mut ffi::sqlite3, name: &CStr) -> bool {
+    match unsafe { (sqlite.txn_state)(db, c"temp".as_ptr()) } {
+        -2 => {
+            let main = unsafe { main_name(sqlite, db) };
+            main.is_null() || unsafe { CStr::from_ptr(main) } == name
+        }
+        state => state < 0,
+    }
+}
+
+fn is_our_address(path: &str) -> bool {
+    path.starts_with("litebucket://") || path.starts_with("s3ltx://")
+}
+
+/// Whether a name says that a database in the bucket is meant. Any other parameter can belong to a local file.
+fn names_the_bucket(path: &str, params: &HashMap<String, String>, vfs_is_read: bool) -> bool {
+    let has_prefix = params.get("prefix").is_some_and(|prefix| !prefix.trim().is_empty());
+    // `litebucket://acme` opens the database `litebucket:/acme`, so it doesn't say what it opens.
+    let has_vfs = params.contains_key("vfs") && !is_our_address(path);
+    !has_another_vfs(params, vfs_is_read) && (has_prefix || has_vfs || changes_no_database(params))
+}
+
+/// An overlay, which never writes to the database it is a copy of, or an older state, which can only be read. Only LiteBucket has
+/// these parameters.
+fn changes_no_database(params: &HashMap<String, String>) -> bool {
+    is_overlay(params) || params.contains_key("pin_txid")
+}
+
+/// Whether SQLite itself has read `vfs=` in the address. Its parameters stand behind the name, each with a zero at its end.
+unsafe fn sqlite_has_read_vfs(z_name: *const c_char) -> bool {
+    let next = |text: *const c_char| unsafe { text.add(CStr::from_ptr(text).to_bytes_with_nul().len()) };
+    let mut key = next(z_name);
+    while unsafe { *key } != 0 {
+        if unsafe { CStr::from_ptr(key) } == c"vfs" {
+            return true;
+        }
+        key = next(next(key));
+    }
+    false
+}
+
+/// Whoever writes another `vfs=` doesn't mean the bucket. But if SQLite has read it, it has chosen that VFS, and we are asked
+/// because it is on top of ours. It doesn't read `VFS=`.
+fn has_another_vfs(params: &HashMap<String, String>, vfs_is_read: bool) -> bool {
+    let is_read = |key: &str| key == "vfs" && vfs_is_read;
+    let is_ours = |vfs: &str| vfs == VFS_NAME || vfs == ROUTER_VFS_NAME;
+    params.iter().any(|(key, vfs)| key.eq_ignore_ascii_case("vfs") && !is_ours(vfs) && !is_read(key))
+}
+
+/// SQLite itself takes only a `file:` in lower case off, and only on some connections.
+fn without_file(name: &str) -> &str {
+    if name.get(..5).is_some_and(|start| start.eq_ignore_ascii_case("file:")) { &name[5..] } else { name }
+}
+
+fn ends_like_a_database(name: &str) -> bool {
+    let lower = name.trim_end().trim_end_matches(['/', '\\']).to_ascii_lowercase();
+    [".db", ".sqlite", ".sqlite3"].iter().any(|end| lower.ends_with(end))
+}
+
+/// Every name that `resolve_dynamic_prefix_from` takes for the database in `LITEBUCKET_PREFIX` has to be among them.
+fn looks_like_a_local_file(name: &str) -> bool {
+    let name = without_file(name.trim_start());
+    matches!(name.split(['/', '\\']).next(), Some("" | "." | ".."))
+        || name.starts_with('~')
+        || matches!(name.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+        || ends_like_a_database(name)
+}
+
+/// The messages only say what isn't opened and why. An address that they put together left out what else was in it, such as the
+/// overlay, and a `DELETE` there emptied production.
+const HOW_TO_ATTACH: &str = "https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md";
+
+/// Why `ATTACH` and `VACUUM INTO` don't open it. `name` is all that SQLite gave us, `path` the part before `?` and `;`. A name
+/// such as `backups/copy` is a database in the bucket, unless there is a file of that name on this machine.
+fn why_not_attach(name: &str, path: &str, params: &HashMap<String, String>, vfs_is_read: bool) -> Option<String> {
+    if names_the_bucket(path, params, vfs_is_read) {
+        // `file:queue.db?vfs=litebucket` is the database in the variable, and nobody would think so.
+        return ambiguous_with(path, params).map(|variable| format!("because {variable} is set, it doesn't say which database it means"));
+    }
+    let is_file = |name: &str| std::path::Path::new(name).is_file();
+    let looks_local = looks_like_a_local_file(path) || looks_like_a_local_file(name) || is_file(path) || is_file(name);
+    if is_our_address(path) {
+        Some("such an address is only for opening a database".into())
+    } else if name.starts_with("file:") && looks_local {
+        Some("it looks like a file on this machine, and this connection was opened without SQLITE_OPEN_URI, so it reads no addresses".into())
+    } else if looks_local || has_another_vfs(params, vfs_is_read) {
+        Some("it looks like a file on this machine, and this connection opens databases in the bucket".into())
+    } else {
+        None
+    }
+}
+
+/// The variable that decides which database a name means, if the name itself could mean another one.
+fn ambiguous_with(path: &str, params: &HashMap<String, String>) -> Option<&'static str> {
+    if changes_no_database(params) {
+        return None;
+    }
+    let used = std::cell::Cell::new(None);
+    let prefix = resolve_dynamic_prefix_from(path, params, |name| {
+        let value = env_non_empty(name)?;
+        used.set(["LITEBUCKET_PREFIX", "S3_PREFIX"].into_iter().find(|known| *known == name));
+        Some(value)
+    });
+    let itself = resolve_dynamic_prefix_from(path, params, |_| None);
+    used.get().filter(|_| prefix.is_ok_and(|prefix| itself.ok() != Some(prefix)))
+}
+
+const A_MINUTE: Duration = Duration::from_secs(60);
+
+/// Not more often than that: an app may try the same name again and again.
+fn say_again_after(pause: Duration, line: &str) {
+    static SAID: PerProcess<Mutex<HashMap<String, Instant>>> = PerProcess::new();
+    let now = Instant::now();
+    if is_due(&mut SAID.get_or_init(Mutex::default).lock(), line, now, pause) {
+        say_on_stderr(line, now + STDERR_WAIT);
+    }
+}
+
+/// Forgets the older ones: an app can attach another name for each customer, for months.
+fn is_due(said: &mut HashMap<String, Instant>, line: &str, now: Instant, pause: Duration) -> bool {
+    said.retain(|_, last| now.duration_since(*last) < pause);
+    !said.contains_key(line) && said.insert(line.to_string(), now).is_none()
+}
+
 unsafe extern "C" fn vfs_open(
     vfs: *mut ffi::sqlite3_vfs,
     z_name: *const c_char,
@@ -18172,7 +19078,8 @@ unsafe extern "C" fn vfs_open(
         let is_main = (flags & ffi::SQLITE_OPEN_MAIN_DB) != 0;
         if is_main && !z_name.is_null() {
             let name = unsafe { CStr::from_ptr(z_name) }.to_string_lossy();
-            if let Some(state) = registry().read().get(without_mark(&name)).cloned() {
+            let name = without_mark(&name); // the messages show it, and nobody has written the mark
+            if let Some(state) = registry().read().get(name).cloned() {
                 let init_gen = {
                     let g = state.inner.lock();
                     keep_temp_files_in_memory(&g);
@@ -18180,6 +19087,8 @@ unsafe extern "C" fn vfs_open(
                 };
                 let f = unsafe { &mut *(file as *mut S3MainFile) };
                 f.base.pMethods = &MAIN_IO_METHODS;
+                f.name = OpenDatabases::opened(z_name);
+                f.has_super_journal = false;
                 f.state = Box::into_raw(Box::new(state));
                 f.lock_level = ffi::SQLITE_LOCK_NONE;
                 f.shared_commits = 0;
@@ -18189,10 +19098,14 @@ unsafe extern "C" fn vfs_open(
                 f.schema_shift = 0;
                 f.schema_given = 0;
                 f.tables = None;
-                f.sqlite_text = sqlite_text_for(vfs);
                 f.exclusive = false;
+                f.sqlite = sqlite_for(vfs);
+                f.unclear = ptr::null_mut();
                 f.synced_after_failure = false;
                 f.taken_for_rollback = false;
+                f.since_the_size = SinceTheSize::NotAsked;
+                f.refused_again = false;
+                f.waits_for_phase_two = false;
                 f.page1_counter = None;
                 f.page1_wal = false;
                 f.committed_since_unlock = false;
@@ -18212,12 +19125,31 @@ unsafe extern "C" fn vfs_open(
                 // Allow `:memory:` / anonymous temp main DBs even when s3ltx is the default VFS!
                 let f = unsafe { &mut *(file as *mut MemFile) };
                 f.base.pMethods = &MEM_IO_METHODS;
-                f.data = Box::into_raw(Box::new(Vec::new()));
+                f.data = Box::into_raw(Box::default());
                 return ffi::SQLITE_OK;
             }
+            let vfs_is_read = flags & ffi::SQLITE_OPEN_URI != 0 && unsafe { sqlite_has_read_vfs(z_name) };
+            let prefix = resolve_dynamic_prefix_from(&path, &params, env_non_empty).unwrap_or_default();
+            let refusal = why_not_attach(name, &path, &params, vfs_is_read).map(|why| {
+                format!(
+                    "LiteBucket didn't open {name:?} for ATTACH or VACUUM INTO: {why}. Up to v0.8.3, that was the database {prefix:?} in \
+                     the bucket. What to write instead: {HOW_TO_ATTACH}"
+                )
+            });
             match open_dynamic_uri_state(&path, &params, flags & ffi::SQLITE_OPEN_READONLY != 0) {
                 Ok(state) => {
                     clear_last_vfs_error();
+                    let is_new = flags & ffi::SQLITE_OPEN_CREATE != 0 && state.inner.lock().current_txid == 0;
+                    let may_be_a_mistake = !names_the_bucket(&path, &params, vfs_is_read)
+                        || name.starts_with("file:") && !params.contains_key("prefix");
+                    let is_refused = refusal.is_some();
+                    let line = refusal.or_else(|| {
+                        (is_new && may_be_a_mistake).then(|| {
+                            format!("{name:?} is a new database in the bucket, {prefix:?}. For a file on this machine, see {HOW_TO_ATTACH}")
+                        })
+                    });
+                    let raw_name = unsafe { CStr::from_ptr(z_name) };
+                    let unclear = line.map(|line| UnclearName { name: raw_name.into(), address: z_name, line, is_refused, user: ptr::null(), opener: ptr::null_mut() });
                     if !p_out_flags.is_null() && state.inner.lock().pin_txid.is_some() {
                         unsafe {
                             *p_out_flags =
@@ -18231,6 +19163,8 @@ unsafe extern "C" fn vfs_open(
                     };
                     let f = unsafe { &mut *(file as *mut S3MainFile) };
                     f.base.pMethods = &MAIN_IO_METHODS;
+                    f.name = OpenDatabases::opened(z_name);
+                    f.has_super_journal = false;
                     f.state = Box::into_raw(Box::new(state));
                     f.lock_level = ffi::SQLITE_LOCK_NONE;
                     f.shared_commits = 0;
@@ -18240,10 +19174,14 @@ unsafe extern "C" fn vfs_open(
                     f.schema_shift = 0;
                     f.schema_given = 0;
                     f.tables = None;
-                    f.sqlite_text = sqlite_text_for(vfs);
                     f.exclusive = false;
+                    f.sqlite = sqlite_for(vfs);
+                    f.unclear = unclear.map_or(ptr::null_mut(), |name| Box::into_raw(Box::new(name)));
                     f.synced_after_failure = false;
                     f.taken_for_rollback = false;
+                    f.since_the_size = SinceTheSize::NotAsked;
+                    f.refused_again = false;
+                    f.waits_for_phase_two = false;
                     f.page1_counter = None;
                     f.page1_wal = false;
                     f.committed_since_unlock = false;
@@ -18267,17 +19205,107 @@ unsafe extern "C" fn vfs_open(
         // Journals / temp DBs live purely in RAM (zero ephemeral disk footprint!)
         let f = unsafe { &mut *(file as *mut MemFile) };
         f.base.pMethods = &MEM_IO_METHODS;
-        f.data = Box::into_raw(Box::new(Vec::new()));
+        let is_super = flags & ffi::SQLITE_OPEN_SUPER_JOURNAL != 0;
+        if is_super {
+            ONLY_OURS.set(None);
+        }
+        f.data = Box::into_raw(Box::new(MemData { is_super, ..MemData::default() }));
         ffi::SQLITE_OK
     }))
     .unwrap_or(ffi::SQLITE_CANTOPEN)
 }
 
+/// The files that tie a commit over several databases together, by the first of these. SQLite makes one, writes its name into every
+/// journal, and deletes it once all of them are saved. If one can't be saved, that database asks whether the file is still there before it rolls
+/// back. If it isn't, SQLite takes the commit for finished, and its cache keeps pages that were never saved.
+///
+/// A few names for each first database are enough: nobody else can begin a commit there before it has rolled back. Some stay behind: if a
+/// commit is run again, or if the first database is a local file, because then another VFS deletes it.
+#[derive(Default)]
+struct SuperJournals(HashMap<String, VecDeque<String>>);
+
+impl SuperJournals {
+    const KEPT: usize = 8;
+
+    fn all() -> &'static Mutex<Self> {
+        static ALL: PerProcess<Mutex<SuperJournals>> = PerProcess::new();
+        ALL.get_or_init(Default::default)
+    }
+
+    /// The first database, if this is such a name: `<database>-mj01234A9BC`, with random digits.
+    fn database_of(name: &str) -> Option<&str> {
+        let (database, end) = name.split_at_checked(name.len().checked_sub(12)?)?;
+        (end.starts_with("-mj") && end.as_bytes()[9] == b'9').then_some(database)
+    }
+
+    fn is_written(&mut self, name: &str) {
+        if let Some(database) = Self::database_of(name) {
+            let names = self.0.entry(database.into()).or_default();
+            if !names.iter().any(|there| there == name) {
+                names.push_back(name.into());
+            }
+            if names.len() > Self::KEPT {
+                names.pop_front();
+            }
+        }
+    }
+
+    fn deleted(&mut self, name: &str) {
+        if let Some(database) = Self::database_of(name)
+            && let Some(names) = self.0.get_mut(database)
+        {
+            names.retain(|there| there != name);
+            if names.is_empty() {
+                self.0.remove(database);
+            }
+        }
+    }
+
+    /// SQLite writes something into a journal. Returns whether that is the name of a super-journal, and remembers it.
+    ///
+    /// A page can end like that as well, if somebody has written it into a row. But every page has a zero in it, and a name has none.
+    fn name_is_written(written: &[u8]) -> bool {
+        if written.len() <= 12 || !written[written.len() - 12..].starts_with(b"-mj") || written.contains(&0) {
+            return false;
+        }
+        let Some(name) = std::str::from_utf8(written).ok().filter(|name| Self::database_of(name).is_some()) else { return false };
+        Self::all().lock().is_written(name);
+        true
+    }
+
+    fn is_there(z_name: *const c_char) -> bool {
+        !z_name.is_null() && Self::all().lock().has(&unsafe { CStr::from_ptr(z_name) }.to_string_lossy())
+    }
+
+    fn forget(z_name: *const c_char) {
+        if !z_name.is_null() {
+            Self::all().lock().deleted(&unsafe { CStr::from_ptr(z_name) }.to_string_lossy());
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        Self::database_of(name).and_then(|database| self.0.get(database)).is_some_and(|names| names.iter().any(|there| there == name))
+    }
+}
+
+const HALF_IS_SAVED: &str = "this database wasn't saved, but another one of the same COMMIT was: look at both before you run it again";
+
+// A commit over several databases: SQLite asks for the uploads of all of them, one after the other and in one thread, before it finishes the
+// first one. (Without destructors, these two are there until the thread is gone. It can end with a transaction that is still open.)
+thread_local! {
+    /// One database of this commit is saved.
+    static PART_IS_SAVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The super-journal of this commit only has names of databases that are open through us. `None`: there is none, it's empty, or another VFS
+    /// has made it, because the first database is a local file.
+    static ONLY_OURS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 unsafe extern "C" fn vfs_delete(
     _vfs: *mut ffi::sqlite3_vfs,
-    _z_name: *const c_char,
+    z_name: *const c_char,
     _sync_dir: c_int,
 ) -> c_int {
+    SuperJournals::forget(z_name);
     ffi::SQLITE_OK
 }
 
@@ -18293,7 +19321,7 @@ unsafe extern "C" fn vfs_access(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let exists = if !z_name.is_null() {
             let name = unsafe { CStr::from_ptr(z_name) }.to_string_lossy();
-            registry().read().contains_key(name.as_ref())
+            registry().read().contains_key(name.as_ref()) || SuperJournals::is_there(z_name)
         } else {
             false
         };
@@ -18623,6 +19651,102 @@ mod tests {
         conn.execute_batch("PRAGMA writable_schema = ON; UPDATE sqlite_schema SET rootpage = 2 WHERE name = 'i'").unwrap();
         conn.execute_batch("PRAGMA writable_schema = RESET").unwrap();
         assert!(is_sound(&mut conn, LOOK_FOR_A_MIX).is_err());
+    }
+
+    #[test]
+    fn a_super_journal_is_there_until_it_is_deleted() {
+        let mut there = SuperJournals::default();
+        let name = |database: &str, n: usize| format!("{database}-mj{n:06X}9AB");
+        there.is_written(&name("a", 1));
+        there.is_written(&name("b", 1));
+        for n in 2..=SuperJournals::KEPT {
+            there.is_written(&name("a", n)); // none of the others can be in the way of this many
+        }
+        assert!(there.has(&name("a", 1)) && there.has(&name("b", 1)) && !there.has(&name("a", 99)) && !there.has(&name("c", 1)));
+        there.is_written(&name("a", 50));
+        assert!(!there.has(&name("a", 1)) && there.has(&name("a", 50)) && there.has(&name("b", 1)));
+        there.deleted(&name("b", 1));
+        assert!(!there.has(&name("b", 1)) && !there.0.contains_key("b"), "nothing stays behind");
+        for other in ["", "a", "a-journal", "a-wal", "file-mj000001XAB", "-mj00000", "üüüüüü"] {
+            there.is_written(other);
+            assert!(!there.has(other), "{other}");
+        }
+    }
+
+    /// "Locked" is only possible if every name in the super-journal is certainly one of ours.
+    #[test]
+    fn a_name_in_a_super_journal_is_only_ours_without_a_doubt() {
+        let file = std::env::temp_dir().join(format!("one-of-ours-{}", uuid::Uuid::new_v4()));
+        let (name, journal) = (file.display().to_string(), format!("{}-journal", file.display()));
+        let z_name = CString::new(name.clone()).unwrap();
+        let has = |written: &str| OpenDatabases::has_journal(written.as_bytes());
+        let written = format!("{journal}\0");
+        assert!(!has(&written), "nobody has it open");
+        let key = OpenDatabases::opened(z_name.as_ptr());
+        OpenDatabases::opened(z_name.as_ptr());
+        assert!(has(&written));
+        assert!(!has(&journal) && !has(&format!("{name}\0")) && !has(&format!("{name}-other-journal\0")) && !has("") && !has("\0"), "not a name of ours");
+        std::fs::write(&journal, "a local file has the same name").unwrap();
+        assert!(!has(&written), "it can be the journal of a local file");
+        std::fs::remove_file(&journal).unwrap();
+        OpenDatabases::closed(key);
+        assert!(has(&written), "one connection still has it open");
+        OpenDatabases::closed(key);
+        assert!(!has(&written), "it is closed");
+
+        let db = S3SqliteDb::open_with_store(Arc::new(MemStore::default()), S3VfsOptions::new("one-of-ours")).unwrap();
+        let written = format!("{}-journal\0", db.conn().path().unwrap());
+        assert!(has(&written));
+        drop(db);
+        assert!(!has(&written), "its last connection is closed");
+    }
+
+    /// SQLite copies the old pages into its journal, with whatever people have written into a row. We must not remember them.
+    #[test]
+    fn a_page_that_ends_like_the_name_of_a_super_journal_does_not_stay_in_memory() {
+        let db = S3SqliteDb::open_with_store(Arc::new(MemStore::default()), S3VfsOptions::new("looks-like-a-name")).unwrap();
+        let mut rows = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+            SELECT i, '' FROM n;".to_string();
+        // Each text fills a page of its own to the last byte, and the next one replaces it there.
+        let part = "-mj0123449AB";
+        for n in 0..=10 {
+            rows += &format!("UPDATE t SET v = '12345{}' || printf('%012d', {n}000 + id) || '{}';", part.repeat(100), part.repeat(280));
+        }
+        db.conn().execute_batch(&rows).unwrap();
+        let there = SuperJournals::all().lock();
+        let from_a_page = there.0.values().flatten().filter(|name| name.ends_with(part)).count();
+        assert_eq!(from_a_page, 0, "of 10,000 rows");
+    }
+
+    /// Laravel makes our router the default VFS. If the first database is a local file, SQLite asks there, also for ours.
+    #[test]
+    fn behind_the_router_a_super_journal_is_there_as_well() {
+        let mut router: ffi::sqlite3_vfs = unsafe { std::mem::zeroed() };
+        let mut ask = |name: &CStr| {
+            let mut there = -1;
+            assert_eq!(unsafe { router_access(&mut router, name.as_ptr(), ffi::SQLITE_ACCESS_EXISTS, &mut there) }, ffi::SQLITE_OK);
+            there
+        };
+        let name = c"/srv/app/local.db-mj0A1B2C9FF";
+        assert_eq!(ask(name), 0);
+        SuperJournals::name_is_written(name.to_bytes());
+        assert_eq!((ask(name), ask(c"/srv/app/local.db-mj0A1B2C9F0")), (1, 0));
+    }
+
+    /// The local file rolls back first and deletes it, without a sync. Ours still has to ask. If the commit is over, it is really gone.
+    #[test]
+    fn behind_the_router_only_the_end_of_the_commit_deletes_a_super_journal() {
+        unsafe extern "C" fn deletes(_: *mut ffi::sqlite3_vfs, _: *const c_char, _: c_int) -> c_int {
+            ffi::SQLITE_OK
+        }
+        let mut local = ffi::sqlite3_vfs { xDelete: Some(deletes), ..unsafe { std::mem::zeroed() } };
+        let mut router = ffi::sqlite3_vfs { pAppData: (&raw mut local).cast(), ..unsafe { std::mem::zeroed() } };
+        let name = c"/srv/app/other.db-mj0A1B2C9FF";
+        SuperJournals::name_is_written(name.to_bytes());
+        assert_eq!(unsafe { router_delete(&mut router, name.as_ptr(), 0) }, ffi::SQLITE_OK);
+        assert!(SuperJournals::is_there(name.as_ptr()));
+        assert_eq!(unsafe { router_delete(&mut router, name.as_ptr(), 1) }, ffi::SQLITE_OK);
+        assert!(!SuperJournals::is_there(name.as_ptr()));
     }
 
     #[test]
@@ -19045,7 +20169,7 @@ mod tests {
         store.reset_metrics();
         db.conn().execute("INSERT INTO ev VALUES (1, 'instant')", []).unwrap();
         until("the upload begins", &|| store.metrics_snapshot().put_requests > 0);
-        until("it is done", &|| db.stats().staged_commits == 0 && !db.state.inner.lock().flush_gate.is_active());
+        until("it is done", &|| db.stats().staged_commits == 0 && db.state.inner.lock().flush_gate.try_lock().is_some());
 
         // The upload of the first one is held back until the nine others have said OK, and then they go up together. A COMMIT that
         // waits for it takes 20 seconds. So much time is no question of how busy the machine is.
@@ -19058,7 +20182,7 @@ mod tests {
             until("the upload begins", &|| store.metrics_snapshot().put_requests > 0);
         }
         store.put_delay_ms.store(0, Ordering::Relaxed);
-        until("everything is uploaded", &|| db.stats().staged_commits == 0 && !db.state.inner.lock().flush_gate.is_active());
+        until("everything is uploaded", &|| db.stats().staged_commits == 0 && db.state.inner.lock().flush_gate.try_lock().is_some());
         assert_eq!(store.metrics_snapshot().put_requests, 2, "the nine others didn't go up together");
 
         let cold = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("pipelined-flush")).unwrap();
@@ -19136,7 +20260,9 @@ mod tests {
         assert!(s3_prefix_exists_and_prefetch(store.as_ref(), "test-bucket", "inline-warm").unwrap());
         let (manifest_obj, prefetched_ltx) =
             take_prefetched_list("test-bucket", "inline-warm/").expect("prefetched list must be stashed");
-        assert!(manifest_obj.is_none());
+        // It only says that the database uses the main key. Nothing is compacted yet.
+        let manifest: SnapshotManifest = serde_json::from_slice(&manifest_obj.expect("the first commit settles the key").body).unwrap();
+        assert_eq!((manifest.snapshot_txid, manifest.wrapped_dek), (0, None));
         assert_eq!(prefetched_ltx.len(), 3);
         // Single-use: a second take must return None.
         assert!(take_prefetched_list("test-bucket", "inline-warm/").is_none());
@@ -19179,6 +20305,18 @@ mod tests {
             after_metrics.range_requests, boot_ranges,
             "first SELECT + L2 mirror must incur 0 post-boot S3 Range GETs"
         );
+
+        // Whoever opens it after such a look takes the manifest from there. It is only asked for once, next to the commits: is there a newer one?
+        assert!(s3_prefix_exists_and_prefetch(store.as_ref(), "test-bucket", "inline-warm").unwrap());
+        store.reset_metrics();
+        {
+            let mut g = reader.state.inner.lock();
+            g.s3_bucket = "test-bucket".into();
+            g.load_initial_index().unwrap();
+            assert!(g.manifest_dek_persisted && g.manifest_wrapped_dek.is_none(), "it says that the database uses the main key");
+        }
+        assert_eq!(store.metrics_snapshot().get_requests, 1);
+        assert!(take_prefetched_list("test-bucket", "inline-warm/").is_none(), "the open has used it");
         drop(reader);
         let _ = std::fs::remove_dir_all(&tmp_cache);
     }
@@ -19497,6 +20635,9 @@ mod tests {
             expires_at_ms: Utc::now().timestamp_millis() + 30_000,
             yield_to: None,
             owner_addr: Some("http://10.0.1.10:8080".into()),
+            unsaved: None,
+            given: false,
+            takes_turn: false,
         };
         let _ = store
             .put_object(&lock_key, serde_json::to_vec(&live_rec).unwrap())
@@ -19531,6 +20672,9 @@ mod tests {
             expires_at_ms: Utc::now().timestamp_millis() - 5_000,
             yield_to: None,
             owner_addr: Some("http://10.0.1.10:8080".into()),
+            unsaved: None,
+            given: false,
+            takes_turn: false,
         };
         let _ = store
             .put_object(&lock_key, serde_json::to_vec(&expired_rec).unwrap())
@@ -20878,6 +22022,9 @@ mod tests {
             expires_at_ms: Utc::now().timestamp_millis() + 60_000,
             yield_to: None,
             owner_addr: Some("http://[::ffff:169.254.169.254]".into()),
+            unsaved: None,
+            given: false,
+            takes_turn: false,
         };
         store
             .put_object("ssrf-lock/write_lock.json", serde_json::to_vec(&poisoned).unwrap())
@@ -21159,6 +22306,129 @@ mod tests {
         assert_eq!(empty_path_pfx, "fallback/s3");
     }
 
+    /// With a shared cache, `ATTACH` and an app that opens its own database can use the same file at the same time.
+    #[test]
+    fn a_refusal_is_only_for_whoever_it_was_made_for() {
+        unsafe extern "C" fn is_opening(_: *mut ffi::sqlite3, _: *const c_char) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn has_opened(_: *mut ffi::sqlite3, _: *const c_char) -> c_int {
+            0
+        }
+        unsafe extern "C" fn nobody_may_ask(_: *mut ffi::sqlite3, _: *const c_char) -> c_int {
+            panic!("this can wait for another thread for good")
+        }
+        for (first, is_on_top) in [(has_opened as unsafe extern "C" fn(_, _) -> _, false), (is_opening, false), (is_opening, true)] {
+            let app = S3SqliteDb::open_with_store(Arc::new(MemStore::default()), S3VfsOptions::new("shop/main")).unwrap();
+            app.conn().execute_batch("CREATE TABLE orders (id)").unwrap();
+            let rows = || app.conn().query_row("SELECT count(*) FROM orders", [], |r| r.get::<_, i64>(0));
+            let db = unsafe { app.conn().handle() };
+            let mut file: *mut S3MainFile = ptr::null_mut();
+            let found = unsafe { ffi::sqlite3_file_control(db, ptr::null(), ffi::SQLITE_FCNTL_FILE_POINTER, (&raw mut file).cast()) };
+            assert_eq!(found, ffi::SQLITE_OK);
+            let main = unsafe { own_db_filename(db, c"main".as_ptr()) };
+            let address = if is_on_top { c"a copy".as_ptr() } else { main };
+            let line = "a_refusal_is_only_for_whoever_it_was_made_for".to_string();
+            let name = UnclearName { name: c"import.sqlite3".into(), address, line, is_refused: true, user: ptr::null(), opener: ptr::null_mut() };
+            let unclear = Box::into_raw(Box::new(name));
+            unsafe { (*file).unclear = unclear };
+            let use_as = |address, opener| unsafe { ((*unclear).address, (*unclear).opener) = (address, opener) };
+            // What SQLite does right after `xOpen`, and again whenever another connection gets the same file.
+            let hand_over = |txn_state, user: &*mut ffi::sqlite3| {
+                let file = file; // the pointer, not a field of it
+                unsafe {
+                    (*file).sqlite.txn_state = txn_state;
+                    let control = (*(*file).base.pMethods).xFileControl.unwrap();
+                    control(file.cast(), ffi::SQLITE_FCNTL_PDB, ptr::from_ref(user).cast_mut().cast())
+                }
+            };
+            assert_eq!(hand_over(first, &db), ffi::SQLITE_OK);
+            assert_eq!(rows(), Ok(0), "the app can't use its own database");
+            if is_on_top {
+                assert!(unsafe { (*unclear).user.is_null() }, "nothing tells its connections apart");
+                continue;
+            }
+            // Then a connection with another main database uses it, and SQLite unlocks after a lock that has failed.
+            use_as(c"another file".as_ptr(), ptr::null_mut());
+            for _ in 0..3 {
+                assert!(rows().is_err(), "ATTACH reads what it may not have");
+            }
+            let write = unsafe { (*(*file).base.pMethods).xWrite.unwrap() };
+            assert_eq!(unsafe { write(file.cast(), [0u8; 4096].as_ptr().cast(), 4096, 0) }, ffi::SQLITE_CANTOPEN, "ATTACH writes");
+            use_as(main, ptr::null_mut());
+            assert_eq!(rows(), Ok(0), "the app can't use its own database any more");
+            let gone = ptr::dangling_mut::<ffi::sqlite3>();
+            assert_eq!(hand_over(nobody_may_ask, &gone), ffi::SQLITE_OK);
+            assert_eq!(rows(), Ok(0));
+        }
+    }
+
+    #[test]
+    fn a_line_is_said_once_a_minute_and_then_forgotten() {
+        let (mut said, start) = (HashMap::new(), Instant::now());
+        let mut is_due = |line: &str, second: u64| {
+            let due = is_due(&mut said, line, start + Duration::from_secs(second), A_MINUTE);
+            (due, said.len())
+        };
+        assert_eq!([is_due("a", 0), is_due("a", 59), is_due("b", 59)], [(true, 1), (false, 1), (true, 2)]);
+        // It counts from when it was said, not from the last try.
+        assert_eq!([is_due("a", 60), is_due("b", 60)], [(true, 2), (false, 2)]);
+        // A name for each customer, one per second, for two hours.
+        for second in 200..7_400 {
+            let (due, remembered) = is_due(&format!("customer {second}"), second);
+            assert!(due && remembered <= 60, "{second}: {remembered}");
+        }
+    }
+
+    /// What SQLite passes on for a plain name, and for one that it has read itself: `file:` is off then, and it hands over
+    /// the parameters separately, which comes to the same here.
+    #[test]
+    fn a_name_that_looks_like_a_local_file_needs_a_sign_of_the_bucket() {
+        let refused = |name: &str| {
+            let raw = std::ffi::CString::new(name).unwrap();
+            let (path, params) = unsafe { parse_uri_params(raw.as_ptr(), 0) }.unwrap();
+            // SQLite hasn't read anything of it.
+            !names_the_bucket(&path, &params, false) && why_not_attach(name, &path, &params, false).is_some()
+        };
+        for name in [
+            "/data/import.sqlite3", "/data/import", "./import", "../import", "~/import", ".\\import", "C:\\import", "c:/import",
+            "\\\\server\\import", "import.db", "backups/import.sqlite", "IMPORT.DB", "import.Sqlite3", "/data/x.db?mode=ro&cache=private",
+            " ./import", "import.db ", "import.db/", "import?vfs=unix", "import?VFS=unix", "import?vfs=", "x.db?vfs=unix&prefix=app/main", "a;b.db", "a?b.db",
+            "./a;b", "/data/x.db?_fk=1", "/data/x.db?readonly", "/data/x.db?VFS=litebucket", "/data/x.db?prefix=",
+            "x.db?sync=strict", "FILE:/data/x.db", "File:/data/import", " file:/data/x.db?vfs=unix", "sqlite:///data/x.db", "litebucket://acme",
+            "litebucket://acme?vfs=litebucket", "main?Vfs=unix&prefix=app/main",
+        ] {
+            assert!(refused(name), "{name} would be a database in the bucket");
+        }
+        for name in [
+            "app/main", "main", "backups/copy", "import.sqlite3-old", "a.b/c", "./db.sqlite3?vfs=litebucket", "/tenants/acme?vfs=litebucket",
+            "factory.sqlite3;prefix=factory/main?vfs=litebucket", "/x.db;prefix=app/main", "litebucket://app/x.db;prefix=app/x.db", "app/main?sync=strict",
+            "app/main?_fk=1", "x.db;prefix=app/main?vfs=litebucket-router", "litebucket://shop/main?overlay=/data/trial.lbo", "x.db?pin_txid=3", "x.db?at=5",
+        ] {
+            assert!(!refused(name), "{name} is meant to be in the bucket");
+        }
+        // Without our sign, no name at all reaches the database in LITEBUCKET_PREFIX.
+        let starts = ["", " ", "file:", "FILE:", "file://", "sqlite:", "./", "../", "/", "//", "~/", "C:/", "a/", "./a/", "a;", "a?", "./a;"];
+        let names = ["x", "x.db", "X.SQLITE3", "x.sqlite", "x.db3", "x.db-old", "x;y.db", "x?y.db", "ü.db", ".db", ".", ""];
+        let ends = [
+            "", " ", "/", "/.", "?", ";", "?&", "#y", "?vfs=unix", ";vfs=unix", "?vfs=", "?VFS=litebucket", "?mode=ro", "?mode=ro&vfs=unix", "?_fk=1",
+            "?x", ";x", "?prefix=", ";prefix= ", "?Prefix=y", "?sync=strict", "?shared", "?at=5", "?base=y", "?overlay=y", "?x=.db", ";x=./y",
+        ];
+        let production = |key: &str| (key == "LITEBUCKET_PREFIX").then(|| "production".to_string());
+        for (start, name, end) in starts.iter().flat_map(|s| names.iter().map(move |n| (s, n))).flat_map(|(s, n)| ends.map(|e| (s, n, e))) {
+            let name = format!("{start}{name}{end}");
+            let raw = std::ffi::CString::new(name.as_str()).unwrap();
+            let Ok((path, params)) = (unsafe { parse_uri_params(raw.as_ptr(), 0) }) else { continue };
+            if changes_no_database(&params) {
+                continue;
+            }
+            assert!(!names_the_bucket(&path, &params, false), "{name}");
+            let in_memory = path.is_empty() || path == ":memory:";
+            let goes_to = resolve_dynamic_prefix_from(&path, &params, production);
+            assert!(in_memory || refused(&name) || !goes_to.is_ok_and(|to| to == "production"), "{name}");
+        }
+    }
+
     #[test]
     fn resolve_dynamic_knobs_ignores_empty_env_and_trims_newlines() {
         let _lock = ENV_TEST_LOCK.lock();
@@ -21282,17 +22552,27 @@ mod tests {
             expires_at_ms: Utc::now().timestamp_millis() + 30_000,
             yield_to: Some("node-b".into()),
             owner_addr: None,
+            unsaved: None,
+            given: false,
+            takes_turn: false,
         };
         store
             .put_object("crit2/write_lock.json", serde_json::to_vec(&lock_rec).unwrap())
             .unwrap();
         let store_dyn: Arc<dyn BlockingObjectStore> = Arc::clone(&store) as Arc<dyn BlockingObjectStore>;
+        let claimant = |last_epoch| Claimant {
+            node_id: "node-a",
+            advertise_addr: None,
+            ttl_ms: 5_000,
+            last_epoch,
+            insist: true,
+            stuck: false,
+        };
         let claim = try_claim_or_request_yield(
             &store_dyn,
             "crit2/write_lock.json",
-            "node-a",
-            None,
-            5_000,
+            claimant(lock_rec.epoch),
+            |_| {},
         );
         assert!(
             matches!(claim, LeaseClaim::Busy { .. }),
@@ -21305,6 +22585,15 @@ mod tests {
             Some("node-b"),
             "CRIT-2: pending yield_to must NOT be cleared by owner"
         );
+        // The same, but we don't have it with that epoch: it was handed to us, and node-b wants it back before we have
+        // claimed it. It's our turn first, and the wish stays.
+        let claim = try_claim_or_request_yield(&store_dyn, "crit2/write_lock.json", claimant(1), |_| {
+            panic!("nobody was killed")
+        });
+        assert!(matches!(claim, LeaseClaim::Claimed { etag: None, epoch: 4, shared: true }));
+        let stored: WriteLockRecord =
+            serde_json::from_slice(&store.get_object("crit2/write_lock.json").unwrap().body).unwrap();
+        assert_eq!(stored.yield_to.as_deref(), Some("node-b"));
 
         // CRIT-2: ensure_write_lease_unlocked returns SQLITE_BUSY immediately while `g.yielding == true`
         let mut opts = S3VfsOptions::new("crit2");
@@ -22606,7 +23895,7 @@ mod tests {
     fn mem_truncate_reclaims_oversized_journal_heap_capacity() {
         let mut mf = MemFile {
             base: unsafe { std::mem::zeroed() },
-            data: Box::into_raw(Box::new(Vec::<u8>::with_capacity(4 * 1024 * 1024))),
+            data: Box::into_raw(Box::new(MemData { bytes: Vec::with_capacity(4 * 1024 * 1024), ..MemData::default() })),
         };
         let payload = vec![0x5Au8; 2 * 1024 * 1024];
         unsafe {
@@ -22619,16 +23908,16 @@ mod tests {
                 ),
                 ffi::SQLITE_OK
             );
-            assert!((*mf.data).capacity() >= 2 * 1024 * 1024);
+            assert!((*mf.data).bytes.capacity() >= 2 * 1024 * 1024);
             assert_eq!(
                 mem_truncate((&mut mf as *mut MemFile).cast(), 0),
                 ffi::SQLITE_OK
             );
-            assert_eq!((*mf.data).len(), 0);
+            assert_eq!((*mf.data).bytes.len(), 0);
             assert!(
-                (*mf.data).capacity() <= 128 * 1024,
+                (*mf.data).bytes.capacity() <= 128 * 1024,
                 "mem_truncate(0) must shrink oversized capacity, still {} bytes",
-                (*mf.data).capacity()
+                (*mf.data).bytes.capacity()
             );
             assert_eq!(mem_close((&mut mf as *mut MemFile).cast()), ffi::SQLITE_OK);
         }
@@ -24967,7 +26256,14 @@ mod tests {
         );
 
         // Handoff must now complete cleanly, draining A's staged commit BEFORE transferring lease!
-        assert!(handoff.join().unwrap(), "cooperative lease handoff must succeed");
+        // Which thread hands it off doesn't matter: the background one looks as well, and only one does it.
+        handoff.join().unwrap();
+        let owner = || serde_json::from_slice::<WriteLockRecord>(&store.get_object(&lock_key).unwrap().body).unwrap().owner;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while owner() != "peer-b" && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(owner(), "peer-b", "cooperative lease handoff must succeed");
         let verifier = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new(prefix)).unwrap();
         let cnt: i64 = verifier
             .conn()
@@ -26452,6 +27748,40 @@ mod tests {
         }
     }
 
+    /// When a connection is closed, the report of a lost commit moves from the database to the list of the process. A flush must
+    /// find it in one of the two at any moment.
+    #[test]
+    fn the_report_of_a_loss_is_never_nowhere() {
+        let mut opts = S3VfsOptions::new("report-on-its-way");
+        opts.sync_mode = SyncMode::Batched;
+        let db = S3SqliteDb::open_with_store(Arc::new(MemStore::default()), opts).unwrap();
+        let inner = Arc::clone(&db.state.inner);
+        inner.lock().loss_unreported = true;
+        assert!(hold_unsaved(&inner));
+        // While this test has the list, the report can't get there.
+        let list = lost_while_closed().lock();
+        let (mover, begun) = (Arc::clone(&inner), Arc::new(AtomicBool::new(false)));
+        let says = Arc::clone(&begun);
+        let closes = std::thread::spawn(move || {
+            says.store(true, Ordering::SeqCst);
+            let_go_if_saved(&mover);
+        });
+        while !begun.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < until {
+            if let Some(g) = inner.try_lock_until(Instant::now() + Duration::from_millis(5)) {
+                assert!(g.loss_unreported || list.contains(&place(&g)), "a flush would say OK now");
+            }
+        }
+        drop(list);
+        closes.join().unwrap();
+        assert!(!inner.lock().loss_unreported);
+        assert!(matches!(db.flush(), Err(VfsError::Fenced)), "nobody has said it");
+        assert!(db.flush().is_ok(), "it is said once");
+    }
+
     /// The variable and `tenant_key_id` of a connection. Its key is worked out only when somebody needs it.
     fn own_key(text: &str) -> OwnKey {
         OwnKey::new(KeyTexts([Some(text.to_string()), None]), None)
@@ -26543,5 +27873,69 @@ mod tests {
         let before = Arc::downgrade(&a.worked_out);
         drop((a, b));
         assert!(before.upgrade().is_none());
+    }
+
+    /// An application goes through a result set and changes each row on the same connection, one commit
+    /// per row. Returns the rows it saw, or what stopped it.
+    fn change_while_reading(conn: &Connection, change: &str) -> Result<Vec<(i64, String)>, String> {
+        let mut stmt = conn.prepare("SELECT id, v FROM t WHERE id <= 300 ORDER BY id").unwrap();
+        let mut query = stmt.query([]).unwrap();
+        let mut seen = Vec::new();
+        while let Some(row) = query.next().map_err(|e| format!("reading after {}: {e}", seen.len()))? {
+            let id: i64 = row.get(0).unwrap();
+            seen.push((id, row.get(1).unwrap()));
+            conn.execute(change, [id]).map_err(|e| format!("change {}: {e}", seen.len()))?;
+        }
+        Ok(seen)
+    }
+
+    /// Plain SQLite allows it, and gives the same rows and the same table.
+    #[test]
+    fn a_connection_writes_while_its_own_query_is_open() {
+        let table = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+             WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 400)
+             INSERT INTO t SELECT i, printf('%0400d', i) FROM s;";
+        let all = |conn: &Connection| {
+            let sum = "SELECT count(*), group_concat(id || v) FROM (SELECT * FROM t ORDER BY id)";
+            conn.query_row(sum, [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).unwrap()
+        };
+        let changes = [
+            "UPDATE t SET v = v || 'seen' WHERE id = ?1",
+            "UPDATE t SET v = hex(zeroblob(1500)) WHERE id = ?1 + 1",
+            "DELETE FROM t WHERE id = ?1 + 1",
+            "INSERT INTO t SELECT ?1 + 1000, 'new'",
+        ];
+        let mut wrong = Vec::new();
+        for change in changes {
+            let plain = Connection::open_in_memory().unwrap();
+            plain.execute_batch(table).unwrap();
+            let expected = change_while_reading(&plain, change);
+            for (sync_mode, write_lease, pooled) in [SyncMode::Strict, SyncMode::Batched]
+                .into_iter()
+                .flat_map(|sync| [false, true].map(|lease| (sync, lease)))
+                .flat_map(|(sync, lease)| [false, true].map(|pooled| (sync, lease, pooled)))
+            {
+                let store = Arc::new(MemStore::default());
+                let mut opts = S3VfsOptions::new("write-while-reading");
+                (opts.sync_mode, opts.write_lease) = (sync_mode, write_lease);
+                let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+                db.conn().execute_batch(table).unwrap();
+                let other = db.open_pooled_conn().unwrap();
+                let conn = if pooled { &other } else { db.conn() };
+                conn.busy_timeout(Duration::from_millis(100)).unwrap();
+                let got = change_while_reading(conn, change);
+                if got != expected {
+                    let said = got.map(|seen| format!("saw {} rows", seen.len()));
+                    wrong.push(format!("{sync_mode:?} lease={write_lease} pooled={pooled} `{change}`: {said:?}"));
+                    continue;
+                }
+                db.flush().unwrap();
+                let cold = S3SqliteDb::open_with_store(store, S3VfsOptions::new("write-while-reading")).unwrap();
+                for conn in [db.conn(), &other, cold.conn()] {
+                    assert_eq!(all(conn), all(&plain), "{sync_mode:?} lease={write_lease} pooled={pooled} `{change}`");
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} of 32: {wrong:#?}", wrong.len());
     }
 }

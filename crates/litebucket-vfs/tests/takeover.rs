@@ -345,17 +345,17 @@ fn the_lease_is_given_back_during_a_large_commit_that_lands_first() {
     gives_the_lease_back_during_a_commit(Busy::LargeCommit, true);
 }
 
-/// The price: one upload before the first COMMIT returns, and none after a clean hand-over.
+/// The price: the process before may not be gone, so each COMMIT waits for its own upload for ten seconds. After a clean hand-over, none does.
 #[test]
-fn only_the_first_commit_after_an_unclean_takeover_waits_for_its_upload() {
+fn after_an_unclean_takeover_each_commit_waits_for_its_upload() {
     let (clean, db, _) = first_process();
     drop(db);
-    for (bucket, waits) in [(clean, 0), (killed_process(), 1)] {
+    for (bucket, each) in [(clean, 0), (killed_process(), 1)] {
         let (new, _) = start(&bucket, SyncMode::Batched);
         let before = bucket.ltx_puts.load(SeqCst);
-        for v in ["b", "c", "d"] {
+        for (n, v) in ["b", "c", "d"].into_iter().enumerate() {
             insert(&new, v).unwrap();
-            assert_eq!(bucket.ltx_puts.load(SeqCst) - before, waits, "{v}");
+            assert_eq!(bucket.ltx_puts.load(SeqCst) - before, each * (n + 1), "{v}");
         }
     }
 }

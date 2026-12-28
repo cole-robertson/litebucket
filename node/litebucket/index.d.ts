@@ -3,6 +3,12 @@ import type { DatabaseSync } from 'node:sqlite';
 export const VFS_NAME: 'litebucket';
 
 export interface DatabaseUriOptions {
+  /**
+   * With `batched`, a commit says OK from memory and is uploaded a moment later. If the process dies
+   * during a fault of the bucket, commits that said OK can be lost: with the write lease, up to about 10 seconds of them, and
+   * without it, everything since the fault began. If you can't accept that, use `strict`. With the write lease,
+   * while another process writes to the same database, too, each commit is uploaded before it says OK.
+   */
   sync?: 'strict' | 'batched';
   ramCacheMb?: number;
   diskCacheMb?: number;

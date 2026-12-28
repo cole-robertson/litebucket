@@ -17,6 +17,8 @@ pub mod overlay_store;
 pub mod page_index;
 mod restore_base;
 pub mod runner;
+mod side_files;
+mod sync;
 pub mod vfs;
 pub mod wal_replicator;
 mod wip_copy;
@@ -80,7 +82,7 @@ pub use runner::SpeculativeRunner;
 pub use rusqlite;
 pub use vfs::overlay::{CREATE_ELSEWHERE, OverlayOptions, OverlaySession};
 pub use vfs::{
-    CompactGcReport, DEFAULT_HOTLIST_MAX_PAGES, DeepVerifyReport, DefaultVfsDefaults,
+    CompactGcReport, DEFAULT_HOTLIST_MAX_PAGES, DeepVerifyReport, DefaultVfsDefaults, HostSqlite,
     MAX_HOT_PAGE_RANGES, MAX_HOT_PAGES_TOTAL, OpenDbsStats, PullReport, PushIntegrityCheck, PushOptions,
     PushReport, RANGE_LATENCY_BUCKET_BOUNDS_MS, RangeLatencyStats, S3SqliteDb, S3VfsOptions,
     SnapshotManifest, SyncMode, VFS_NAME, VfsError, VfsMutantHooks, VfsStats, WarmupMode,

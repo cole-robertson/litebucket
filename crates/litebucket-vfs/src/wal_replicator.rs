@@ -30,19 +30,20 @@ use std::time::Instant;
 
 use chrono::Utc;
 use litebucket_cas::{BlockingObjectStore, S3Config, S3Error};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{EncryptionKey, sanitize_tenant_id};
 use crate::local_snapshot::{
-    LocalSnapshot, change_counter_of, committed_wal_frames, page_size_of, read_change_counter, read_db_header,
+    LocalSnapshot, UNREADABLE, change_counter_of, committed_wal_frames, page_size_of, read_change_counter, read_db_header, read_up_to,
 };
 use crate::ltx::{
     BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
-    encode_chunk_commit_ltx, encode_ltx_entries_with_key, page_checksum,
+    decode_ltx_pages_with_key, encode_chunk_commit_ltx, encode_ltx_entries_with_key, page_checksum,
 };
 use crate::ops::{discover_remote_head_with_store, list_own_files_after};
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
+use crate::side_files::SideFiles;
+use crate::sync::Mutex;
 use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, GrowingBucket, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, encode_hot_page_ranges, hotlist_enabled_from_env,
@@ -91,6 +92,20 @@ struct PersistedWalPosition {
     /// Older releases went on with SQLite's page numbers after a restore, also where the bucket counts in other pages.
     #[serde(default)]
     counts_our_pages: bool,
+    /// Which file this is about, see [`which_file`]. Up to v0.8.3, a position didn't say that. Then it counts as the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<(u64, u64)>,
+}
+
+/// Its number on the disk, and when it was created: a new file often gets the number of one that was just deleted.
+fn which_file(path: &Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    let created = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    #[cfg(unix)]
+    let number = std::os::unix::fs::MetadataExt::ino(&m);
+    #[cfg(not(unix))]
+    let number = 0;
+    Some((number, created.map_or(0, |t| t.as_nanos() as u64)))
 }
 
 /// Optional mutation-testing hooks for [`WalReplicator`] (always all-false in production).
@@ -432,7 +447,7 @@ pub fn real_path(path: &Path) -> PathBuf {
     }
 }
 
-fn beside_real_file(db_path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn beside_real_file(db_path: &Path, suffix: &str) -> PathBuf {
     let mut name = real_path(db_path).into_os_string();
     name.push(suffix);
     name.into()
@@ -736,6 +751,7 @@ pub(crate) fn prepare_unnamed_db(
         stamp_is_settled: true,
         follows_links: true,
         counts_our_pages: true,
+        file: which_file(file),
     };
     if let Err(e) = write_persisted_position_atomic(&wal_pos_path_for(db_path), &pos) {
         tracing::warn!(
@@ -970,6 +986,63 @@ impl AboutBroken {
     }
 }
 
+/// What a pass has to have uploaded, and hasn't, although it says that all is well. Whatever the reason is, it's a fault of ours, and
+/// without this nobody would notice.
+#[derive(Default)]
+struct Standstill {
+    looked: Option<Instant>,
+    /// Looks in a row that found one.
+    looks: u32,
+    /// How often the whole database was uploaded because of it, when the last time was, and how long that took.
+    whole_uploads: u64,
+    last: Option<(Instant, std::time::Duration)>,
+    said: Option<Instant>,
+    /// Why the last whole upload was refused, how the WAL began, and when that was.
+    refused: Option<(String, Vec<u8>, Instant)>,
+}
+
+impl Standstill {
+    const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+    /// So many looks in a row are no coincidence.
+    const LOOKS: u32 = 3;
+    /// If it comes back again and again, whole uploads take a tenth of the time at most.
+    const PAUSE: u32 = 10;
+    /// As long as it's the same WAL, a refused upload is only tried again after this time. That reads all of the WAL.
+    const TRY_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+    /// Why a whole upload was refused. `None` if it failed for another reason, such as the bucket.
+    fn refusal(e: &VfsError) -> Option<&str> {
+        match e {
+            VfsError::S3(S3Error::Config(why)) if why.contains(UNREADABLE) => Some(why),
+            _ => None,
+        }
+    }
+
+    /// It begins with what not to do. Whoever only reads the start of it must not lose the newest rows. The copy goes next to the database: in
+    /// a container, other folders are gone with it. Without an ending, nobody takes it for a database of the app, and each one has its own name.
+    /// If the disk is too small, SQLite leaves half a copy there, and the app can't write any more until somebody deletes it.
+    ///
+    /// If the `-wal` or `-shm` is another one, a new process only sees what can be read there. The app's process still has the old ones.
+    fn line(prefix: &str, db_path: &Path, why: &str, were_exchanged: bool) -> String {
+        const README: &str = "https://github.com/cole-robertson/litebucket#a-backup-that-stands-still";
+        if were_exchanged {
+            return format!(
+                "{prefix}: DON'T STOP OR RESTART ANYTHING YET, and don't open the database with another program, such as sqlite3. Somebody has \
+                 deleted or replaced its -wal or -shm file, so only the running app still sees the newest rows. Let the app itself make a copy, \
+                 in the process that is running now, and read this before you stop anything: {README}. The reason: {why}"
+            );
+        }
+        let quoted = |s: std::path::Display| s.to_string().replace('\'', r"'\''");
+        let folder = quoted(db_path.parent().unwrap_or(Path::new("/")).display());
+        let file = quoted(Path::new(db_path.file_name().unwrap_or_default()).display());
+        format!(
+            "{prefix}: DON'T STOP OR RESTART ANYTHING YET, the newest rows are only on this server. Copy them first. That needs clearly \
+             more free space than the database has, and the app can keep running: cd '{folder}' && c=copy-$(date +%s) && {{ sqlite3 './{file}' \
+             \"VACUUM INTO '$c'\" || {{ rm -f $c $c-journal; false; }}; }}. It's only good if it has the newest row that the app shows. \
+             Then, or if there's no sqlite3, read this before you stop anything: {README}. The reason: {why}"
+        )
+    }
+}
+
 struct Looking(Arc<AtomicBool>);
 
 impl Drop for Looking {
@@ -990,6 +1063,11 @@ pub struct WalReplicator {
     config: WalReplicatorConfig,
     current_txid: u64,
     last_commit_pages: u32,
+    /// The file that was uploaded last (`None`: this start doesn't know), and the one that this pass has found.
+    file: Option<(u64, u64)>,
+    found: Option<(u64, u64)>,
+    /// This start has found no position that fits the file. So the file may be another database than the one in the backup.
+    maybe_another: bool,
     last_wal_header: Option<WalHeader>,
     synced_wal_frames: usize,
     running_wal_cksum: (u32, u32),
@@ -1024,12 +1102,15 @@ pub struct WalReplicator {
     read_mark_active: bool,
     /// Commits up to this one can't be used, see [`Self::begin_anew`].
     begin_anew_after: Option<u64>,
+    /// What lay beside the database when `read_mark_conn` began to use it, see [`crate::side_files`].
+    side_files: Option<SideFiles>,
     /// For the line about a broken backup: the key of this database was made for this id.
     tenant_key_id: Option<String>,
     /// The look that is under way, when the last one began and at which txid, and what they have found.
     look: Option<Receiver<Broken>>,
     looked: Option<(Instant, u64)>,
     broken: Broken,
+    standstill: Standstill,
     /// All databases of a pool share this, and look one after the other: the passes come first.
     looking: Arc<AtomicBool>,
     /// Telemetry counters for testing & observability.
@@ -1103,6 +1184,9 @@ impl WalReplicator {
             config,
             current_txid: 0,
             last_commit_pages: 0,
+            file: None,
+            found: None,
+            maybe_another: false,
             last_wal_header: None,
             synced_wal_frames: 0,
             running_wal_cksum: (0, 0),
@@ -1122,10 +1206,13 @@ impl WalReplicator {
             read_mark_conn: None,
             read_mark_active: false,
             begin_anew_after: None,
+            side_files: None,
             tenant_key_id: None,
             look: None,
             looked: None,
             broken: Broken::default(),
+            // After a start, one look is enough. With `--once`, there is no second one.
+            standstill: Standstill { looks: Standstill::LOOKS - 1, ..Default::default() },
             looking: Arc::default(),
             full_sync_count: 0,
             delta_reset_sync_count: 0,
@@ -1291,7 +1378,8 @@ impl WalReplicator {
         }
     }
 
-    fn save_position(&self) {
+    fn save_position(&mut self) {
+        self.file = self.found;
         if !self.config.persist_position || self.current_txid == 0 {
             return;
         }
@@ -1318,6 +1406,7 @@ impl WalReplicator {
             stamp_is_settled: true,
             follows_links: true,
             counts_our_pages: true,
+            file: self.file,
         };
         if let Err(e) = write_persisted_position_atomic(&pos_path, &pos) {
             tracing::warn!(
@@ -1478,18 +1567,34 @@ impl WalReplicator {
         self.release_read_mark();
         if self.read_mark_conn.is_none() {
             self.read_mark_conn = open_local_sqlite_ro(&self.db_path).ok();
+            self.side_files = None;
         }
-        if let Some(ref conn) = self.read_mark_conn {
-            if conn.execute_batch("BEGIN DEFERRED;").is_ok() {
-                // Touching `sqlite_master` acquires the SHARED WAL read-mark immediately.
-                let _ = conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1;", [], |_| Ok(()));
-                self.read_mark_active = true;
-            } else {
-                // Connection became stale (e.g. file replaced); drop so next tick re-opens cleanly.
+        let Some(ref conn) = self.read_mark_conn else {
+            return;
+        };
+        let before = SideFiles::of(&self.db_path);
+        if conn.execute_batch("BEGIN DEFERRED;").is_err() {
+            // Connection became stale (e.g. file replaced); drop so next tick re-opens cleanly.
+            self.read_mark_conn = None;
+            return;
+        }
+        // Touching `sqlite_master` acquires the SHARED WAL read-mark immediately.
+        let _ = conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1;", [], |_| Ok(()));
+        // From now on, SQLite keeps these two. Before, there may have been no WAL.
+        if !self.side_files.is_some_and(|files| files.are_both_there()) {
+            if before.were_exchanged(&self.db_path) {
                 self.read_mark_conn = None;
-                self.read_mark_active = false;
+                return;
             }
+            self.side_files = Some(SideFiles::of(&self.db_path));
         }
+        self.read_mark_active = true;
+    }
+
+    /// Whether somebody has deleted or replaced the `-wal` or the `-shm` since our connection opened them. All of our connections go on with
+    /// the old ones then, and a program that opens the database now doesn't: see [`crate::side_files`]. Without such a connection, `false`.
+    fn side_files_were_exchanged(&self) -> bool {
+        self.read_mark_conn.is_some() && self.side_files.is_some_and(|files| files.were_exchanged(&self.db_path))
     }
 
     /// The connection stays open, although that costs about four files for each database (see [`crate::open_files`]). As long as we have
@@ -1928,13 +2033,111 @@ impl WalReplicator {
     /// - Uncontrolled WAL salt rotation / non-WAL file change: safely uploads full committed state
     ///   at `current_txid + 1` so the LTX chain & PITR history remain 100% lossless.
     ///
-    /// Looks now and then whether the backup can still be restored, see [`Self::is_broken`]. That never changes what is uploaded.
+    /// Looks now and then whether the backup can still be restored, see [`Self::is_broken`]. That never changes what is uploaded. And
+    /// whether it still goes on: if it doesn't, although each pass says so, the whole database is uploaded once. If that doesn't help, each
+    /// pass fails until it goes on.
     pub fn sync_once(&mut self) -> Result<WalSyncReport, VfsError> {
-        let result = self.sync_until_settled();
-        if result.is_ok() {
-            self.look_if_due();
+        if !self.given_path.exists() {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "local sqlite file not found: {}",
+                self.given_path.display()
+            ))));
+        }
+        self.follow_link();
+        if let Some((why, wal, at)) = &self.standstill.refused
+            && at.elapsed() < Standstill::TRY_AGAIN
+            && *wal == self.start_of_the_wal()
+        {
+            return Err(VfsError::S3(S3Error::Config(why.clone())));
+        }
+        let before = self.look_before_a_pass();
+        let mut result = self.sync_until_settled();
+        if let (Some((hdr, counted)), Ok(report)) = (before, &result) {
+            let report = report.clone();
+            result = self.look_after_a_pass(&hdr, counted, report);
+        }
+        match &result {
+            Ok(_) => self.look_if_due(),
+            // Also without a standstill, for example the very first upload. In the packages, nobody would see the error.
+            Err(e) => {
+                if let Some(why) = Standstill::refusal(e) {
+                    self.standstill.refused = Some((why.to_string(), self.start_of_the_wal(), Instant::now()));
+                    self.warn(why);
+                }
+            }
         }
         result
+    }
+
+    /// The line on stderr, every few minutes.
+    fn warn(&mut self, why: &str) {
+        if self.standstill.said.is_none_or(|at| at.elapsed() >= Broken::AGAIN) {
+            self.standstill.said = Some(Instant::now());
+            let line = Standstill::line(&self.prefix, &self.db_path, why, self.side_files_were_exchanged());
+            say_on_stderr(&line, Instant::now() + std::time::Duration::from_secs(1));
+        }
+    }
+
+    /// The header of the WAL, also if it's damaged. Nothing if there is no WAL.
+    fn start_of_the_wal(&self) -> Vec<u8> {
+        read_up_to(&wal_path_for(&self.db_path), WAL_HEADER_SIZE as u64).unwrap_or_default()
+    }
+
+    /// How many frames of this WAL are in the bucket.
+    fn uploaded_of(&self, hdr: &WalHeader) -> usize {
+        let is_ours = self.last_wal_header.as_ref().is_some_and(|ours| (ours.salt1, ours.salt2) == (hdr.salt1, hdr.salt2));
+        if is_ours { self.synced_wal_frames } else { 0 }
+    }
+
+    /// What SQLite counts in the WAL. Only every few seconds, and only if there is room for more than we have uploaded.
+    fn look_before_a_pass(&mut self) -> Option<(WalHeader, usize)> {
+        let every = self.config.look_every.unwrap_or(Standstill::LOOK_EVERY);
+        let is_due = self.standstill.looks >= Standstill::LOOKS || self.standstill.looked.is_none_or(|at| at.elapsed() >= every);
+        if !is_due {
+            return None;
+        }
+        self.standstill.looked = Some(Instant::now());
+        let has_room = |(hdr, len): &(WalHeader, u64)| {
+            *len >= (WAL_HEADER_SIZE + (self.uploaded_of(hdr) + 1) * (WAL_FRAME_HEADER_SIZE + hdr.page_size)) as u64
+        };
+        let Some((hdr, _)) = read_wal_header_and_len(&wal_path_for(&self.db_path)).filter(has_room) else {
+            self.standstill.looks = 0;
+            return None;
+        };
+        let counted = committed_wal_frames(&self.db_path).ok()?;
+        Some((hdr, counted))
+    }
+
+    /// After a pass that says that all is well, whatever SQLite counted before it has to be in the bucket. A commit that came since doesn't
+    /// matter, and if the WAL has started over since, all of it is in the main file, or the number belongs to another WAL.
+    fn look_after_a_pass(&mut self, hdr: &WalHeader, counted: usize, report: WalSyncReport) -> Result<WalSyncReport, VfsError> {
+        let is_the_same = read_wal_header_and_len(&wal_path_for(&self.db_path)).is_some_and(|(now, _)| now == *hdr);
+        if !is_the_same || self.uploaded_of(hdr) >= counted {
+            self.standstill.looks = 0;
+            return Ok(report);
+        }
+        self.standstill.looks += 1;
+        if self.standstill.looks < Standstill::LOOKS {
+            return Ok(report);
+        }
+        let uploaded = self.uploaded_of(hdr);
+        let start = Instant::now();
+        if self.standstill.last.is_none_or(|(at, took)| at.elapsed() >= took * Standstill::PAUSE) {
+            tracing::warn!(prefix = %self.prefix, counted, uploaded, "the backup has stood still, although each pass found nothing new; uploading the whole database");
+            // Without a place in the WAL, an ordinary pass does that. It also knows what to do if an earlier upload of ours arrives only now.
+            let place = self.last_wal_header.take();
+            let result = self.sync_until_settled();
+            if result.is_ok() {
+                let last = Some((Instant::now(), start.elapsed()));
+                self.standstill = Standstill { whole_uploads: self.standstill.whole_uploads + 1, last, ..Default::default() };
+            } else {
+                self.last_wal_header = place;
+            }
+            return result;
+        }
+        let what = format!("the backup stands still: SQLite counts {counted} committed frames in the WAL, and only {uploaded} of them are in the bucket");
+        self.warn(&format!("{what}. Uploading the whole database has only helped for a while, and is tried again later"));
+        Err(VfsError::S3(S3Error::Config(what)))
     }
 
     /// Two looks in a row have found that nobody can restore this backup any more: a part of it is missing in the bucket. It has
@@ -2022,6 +2225,7 @@ impl WalReplicator {
         self.db_path = real;
         self.read_mark_conn = None;
         self.read_mark_active = false;
+        self.side_files = None;
         self.last_wal_header = None;
         self.cleanly_truncated = false;
         self.last_main_mtime_and_len = None;
@@ -2033,14 +2237,6 @@ impl WalReplicator {
     }
 
     fn sync_once_inner(&mut self) -> Result<WalSyncReport, VfsError> {
-        if !self.given_path.exists() {
-            return Err(VfsError::S3(S3Error::Config(format!(
-                "local sqlite file not found: {}",
-                self.given_path.display()
-            ))));
-        }
-        self.follow_link();
-
         let wal_path = wal_path_for(&self.db_path);
 
         // An upload without an answer may have arrived since. Look before we upload the same frames
@@ -2048,6 +2244,7 @@ impl WalReplicator {
         if self.settle_unanswered_puts()? == NextTransaction::SomebodyElses {
             return Err(VfsError::Fenced);
         }
+        self.found = which_file(&self.db_path);
 
         // Discover existing remote head in O(1) S3 calls if we haven't bootstrapped yet (NEVER
         // swallow S3 errors here or a transient network blip could attempt to bootstrap at txid=1!)
@@ -2082,7 +2279,9 @@ impl WalReplicator {
                     }
                     self.current_txid = txid;
                     self.last_commit_pages = commit_pages;
-                    self.try_hydrate_from_persisted_position(txid, commit_pages, &wal_path, header);
+                    let last = read_persisted_position(&self.position_file_path());
+                    self.file = last.filter(|pos| pos.txid == txid && pos.prefix == self.prefix.trim_matches('/')).and_then(|pos| pos.file.or(self.found));
+                    self.maybe_another = !self.try_hydrate_from_persisted_position(txid, commit_pages, &wal_path, header);
                     self.try_load_page_hashes(txid, commit_pages);
                     self.begin_anew_after = cannot_be_restored.then_some(txid);
                 }
@@ -2452,6 +2651,39 @@ impl WalReplicator {
         self.upload_full_frame_inner(target_txid, parsed_wal, mode, true)
     }
 
+    /// Somebody may have copied another database into the same file while nobody looked, for example an older copy of this one. Then most of
+    /// the pages that were uploaded last are others. But if the last two uploads were whole ones, and as different, that is usual here.
+    fn has_the_last_pages_of_the_backup(&self, now: &[(u32, Vec<u8>)]) -> Result<bool, VfsError> {
+        let commits = format!("{}ltx/", prefix_slash(&self.prefix));
+        let before = format!("{commits}{:016x}.ltx", self.current_txid.saturating_sub(16));
+        let commits = list_own_files_after(self.store.as_ref(), &commits, Some(&before))?;
+        let mut commits = commits.iter().rev().map(|commit| {
+            let (header, pages) = decode_ltx_pages_with_key(&self.store.get_object(&commit.key)?.body, self.encryption_key.as_ref())?;
+            Ok::<_, VfsError>((pages.len() == header.commit_pages as usize, pages))
+        });
+        let mostly_the_same = |old: &[(u32, Vec<u8>)], new: &[(u32, Vec<u8>)]| {
+            // Empty tables look the same in every database, so equal pages count once.
+            let mut contents = HashSet::new();
+            let once = old.iter().filter(|(_, page)| contents.insert(page));
+            let same = once.filter(|page| new.binary_search_by_key(&page.0, |new| new.0).is_ok_and(|at| new[at].1 == page.1)).count();
+            same * 2 > contents.len()
+        };
+        let (mut last, mut numbers, mut is_whole) = (Vec::new(), HashSet::new(), false);
+        while last.len() < 16
+            && !is_whole
+            && let Some(commit) = commits.next().transpose()?
+        {
+            is_whole = commit.0;
+            last.extend(commit.1.into_iter().filter(|(pgno, _)| numbers.insert(*pgno)));
+        }
+        last.sort_unstable_by_key(|(pgno, _)| *pgno);
+        if mostly_the_same(&last, now) {
+            return Ok(true);
+        }
+        let earlier = if is_whole { commits.next().transpose()? } else { None };
+        Ok(earlier.is_some_and(|(is_whole, pages)| is_whole && !mostly_the_same(&pages, &last)))
+    }
+
     fn upload_full_frame_inner(
         &mut self,
         target_txid: u64,
@@ -2459,8 +2691,6 @@ impl WalReplicator {
         mode: &str,
         allow_post_checkpoint: bool,
     ) -> Result<WalSyncReport, VfsError> {
-        self.release_read_mark();
-
         // For initial txid=1 without an active WAL overlay, reuse our streaming chunked pusher
         // (supports multi-GB files with 4-worker parallel upload!).
         // Never use this shortcut in `passive_shadow` mode because `push_sqlite_file_with_store_opts`
@@ -2470,6 +2700,7 @@ impl WalReplicator {
             && target_txid == 1
             && parsed_wal.map(|(_, f, _)| f.is_empty()).unwrap_or(true)
         {
+            self.release_read_mark();
             let pre_upload_stamp = self.settled_stamp();
             let rep = push_sqlite_file_with_store_opts(
                 Arc::clone(&self.store),
@@ -2512,7 +2743,12 @@ impl WalReplicator {
 
         // One consistent state of the database, held until its last page has been read. Checkpoints,
         // restarts of the WAL and writers may all happen meanwhile: see `local_snapshot`.
-        let snapshot = LocalSnapshot::open(&self.db_path, self.how_to_stamp())?;
+        let snapshot = LocalSnapshot::open(&self.db_path, self.how_to_stamp());
+        // If it's refused, nothing changes for the app: SQLite must not copy frames now that nobody can read after a crash.
+        if !snapshot.as_ref().is_err_and(|e| Standstill::refusal(e).is_some()) {
+            self.release_read_mark();
+        }
+        let snapshot = snapshot?;
         let next_wal_header = snapshot.wal.as_ref().map(|w| w.header.clone());
         let next_synced_frames = snapshot.wal.as_ref().map_or(0, |w| w.frames);
         let next_wal_cksum = snapshot.wal.as_ref().map_or((0, 0), |w| w.cksum);
@@ -2697,8 +2933,16 @@ impl WalReplicator {
                 );
             }
             pre_upload_stamp = snapshot.finish()?;
+            // If this isn't the file that was uploaded last, it can be another database, which takes the place of the backup. Cleanup never
+            // merges anything with a snapshot, so the state before it can be restored for as long as the retention says. A large database
+            // goes up in pieces anyway, and nothing is merged with those either.
+            let goes_on = || {
+                self.file == which_file(&self.db_path)
+                    && (!self.maybe_another || self.has_the_last_pages_of_the_backup(&entries).unwrap_or(false))
+            };
+            let replaces = self.current_txid > 0 && self.config.retain_duration_secs > 0 && !goes_on();
             let ltx_bytes = encode_ltx_entries_with_key(
-                LTX_FLAG_INCREMENTAL,
+                if replaces { LTX_FLAG_SNAPSHOT } else { LTX_FLAG_INCREMENTAL },
                 page_size as u32,
                 commit_pages,
                 target_txid,
@@ -2867,22 +3111,32 @@ impl WalReplicator {
                 let workers = (total_chunks as usize).min(4);
                 let next_c = AtomicUsize::new(0);
                 type ChunkSlot = Mutex<Option<Result<ReplChunkOutput, VfsError>>>;
-                let results: Vec<ChunkSlot> =
+                let mut results: Vec<ChunkSlot> =
                     (0..total_chunks).map(|_| Mutex::new(None)).collect();
+                let first_failed = std::sync::OnceLock::new();
                 std::thread::scope(|scope| {
                     for _ in 0..workers {
+                        let first_failed = &first_failed;
                         let next_c = &next_c;
                         let results = &results;
                         let upload_repl_chunk = &upload_repl_chunk;
-                        scope.spawn(move || loop {
+                        // Without all its chunks a pass is useless: after an error no new upload starts.
+                        scope.spawn(move || while first_failed.get().is_none() {
                             let c = next_c.fetch_add(1, Ordering::Relaxed) as u32;
                             if c >= total_chunks {
                                 break;
                             }
-                            *results[c as usize].lock() = Some(upload_repl_chunk(c));
+                            let res = upload_repl_chunk(c);
+                            if res.is_err() {
+                                let _ = first_failed.set(c as usize);
+                            }
+                            *results[c as usize].lock() = Some(res);
                         });
                     }
                 });
+                if let Some(&c) = first_failed.get() {
+                    results.swap(0, c); // the error to report, and before all that never started
+                }
                 for slot in results {
                     let (ch, sz, st, pri_bp, st_bp, ch_hashes) =
                         slot.into_inner().expect("replicate chunk worker result")?;
@@ -3014,7 +3268,9 @@ impl WalReplicator {
                 Ok(existing) => {
                     let cur = serde_json::from_slice::<SnapshotManifest>(&existing.body).ok();
                     if target_txid > cur.as_ref().map_or(0, |m| m.snapshot_txid) {
-                        manifest.life = cur.and_then(|m| m.life);
+                        if let Some(cur) = &cur {
+                            manifest.keep_from(cur);
+                        }
                         let body = serde_json::to_vec(&manifest).unwrap();
                         let _ = crate::restore_base::keep(self.store.as_ref(), &mkey, &existing)
                             .and_then(|()| self.store.put_if_match(&mkey, body, &existing.etag));
@@ -3044,6 +3300,7 @@ impl WalReplicator {
             && wal_empty_after_upload
             && file_stamp(&self.db_path) == pre_upload_stamp;
         self.restarted_wal = None;
+        self.maybe_another = false;
         self.full_sync_count += 1;
         self.txids_since_compact += 1;
         if let Some(hashes) = built_hashes
@@ -3724,7 +3981,9 @@ impl WalReplicatorPool {
                         let result = rep.sync_once();
                         if too_few && rep.read_mark_conn.is_some() {
                             let now = open.fetch_add(new, Ordering::AcqRel) + new;
-                            if rep.last_wal_header.is_none() || now > room {
+                            // If an upload is refused, nothing changes for the app: then the connection from before stays.
+                            let stays = new == 0 && result.as_ref().is_err_and(|e| Standstill::refusal(e).is_some());
+                            if !stays && (rep.last_wal_header.is_none() || now > room) {
                                 rep.release_read_mark();
                                 rep.read_mark_conn = None;
                                 open.fetch_sub(1, Ordering::AcqRel);
@@ -3809,6 +4068,7 @@ impl WalReplicatorPool {
             total_full_syncs: sum(WalReplicator::full_sync_count),
             total_resumed: sum(WalReplicator::resumed_from_position_count),
             total_tail_flushes: sum(WalReplicator::checkpoint_tail_flushes),
+            total_standstills: sum(|rep| rep.standstill.whole_uploads),
             last_success_unix_secs: self.last_success_unix_secs,
             last_good_pass: self.last_good_pass,
             txids: self.replicators.iter().map(|(prefix, rep)| (prefix.clone(), rep.current_txid())).collect(),
@@ -3842,6 +4102,7 @@ pub struct ReplicatePoolStatus {
     total_full_syncs: u64,
     total_resumed: u64,
     total_tail_flushes: u64,
+    total_standstills: u64,
     last_success_unix_secs: u64,
     last_good_pass: Option<Instant>,
     txids: Vec<(String, u64)>,
@@ -3874,7 +4135,7 @@ impl ReplicatePoolStatus {
     /// Render Prometheus metrics (`text/plain; version=0.0.4`) for Gear 1 WAL replication.
     pub fn prometheus_metrics(&self) -> String {
         let mut out = String::with_capacity(2048);
-        let Self { total_full_syncs, total_resumed, total_tail_flushes, .. } = self;
+        let Self { total_full_syncs, total_resumed, total_tail_flushes, total_standstills, .. } = self;
         let lag = self.lag_seconds();
 
         out.push_str("# HELP litebucket_wal_active_databases Number of active SQLite databases tracked by Gear 1 replicator\n");
@@ -3931,6 +4192,9 @@ impl ReplicatePoolStatus {
         out.push_str(&format!(
             "litebucket_wal_checkpoint_tail_flushes_total {total_tail_flushes}\n"
         ));
+        out.push_str("# HELP litebucket_wal_standstills_total Times that a backup stood still although each pass found nothing new, so the whole database was uploaded\n");
+        out.push_str("# TYPE litebucket_wal_standstills_total counter\n");
+        out.push_str(&format!("litebucket_wal_standstills_total {total_standstills}\n"));
         out.push_str("# HELP litebucket_wal_lag_seconds Seconds since last successful sync pass\n");
         out.push_str("# TYPE litebucket_wal_lag_seconds gauge\n");
         out.push_str(&format!("litebucket_wal_lag_seconds {lag}\n"));
@@ -3999,7 +4263,7 @@ mod tests {
     use crate::vfs::pull_sqlite_file_with_store_opts;
     use bytes::Bytes;
     use litebucket_cas::{ListedObject, ObjectData, S3MetricsSnapshot};
-    use parking_lot::RwLock;
+    use crate::sync::RwLock;
     use rusqlite::Connection;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -4013,6 +4277,10 @@ mod tests {
         seq: AtomicU64,
         /// What somebody else makes of it, right before the next part of an object is read.
         before_a_range: RwLock<Option<Objects>>,
+        /// An upload on its way: its sender gets no answer. It arrives when the next one for the same name does.
+        on_its_way: RwLock<Objects>,
+        no_answer: AtomicBool,
+        no_credentials: AtomicBool,
     }
 
     impl BlockingObjectStore for MemStore {
@@ -4043,7 +4311,17 @@ mod tests {
             Ok(etag)
         }
         fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+            if self.no_credentials.load(Ordering::Relaxed) {
+                return Err(S3Error::Config("credential fetch failed".into()));
+            }
+            if self.no_answer.swap(false, Ordering::Relaxed) {
+                self.on_its_way.write().insert(key.into(), (body, "\"late\"".into()));
+                return Err(S3Error::Config("no answer".into()));
+            }
             let mut g = self.objs.write();
+            if self.on_its_way.read().contains_key(key) {
+                g.append(&mut self.on_its_way.write());
+            }
             if g.contains_key(key) {
                 return Err(S3Error::PreconditionFailed(key.into()));
             }
@@ -5429,6 +5707,477 @@ mod tests {
             assert_eq!(count_rows(&back), count_rows(&tenants.join(format!("t{n}.sqlite3"))), "t{n}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An app, a replicator that looks in every pass, and what the backup has.
+    struct Watched {
+        dir: PathBuf,
+        path: PathBuf,
+        store: Arc<MemStore>,
+        app: Connection,
+        pool: WalReplicatorPool,
+    }
+
+    impl Watched {
+        fn new(passive_shadow: bool) -> Self {
+            let mut watched = Self::before_the_first_pass(passive_shadow);
+            watched.pass().unwrap();
+            for _ in 0..2 {
+                watched.row();
+                watched.pass().unwrap();
+            }
+            watched
+        }
+        fn before_the_first_pass(passive_shadow: bool) -> Self {
+            let dir = std::env::temp_dir().join(format!("lb's standstill {}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (path, store) = (dir.join("app.sqlite3"), Arc::new(MemStore::default()));
+            let app = open_local_sqlite(&path).unwrap();
+            app.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (x)").unwrap();
+            let pool = Self::start(&store, &path, passive_shadow);
+            Self { dir, path, store, app, pool }
+        }
+        fn start(store: &Arc<MemStore>, path: &Path, passive_shadow: bool) -> WalReplicatorPool {
+            let replicator = WalReplicatorConfig { look_every: Some(std::time::Duration::ZERO), passive_shadow, ..Default::default() };
+            let dbs = vec![ReplicateDbTarget { path: path.into(), prefix: "t".into(), tenant_key_id: None }];
+            WalReplicatorPool::new(store.clone(), None, ReplicatePoolConfig { dbs, replicator, ..Default::default() })
+        }
+        fn start_again(&mut self) {
+            self.pool = Self::start(&self.store, &self.path, false);
+        }
+        /// Puts something else into the WAL. SQLite's index still counts the same frames.
+        fn change_the_wal(&self, change: impl FnOnce(&mut [u8])) -> Vec<u8> {
+            let wal = wal_path_for(&self.path);
+            let before = std::fs::read(&wal).unwrap();
+            let mut raw = before.clone();
+            change(&mut raw);
+            // raw open: a WAL, and nobody locks those.
+            OpenOptions::new().write(true).open(&wal).unwrap().write_all(&raw).unwrap();
+            before
+        }
+        /// Frame number `n` doesn't fit its checksum any more, so nobody can read it, or the ones after it.
+        fn make_unreadable(&self, n: usize) -> Vec<u8> {
+            self.change_the_wal(|raw| {
+                let size = WAL_FRAME_HEADER_SIZE + parse_wal_header(raw).unwrap().page_size;
+                raw[WAL_HEADER_SIZE + n * size + 16] ^= 1;
+            })
+        }
+        fn row(&self) {
+            self.app.execute("INSERT INTO t VALUES (hex(randomblob(1500)))", []).unwrap();
+        }
+        fn pass(&mut self) -> Result<String, String> {
+            let [result] = &self.pool.sync_pass()[..] else { panic!("one database") };
+            result.as_ref().map(|report| report.mode.clone()).map_err(|(_, e)| e.to_string())
+        }
+        fn replicator(&mut self) -> &mut WalReplicator {
+            self.pool.replicators.get_mut("t").unwrap()
+        }
+        fn backup(&self) -> i64 {
+            let out = self.dir.join(format!("back-{}", uuid::Uuid::new_v4()));
+            crate::pull_sqlite_file_with_store(self.store.clone(), "t", &out, None).unwrap();
+            count_rows(&out)
+        }
+        fn has(&self, metric: &str) -> bool {
+            self.pool.prometheus_metrics().lines().any(|line| line == metric)
+        }
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Whatever the reason is: here, we remember a wrong place in the WAL. Each pass said "nothing new", and nobody noticed.
+    #[test]
+    fn a_backup_that_stands_still_goes_on_after_a_whole_upload() {
+        for passive_shadow in [false, true] {
+            let mut watched = Watched::new(passive_shadow);
+            watched.replicator().running_wal_cksum.0 ^= 1;
+            let mut modes = Vec::new();
+            for _ in 0..5 {
+                watched.row();
+                modes.push(watched.pass().unwrap());
+            }
+            // `--passive` compares, and only uploads the pages that have changed.
+            let whole = if passive_shadow { "wal_reset_delta" } else { "wal_reset_sync" };
+            assert_eq!(modes, ["noop", "noop", whole, "incremental_wal", "incremental_wal"]);
+            assert_eq!(watched.backup(), 7);
+            assert!(watched.has("litebucket_wal_standstills_total 1") && watched.has("litebucket_wal_prefix_failing{prefix=\"t\"} 0"));
+            // Again so soon, and it only says so, until it's time for the next whole upload.
+            let last = watched.replicator().standstill.last.as_mut().unwrap();
+            assert!(last.1 > std::time::Duration::ZERO);
+            last.1 = std::time::Duration::from_secs(1000);
+            watched.replicator().running_wal_cksum.0 ^= 1;
+            watched.row();
+            let passes: Vec<_> = (0..5).map(|_| watched.pass()).collect();
+            let stands_still = |pass: &Result<String, String>| pass.as_ref().is_err_and(|e| e.contains("the backup stands still"));
+            assert!(passes[..2].iter().all(Result::is_ok) && passes[2..].iter().all(stands_still), "{passes:?}");
+            // In every pass, not only when the next look is due.
+            watched.replicator().config.look_every = Some(std::time::Duration::from_secs(1000));
+            assert!((0..3).all(|_| stands_still(&watched.pass())));
+            // We keep our place. Without it, the app could start the WAL over again and again, and each time we would upload everything.
+            assert!(watched.replicator().read_mark_active || passive_shadow);
+            assert!(watched.has("litebucket_wal_standstills_total 1") && watched.has("litebucket_wal_prefix_failing{prefix=\"t\"} 1"));
+            // Credentials that have run out are the bucket's business, and no reason to wait.
+            watched.replicator().standstill.last = None;
+            watched.store.no_credentials.store(true, Ordering::Relaxed);
+            assert!((0..2).all(|_| watched.pass().unwrap_err().contains("credential fetch failed")));
+            watched.store.no_credentials.store(false, Ordering::Relaxed);
+            assert_eq!((watched.pass().unwrap().as_str(), watched.backup()), (whole, 8));
+            // All databases are counted.
+            let another = WalReplicator::with_config(watched.store.clone(), &watched.path, "a", None, Default::default());
+            watched.pool.replicators.insert("a".into(), another);
+            assert!(watched.has("litebucket_wal_standstills_total 2") && watched.has("litebucket_wal_prefix_failing{prefix=\"t\"} 0"));
+        }
+    }
+
+    /// Two looks have found something, and then all is well again. The next two begin to count anew.
+    #[test]
+    fn only_looks_in_a_row_count() {
+        for by_a_checkpoint in [false, true] {
+            let mut watched = Watched::new(false);
+            for _ in 0..3 {
+                watched.replicator().running_wal_cksum.0 ^= 1;
+                // One frame is enough.
+                let before = committed_wal_frames(&watched.path).unwrap();
+                watched.app.execute("UPDATE t SET x = x || 1 WHERE rowid = 1", []).unwrap();
+                assert_eq!(committed_wal_frames(&watched.path).unwrap(), before + 1);
+                assert_eq!([watched.pass().unwrap(), watched.pass().unwrap()], ["noop", "noop"]);
+                assert_eq!(watched.replicator().standstill.looks, 2);
+                if by_a_checkpoint {
+                    watched.replicator().release_read_mark();
+                    watched.app.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+                } else {
+                    watched.replicator().running_wal_cksum.0 ^= 1;
+                }
+                assert_eq!(watched.pass().unwrap(), if by_a_checkpoint { "wal_reset_sync" } else { "incremental_wal" });
+                assert_eq!(watched.replicator().standstill.looks, 0);
+                if by_a_checkpoint {
+                    watched.row();
+                    assert_eq!(watched.pass().unwrap(), "incremental_wal");
+                }
+            }
+            assert!(watched.has("litebucket_wal_standstills_total 0"));
+        }
+    }
+
+    /// Whoever starts it again must not wait for three looks, and with `--once`, there is only this one pass.
+    #[test]
+    fn after_a_start_one_look_is_enough() {
+        let mut watched = Watched::new(false);
+        let from = committed_wal_frames(&watched.path).unwrap();
+        watched.start_again();
+        assert_eq!(watched.pass().unwrap(), "noop");
+        assert!(watched.replicator().standstill.looked.is_some(), "at rest, the WAL isn't read in every pass");
+        watched.row();
+        let before = watched.make_unreadable(from);
+        watched.start_again();
+        assert!(watched.pass().unwrap_err().contains(UNREADABLE));
+        assert!(watched.replicator().standstill.said.is_some());
+        watched.change_the_wal(|raw| raw.copy_from_slice(&before));
+        watched.start_again();
+        assert_eq!((watched.pass().unwrap().as_str(), watched.backup()), ("incremental_wal", 3));
+        assert!(watched.has("litebucket_wal_standstills_total 0"));
+    }
+
+    /// Once, and not in each pass that fails. The bucket's own errors aren't said, and neither is a standstill that a whole upload has ended.
+    ///
+    /// CI runs this test alone, because it starts programs: see `an_inherited_connection_never_waits_for_a_lock_of_the_parent`.
+    #[test]
+    #[ignore = "starts programs, so it must run alone"]
+    fn a_line_on_stderr_says_it_once() {
+        // How many lines, and how many of them have the command.
+        for (test, lines, commands) in [
+            ("a_backup_that_stands_still_goes_on_after_a_whole_upload", 2, 2),
+            ("a_first_upload_that_is_refused_is_said_at_once", 2, 2),
+            ("without_the_shm_only_the_app_itself_can_copy", 1, 0),
+            ("only_looks_in_a_row_count", 0, 0),
+        ] {
+            let test = format!("wal_replicator::tests::{test}");
+            let run = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &test, "--nocapture"]).output().unwrap();
+            let said = String::from_utf8_lossy(&run.stderr);
+            assert!(run.status.success(), "{said}");
+            let count = |what| said.matches(what).count();
+            assert_eq!((count("[litebucket] t: DON'T STOP OR RESTART ANYTHING YET"), count("VACUUM INTO")), (lines, commands), "{test}: {said}");
+        }
+    }
+
+    /// An earlier upload of ours got no answer, and arrives just before the whole upload. That isn't another writer, so the pool must not
+    /// give up the database.
+    #[test]
+    fn a_whole_upload_after_a_standstill_knows_our_own_uploads() {
+        let mut watched = Watched::new(false);
+        watched.row();
+        watched.store.no_answer.store(true, Ordering::Relaxed);
+        assert!(watched.pass().is_err());
+        watched.replicator().running_wal_cksum.0 ^= 1;
+        for _ in 0..3 {
+            assert_eq!(watched.pass().unwrap(), "noop");
+        }
+        assert!(watched.store.on_its_way.read().is_empty() && watched.pool.fenced_prefixes().is_empty());
+        watched.row();
+        assert_eq!((watched.pass().unwrap().as_str(), watched.backup()), ("incremental_wal", 4));
+    }
+
+    /// The same, but the WAL has frames that we can't read. A whole upload would put a state together that never was. So
+    /// the backup stays as it is, and each pass fails, until SQLite has put everything into the file, or the frames can be read after all.
+    #[test]
+    fn a_whole_upload_never_replaces_a_better_backup() {
+        for by_a_checkpoint in [true, false] {
+            let mut watched = Watched::new(false);
+            let from = committed_wal_frames(&watched.path).unwrap();
+            watched.row();
+            watched.row();
+            let before = watched.make_unreadable(from);
+            let objects = watched.store.objs.read().len();
+            let passes: Vec<_> = (0..6).map(|_| watched.pass()).collect();
+            assert!(passes[..2].iter().all(|pass| pass.as_deref() == Ok("noop")) && passes[2..].iter().all(Result::is_err), "{passes:?}");
+            watched.pool.last_good_pass = None;
+            assert!(watched.pass().is_err() && !watched.pool.is_healthy(60), "/ready says 503");
+            assert_eq!((watched.store.objs.read().len(), watched.backup()), (objects, 2));
+            assert!(watched.has("litebucket_wal_standstills_total 0") && watched.has("litebucket_wal_prefix_failing{prefix=\"t\"} 1"));
+            // Nothing has changed for the app. Our read-mark is before these frames, so SQLite doesn't copy them.
+            assert!(watched.replicator().read_mark_active);
+            // Also if there are too few files for all databases.
+            let connections = std::mem::replace(&mut watched.pool.connections, 0);
+            assert!(watched.pass().is_err() && watched.replicator().read_mark_active);
+            watched.pool.connections = connections;
+            let checkpoint = "PRAGMA wal_checkpoint(TRUNCATE)";
+            assert_eq!(watched.app.query_row(checkpoint, [], |r| r.get::<_, i64>(0)).unwrap(), 1, "busy");
+            if by_a_checkpoint {
+                watched.replicator().release_read_mark();
+                watched.app.query_row(checkpoint, [], |_| Ok(())).unwrap();
+            } else {
+                watched.change_the_wal(|raw| raw.copy_from_slice(&before));
+            }
+            // A large WAL isn't read again in every pass.
+            if !by_a_checkpoint {
+                assert!(watched.pass().unwrap_err().contains(UNREADABLE), "not before a minute has passed");
+                watched.replicator().standstill.refused = None;
+            }
+            watched.row();
+            let mode = if by_a_checkpoint { "wal_reset_sync" } else { "incremental_wal" };
+            assert_eq!((watched.pass().unwrap().as_str(), watched.backup()), (mode, 5));
+            assert!(watched.has("litebucket_wal_prefix_failing{prefix=\"t\"} 0"));
+        }
+    }
+
+    /// Nothing is in the bucket yet, so no look can notice it. In the packages, nobody would see the error either.
+    #[test]
+    fn a_first_upload_that_is_refused_is_said_at_once() {
+        for passive_shadow in [false, true] {
+            let mut watched = Watched::before_the_first_pass(passive_shadow);
+            let from = committed_wal_frames(&watched.path).unwrap();
+            watched.row();
+            watched.row();
+            let before = watched.make_unreadable(from);
+            assert!(watched.pass().unwrap_err().contains(UNREADABLE));
+            assert!(watched.replicator().standstill.said.is_some());
+            // It's the same WAL, so nobody reads it again before a minute has passed.
+            let unreadable = watched.change_the_wal(|raw| raw.copy_from_slice(&before));
+            assert!(watched.pass().is_err());
+            watched.change_the_wal(|raw| raw.copy_from_slice(&unreadable));
+            assert!(watched.store.objs.read().is_empty());
+            // Now it's another WAL, or none. The next pass sees that, also if it's the last one before a stop.
+            let busy: i64 = watched.app.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0)).unwrap();
+            assert_eq!((busy, watched.pass().unwrap().as_str(), watched.backup()), (0, "bootstrap", 2));
+        }
+    }
+
+    /// The header of the WAL is damaged while the app runs. To us, that looks like no WAL at all, but SQLite still counts its frames. The main
+    /// file alone is older than the backup.
+    #[test]
+    fn a_wal_without_a_readable_header_never_replaces_the_backup() {
+        for damage in [1, WAL_HEADER_SIZE] {
+            let mut watched = Watched::new(false);
+            watched.row();
+            watched.change_the_wal(|raw| raw[WAL_HEADER_SIZE - damage..WAL_HEADER_SIZE].iter_mut().for_each(|byte| *byte = !*byte));
+            assert!(watched.pass().unwrap_err().contains(UNREADABLE));
+            assert_eq!((watched.backup(), watched.replicator().read_mark_active), (2, true));
+        }
+    }
+
+    /// The order in the README: whoever stops the replicator first and then the app has every row in the file, and the backup goes on.
+    #[test]
+    fn stopping_in_the_order_of_the_readme_keeps_every_row() {
+        let mut watched = Watched::new(false);
+        let from = committed_wal_frames(&watched.path).unwrap();
+        watched.row();
+        watched.make_unreadable(from);
+        watched.row();
+        assert!((0..3).map(|_| watched.pass()).last().unwrap().is_err());
+        // It has stopped, and the next one hasn't begun yet.
+        watched.start_again();
+        watched.app = Connection::open_in_memory().unwrap();
+        assert_eq!(count_rows(&watched.path), 4);
+        assert_eq!((watched.pass().unwrap().as_str(), watched.backup()), ("wal_reset_sync", 4));
+    }
+
+    /// While the line is out, the command in it is all that saves the newest rows: the app writes, and we have the database open.
+    ///
+    /// It starts programs, so CI runs it alone.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "starts programs, so it must run alone"]
+    fn the_command_in_the_line_copies_every_row() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let (Some(file), Some(sql)) = (std::env::var_os("LITEBUCKET_TEST_FILE"), std::env::var("LITEBUCKET_TEST_SQL").ok()) {
+            return Connection::open(file).unwrap().execute_batch(&sql).unwrap();
+        }
+        let mut watched = Watched::new(false);
+        let from = committed_wal_frames(&watched.path).unwrap();
+        watched.row();
+        watched.make_unreadable(from);
+        assert!((0..3).map(|_| watched.pass()).last().unwrap().is_err());
+        assert!(watched.replicator().read_mark_active);
+        // Another process with an SQLite of its own, also where there is no `sqlite3`.
+        let program = watched.dir.join("sqlite3");
+        let test = "wal_replicator::tests::the_command_in_the_line_copies_every_row";
+        std::fs::write(&program, format!("#!/bin/sh\nLITEBUCKET_TEST_FILE=\"$1\" LITEBUCKET_TEST_SQL=\"$2\" exec \"$TEST\" --ignored --exact {test} --nocapture\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let line = Standstill::line("t", watched.replicator().db_path(), "it stands still", false);
+        let command = &line[line.find("cd '").unwrap()..line.find(". It's only good if").unwrap()];
+        let path = std::env::join_paths(std::iter::once(watched.dir.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let (file, stop) = (&watched.path, AtomicBool::new(false));
+        let (before, after) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let app = open_local_sqlite(file).unwrap();
+                app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+                while !stop.load(Ordering::Relaxed) {
+                    app.execute("INSERT INTO t VALUES (1)", []).unwrap();
+                }
+            });
+            let before = count_rows(file);
+            let done = std::process::Command::new("sh").args(["-c", command]).env("PATH", &path).env("TEST", std::env::current_exe().unwrap()).output();
+            stop.store(true, Ordering::Relaxed);
+            let done = done.unwrap();
+            assert!(done.status.success(), "{command}: {}", String::from_utf8_lossy(&done.stderr));
+            (before, count_rows(file))
+        });
+        let is_copy = |path: &PathBuf| path.file_name().unwrap().to_string_lossy().starts_with("copy-");
+        let copies: Vec<_> = std::fs::read_dir(&watched.dir).unwrap().map(|entry| entry.unwrap().path()).filter(is_copy).collect();
+        let copy = Connection::open(&copies[0]).unwrap();
+        let sql = "SELECT count(*), max(rowid), (SELECT integrity_check FROM pragma_integrity_check) FROM t";
+        let (rows, last, whole): (i64, i64, String) = copy.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert!(copies.len() == 1 && (before..=after).contains(&rows) && rows > 2, "{before} rows, then {rows} in the copy, then {after}");
+        assert_eq!((last, whole.as_str(), watched.backup()), (rows, "ok", 2));
+        // Now the disk is too small: SQLite leaves half a copy there.
+        std::fs::write(&program, "#!/bin/sh\nc=$(echo \"$2\" | cut -d \"'\" -f 2)\ntouch new-$c $c $c-journal\nexit 1\n").unwrap();
+        std::fs::remove_file(&copies[0]).unwrap();
+        assert!(!std::process::Command::new("sh").args(["-c", command]).env("PATH", &path).status().unwrap().success());
+        let left = |start: &str| std::fs::read_dir(&watched.dir).unwrap().filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().starts_with(start)).count();
+        assert_eq!((left("new-copy-"), left("copy-")), (1, 0));
+    }
+
+    /// Somebody has deleted the `-shm`. Every new process would only copy the rows that can be read, and say OK. So the line has no command.
+    #[test]
+    fn without_the_shm_only_the_app_itself_can_copy() {
+        let mut watched = Watched::new(false);
+        let from = committed_wal_frames(&watched.path).unwrap();
+        watched.row();
+        watched.make_unreadable(from);
+        std::fs::remove_file(beside_real_file(&watched.path, "-shm")).unwrap();
+        assert!((0..3).map(|_| watched.pass()).last().unwrap().is_err());
+        let copy = watched.dir.join("copy");
+        watched.app.execute("VACUUM INTO ?1", [copy.to_str().unwrap()]).unwrap();
+        assert_eq!((count_rows(&copy), watched.backup()), (3, 2));
+    }
+
+    /// A deploy switches the link to the database to another file while uploads are refused. That one is healthy, and must not wait.
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_ends_when_the_link_points_to_another_database() {
+        let mut watched = Watched::new(false);
+        let (link, other) = (watched.dir.join("link.sqlite3"), watched.dir.join("other.sqlite3"));
+        std::os::unix::fs::symlink(&watched.path, &link).unwrap();
+        watched.pool = Watched::start(&watched.store, &link, false);
+        let from = committed_wal_frames(&watched.path).unwrap();
+        watched.row();
+        watched.make_unreadable(from);
+        assert!((0..2).all(|_| watched.pass().is_err()));
+        let app = open_local_sqlite(&other).unwrap();
+        app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1), (2), (3), (4), (5)").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert_eq!((watched.pass().unwrap().as_str(), watched.backup()), ("wal_reset_sync", 5));
+    }
+
+    #[test]
+    fn the_line_about_a_standstill_begins_with_what_not_to_do() {
+        let line = Standstill::line("app/db", Path::new("/da'ta/it's.sqlite3"), "the backup stands still", false);
+        let command = r#"cd '/da'\''ta' && c=copy-$(date +%s) && { sqlite3 './it'\''s.sqlite3' "VACUUM INTO '$c'" || { rm -f $c $c-journal; false; }; }"#;
+        let parts = [
+            "app/db: DON'T STOP OR RESTART ANYTHING YET",
+            "Copy them first. That needs clearly more free space than the database has",
+            command,
+            "It's only good if it has the newest row that the app shows",
+            "Then, or if there's no sqlite3, read this before you stop anything: https://github.com/cole-robertson/litebucket#a-backup-that-stands-still",
+            "the backup stands still",
+        ];
+        let at: Vec<_> = parts.iter().map(|part| line.find(part).unwrap_or_else(|| panic!("{part} is missing: {line}"))).collect();
+        assert!(at[0] == 0 && at.is_sorted(), "{line}");
+        // Another refusal, which has a line of its own.
+        let encrypted = VfsError::S3(S3Error::Config("NOTHING IS UPLOADED: its rows can be read in the bucket".into()));
+        assert_eq!(Standstill::refusal(&encrypted), None);
+    }
+
+    /// If the WAL has started over since, the frames that were counted in the old one are all in the main file. And what has been uploaded
+    /// from one WAL says nothing about another.
+    #[test]
+    fn a_look_at_the_backup_belongs_to_one_wal() {
+        let mut watched = Watched::new(false);
+        let (path, replicator) = (watched.path.clone(), watched.replicator());
+        let now = read_wal_header_and_len(&wal_path_for(&path)).unwrap().0;
+        let old = WalHeader { salt1: now.salt1.wrapping_sub(1), ..now.clone() };
+        let other = WalHeader { salt2: !now.salt2, ..now.clone() };
+        let uploaded = replicator.synced_wal_frames;
+        assert!(uploaded > 0);
+        assert_eq!([&now, &old, &other].map(|hdr| replicator.uploaded_of(hdr)), [uploaded, 0, 0]);
+        let report = replicator.sync_once().unwrap();
+        for _ in 0..2 * Standstill::LOOKS {
+            assert_eq!(replicator.look_after_a_pass(&old, uploaded + 100, report.clone()).unwrap().mode, "noop");
+        }
+        assert_eq!(replicator.standstill.looks, 0);
+    }
+
+    /// All of this is healthy: a transaction that isn't committed yet, one that is taken back, a WAL that starts over, also between two
+    /// looks at it, a checkpoint of ours, and an app that never stops writing.
+    #[test]
+    fn a_healthy_backup_never_stands_still() {
+        for passive_shadow in [false, true] {
+            let mut watched = Watched::new(passive_shadow);
+            watched.app.execute_batch("PRAGMA cache_size = 1").unwrap();
+            let large = "BEGIN; INSERT INTO t SELECT hex(randomblob(1500)) FROM t, t LIMIT 300";
+            for round in 0..6 {
+                watched.replicator().config.checkpoint_threshold_pages = [1, 1000][round % 2];
+                watched.app.execute_batch(large).unwrap();
+                (0..5).for_each(|_| drop(watched.pass().unwrap()));
+                watched.app.execute_batch(["COMMIT", "ROLLBACK", "COMMIT; PRAGMA wal_checkpoint(TRUNCATE)"][round % 3]).unwrap();
+                (0..5).for_each(|_| drop(watched.pass().unwrap()));
+            }
+            let (path, stop) = (watched.path.clone(), Arc::new(AtomicBool::new(false)));
+            let busy = std::thread::spawn({
+                let stop = stop.clone();
+                move || {
+                    let app = open_local_sqlite(&path).unwrap();
+                    app.busy_timeout(std::time::Duration::from_secs(20)).unwrap();
+                    app.execute_batch("PRAGMA wal_autocheckpoint = 20").unwrap();
+                    while !stop.load(Ordering::Relaxed) {
+                        app.execute("INSERT INTO t VALUES (1)", []).unwrap();
+                    }
+                }
+            });
+            let until = Instant::now() + std::time::Duration::from_secs(2);
+            while Instant::now() < until {
+                watched.pass().unwrap();
+            }
+            stop.store(true, Ordering::Relaxed);
+            busy.join().unwrap();
+            watched.pass().unwrap();
+            assert_eq!(watched.backup(), count_rows(&watched.path));
+            assert!(watched.has("litebucket_wal_standstills_total 0") && watched.replicator().standstill.looks == 0);
+        }
     }
 
     /// The app waits for the file, and opens it as soon as it has its name.
@@ -7354,6 +8103,31 @@ mod tests {
             drop(writer);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn it_knows_that_the_shm_was_deleted() {
+        let dir = std::env::temp_dir().join(format!("lb-shm-gone-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.db");
+        let app = Connection::open(&db).unwrap();
+        app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1)").unwrap();
+        let mut rep = WalReplicator::new(Arc::new(MemStore::default()), &db, "t", None);
+        assert!(!rep.side_files_were_exchanged());
+        for x in 2..5 {
+            rep.sync_once().unwrap();
+            app.execute_batch(&format!("INSERT INTO t VALUES ({x})")).unwrap();
+            assert!(rep.read_mark_conn.is_some() && !rep.side_files_were_exchanged());
+        }
+        std::fs::remove_file(dir.join("app.db-shm")).unwrap();
+        assert!(rep.side_files_were_exchanged());
+        rep.sync_once().unwrap();
+        assert!(rep.side_files_were_exchanged(), "the old one is still open");
+        rep.read_mark_conn = None;
+        rep.pin_or_advance_read_mark();
+        assert!(!rep.side_files_were_exchanged(), "a new connection doesn't have the old one");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The first transaction in a new WAL is so large that it's written before its commit, and then it's taken back. The next connection of
