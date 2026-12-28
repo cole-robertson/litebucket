@@ -21,6 +21,8 @@ struct Bucket {
     writes: AtomicU64,
     /// So many more deletions work, then none.
     deletions: Mutex<Option<usize>>,
+    /// What `put_object` answers instead of writing.
+    no_put: Mutex<Option<u16>>,
     /// After so many more requests, this happens before the next one.
     meanwhile: Mutex<Option<(usize, Happens)>>,
 }
@@ -63,6 +65,9 @@ impl BlockingObjectStore for Bucket {
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         self.request();
+        if let Some(status) = *self.no_put.lock() {
+            return Err(S3Error::Status { status, key: key.into(), body: "<Code>AccessDenied</Code>".into() });
+        }
         Ok(self.put(key, body))
     }
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
@@ -464,6 +469,28 @@ fn two_shreds_at_the_same_moment() {
             }
         }
     }
+}
+
+/// Without its note, a deletion that breaks off couldn't be finished. So nothing goes before it is there, not even the marker that keeps
+/// a parent from cleaning up what `app/main` still reads.
+#[test]
+fn without_the_note_nothing_is_deleted() {
+    let b = Arc::new(Bucket::default());
+    new_database(&b, "app/base").compact_and_gc().unwrap();
+    drop(branch(&b, "app/base", MAIN, None));
+    drop(branch(&b, MAIN, "app/main/a", None));
+    let before = b.objects.lock().clone();
+    assert!(before.keys().any(|k| k.starts_with("app/base/branches/")));
+    for (status, says) in [(403, "This key may not write 'app/main/shredding.json' (s3:PutObject)"), (503, "'app/main/shredding.json' can't be written")] {
+        *b.no_put.lock() = Some(status);
+        let error = shred_prefix_with_store(b.clone(), MAIN).unwrap_err().to_string();
+        assert!(error.contains("nothing was deleted") && error.contains(says), "{error}");
+        assert!(*b.objects.lock() == before, "{status}");
+    }
+    // Without branches there is no note, so such a key can go on deleting.
+    shred_prefix_with_store(b.clone(), "app/main/a").unwrap();
+    shred_prefix_with_store(b.clone(), MAIN).unwrap();
+    assert!(b.keys("app/main/").is_empty() && !b.keys("app/base/").is_empty());
 }
 
 /// If the very last deletion fails, only the note is left. It isn't a database, and it is in nobody's way.

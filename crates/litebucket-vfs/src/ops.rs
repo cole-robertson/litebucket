@@ -2604,7 +2604,6 @@ fn shred(store: &Arc<dyn BlockingObjectStore>, prefix: &str, what: Shred) -> Res
         Ok((going, objs))
     };
     let (mut going, mut objs) = look()?;
-    let mut copies = Vec::new();
     // Fail closed if live child virtual CoW branches still pin snapshot chunks under this prefix!
     if only_this_one {
         ensure_no_active_child_branch_pins(store, &ps, prefix)?;
@@ -2614,6 +2613,7 @@ fn shred(store: &Arc<dyn BlockingObjectStore>, prefix: &str, what: Shred) -> Res
             let line = format!("There is nothing named '{prefix}' in this bucket, so nothing was deleted. If you expected a database, check the name");
             crate::vfs::say_on_stderr(&line, std::time::Instant::now() + std::time::Duration::from_secs(1));
         }
+        let mut copies = Vec::new();
         if what == Shred::WithItsBranches {
             let mut others;
             (others, copies) = databases_below(store.as_ref(), &ps, &objs, &going)?;
@@ -2626,25 +2626,32 @@ fn shred(store: &Arc<dyn BlockingObjectStore>, prefix: &str, what: Shred) -> Res
                 return Err(VfsError::DatabasesBelow { prefix: prefix.trim_matches('/').to_string(), others });
             }
         }
-        delete_markers(store.as_ref(), &ensure_no_branch_elsewhere_needs(store, &ps, prefix, &objs)?);
+        let retired = ensure_no_branch_elsewhere_needs(store, &ps, prefix, &objs)?;
+        let of_a_branch = |o: &&ListedObject| database_of(&o.key).is_some_and(|db| db != ps && db.starts_with(&ps));
+        let going: BTreeMap<_, _> = objs.iter().filter(of_a_branch).map(|o| (&o.key, &o.etag)).collect();
+        if what == Shred::WithItsBranches && !going.is_empty() {
+            let etag = store.put_object(&note, serde_json::to_vec(&going).unwrap()).map_err(|e| {
+                S3Error::Config(match e {
+                    S3Error::Status { status: 403, .. } => format!(
+                        "nothing was deleted. This key may not write '{note}' (s3:PutObject). That file says which branches are being \
+                         deleted, so that the next run can finish if this one breaks off"
+                    ),
+                    e => format!("nothing was deleted, because '{note}' can't be written: {e}"),
+                })
+            })?;
+            objs.retain(|o| o.key != note);
+            objs.push(ListedObject { key: note.clone(), size: 0, etag }); // so it goes last
+        }
+        if !copies.is_empty() {
+            let (count, some) = (copies.len(), first_names(&copies));
+            let line = format!("Below '{prefix}', this also deletes databases that came from it and stand on their own, such as a clone of a branch ({count}): {some}");
+            crate::vfs::say_on_stderr(&line, std::time::Instant::now() + std::time::Duration::from_secs(1));
+        }
+        delete_markers(store.as_ref(), &retired);
     }
     crate::vfs::invalidate_prefetched_prefix(prefix);
     // Release any parent virtual-branch GC pin markers BEFORE deleting our manifest.json.
     release_branch_pins(store, &ps)?;
-    if !copies.is_empty() {
-        let (count, some) = (copies.len(), first_names(&copies));
-        let line = format!("Below '{prefix}', this also deletes databases that came from it and stand on their own, such as a clone of a branch ({count}): {some}");
-        crate::vfs::say_on_stderr(&line, std::time::Instant::now() + std::time::Duration::from_secs(1));
-    }
-    if what == Shred::WithItsBranches {
-        let of_a_branch = |o: &&ListedObject| database_of(&o.key).is_some_and(|db| db != ps && db.starts_with(&ps));
-        let going: BTreeMap<_, _> = objs.iter().filter(of_a_branch).map(|o| (&o.key, &o.etag)).collect();
-        if !going.is_empty() {
-            let etag = store.put_object(&note, serde_json::to_vec(&going).unwrap())?;
-            objs.retain(|o| o.key != note);
-            objs.push(ListedObject { key: note.clone(), size: 0, etag }); // so it goes last
-        }
-    }
     // The manifest goes first: whoever still finds it after their last read has read all of it. Then
     // the commits, oldest first: without its first commit nothing opens as a database.
     objs.sort_by_key(|o| !o.key.ends_with("/manifest.json"));

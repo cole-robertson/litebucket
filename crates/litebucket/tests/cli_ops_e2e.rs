@@ -132,7 +132,7 @@ async fn s3_list_or_head_bucket(
     for (k, (data, etag)) in objs.iter() {
         if k.starts_with(&prefix) {
             xml.push_str(&format!(
-                "<Contents><Key>{k}</Key><ETag>\"{etag}\"</ETag><Size>{}</Size></Contents>",
+                "<Contents><Key>{k}</Key><ETag>&#34;{etag}&#34;</ETag><Size>{}</Size></Contents>", // as MinIO writes it
                 data.len()
             ));
         }
@@ -1223,6 +1223,8 @@ async fn cli_shred_says_when_it_is_not_finished() {
     for args in [
         vec!["push", "--prefix", "ops/gone", db_path.to_str().unwrap()],
         vec!["compact", "--prefix", "ops/gone"],
+        vec!["branch", "--from", "ops/gone", "--to", "ops/gone/kid"],
+        vec!["sql", "--prefix", "ops/gone/kid", "--rw", "INSERT INTO t VALUES (2)"],
     ] {
         let out = cli_cmd(&endpoint).args(&args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
@@ -1230,12 +1232,12 @@ async fn cli_shred_says_when_it_is_not_finished() {
     let left = || s3.objects.lock().unwrap().keys().filter(|k| k.starts_with("ops/gone/")).cloned().collect::<Vec<_>>();
     let shred = || cli_cmd(&endpoint).args(["shred", "--prefix", "ops/gone", "--yes"]).output().unwrap();
 
-    *s3.undeletable.lock().unwrap() = Some("/snapshots/");
+    *s3.undeletable.lock().unwrap() = Some("/ltx/");
     let out = shred();
     let said = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{said}");
     assert!(said.contains("NOT fully deleted") && said.contains("Run shred again"), "{said}");
-    assert!(!left().is_empty() && !left().contains(&"ops/gone/manifest.json".to_string()), "{:?}", left());
+    assert!(left().iter().any(|k| k.starts_with("ops/gone/kid/ltx/")) && !left().iter().any(|k| k.ends_with("manifest.json")), "{:?}", left());
 
     *s3.undeletable.lock().unwrap() = None;
     let out = shred();
