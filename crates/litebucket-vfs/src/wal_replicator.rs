@@ -41,7 +41,7 @@ use crate::ltx::{
     BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
     encode_chunk_commit_ltx, encode_ltx_entries_with_key, page_checksum,
 };
-use crate::ops::discover_remote_head_with_store;
+use crate::ops::{discover_remote_head_with_store, list_own_files_after};
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, GrowingBucket, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
@@ -836,7 +836,7 @@ impl Newest {
             }
             Ok(None)
         };
-        let commits = store.list_prefix_after(&format!("{ps}ltx/"), Some(&commit(self.txid)))?.into_iter();
+        let commits = list_own_files_after(store, &format!("{ps}ltx/"), Some(&commit(self.txid)))?.into_iter();
         let commits = commits.filter_map(|o| Some((parse_txid_from_key_pub(&o.key)?, o.key))).filter(|(txid, _)| *txid > self.txid);
         let commits: Vec<(u64, String)> = commits.collect();
         let mut next = self.txid + 1;
@@ -1018,6 +1018,8 @@ pub struct WalReplicator {
     /// so SQLite's auto-checkpoint cannot wrap/overwrite unsynced WAL frames between sync ticks.
     read_mark_conn: Option<rusqlite::Connection>,
     read_mark_active: bool,
+    /// Commits up to this one can't be used, see [`Self::begin_anew`].
+    begin_anew_after: Option<u64>,
     /// For the line about a broken backup: the key of this database was made for this id.
     tenant_key_id: Option<String>,
     /// The look that is under way, when the last one began and at which txid, and what they have found.
@@ -1115,6 +1117,7 @@ impl WalReplicator {
             last_bg_compacted_txid: 0,
             read_mark_conn: None,
             read_mark_active: false,
+            begin_anew_after: None,
             tenant_key_id: None,
             look: None,
             looked: None,
@@ -2033,7 +2036,7 @@ impl WalReplicator {
         if self.current_txid == 0 {
             match discover_remote_head_with_store(&self.store, &self.prefix, self.encryption_key.as_ref()) {
                 Ok(Some(_)) if self.config.only_a_new_name => return Err(VfsError::Fenced),
-                Ok(Some((txid, commit_pages))) => {
+                Ok(Some((txid, commit_pages, cannot_be_restored))) => {
                     // Cold-start anti-clobber guard: refuse to silently overwrite a populated
                     // remote production DB with a brand-new tiny/empty local SQLite file (e.g.
                     // fresh migrations before restore, or accidental dev laptop run).
@@ -2057,6 +2060,7 @@ impl WalReplicator {
                     self.last_commit_pages = commit_pages;
                     self.try_hydrate_from_persisted_position(txid, commit_pages, &wal_path);
                     self.try_load_page_hashes(txid, commit_pages);
+                    self.begin_anew_after = cannot_be_restored.then_some(txid);
                 }
                 Ok(None) | Err(VfsError::S3(S3Error::NotFound(_))) => {}
                 Err(VfsError::S3(S3Error::Status {
@@ -2078,6 +2082,9 @@ impl WalReplicator {
                 self.warn_if_not_wal_mode();
             }
             return self.upload_full_frame(1, parsed_wal.as_ref(), "bootstrap");
+        }
+        if let Some(unusable) = self.begin_anew_after {
+            return self.begin_anew(unusable);
         }
 
         // Fast 32-byte header + file length probe (O(1) — zero full-WAL allocation!).
@@ -2393,6 +2400,20 @@ impl WalReplicator {
         })
     }
 
+    /// Up to v0.8.2, `replicate` took the commits of a database below its `ltx/` for its own and went on counting after them. In the
+    /// bucket that looks like a database with the rows of both, so nobody can restore it. We have the right file: it is uploaded
+    /// once more, as a version that needs no commit before it. That takes a manifest.
+    fn begin_anew(&mut self, unusable: u64) -> Result<WalSyncReport, VfsError> {
+        tracing::warn!(prefix = %self.prefix, "nobody can restore the backup that is in the bucket; uploading the whole database once more");
+        let report = self.upload_full_frame(self.current_txid + 1, None, "bootstrap")?;
+        if Newest::read(self.store.as_ref(), &prefix_slash(&self.prefix))?.txid <= unusable {
+            let why = format!("nobody can restore the backup '{}' yet: its new manifest didn't arrive. The next pass tries again", self.prefix);
+            return Err(VfsError::S3(S3Error::Config(why)));
+        }
+        self.begin_anew_after = None;
+        Ok(report)
+    }
+
     fn upload_full_frame(
         &mut self,
         target_txid: u64,
@@ -2663,7 +2684,7 @@ impl WalReplicator {
         let compute_hashes_in_full_path = self.config.passive_shadow && precomputed_hashes.is_none();
         let mut built_hashes: Option<Vec<[u8; 16]>> = precomputed_hashes;
         let pre_upload_stamp;
-        let bytes_uploaded = if commit_pages <= chunk_pages {
+        let bytes_uploaded = if commit_pages <= chunk_pages && self.begin_anew_after.is_none() {
             let entries = snapshot.read_pages(1, commit_pages)?;
             if compute_hashes_in_full_path {
                 built_hashes = Some(

@@ -154,7 +154,7 @@ pub fn parse_litebucket_url(url: &str) -> Option<(String, Vec<(String, String)>)
 /// error: whoever went on with a default name would change another database. See [`nothing_was_done`].
 ///
 /// `also` is the name in `LITEBUCKET_PREFIX`. `litebucket run` gives its child both, and an address can't hold every name, such as
-/// `50% off/main`. If both mean the same one, there is no doubt.
+/// `50% off/main`. If both mean the same one, there is no doubt, also with a slash too many.
 pub fn prefix_in_database_url(url: &str, also: Option<&str>) -> Result<Option<String>, String> {
     let url = url.trim();
     if !url.get(..11).is_some_and(|scheme| scheme.eq_ignore_ascii_case("litebucket:")) {
@@ -164,8 +164,10 @@ pub fn prefix_in_database_url(url: &str, also: Option<&str>) -> Result<Option<St
     if let Some((prefix, _)) = parse_litebucket_url(&format!("litebucket:{rest}")) {
         return Ok(Some(prefix));
     }
+    let same = |name: &str| ops::name_in_bucket(name).trim_matches('/').to_string();
     if let Some(name) = also
-        && rest.strip_prefix("//").and_then(|rest| rest.strip_prefix(name)).is_some_and(|more| more.is_empty() || more.starts_with("?sync="))
+        && let Some(typed) = rest.strip_prefix("//")
+        && same(typed.split("?sync=").next().unwrap_or_default()) == same(name)
     {
         return Ok(Some(name.to_string()));
     }
@@ -217,6 +219,12 @@ mod litebucket_url_tests {
                 for also in [None, Some("50"), Some("a"), Some("other"), Some(""), Some("50% off")] {
                     assert!(prefix_in_database_url(&url, also).is_err(), "{url}, {also:?}");
                 }
+            }
+        }
+        for (url, also) in [("litebucket://x//y", "x/y"), ("litebucket://x//y?sync=batched", "x//y"), ("litebucket:///x//y/", "/x/y/")] {
+            assert_eq!(prefix_in_database_url(url, Some(also)), Ok(Some(also.into())), "{url}");
+            for other in ["x", "y", "x/y/z", "", "/"] {
+                assert!(prefix_in_database_url(url, Some(other)).is_err(), "{url}, {other}");
             }
         }
         for (url, many) in [

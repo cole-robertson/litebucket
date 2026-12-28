@@ -923,12 +923,20 @@ where
     if let Some(prefix) = given(flag_val(args, "--prefix")) {
         return Ok(Some(prefix));
     }
+    // An address for many databases names none. Then the next variable does, as it always has.
+    let named = given(get("LITEBUCKET_PREFIX")).or_else(|| given(get("S3_PREFIX")));
     if let Some(url) = given(get("DATABASE_URL"))
+        && !(named.is_some() && litebucket_vfs::is_for_many_databases(&url))
         && let Some(prefix) = litebucket_vfs::prefix_in_database_url(&url, given(get("LITEBUCKET_PREFIX")).as_deref())?
     {
+        // Until v0.9.0, `run` and `replicate` go on without such an address, see [`prefix_for_an_app`]. A command that took it would
+        // look at another database than the one they work on.
+        if !url.starts_with("litebucket:") && named.as_ref() != Some(&prefix) {
+            return Err("DATABASE_URL begins with LITEBUCKET: in capital letters, and `litebucket` can't use that. Write litebucket: in small letters".into());
+        }
         return Ok(Some(prefix));
     }
-    Ok(given(get("LITEBUCKET_PREFIX")).or_else(|| given(get("S3_PREFIX"))))
+    Ok(named)
 }
 
 fn resolve_prefix_from<F>(args: &[String], get: F) -> Result<String, String>
@@ -2342,8 +2350,7 @@ fn prefix_for_an_app(args: &[String]) -> String {
         .or_else(|| env_non_empty("S3_PREFIX"))
         .unwrap_or_else(|| "app/db".into());
     match resolve_prefix_from(args, |k| std::env::var(k).ok()) {
-        Ok(name) if name == before => {}
-        Ok(name) => warn!("DATABASE_URL names '{name}'. This goes on with '{before}', as up to now. From v0.9.0 on, '{name}' counts. Write litebucket:// in small letters"),
+        Ok(_) => {}
         Err(_) if litebucket_vfs::is_for_many_databases(&url) => {
             warn!("DATABASE_URL is for many databases. For itself, this command takes '{before}'. LITEBUCKET_PREFIX names another one")
         }

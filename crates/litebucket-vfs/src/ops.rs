@@ -80,6 +80,9 @@ pub struct ShredReport {
     pub deleted_objects: usize,
     pub deleted_bytes: u64,
     pub remaining_objects: usize,
+    /// How many files below this name stay, and whose they are: `{"a": 3}` after `a/snapshots` was deleted.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub left_for_others: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -369,11 +372,14 @@ pub(crate) fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &
 ///
 /// `None`, or that something wasn't found, means that there is no backup, and a replicator begins a new one. So only a missing
 /// manifest without any commits may be that. If anything else is gone, a cleanup was faster, or the backup is damaged.
+///
+/// The last one is true if nobody can restore that: the commits begin above 1 without a snapshot, or v0.8.2 or older has counted
+/// those of a database below `ltx/`, too.
 pub(crate) fn discover_remote_head_with_store(
     store: &Arc<dyn BlockingObjectStore>,
     prefix: &str,
     key: Option<&EncryptionKey>,
-) -> Result<Option<(u64, u32)>, VfsError> {
+) -> Result<Option<(u64, u32, bool)>, VfsError> {
     remote_head(store, prefix, key).map_err(|e| match e {
         VfsError::S3(S3Error::NotFound(object)) => VfsError::S3(S3Error::Config(format!(
             "NOTHING IS UPLOADED for '{prefix}': {object} is missing in the bucket. A cleanup may just have removed it, so the next \
@@ -387,11 +393,12 @@ fn remote_head(
     store: &Arc<dyn BlockingObjectStore>,
     prefix: &str,
     key: Option<&EncryptionKey>,
-) -> Result<Option<(u64, u32)>, VfsError> {
+) -> Result<Option<(u64, u32, bool)>, VfsError> {
     let ps = canonical_prefix_slash(prefix, true)?;
     let mut head: Option<(u64, u32)> = None;
     let mut start_after: Option<String> = None;
     let mut snapshot = None;
+    let mut readable = true;
     match store.get_object(&format!("{ps}manifest.json")) {
         Ok(obj) => {
             if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body) {
@@ -400,6 +407,8 @@ fn remote_head(
                     start_after = Some(format!("{ps}ltx/{:016x}.ltx", m.snapshot_txid));
                 }
                 snapshot = Some(m);
+            } else {
+                readable = false;
             }
         }
         Err(S3Error::NotFound(_)) => {}
@@ -408,6 +417,11 @@ fn remote_head(
     let mut ltx_objs = list_own_files_after(store.as_ref(), &format!("{ps}ltx/"), start_after.as_deref())?;
     ltx_objs.sort_by(|a, b| a.key.cmp(&b.key));
     ltx_objs.retain(|o| parse_txid_from_key_pub(&o.key).is_some_and(|tx| tx > head.map_or(0, |h| h.0)));
+    let (mut next, mut gap) = (head.map_or(0, |h| h.0) + 1, None);
+    for tx in ltx_objs.iter().filter_map(|o| parse_txid_from_key_pub(&o.key)) {
+        gap = gap.or((tx > next).then(|| (next, tx - 1)));
+        next = next.max(tx + 1);
+    }
     let mut newest = None;
     if let Some(latest) = ltx_objs.pop() {
         let (hdr, pgnos) = header(store, &latest.key)?;
@@ -426,7 +440,9 @@ fn remote_head(
         }
     }
     check_backup_key(store, prefix, key, snapshot, &ltx_objs, newest)?;
-    Ok(head)
+    let below = |last| crate::vfs::one_below(store.as_ref(), &name_in_bucket(&format!("{ps}ltx/")), last).is_some();
+    let cannot_be_restored = readable && gap.is_some_and(|(first, last)| first == 1 || below(last));
+    Ok(head.map(|(txid, commit_pages)| (txid, commit_pages, cannot_be_restored)))
 }
 
 type Commit = (String, LtxHeader, Vec<u32>);
@@ -1796,7 +1812,8 @@ fn who_needs(
     let needs = match store.get_object(&format!("{name}/manifest.json")) {
         Ok(manifest) => match serde_json::from_slice::<SnapshotManifest>(&manifest.body) {
             Ok(m) => {
-                let read = m.chunks.iter().map(|c| &c.key).chain(&m.boot_pack_key).find(|key| chunk(key));
+                // Without the boot pack, an app only starts a little slower.
+                let read = m.chunks.iter().map(|c| &c.key).find(|key| chunk(key));
                 // A marker without chunks only helps to merge the child. Nothing it reads is here.
                 let parents = m.parent_prefixes.iter().filter(|_| !pin.pinned_keys.is_empty());
                 read.and_then(|key| database_of(key)).or(parents.map(String::as_str).find(|p| parent(p.trim_matches('/')))).map(str::to_string)
@@ -1860,20 +1877,31 @@ fn ensure_no_branch_elsewhere_needs(
     display_prefix: &str,
     files: &[ListedObject],
 ) -> Result<Vec<String>, VfsError> {
-    use crate::vfs::overlay::publish::{misplaced_folder, pin_root};
-    let databases: BTreeSet<&str> = files.iter().filter_map(|o| database_of(&o.key)).collect();
-    let mut markers: BTreeSet<String> = files.iter().filter(|o| is_marker(&o.key)).map(|o| o.key.clone()).collect();
-    // Those of overlays are in a folder of their own.
-    let overlays: BTreeSet<String> = databases.iter().map(|db| format!("{}branches/", pin_root(db))).collect();
-    let of_overlays = store.list_prefix("_litebucket_overlay_pins/")?.into_iter().map(|o| o.key);
-    markers.extend(of_overlays.filter(|key| key.rfind('/').is_some_and(|end| overlays.contains(&key[..=end]))));
+    use crate::vfs::overlay::publish::{misplaced_folder, pin_root, pins};
+    let databases: BTreeSet<&str> = files.iter().filter_map(|o| database_of(&o.key)).filter(|db| db.starts_with(ps)).collect();
+    let list = |folder: &str| {
+        store.list_prefix(folder).map_err(|e| match e {
+            S3Error::Status { status: 403, .. } => S3Error::Config(format!(
+                "nothing was deleted. This key may not list '{folder}'. A marker in there can say that a branch still needs what is in \
+                 '{display_prefix}'"
+            )),
+            e => e,
+        })
+    };
+    // MinIO doesn't list what lies below a file, so it is asked for the folder itself, too.
+    let mut markers: BTreeSet<String> = pins(store.as_ref(), ps)?.into_iter().map(|o| o.key).collect();
+    markers.extend(files.iter().filter(|o| is_marker(&o.key)).map(|o| o.key.clone()));
+    // Those of overlays are in a folder of their own for each database. A key that sees one customer may not list those of all.
+    for db in databases.iter().filter(|db| **db != ps) {
+        markers.extend(list(&format!("{}branches/", pin_root(db)))?.into_iter().map(|o| o.key));
+    }
     // Some are in the folder of another database, next to that one's.
     let elsewhere: BTreeSet<String> = databases.iter().filter_map(|db| misplaced_folder(db)).filter(|folder| !folder.starts_with(ps)).collect();
     let mut misplaced = BTreeSet::new();
     for folder in &elsewhere {
         // The folder can be called `db-branches/`, too.
         let direct = |name: &str| is_marker(&format!("/branches/{}", &name[folder.len()..]));
-        misplaced.extend(keep_files(folder, store.list_prefix(folder)?, direct)?.into_iter().map(|o| o.key));
+        misplaced.extend(keep_files(folder, list(folder)?, direct)?.into_iter().map(|o| o.key));
     }
 
     let goes = |name: &str| format!("{name}/").starts_with(ps);
@@ -1900,8 +1928,8 @@ fn ensure_no_branch_elsewhere_needs(
     let (count, some) = (needed.len(), needed.into_iter().take(4).collect::<Vec<_>>().join(", "));
     let more = if count > 4 { format!(", and {} more", count - 4) } else { String::new() };
     Err(VfsError::S3(S3Error::Config(format!(
-        "nothing was deleted. {count} branch(es) elsewhere still need what is in '{display_prefix}': {some}{more}. Shred those \
-         first. To keep one, copy it before that: `litebucket clone --from <branch> --to <new name>`"
+        "nothing was deleted. {count} branch(es) elsewhere still need what is in '{display_prefix}': {some}{more}. To keep a \
+         branch, copy it first: `litebucket clone --from <branch> --to <new name>`. Then shred the branch, and after that '{display_prefix}'"
     ))))
 }
 
@@ -2390,13 +2418,7 @@ fn shred(store: &Arc<dyn BlockingObjectStore>, prefix: &str, only_this_one: bool
     // The pins in `branches/` are none of its files: those of dead branches are gone by now, and one that comes later is
     // somebody's.
     let meant = |o: &ListedObject| {
-        if only_this_one {
-            return database_of(&o.key) == Some(ps.as_str());
-        }
-        // Everything below the name, but nothing of the database above it: `a/snapshots` can be a database, and it is also the
-        // folder of `a`.
-        let marker = || is_marker(&o.key).then(|| o.key.rsplit_once("branches/").map_or("", |(owner, _)| owner));
-        database_of(&o.key).or_else(marker).is_none_or(|owner| owner.starts_with(ps.as_str()))
+        if only_this_one { database_of(&o.key) == Some(ps.as_str()) } else { of_the_one_above(&o.key, &ps).is_none() }
     };
     let mut objs = keep_files(&ps, store.list_prefix(&ps)?, |_| true)?;
     objs.retain(meant);
@@ -2426,13 +2448,45 @@ fn shred(store: &Arc<dyn BlockingObjectStore>, prefix: &str, only_this_one: bool
         deleted_objects += 1;
         deleted_bytes += obj.size;
     }
-    let remaining_objects = store.list_prefix(&ps)?.into_iter().filter(meant).count();
-    Ok(ShredReport {
-        prefix: prefix.to_string(),
-        deleted_objects,
-        deleted_bytes,
-        remaining_objects,
-    })
+    let (mut remaining_objects, mut left_for_others, mut unclear) = (0, BTreeMap::new(), Vec::new());
+    for o in store.list_prefix(&ps)? {
+        match of_the_one_above(&o.key, &ps) {
+            _ if meant(&o) => remaining_objects += 1,
+            Some((owner, true)) => *left_for_others.entry(owner.trim_end_matches('/').to_string()).or_default() += 1,
+            Some((_, false)) => unclear.push(in_quotes(&o.key)),
+            None => {}
+        }
+    }
+    if !unclear.is_empty() && !only_this_one {
+        let (count, some) = (unclear.len(), unclear.into_iter().take(4).collect::<Vec<_>>().join(", "));
+        let e = VfsError::S3(S3Error::Config(format!(
+            "'{prefix}' is NOT fully deleted: {count} file(s) are left that may belong to the database above it, such as {some}. LiteBucket \
+             gives no such names. If nobody needs them, delete them with a tool for your bucket"
+        )));
+        crate::vfs::set_last_vfs_error(e.to_string());
+        return Err(e);
+    }
+    Ok(ShredReport { prefix: prefix.to_string(), deleted_objects, deleted_bytes, remaining_objects, left_for_others })
+}
+
+/// `a/snapshots` can be a database, and it is also a folder of `a`. If `key`, a file below `ps`, belongs to such a database above:
+/// which one, and whether that is certain. Whatever else lies there, such as somebody's exports, is no file of `a`.
+fn of_the_one_above<'k>(key: &'k str, ps: &str) -> Option<(&'k str, bool)> {
+    if is_marker(key) {
+        return key.rsplit_once("branches/").map(|(owner, _)| (owner, true)).filter(|(owner, _)| !owner.starts_with(ps));
+    }
+    let owner = database_of(key).filter(|owner| !owner.starts_with(ps))?;
+    let (_, name) = key[owner.len()..].split_once('/')?;
+    if name.starts_with(".retiring/") {
+        return Some((owner, true));
+    }
+    if name.contains('/') || ![".ltx", ".lbp", ".manifest"].iter().any(|end| name.ends_with(end)) {
+        return None;
+    }
+    // `000000000000002a`, `c00000000`, or one of these words.
+    let start = name.split(['-', '.']).next().unwrap_or_default();
+    let ours = ["chunk", "boot", "base"].contains(&start) || start.len() >= 9 && start.bytes().all(|b| b.is_ascii_hexdigit());
+    Some((owner, ours))
 }
 
 /// The prefix, with a slash, of the database that a file belongs to. `None`: it is no file of one.
@@ -2835,7 +2889,7 @@ fn can_be_read(store: &Arc<dyn BlockingObjectStore>, prefix: &str, kek: &Encrypt
     if matches!(&e, VfsError::S3(e) if e.is_retryable()) {
         return Err(e);
     }
-    let commits = store.list_prefix(&format!("{}ltx/", canonical_prefix_slash(prefix, true)?))?;
+    let commits = list_own_files(store.as_ref(), &format!("{}ltx/", canonical_prefix_slash(prefix, true)?))?;
     let newest = commits.iter().filter_map(|commit| parse_txid_from_key_pub(&commit.key)).max().unwrap_or(0);
     Err(VfsError::S3(S3Error::Config(format!(
         "'{prefix}' can't be read with its own key ({e}), so nothing was changed. That happens if a `rekey` without \

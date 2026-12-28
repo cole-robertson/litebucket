@@ -515,12 +515,15 @@ fn default_prefix(cli_prefix: Option<String>) -> Result<String, String> {
     if let Some(prefix) = cli_prefix.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         return Ok(prefix);
     }
+    // An address for many databases names none. Then the next variable does.
+    let named = std_env_non_empty("LITEBUCKET_PREFIX").or_else(|| std_env_non_empty("S3_PREFIX"));
     if let Some(url) = std_env_non_empty("DATABASE_URL")
+        && !(named.is_some() && litebucket_vfs::is_for_many_databases(&url))
         && let Some(prefix) = litebucket_vfs::prefix_in_database_url(&url, std_env_non_empty("LITEBUCKET_PREFIX").as_deref()).map_err(litebucket_vfs::nothing_was_done)?
     {
         return Ok(prefix);
     }
-    Ok(std_env_non_empty("LITEBUCKET_PREFIX").or_else(|| std_env_non_empty("S3_PREFIX")).unwrap_or_else(|| "app/db".to_string()))
+    Ok(named.unwrap_or_else(|| "app/db".to_string()))
 }
 
 fn default_prefix_from_env(env: &Env, cli_prefix: Option<String>) -> String {

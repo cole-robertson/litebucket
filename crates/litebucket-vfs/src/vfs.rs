@@ -1203,6 +1203,9 @@ pub struct S3VfsOptions {
     /// Optional historical base `SnapshotManifest` override (e.g. a branch pin's `fork_manifest`)
     /// used when opening a PITR `pin_txid` older than the live `{prefix}/manifest.json`.
     pub base_manifest_override: Option<SnapshotManifest>,
+    /// Takes a commit that holds every page, although commits before it are missing. For `pull` of a certain commit.
+    #[doc(hidden)]
+    pub behind_a_gap: bool,
     /// If `true`, refreshes LTX metadata from S3 automatically whenever SQLite takes a SHARED lock.
     pub auto_refresh_on_lock: bool,
     /// Minimum milliseconds between automatic `xLock(SHARED)` refreshes (0 = every lock).
@@ -1290,6 +1293,7 @@ impl S3VfsOptions {
             cache_pages: 1024,
             pin_txid: None,
             base_manifest_override: None,
+            behind_a_gap: false,
             auto_refresh_on_lock: false,
             refresh_interval_ms: 0,
             sync_mode: SyncMode::Strict,
@@ -1719,6 +1723,7 @@ struct DbInner {
     page_size: usize,
     pin_txid: Option<u64>,
     base_manifest_override: Option<SnapshotManifest>,
+    behind_a_gap: bool,
     auto_refresh_on_lock: bool,
     refresh_interval_ms: u64,
     last_refresh: Option<Instant>,
@@ -2732,7 +2737,14 @@ impl DbInner {
                 if states[idx] == FrameState::Damaged {
                     damaged = Some((hdr.min_txid, hdr.max_txid));
                 }
-                check_follows(key, &hdr, self.current_txid)?;
+                if let Err(gap) = check_follows(key, &hdr, self.current_txid) {
+                    // Only `pull` of a certain commit gets it. An app stops, see `with_the_one_below`. So do `diff`, `merge` and
+                    // overlays: they name the newest commit without being asked for one.
+                    if !self.behind_a_gap || !hdr.holds_every_page() {
+                        return Err(gap);
+                    }
+                    say_that_some_are_missing(&self.prefix, self.current_txid + 1, hdr.min_txid);
+                }
                 if hdr.is_chunk_commit() {
                     let body = match inline_body {
                         Some(b) => b,
@@ -8995,6 +9007,7 @@ fn pull_file(
     let (given_path, out_path) = (out_path, &crate::real_path(out_path));
     let mut opts = S3VfsOptions::new(prefix);
     opts.pin_txid = pin_txid;
+    opts.behind_a_gap = pin_txid.is_some();
     opts.readahead_pages = 64;
     opts.warmup_mode = WarmupMode::Off;
     opts.disk_cache_bytes = 0;
@@ -11478,25 +11491,78 @@ pub(crate) fn check_follows(key: &str, hdr: &LtxHeader, current_txid: u64) -> Re
 
 const COMMITS_ARE_MISSING: &str = "no commits for txid";
 
+/// Commit `taken` holds every page, so it can be read without the ones before it. But it can be one of an app that had read another
+/// database, see [`with_the_one_below`].
+fn say_that_some_are_missing(prefix: &str, first: u64, taken: u64) {
+    let line = format!(
+        "'{}': this begins with commit {taken}, which holds every page. The commits {first} to {} before it are missing, so rows of \
+         another database can be in it, and some of its own can be missing. Look at the rows first: `litebucket push --force` deletes \
+         everything that the bucket has of '{0}'",
+        prefix.trim_matches('/'),
+        taken - 1
+    );
+    say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+}
+
+/// A database below `folder`, an `ltx/`, that has come as far as `last`. Up to v0.8.2, the one above has counted its commits, too.
+pub(crate) fn one_below(s3: &dyn BlockingObjectStore, folder: &str, last: u64) -> Option<String> {
+    let own = crate::ops::database_of(folder);
+    let files = s3.list_prefix(folder).unwrap_or_default();
+    let mut far = files.iter().filter(|o| parse_txid_from_key(&o.key).is_some_and(|txid| txid >= last));
+    far.find_map(|o| crate::ops::database_of(&o.key).filter(|db| Some(*db) != own)).map(|db| db.trim_end_matches('/').to_string())
+}
+
 /// Up to v0.8.2, a database took the commits of one below its `ltx/` for its own and went on counting after them. Then commits
 /// seem to be missing. SQLite only tells the app that it can't open the file, so stderr says why, once per process.
+///
+/// That also stops a backup by `replicate`, whose rows are right: in the bucket it looks like a small database that an app has
+/// written on top of the other one's rows.
 fn with_the_one_below(s3: &dyn BlockingObjectStore, ltx_prefix: &str, e: VfsError) -> VfsError {
     static SAID: AtomicBool = AtomicBool::new(false);
     let VfsError::S3(S3Error::NotFound(what)) = &e else { return e };
-    let last = what.strip_prefix(COMMITS_ARE_MISSING).and_then(|gap| gap.split(['=', ',']).nth(1)?.parse::<u64>().ok());
-    let Some(last) = last else { return e };
+    let gap = what.strip_prefix(COMMITS_ARE_MISSING).and_then(|gap| gap.split(',').next());
+    let gap = gap.and_then(|gap| gap.trim().split_once("..=")).map(|(next, last)| (next.parse::<u64>(), last.parse::<u64>()));
+    let Some((Ok(next), Ok(last))) = gap else { return e };
     let folder = name_in_bucket(ltx_prefix);
-    let own = crate::ops::database_of(&folder);
-    let files = s3.list_prefix(&folder).unwrap_or_default();
-    // It has counted up to the newest commit of the other one, so that one has to have come this far.
-    let far = files.iter().filter(|o| parse_txid_from_key(&o.key).is_some_and(|txid| txid >= last));
-    let Some(below) = far.filter_map(|o| crate::ops::database_of(&o.key)).find(|db| Some(*db) != own) else { return e };
-    let (own, below) = (own.unwrap_or_default().trim_end_matches('/'), below.trim_end_matches('/'));
+    let Some(below) = one_below(s3, &folder, last) else { return e };
+    let own = crate::ops::database_of(&folder).unwrap_or_default().trim_end_matches('/');
     let name = crate::ops::in_quotes(own);
+
+    // `pull --txid` gets this far: after each gap, the first commit has to hold every page.
+    let header = |key: &str| s3.get_range(key, 0, (LTX_HEADER_SIZE - 1) as u64).ok().and_then(|header| LtxHeader::decode(&header).ok());
+    let mut commits = list_own_files(s3, &folder).unwrap_or_default();
+    commits.retain(|o| parse_txid_from_key(&o.key).is_some_and(|txid| txid > last));
+    commits.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut newest = None;
+    for (key, txid) in commits.iter().filter_map(|o| Some((&o.key, parse_txid_from_key(&o.key)?))) {
+        if newest.is_none_or(|newest| txid > newest + 1) && header(key).is_none_or(|header| !header.holds_every_page()) {
+            break;
+        }
+        newest = Some(txid);
+    }
+
+    let before = format!("`litebucket pull --prefix {name} --txid {} -o before.sqlite3`", next - 1);
+    let (steps, file) = match newest {
+        Some(newest) => {
+            let all = format!("`litebucket pull --prefix {name} --txid {newest} -o newest.sqlite3` gets commit {newest}.");
+            let more = format!(" Rows that are missing in it can be in the state from before the missing commits: {before}. Copy those over.");
+            (if next > 1 { all + &more } else { all }, "newest.sqlite3")
+        }
+        None if next > 1 => (format!("{before} gets the state from before the missing commits."), "before.sqlite3"),
+        None => (format!("There is no state from before the missing commits, so make new.sqlite3 yourself, with the tables of '{own}'."), "new.sqlite3"),
+    };
+    // Many type such commands over ssh, without the variables of the app.
+    let encrypted = commits.first().and_then(|o| header(&o.key)).is_some_and(|header| header.is_encrypted());
+    let key = format!("'{own}' is encrypted, so do this where LITEBUCKET_ENCRYPTION_KEY is set as for your app: without it, the push would upload clear text. ");
+    let key = if encrypted { key } else { String::new() };
+    // What a command deletes has to stand before that command: people type while they read.
     let why = format!(
-        "{what}. That can come from '{below}', which lies in a folder of '{own}': LiteBucket v0.8.2 or older took such commits \
-         for some of '{own}'. A state from before that can still be good: `litebucket history --prefix {name}`, then \
-         `litebucket pull --prefix {name} --txid <N> -o <file>`"
+        "{what}. That can come from '{below}', which lies in a folder of '{own}': LiteBucket v0.8.2 or older took the commits of '{below}' \
+         for some of '{own}', so '{own}' can have the rows of both. The way back: don't push yet. An app on an older version may still show \
+         rows that the next commands don't get. v0.8.0 shows the most: https://github.com/cole-robertson/litebucket/releases/tag/v0.8.0. \
+         Copy them out there first, and write nothing there. {key}Then, while nothing uses '{own}': {steps} Delete the rows of '{below}' from \
+         {file}, and add the ones that you have copied out. The last command deletes everything that the bucket has of '{own}', so type it \
+         only once every row that you need is in that file: `litebucket push --prefix {name} --force {file}`. After that, '{own}' opens again"
     );
     if !SAID.swap(true, Ordering::Relaxed) {
         say_on_stderr(&why, Instant::now() + STDERR_WAIT);
@@ -13907,6 +13973,7 @@ impl DbInner {
             page_size: DEFAULT_PAGE_SIZE,
             pin_txid: opts.pin_txid,
             base_manifest_override: opts.base_manifest_override.clone(),
+            behind_a_gap: opts.behind_a_gap,
             auto_refresh_on_lock: opts.auto_refresh_on_lock,
             refresh_interval_ms: opts.refresh_interval_ms,
             last_refresh: None,
@@ -17091,6 +17158,7 @@ fn open_dynamic_uri_state(
         page_size: DEFAULT_PAGE_SIZE,
         pin_txid,
         base_manifest_override: None,
+        behind_a_gap: false,
         auto_refresh_on_lock: auto_refresh,
         refresh_interval_ms,
         last_refresh: None,

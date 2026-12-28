@@ -55,6 +55,11 @@ impl LtxHeader {
         (self.flags & LTX_FLAG_SNAPSHOT) != 0
     }
 
+    /// Then it needs no commit before it.
+    pub(crate) fn holds_every_page(&self) -> bool {
+        self.commit_pages > 0 && self.page_count >= self.commit_pages
+    }
+
     pub fn is_encrypted(&self) -> bool {
         (self.flags & LTX_FLAG_ENCRYPTED) != 0
     }
