@@ -143,6 +143,8 @@ module LiteBucket
         if is_forwarded_in
           # Primary handling a forwarded write: flush staged frames to S3/R2 (keeping our write
           # lease hot!) so the forwarding replica's catch-up observes the new LTX immediately.
+          # If that fails, the answer stays OK, as for every batched write: the commit goes on waiting for its
+          # upload, and an error would make people write twice.
           txid = LiteBucket.flush_staged!(target_prefix)
           if txid && txid > 0
             headers = headers.dup
