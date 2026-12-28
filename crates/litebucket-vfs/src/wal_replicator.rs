@@ -46,7 +46,7 @@ use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, GrowingBucket, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, encode_hot_page_ranges, hotlist_enabled_from_env,
     is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite,
-    open_local_sqlite_ro, push_sqlite_file_with_store_opts, restore_sqlite_file,
+    open_local_sqlite_ro, push_sqlite_file_with_store_opts, restore_sqlite_file, say_on_stderr,
 };
 
 const WAL_MAGIC_LE: u32 = 0x377f_0682;
@@ -1207,6 +1207,9 @@ impl WalReplicator {
         }
     }
 
+    /// The connection stays open, although that costs about four files for each database (see [`crate::open_files`]). As long as we have
+    /// one, an app that closes its database isn't the last to do so. Otherwise SQLite deletes the WAL then, and the next pass has to upload
+    /// the whole database instead of one row.
     fn release_read_mark(&mut self) {
         if self.read_mark_active {
             if let Some(ref conn) = self.read_mark_conn {
@@ -3096,6 +3099,13 @@ impl WalReplicatorPool {
                 return Err(VfsError::S3(S3Error::Config(format!(
                     "duplicate replication prefix '{clean}' in WalReplicatorPool config"
                 ))));
+            }
+        }
+        // In passive mode, it keeps no connection.
+        if store.supports_parallel_io() && !config.replicator.passive_shadow {
+            let tenants = config.tenants_dir.as_deref().map_or(0, |dir| discover_tenant_dbs(dir).len());
+            if let Some(line) = crate::open_files::too_few_for(config.dbs.len() + tenants) {
+                say_on_stderr(&line, Instant::now() + std::time::Duration::from_secs(1));
             }
         }
         if store.supports_parallel_io() && config.auto_restore {

@@ -3223,6 +3223,11 @@ fn spawn_replicate_child(
             .stderr(Stdio::inherit());
         #[cfg(unix)]
         cmd.process_group(0);
+        // SAFETY: it only calls `setrlimit`.
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(litebucket_vfs::open_files::go_back_to_the_given_limit);
+        }
         return Ok(Some(cmd.spawn()?));
     }
     if let Some(shell_cmd) = exec_cmd {
@@ -3234,6 +3239,11 @@ fn spawn_replicate_child(
             .stderr(Stdio::inherit());
         #[cfg(unix)]
         cmd.process_group(0);
+        // SAFETY: it only calls `setrlimit`.
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(litebucket_vfs::open_files::go_back_to_the_given_limit);
+        }
         return Ok(Some(cmd.spawn()?));
     }
     Ok(None)
@@ -3327,6 +3337,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         return Ok(0);
     }
 
+    litebucket_vfs::open_files::allow_many_open_files();
     let s3_cfg = S3Config::from_env()?;
     let interval_ms: u64 = flag_val(flag_args, "--interval-ms")
         .or_else(|| env_non_empty("LITEBUCKET_REPLICATE_INTERVAL_MS"))
