@@ -35,7 +35,7 @@ bundle add litebucket
 
 # Laravel LiteBucket — Complete Reference
 
-`laravel-litebucket` integrates **LiteBucket** (durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage) into `laravel-rust 0.3` with zero sidecars, zero FUSE mounts, zero mode flags, and zero database server — configured via standard `DATABASE_URL=litebucket://<prefix>` (ephemeral cloud VFS) or `litebucket replicate` (persistent VPS disk).
+`laravel-litebucket` integrates **LiteBucket** (durable SQLite on S3, Cloudflare R2, and Laravel Cloud Object Storage) into `laravel-rust 0.7` with zero sidecars, zero FUSE mounts, zero mode flags, and zero database server — configured via standard `DATABASE_URL=litebucket://<prefix>` (ephemeral cloud VFS) or `litebucket replicate` (persistent VPS disk).
 
 ---
 
