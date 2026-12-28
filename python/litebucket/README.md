@@ -96,6 +96,12 @@ gunicorn main:app -k uvicorn_worker.UvicornWorker
 
 gunicorn's own workers (`sync`, `gthread`) end normally and don't need the line. `sync="strict"`, the default, doesn't either: there a commit says OK only once it is in the bucket.
 
+## `gunicorn --preload` and other forks
+
+A forked process has to open its own connections: one from before the fork raises an error there.
+
+**Don't use the database in threads of the master process before it forks.** If one of them is inside SQLite at that moment, SQLite's memory lock stays locked in the child, and its first query waits forever. That's the same without LiteBucket. The master's main thread may use it, for example for migrations.
+
 ## FastAPI / Starlette Horizontal Write-Forwarding Middleware
 
 ```python

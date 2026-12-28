@@ -34,9 +34,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use litebucket_cas::S3Error;
-use parking_lot::Mutex;
 use rusqlite::{Connection, ffi};
 
+use crate::sync::Mutex;
 use crate::vfs::{VfsError, collect_schema_root_pages, open_local_sqlite_ro};
 use crate::wal_replicator::{
     CommittedWal, WAL_HEADER_SIZE, WalHeader, normalize_page1_for_vfs, parse_committed_wal_up_to,

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
-use parking_lot::Mutex;
+use crate::sync::Mutex;
 
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};

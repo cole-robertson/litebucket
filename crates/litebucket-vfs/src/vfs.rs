@@ -34,7 +34,7 @@ use crate::ops::{list_own_files, list_own_files_after, name_in_bucket, own_files
 use crate::restore_base::{self, Runs};
 use crate::wal_replicator::normalize_page1_for_vfs;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
-use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 #[path = "overlay.rs"]
 pub mod overlay;
@@ -1599,7 +1599,7 @@ impl PageFlight {
     fn wait(&self) {
         let mut done = self.done.lock();
         while !*done {
-            self.cvar.wait(&mut done);
+            done = self.cvar.wait(done);
         }
     }
 
@@ -1817,7 +1817,8 @@ struct DbInner {
     ra_streams: [RaStream; 4],
     ra_seq: u64,
     compacting_in_flight: Arc<AtomicBool>,
-    flush_gate: Arc<FlushGate>,
+    /// Held during an upload. Whoever waits for it gets its turn, also while new commits keep the background busy.
+    flush_gate: Arc<Mutex<()>>,
     bg_flush_queued: Arc<AtomicBool>,
     lease_poll_in_flight: Arc<AtomicBool>,
     refresh_in_flight: Arc<AtomicBool>,
@@ -7454,13 +7455,9 @@ struct CompactionJob {
 }
 
 /// Jobs for a pool of worker threads.
-///
-/// With `std` locks, because `parking_lot` lists every waiting thread of the process in one table. In a
-/// forked child that table points to the stacks of our idle workers, which don't exist there, and
-/// starting enough threads walks it and crashes.
 struct JobQueue<T> {
-    jobs: std::sync::Mutex<VecDeque<T>>,
-    added: std::sync::Condvar,
+    jobs: Mutex<VecDeque<T>>,
+    added: Condvar,
 }
 
 impl<T> JobQueue<T> {
@@ -7469,18 +7466,18 @@ impl<T> JobQueue<T> {
     }
 
     fn push(&self, job: T) {
-        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+        self.jobs.lock().push_back(job);
         self.added.notify_one();
     }
 
     /// Waits for a job.
     fn pop(&self) -> T {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jobs = self.jobs.lock();
         loop {
             if let Some(job) = jobs.pop_front() {
                 return job;
             }
-            jobs = self.added.wait(jobs).unwrap_or_else(|e| e.into_inner());
+            jobs = self.added.wait(jobs);
         }
     }
 }
@@ -7574,7 +7571,7 @@ impl PrefetchPermitGuard {
         let pool = prefetch_permit_pool();
         let mut avail = pool.avail.lock();
         while *avail == 0 {
-            pool.cvar.wait(&mut avail);
+            avail = pool.cvar.wait(avail);
         }
         *avail -= 1;
         Self
@@ -9823,7 +9820,7 @@ impl OpenFlight {
     fn wait(&self) {
         let mut done = self.done.lock();
         while !*done {
-            self.cvar.wait(&mut done);
+            done = self.cvar.wait(done);
         }
     }
 
@@ -9970,43 +9967,6 @@ struct AtomicClearGuard(Arc<AtomicBool>);
 impl Drop for AtomicClearGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
-    }
-}
-
-struct FlushGate {
-    active: Mutex<bool>,
-    cvar: Condvar,
-}
-
-impl FlushGate {
-    fn new() -> Self {
-        Self {
-            active: Mutex::new(false),
-            cvar: Condvar::new(),
-        }
-    }
-
-    fn acquire(self: &Arc<Self>) -> FlushGateGuard {
-        let mut active = self.active.lock();
-        while *active {
-            self.cvar.wait(&mut active);
-        }
-        *active = true;
-        FlushGateGuard(Arc::clone(self))
-    }
-
-    #[cfg(test)]
-    fn is_active(&self) -> bool {
-        *self.active.lock()
-    }
-}
-
-struct FlushGateGuard(Arc<FlushGate>);
-impl Drop for FlushGateGuard {
-    fn drop(&mut self) {
-        let mut active = self.0.active.lock();
-        *active = false;
-        self.0.cvar.notify_all();
     }
 }
 
@@ -10624,7 +10584,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             let cvar = Arc::clone(&g.readers_drained);
             let writer = g.writer_owner;
             while g.shared_readers.iter().any(|&id| Some(id) != writer) {
-                cvar.wait_for(&mut g, Duration::from_millis(50));
+                g = cvar.wait_for(g, Duration::from_millis(50));
             }
             g.publishing_commit = false;
         }
@@ -10702,7 +10662,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 let cvar = Arc::clone(&g.readers_drained);
                 let writer = g.writer_owner;
                 while g.shared_readers.iter().any(|&id| Some(id) != writer) {
-                    cvar.wait_for(&mut g, Duration::from_millis(50));
+                    g = cvar.wait_for(g, Duration::from_millis(50));
                 }
                 g.publishing_commit = false;
             }
@@ -11180,7 +11140,7 @@ fn wait_for_readers_but(
             g.sync_fast_read();
             return None;
         }
-        cvar.wait_for(&mut g, Duration::from_millis(50));
+        g = cvar.wait_for(g, Duration::from_millis(50));
     }
 }
 
@@ -11216,7 +11176,7 @@ fn flush_staged_unlocked_impl(
     lease_already_verified: bool,
 ) -> Result<bool, VfsError> {
     let flush_gate = Arc::clone(&inner.lock().flush_gate);
-    let _guard = flush_gate.acquire();
+    let _guard = flush_gate.lock();
 
     // Lease fence guard (for `write_lease = true`):
     // Steady-state flushes pass the 50 ns in-RAM `lease_held_until > Instant::now()` check with
@@ -13412,7 +13372,7 @@ fn ensure_global_scheduler_started() {
                     ) = {
                         // One database that keeps its lock during a slow request must not hold up
                         // the lease renewals of all others. Its own turn comes with the next pass.
-                        let Some(mut g) = arc.try_lock_for(Duration::from_millis(1)) else {
+                        let Some(mut g) = arc.try_lock_until(Instant::now() + Duration::from_millis(1)) else {
                             continue;
                         };
                         if g.paused_bg.load(Ordering::SeqCst) {
@@ -14391,6 +14351,9 @@ fn ensure_vfs_registered() {
 
 /// High-level handle to a SQLite database backed directly by S3/R2 LTX files with
 /// synchronous `If-None-Match: *` TXID fencing and lazy HTTP Range page faulting.
+///
+/// A forked child can't use a handle from before the fork. SQL on its connections returns an error there, but `flush`,
+/// `stats` and the other methods can wait forever, for a lock that a thread of the parent held. Open the database again.
 pub struct S3SqliteDb {
     reg_key: String,
     state: S3DbState,
@@ -14447,7 +14410,7 @@ impl DbInner {
             ra_streams: std::array::from_fn(|_| RaStream::default()),
             ra_seq: 0,
             compacting_in_flight: Arc::new(AtomicBool::new(false)),
-            flush_gate: Arc::new(FlushGate::new()),
+            flush_gate: Arc::default(),
             bg_flush_queued: Arc::new(AtomicBool::new(false)),
             lease_poll_in_flight: Arc::new(AtomicBool::new(false)),
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
@@ -17829,7 +17792,7 @@ fn open_dynamic_uri_state(
         ra_streams: std::array::from_fn(|_| RaStream::default()),
         ra_seq: 0,
         compacting_in_flight: Arc::new(AtomicBool::new(false)),
-        flush_gate: Arc::new(FlushGate::new()),
+        flush_gate: Arc::default(),
         bg_flush_queued: Arc::new(AtomicBool::new(false)),
         lease_poll_in_flight: Arc::new(AtomicBool::new(false)),
         refresh_in_flight: Arc::new(AtomicBool::new(false)),
@@ -18958,7 +18921,7 @@ mod tests {
         store.reset_metrics();
         db.conn().execute("INSERT INTO ev VALUES (1, 'instant')", []).unwrap();
         until("the upload begins", &|| store.metrics_snapshot().put_requests > 0);
-        until("it is done", &|| db.stats().staged_commits == 0 && !db.state.inner.lock().flush_gate.is_active());
+        until("it is done", &|| db.stats().staged_commits == 0 && db.state.inner.lock().flush_gate.try_lock().is_some());
 
         // The upload of the first one is held back until the nine others have said OK, and then they go up together. A COMMIT that
         // waits for it takes 20 seconds. So much time is no question of how busy the machine is.
@@ -18971,7 +18934,7 @@ mod tests {
             until("the upload begins", &|| store.metrics_snapshot().put_requests > 0);
         }
         store.put_delay_ms.store(0, Ordering::Relaxed);
-        until("everything is uploaded", &|| db.stats().staged_commits == 0 && !db.state.inner.lock().flush_gate.is_active());
+        until("everything is uploaded", &|| db.stats().staged_commits == 0 && db.state.inner.lock().flush_gate.try_lock().is_some());
         assert_eq!(store.metrics_snapshot().put_requests, 2, "the nine others didn't go up together");
 
         let cold = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("pipelined-flush")).unwrap();
@@ -26382,7 +26345,7 @@ mod tests {
         }
         let until = Instant::now() + Duration::from_millis(200);
         while Instant::now() < until {
-            if let Some(g) = inner.try_lock_for(Duration::from_millis(5)) {
+            if let Some(g) = inner.try_lock_until(Instant::now() + Duration::from_millis(5)) {
                 assert!(g.loss_unreported || list.contains(&place(&g)), "a flush would say OK now");
             }
         }
