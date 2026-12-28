@@ -145,6 +145,8 @@ A forked process has to open its own connections: one from before the fork raise
 
 **Don't use the database in threads of the master process before it forks.** If one of them is inside SQLite at that moment, SQLite's memory lock stays locked in the child, and its first query waits forever. That's the same without LiteBucket. The master's main thread may use it, for example for migrations.
 
+**On a Mac, that one mustn't use it before the fork, either.** Otherwise the child dies of signal 5 as soon as its first thread uses a database in the bucket. New threads of the child aren't hit. `multiprocessing` doesn't fork there, unless you tell it to.
+
 ## FastAPI / Starlette Horizontal Write-Forwarding Middleware
 
 ```python
