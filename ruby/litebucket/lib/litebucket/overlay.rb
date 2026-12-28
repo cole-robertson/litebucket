@@ -11,7 +11,10 @@ module LiteBucket
 
     def self.create(path, source, at: nil, txid: nil)
       session = new(path)
-      LiteBucket.local_op(op: "overlay_create", db_path: session.path, source: source.to_s, at: at, txid: txid)
+      source = source.to_s
+      # Otherwise it's a local file.
+      source = "litebucket://#{LiteBucket.there!(LiteBucket.check_name!(source.delete_prefix("litebucket://"), value: source))}" if source.start_with?("litebucket://")
+      LiteBucket.local_op(op: "overlay_create", db_path: session.path, source: source, at: at, txid: txid)
       session
     end
 

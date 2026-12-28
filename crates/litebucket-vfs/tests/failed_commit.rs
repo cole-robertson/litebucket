@@ -3,24 +3,45 @@
 //! more. Uses only the public API, so it also runs against older versions.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
-use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode};
+use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, branch_sqlite_prefix_with_store_keys, shred_prefix_with_store};
 use rusqlite::{Connection, ErrorCode};
 
-#[derive(Default)]
 struct Bucket {
     objects: Mutex<BTreeMap<String, (Bytes, u64)>>,
     tag: AtomicU64,
     /// Commit PUTs get a 503.
     down: AtomicBool,
+    /// Whoever asks for the list of commits waits a second for the answer.
+    silent: AtomicBool,
+    /// Some servers and proxies don't send any.
+    no_etags: AtomicBool,
+    /// So many requests more get an answer.
+    answers: AtomicI64,
+}
+
+impl Default for Bucket {
+    fn default() -> Self {
+        Self {
+            objects: Default::default(),
+            tag: Default::default(),
+            down: Default::default(),
+            silent: Default::default(),
+            no_etags: Default::default(),
+            answers: AtomicI64::new(i64::MAX),
+        }
+    }
 }
 
 impl Bucket {
+    fn answer(&self, key: &str) -> Result<(), S3Error> {
+        if self.answers.fetch_sub(1, SeqCst) > 0 { Ok(()) } else { Err(S3Error::Status { status: 503, key: key.into(), body: "test".into() }) }
+    }
     fn put(&self, key: &str, body: Vec<u8>, ok: impl Fn(Option<u64>) -> bool) -> Result<String, S3Error> {
         let mut objects = self.objects.lock().unwrap();
         if !ok(objects.get(key).map(|o| o.1)) {
@@ -37,9 +58,10 @@ impl BlockingObjectStore for Bucket {
         Ok(())
     }
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+        self.answer(key)?;
         let objects = self.objects.lock().unwrap();
         let (body, tag) = objects.get(key).ok_or_else(|| S3Error::NotFound(key.into()))?;
-        Ok(ObjectData { body: body.clone(), etag: tag.to_string() })
+        Ok(ObjectData { body: body.clone(), etag: if self.no_etags.load(SeqCst) { String::new() } else { tag.to_string() } })
     }
     fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes, S3Error> {
         let body = self.get_object(key)?.body;
@@ -62,6 +84,13 @@ impl BlockingObjectStore for Bucket {
         Ok(())
     }
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+        self.answer(prefix)?;
+        for _ in 0..1_000 {
+            if !self.silent.load(SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let objects = self.objects.lock().unwrap();
         Ok(objects
             .iter()
@@ -69,7 +98,7 @@ impl BlockingObjectStore for Bucket {
             .map(|(key, (body, tag))| ListedObject {
                 key: key.clone(),
                 size: body.len() as u64,
-                etag: tag.to_string(),
+                etag: if self.no_etags.load(SeqCst) { String::new() } else { tag.to_string() },
             })
             .collect())
     }
@@ -610,4 +639,492 @@ fn others_can_write_while_nobody_rolls_back() {
         assert_eq!(ids(&other), [1, 3], "{cause:?}");
         assert_eq!(case.in_bucket(), [1, 3], "{cause:?}");
     }
+}
+
+/// Batched, without the lease: nobody else looks into the bucket for such an app before it writes again.
+fn without_the_lease(auto: bool, interval: Option<u64>) -> impl Fn(&mut S3VfsOptions) {
+    move |o| {
+        (o.sync_mode, o.write_lease, o.flush_interval_ms, o.flush_max_pages) = (SyncMode::Batched, false, 0, 1);
+        o.auto_refresh_on_lock = auto;
+        o.refresh_interval_ms = interval.unwrap_or(o.refresh_interval_ms);
+    }
+}
+
+/// After a refused commit, the app may only write on what is in the bucket. With one server, nobody else ever writes, so it has to
+/// find out by itself that nothing has changed. It didn't, and got "database is locked" until it was started again.
+#[test]
+fn a_batched_app_without_the_lease_writes_again() {
+    for (cause, auto) in [Cause::Outage, Cause::Rival].into_iter().flat_map(|cause| [(cause, true), (cause, false)]) {
+        for (interval, reads) in [(None, false), (None, true), (Some(0), false), (Some(60_000), true)] {
+            let what = format!("{cause:?}, automatic refresh {auto}, every {interval:?} ms, reads in between: {reads}");
+            let case = Case::with(cause, without_the_lease(auto, interval));
+            let c = case.db.open_pooled_conn().unwrap(); // and the one of `case.db` stays open
+            c.busy_timeout(Duration::ZERO).unwrap();
+            c.execute_batch("BEGIN; INSERT INTO t VALUES (2, 'refused')").unwrap();
+            case.spoil();
+            c.execute_batch("COMMIT").unwrap_err();
+            let _ = c.execute_batch("ROLLBACK");
+            case.bucket.down.store(false, SeqCst);
+            let since = std::time::Instant::now();
+            while let Err(e) = c.execute_batch("INSERT INTO t VALUES (3, 'next')") {
+                assert!(since.elapsed() < Duration::from_secs(5), "{what}: still {e}");
+                if reads {
+                    assert!([&[1][..], &[1, 2]].contains(&&ids(&c)[..]), "{what}");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            c.execute_batch("INSERT INTO t VALUES (4, 'and on')").unwrap_or_else(|e| panic!("{what}: {e}"));
+            case.db.flush().unwrap_or_else(|e| panic!("{what}: {e}"));
+            // An upload without an answer can still have arrived. Nothing else may be missing or too much.
+            let there = case.in_bucket();
+            assert!([&[1, 3, 4][..], &[1, 2, 3, 4]].contains(&&there[..]) && there == ids(&c), "{what}: {there:?}, here {:?}", ids(&c));
+            let cold = S3SqliteDb::open_with_store(case.bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+            let rival: i64 = cold.conn().query_row("SELECT count(*) FROM sqlite_schema WHERE name = 'rival'", [], |r| r.get(0)).unwrap();
+            assert_eq!(rival, i64::from(cause == Cause::Rival), "{what}: the rival's commit");
+        }
+    }
+}
+
+/// It looks in the background. While the bucket says nothing, the app can still read what it has.
+#[test]
+fn reads_go_on_while_it_looks() {
+    // (With an interval of 0, the automatic refresh asks before each read, and that has to wait.)
+    for (auto, interval) in [(true, Some(100)), (true, Some(60_000)), (false, None)] {
+        let case = Case::with(Cause::Outage, without_the_lease(auto, interval));
+        let c = case.db.open_pooled_conn().unwrap();
+        c.busy_timeout(Duration::ZERO).unwrap();
+        case.spoil();
+        c.execute_batch("INSERT INTO t VALUES (2, 'refused')").unwrap_err();
+        case.bucket.silent.store(true, SeqCst);
+        let mut longest = Duration::ZERO;
+        for _ in 0..60 {
+            let asked = std::time::Instant::now();
+            assert_eq!(ids(&c), [1]);
+            longest = longest.max(asked.elapsed());
+            assert!(c.execute_batch("INSERT INTO t VALUES (3, 'too early')").is_err(), "nobody can know yet if others have written");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        case.bucket.silent.store(false, SeqCst);
+        case.bucket.down.store(false, SeqCst);
+        assert!(longest < Duration::from_millis(500), "a read has waited {longest:?}");
+        let since = std::time::Instant::now();
+        while c.execute_batch("INSERT INTO t VALUES (4, 'now')").is_err() {
+            assert!(since.elapsed() < Duration::from_secs(5), "automatic refresh {auto}: locked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Somebody else's commit is only in the snapshot, because its file is gone: v0.8.0 compacts it, and its writer, which has
+/// got no answer yet, finds no proof in there and deletes it. The list then looks as if nobody had written. Whoever
+/// believed it would say OK to each small commit, and lose it.
+#[test]
+fn a_snapshot_can_be_newer_than_the_list() {
+    for (auto, interval) in [(true, Some(0)), (true, Some(20)), (true, Some(1_000)), (false, None)] {
+        let what = format!("automatic refresh {auto}, every {interval:?} ms");
+        let case = Case::with(Cause::Outage, without_the_lease(auto, interval));
+        let c = case.db.open_pooled_conn().unwrap();
+        c.busy_timeout(Duration::ZERO).unwrap();
+        case.spoil();
+        c.execute_batch("INSERT INTO t VALUES (2, 'refused')").unwrap_err();
+        case.bucket.down.store(false, SeqCst);
+        let rival = S3SqliteDb::open_with_store(case.bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+        rival.conn().execute_batch("INSERT INTO t VALUES (9, 'theirs')").unwrap();
+        rival.compact().unwrap();
+        let file = case.bucket.list_prefix(&format!("{PREFIX}/ltx/")).unwrap().pop().unwrap().key;
+        assert!(file.ends_with(&format!("{:016x}.ltx", rival.current_txid())), "{file}");
+        case.bucket.delete_object(&file).unwrap();
+        drop(rival);
+        let mut said_ok = Vec::new();
+        let since = std::time::Instant::now();
+        while said_ok.len() < 5 {
+            assert!(since.elapsed() < Duration::from_secs(5), "{what}: OK only for {said_ok:?}");
+            let id = 10 + said_ok.len() as i64;
+            if c.execute("INSERT OR REPLACE INTO t VALUES (?1, 'small')", [id]).is_ok() {
+                said_ok.push(id);
+                case.db.flush().unwrap_or_else(|e| panic!("{what}: row {id} had said OK: {e}"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // (`verify_ltx_chain` complains about the file that is gone.)
+        let cold = S3SqliteDb::open_with_store(case.bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+        assert_eq!(ids(cold.conn()), [1, 9, 10, 11, 12, 13, 14], "{what}");
+        let check: String = cold.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(check, "ok", "{what}");
+    }
+}
+
+/// A new branch has no commits of its own, so its list is empty, and its snapshot isn't newer than what the app has.
+#[test]
+fn a_new_branch_writes_again_too() {
+    for interval in [0, 100] {
+        let case = Case::with(Cause::Outage, |o| o.retain_txids = 0);
+        case.db.compact_and_gc().unwrap();
+        let commits = |prefix: &str| case.bucket.list_prefix(&format!("{prefix}/ltx/")).unwrap().len();
+        let name = format!("{PREFIX}-branch");
+        branch_sqlite_prefix_with_store_keys(case.bucket.clone(), PREFIX, &name, None, false, None, None, true).unwrap();
+        assert_eq!(commits(&name), 0);
+        let mut o = S3VfsOptions::new(&name);
+        without_the_lease(true, Some(interval))(&mut o);
+        let db = S3SqliteDb::open_with_store(case.bucket.clone(), o).unwrap();
+        let c = db.conn();
+        c.busy_timeout(Duration::ZERO).unwrap();
+        case.spoil();
+        c.execute_batch("INSERT INTO t VALUES (2, 'refused')").unwrap_err();
+        case.bucket.down.store(false, SeqCst);
+        let since = std::time::Instant::now();
+        while let Err(e) = c.execute_batch("INSERT INTO t VALUES (3, 'next')") {
+            assert!(since.elapsed() < Duration::from_secs(5), "every {interval} ms: still {e}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        db.flush().unwrap();
+        assert_eq!(ids(c), [1, 3]);
+    }
+}
+
+/// An app whose last commit was refused, and that hasn't looked into the bucket since.
+fn a_refused_app(bucket: &Arc<Bucket>, prefix: &str, auto: bool) -> (S3SqliteDb, Connection) {
+    let mut o = S3VfsOptions::new(prefix);
+    without_the_lease(auto, Some(20))(&mut o);
+    let db = S3SqliteDb::open_with_store(bucket.clone(), o).unwrap();
+    let c = db.open_pooled_conn().unwrap();
+    c.busy_timeout(Duration::ZERO).unwrap();
+    bucket.down.store(true, SeqCst);
+    c.execute_batch("CREATE TABLE IF NOT EXISTS refused (x)").unwrap_err();
+    (db, c)
+}
+
+fn numbers(bucket: &Arc<Bucket>, prefix: &str) -> Vec<String> {
+    bucket.list_prefix(&format!("{prefix}/ltx/")).unwrap().into_iter().map(|o| o.key).collect()
+}
+
+/// Somebody deletes or replaces the database while an app is refused. If there is a new one, the app goes on there, with all that is
+/// in it. It never writes pages of the old one into it, and never brings a deleted one back.
+#[test]
+fn a_refused_app_goes_on_in_the_database_that_replaced_its_own() {
+    let new = |bucket: &Arc<Bucket>, prefix: &str, commits: i64| {
+        let db = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(prefix)).unwrap();
+        db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+        for id in 1..commits {
+            db.conn().execute("INSERT INTO t VALUES (?1, 'new')", [100 + id]).unwrap();
+        }
+        assert_eq!(db.current_txid(), commits as u64);
+    };
+    for how in ["shred", "fewer commits", "as many commits", "more commits", "branch, fewer commits", "branch, as many commits", "branch, more commits"] {
+        for ((auto, every), before) in
+            [(true, 0), (true, 20), (false, 0)].into_iter().flat_map(|refresh| [(refresh, true), (refresh, false)])
+        {
+            let what = format!("{how}, automatic refresh {auto}, every {every} ms, before the refused commit {before}");
+            let bucket = Arc::new(Bucket::default());
+            {
+                let old = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+                old.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+                for id in 1..5 {
+                    old.conn().execute("INSERT INTO t VALUES (?1, 'old')", [id]).unwrap(); // and is at 5
+                }
+            }
+            let replace = || {
+                let commits = if how.contains("fewer") { 3 } else if how.contains("as many") { 5 } else { 8 };
+                if how.starts_with("branch") {
+                    new(&bucket, "other", commits);
+                    // Then it shares the pieces, and starts at the same number.
+                    S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new("other")).unwrap().compact().unwrap();
+                    branch_sqlite_prefix_with_store_keys(bucket.clone(), "other", PREFIX, None, true, None, None, true).unwrap();
+                } else {
+                    shred_prefix_with_store(bucket.clone(), PREFIX).unwrap();
+                    if how != "shred" {
+                        new(&bucket, PREFIX, commits);
+                    }
+                }
+            };
+            let (db, c) = {
+                let mut o = S3VfsOptions::new(PREFIX);
+                without_the_lease(auto, Some(every))(&mut o);
+                let db = S3SqliteDb::open_with_store(bucket.clone(), o).unwrap();
+                let c = db.open_pooled_conn().unwrap();
+                c.busy_timeout(Duration::ZERO).unwrap();
+                assert_eq!(ids(&c), [1, 2, 3, 4]);
+                if before {
+                    replace();
+                }
+                bucket.down.store(true, SeqCst);
+                c.execute_batch("CREATE TABLE refused (x)").unwrap_err();
+                bucket.down.store(false, SeqCst);
+                if !before {
+                    replace();
+                }
+                (db, c)
+            };
+            let there = |prefix: &str| {
+                let cold = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(prefix)).unwrap();
+                let check: String = cold.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+                assert_eq!(check, "ok", "{what}");
+                (cold.current_txid(), ids(cold.conn()))
+            };
+            let (at, expected) = if how == "shred" { (0, Vec::new()) } else { there(PREFIX) };
+            assert_eq!(at > 5, how.contains("more"), "{what}: {at}");
+            let mut confirmed = Vec::new();
+            for id in 1_000..1_050 {
+                if c.execute("INSERT INTO t VALUES (?1, 'mine')", [id]).is_ok() && db.flush().is_ok() {
+                    confirmed.push(id);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(c);
+            drop(db);
+            if how == "shred" {
+                assert_eq!((confirmed, numbers(&bucket, PREFIX)), (vec![], vec![]), "{what}");
+                continue;
+            }
+            assert!(!confirmed.is_empty(), "{what}: it never wrote again");
+            assert_eq!(there(PREFIX).1, [expected, confirmed].concat(), "{what}");
+        }
+    }
+}
+
+/// And nothing healthy may look like a replaced one: such an app would never write again.
+#[test]
+fn a_refused_app_knows_its_own_database_again() {
+    let edit = |bucket: &Arc<Bucket>, gone: &[&str]| {
+        let key = format!("{PREFIX}/manifest.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bucket.get_object(&key).unwrap().body).unwrap();
+        for name in gone {
+            manifest.as_object_mut().unwrap().remove(*name);
+        }
+        bucket.put_object(&key, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    };
+    let compact = |bucket: &Arc<Bucket>| {
+        let mut o = S3VfsOptions::new(PREFIX);
+        o.retain_txids = 0;
+        S3SqliteDb::open_with_store(bucket.clone(), o).unwrap().compact_and_gc().unwrap();
+    };
+    for how in ["plain", "compacted before", "compacted by an old version before", "compacted afterwards", "compacted by an old version afterwards",
+        "a branch", "a branch, compacted by an old version before", "a branch, compacted by an old version afterwards", "a large commit of somebody else", "new", "no ETags"] {
+        for auto in [true, false] {
+            let what = format!("{how}, automatic refresh {auto}");
+            let bucket = Arc::new(Bucket::default());
+            if how != "new" {
+                let at = if how.starts_with("a branch") { "parent" } else { PREFIX };
+                let mut o = S3VfsOptions::new(at);
+                o.snapshot_chunk_pages = 16;
+                let db = S3SqliteDb::open_with_store(bucket.clone(), o).unwrap();
+                db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'x')").unwrap();
+                if at == "parent" {
+                    db.compact().unwrap();
+                    branch_sqlite_prefix_with_store_keys(bucket.clone(), "parent", PREFIX, None, false, None, None, true).unwrap();
+                }
+            }
+            let old = ["last_ltx", "life"];
+            if how.ends_with("before") {
+                compact(&bucket);
+            }
+            if how.ends_with("compacted by an old version before") {
+                edit(&bucket, &old);
+            }
+            bucket.no_etags.store(how == "no ETags", SeqCst);
+            let (db, c) = if how == "a large commit of somebody else" {
+                let mut o = S3VfsOptions::new(PREFIX);
+                without_the_lease(auto, Some(20))(&mut o);
+                let mut db = S3SqliteDb::open_with_store(bucket.clone(), o).unwrap();
+                let c = db.open_pooled_conn().unwrap();
+                let mut o = S3VfsOptions::new(PREFIX);
+                (o.snapshot_chunk_pages, o.dirty_spill_pages) = (16, 64);
+                let other = S3SqliteDb::open_with_store(bucket.clone(), o).unwrap();
+                other.conn().execute_batch("CREATE TABLE large AS SELECT zeroblob(40000000) AS x").unwrap();
+                let at = other.current_txid();
+                drop(other);
+                // Its pieces are uploaded on their own, and the commit only names them. The writer dies before the manifest does, too.
+                let commit = bucket.list_prefix(&format!("{PREFIX}/ltx/")).unwrap().pop().unwrap();
+                assert!(commit.size < 1_000_000, "{what}: {} bytes", commit.size);
+                bucket.delete_object(&format!("{PREFIX}/manifest.json")).unwrap();
+                if !auto {
+                    db.catch_up().unwrap();
+                }
+                for _ in 0..1_000 {
+                    if db.current_txid() == at {
+                        break;
+                    }
+                    ids(&c); // it loads in the background
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(db.current_txid(), at, "{what}");
+                c.busy_timeout(Duration::ZERO).unwrap();
+                bucket.down.store(true, SeqCst);
+                c.execute_batch("CREATE TABLE refused (x)").unwrap_err();
+                (db, c)
+            } else {
+                a_refused_app(&bucket, PREFIX, auto)
+            };
+            if how.ends_with("afterwards") {
+                compact(&bucket);
+            }
+            if how.ends_with("compacted by an old version afterwards") {
+                edit(&bucket, &old);
+            }
+            bucket.down.store(false, SeqCst);
+            let since = std::time::Instant::now();
+            while let Err(e) = c.execute_batch("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (3, 'next')") {
+                assert!(since.elapsed() < Duration::from_secs(5), "{what}: still {e}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            db.flush().unwrap_or_else(|e| panic!("{what}: {e}"));
+            let cold = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+            assert_eq!(ids(cold.conn()), if how == "new" { vec![3] } else { vec![1, 3] }, "{what}");
+        }
+    }
+}
+
+/// Somebody replaces it between the look, which has just lifted the block, and the next commit. Nobody can close that gap, but the
+/// upload is still conditional: it never overwrites a commit of the new one.
+#[test]
+fn after_the_look_a_commit_never_overwrites_another() {
+    let bucket = Arc::new(Bucket::default());
+    let write = |commits: i64| {
+        let db = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+        db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+        for id in 1..commits {
+            db.conn().execute("INSERT INTO t VALUES (?1, 'theirs')", [id]).unwrap();
+        }
+    };
+    write(3);
+    let (db, c) = a_refused_app(&bucket, PREFIX, false);
+    bucket.down.store(false, SeqCst);
+    let since = std::time::Instant::now();
+    while db.was_fenced() {
+        assert!(since.elapsed() < Duration::from_secs(5));
+        ids(&c);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shred_prefix_with_store(bucket.clone(), PREFIX).unwrap();
+    write(6);
+    let refused = db.stats().fenced_events;
+    for _ in 0..5 {
+        // The first try can also just tell SQLite to read its cache again.
+        assert!(c.execute_batch("INSERT INTO t VALUES (100, 'mine')").is_err(), "it uploads itself, and the number is taken");
+    }
+    assert!(db.stats().fenced_events > refused, "no upload was tried");
+    let cold = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+    assert_eq!(ids(cold.conn()), [1, 2, 3, 4, 5]);
+}
+
+/// Two databases with the same number, change counter and schema version, but not the same schema. Every connection has to notice that
+/// all pages are different ones, also with a statement that was prepared before. An open transaction reads the old one to its end.
+#[test]
+fn every_connection_notices_that_it_is_another_database() {
+    let make = |bucket: &Arc<Bucket>, columns: &str, word: &str| {
+        let db = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+        db.conn().execute_batch(&format!("CREATE TABLE t ({columns})")).unwrap();
+        for id in 1..=300 {
+            db.conn().execute("INSERT INTO t (id, v) VALUES (?1, ?2)", (id, format!("{word} {id}"))).unwrap();
+        }
+        let version: i64 = db.conn().query_row("PRAGMA schema_version", [], |r| r.get(0)).unwrap();
+        (db.current_txid(), version)
+    };
+    for auto in [true, false] {
+        let bucket = Arc::new(Bucket::default());
+        let old = make(&bucket, "id INTEGER PRIMARY KEY, v TEXT", "old");
+        let mut o = S3VfsOptions::new(PREFIX);
+        without_the_lease(auto, Some(20))(&mut o);
+        let db = S3SqliteDb::open_with_store(bucket.clone(), o).unwrap();
+        let open = || {
+            let c = db.open_pooled_conn().unwrap();
+            c.busy_timeout(Duration::ZERO).unwrap();
+            c
+        };
+        let (writes, reads, holds) = (open(), open(), open());
+        let sql = "SELECT count(*), min(v), max(v) FROM t";
+        let row = |r: &rusqlite::Row| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?));
+        let mut prepared = reads.prepare(sql).unwrap();
+        let before = prepared.query_row([], row).unwrap();
+        assert_eq!(before, (300, "old 1".into(), "old 99".into()));
+        bucket.down.store(true, SeqCst);
+        writes.execute_batch("CREATE TABLE refused (x)").unwrap_err();
+        bucket.answers.store(0, SeqCst);
+        holds.execute_batch("BEGIN").unwrap();
+        assert_eq!(holds.query_row(sql, [], row).unwrap(), before);
+        assert!(db.was_fenced());
+        bucket.answers.store(i64::MAX, SeqCst);
+        bucket.down.store(false, SeqCst);
+        shred_prefix_with_store(bucket.clone(), PREFIX).unwrap();
+        assert_eq!(make(&bucket, "v TEXT, extra TEXT DEFAULT 'x', id INTEGER PRIMARY KEY", "new"), old, "the same number and version");
+        for _ in 0..60 {
+            let _ = writes.execute_batch("INSERT INTO t (id, v) VALUES (1000, 'too early')");
+            assert_eq!(holds.query_row(sql, [], row).unwrap(), before, "in the middle of its transaction");
+            assert_eq!(prepared.query_row([], row).unwrap(), before, "nothing changes while a transaction is open");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        holds.execute_batch("COMMIT").unwrap();
+        let after = (300, "new 1".to_string(), "new 99".to_string());
+        let since = std::time::Instant::now();
+        loop {
+            let got = prepared.query_row([], row).unwrap();
+            assert!([&before, &after].contains(&&got), "a mix: {got:?}");
+            if got == after {
+                break;
+            }
+            assert!(since.elapsed() < Duration::from_secs(5), "automatic refresh {auto}: {got:?}, blocked {}, txid {}, others {:?}", db.was_fenced(), db.current_txid(), holds.query_row(sql, [], row));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for c in [&writes, &reads, &holds] {
+            assert_eq!(c.query_row(sql, [], row).unwrap(), after);
+            assert_eq!(c.query_row("SELECT extra FROM t WHERE id = 7", [], |r| r.get::<_, String>(0)).unwrap(), "x");
+        }
+        assert!((0..20).any(|_| writes.execute_batch("INSERT INTO t (id, v) VALUES (1000, 'mine')").is_ok()));
+        db.flush().unwrap();
+        let cold = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+        assert_eq!(cold.conn().query_row("SELECT count(*), max(id) FROM t", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap(), (301, 1000));
+        let check: String = cold.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(check, "ok");
+    }
+}
+
+/// The bucket goes away again while the app loads everything. Then nothing of it counts, whichever request fails.
+#[test]
+fn it_starts_over_whole_or_not_at_all() {
+    for fails in 0..12 {
+        let bucket = Arc::new(Bucket::default());
+        let other = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+        other.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'x')").unwrap();
+        let (db, c) = a_refused_app(&bucket, PREFIX, false);
+        assert_eq!(ids(&c), [1]);
+        bucket.down.store(false, SeqCst);
+        other.conn().execute_batch("INSERT INTO t VALUES (2, 'x')").unwrap();
+        other.compact().unwrap();
+        other.conn().execute_batch("INSERT INTO t VALUES (3, 'x')").unwrap();
+        bucket.answers.store(fails, SeqCst);
+        for _ in 0..40 {
+            assert!([&[1][..], &[1, 2, 3]].contains(&&ids(&c)[..]), "after {fails} answers");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        bucket.answers.store(i64::MAX, SeqCst);
+        let since = std::time::Instant::now();
+        while c.execute_batch("INSERT INTO t VALUES (4, 'mine')").is_err() {
+            assert!(since.elapsed() < Duration::from_secs(5), "after {fails} answers");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        db.flush().unwrap();
+        let cold = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+        assert_eq!(ids(cold.conn()), [1, 2, 3, 4]);
+    }
+}
+
+/// Commits that waited are lost at the refusal, and that is said once: not again after everything has been loaded.
+#[test]
+fn a_loss_is_said_once_when_it_starts_over() {
+    let case = Case::with(Cause::Rival, |o| {
+        without_the_lease(true, Some(20))(o);
+        o.flush_max_pages = 1_000;
+    });
+    let c = case.db.open_pooled_conn().unwrap();
+    c.execute_batch("INSERT INTO t VALUES (2, 'waits')").unwrap();
+    case.spoil();
+    assert!(case.db.flush().is_err(), "it is lost, and that is said");
+    let since = std::time::Instant::now();
+    while c.execute_batch("INSERT INTO t VALUES (3, 'next')").is_err() {
+        assert!(since.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    case.db.flush().expect("nothing else is lost");
+    c.execute_batch("PRAGMA litebucket_flush").unwrap();
+    assert_eq!(case.in_bucket(), [1, 3]);
 }

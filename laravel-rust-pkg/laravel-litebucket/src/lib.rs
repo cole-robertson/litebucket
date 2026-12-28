@@ -511,17 +511,19 @@ pub fn translate_litebucket_url(url: &str) -> Option<String> {
     try_translate_litebucket_url(url).ok().flatten()
 }
 
-fn default_prefix(cli_prefix: Option<String>) -> String {
-    cli_prefix
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            std_env_non_empty("DATABASE_URL")
-                .and_then(|u| parse_litebucket_url(&u).map(|(p, _)| p))
-        })
-        .or_else(|| std_env_non_empty("LITEBUCKET_PREFIX"))
-        .or_else(|| std_env_non_empty("S3_PREFIX"))
-        .unwrap_or_else(|| "app/db".to_string())
+fn default_prefix(cli_prefix: Option<String>) -> Result<String, String> {
+    if let Some(prefix) = cli_prefix.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return Ok(prefix);
+    }
+    // An address for many databases names none. Then the next variable does.
+    let named = std_env_non_empty("LITEBUCKET_PREFIX").or_else(|| std_env_non_empty("S3_PREFIX"));
+    if let Some(url) = std_env_non_empty("DATABASE_URL")
+        && !(named.is_some() && litebucket_vfs::is_for_many_databases(&url))
+        && let Some(prefix) = litebucket_vfs::prefix_in_database_url(&url, std_env_non_empty("LITEBUCKET_PREFIX").as_deref()).map_err(litebucket_vfs::nothing_was_done)?
+    {
+        return Ok(prefix);
+    }
+    Ok(named.unwrap_or_else(|| "app/db".to_string()))
 }
 
 fn default_prefix_from_env(env: &Env, cli_prefix: Option<String>) -> String {
@@ -1520,9 +1522,12 @@ fn discover_remote_head_txid_with_store(
         Err(litebucket_cas::S3Error::NotFound(_)) => {}
         Err(e) => return Err(e),
     }
-    let ltx_objs = store.list_prefix_after(&format!("{ps}ltx/"), start_after.as_deref())?;
-    for obj in ltx_objs {
-        if let Some(tx) = parse_ltx_txid_from_key(&obj.key) {
+    let folder = format!("{ps}ltx/");
+    for obj in store.list_prefix_after(&folder, start_after.as_deref())? {
+        // Not the commits of a database below it, such as `a/ltx/b`.
+        if !obj.key[folder.len()..].contains('/')
+            && let Some(tx) = parse_ltx_txid_from_key(&obj.key)
+        {
             head_txid = head_txid.max(tx);
         }
     }
@@ -1638,7 +1643,7 @@ async fn maybe_catch_up_from_txid_cookies<'a>(
             // Cold standby: DB is not open locally yet — wait briefly for Primary's batched flush
             // to land in S3 so the handler's cold open observes at least `target_txid`.
             let cold_prefix = lookup_prefix
-                .or_else(|| is_cloud_mode().then(|| default_prefix(None)))
+                .or_else(|| default_prefix(None).ok().filter(|_| is_cloud_mode()))
                 .filter(|p| is_safe_cookie_prefix(p.trim_matches('/')));
             if let Some(p) = cold_prefix {
                 let sem = COLD_STANDBY_SEMAPHORE
@@ -3641,7 +3646,7 @@ fn resolve_prefix_and_tenant(
         let tid = clean_tid.or(Some(slug));
         Ok((prefix, tid))
     } else {
-        Ok((default_prefix(clean_prefix), resolve_tenant_key_id(clean_tid)))
+        Ok((default_prefix(clean_prefix)?, resolve_tenant_key_id(clean_tid)))
     }
 }
 
@@ -4724,6 +4729,43 @@ mod tests {
         b.warmup(WarmupMode::Off).hotlist(true);
         assert_eq!(b.defaults.warmup_mode, WarmupMode::Off);
         assert!(b.defaults.hotlist);
+    }
+
+    #[test]
+    fn sqlite_commands_refuse_an_unusable_database_url() {
+        const EXPECTED: &str = "LITEBUCKET_TEST_EXPECTED_NAME";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            let name = |typed: Option<&str>| resolve_prefix_and_tenant(typed.map(String::from), None, None).map(|(name, _)| name);
+            assert_eq!(name(Some("shop/typed")).as_deref(), Ok("shop/typed"));
+            match name(None) {
+                Ok(name) => assert_eq!(name, expected),
+                Err(why) => assert!(expected.is_empty() && why.contains("nothing was done"), "{why}"),
+            }
+            return;
+        }
+        // Each in a process of its own: other tests read the same variable.
+        for (url, also, expected) in [
+            ("litebucket://x//y", "", ""),
+            ("litebucket://shop/main?sync=strict", "", "shop/main"),
+            ("sqlite://database/local.sqlite3", "", "app/db"),
+            // `litebucket run` gives its child both.
+            ("litebucket://50% off/main?sync=batched", "50% off/main", "50% off/main"),
+            ("litebucket://50% off/main?sync=batched", "other", ""),
+            // For many databases, so it names none.
+            ("litebucket://tenants/%{tenant}/main", "shop/main", "shop/main"),
+            ("litebucket://tenants/%{tenant}/main", "", ""),
+        ] {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::sqlite_commands_refuse_an_unusable_database_url"])
+                .env("DATABASE_URL", url)
+                .env(EXPECTED, expected)
+                .env("LITEBUCKET_PREFIX", also)
+                .env_remove("S3_PREFIX")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && said.contains("1 passed"), "{url}: {said}");
+        }
     }
 
     #[test]
@@ -5865,9 +5907,11 @@ mod tests {
             "commit_pages": 10,
             "chunks": []
         });
-        let ltx_keys: Vec<String> = (1..=100u64)
+        let mut ltx_keys: Vec<String> = (1..=100u64)
             .map(|t| format!("app/main/ltx/{t:016x}.ltx"))
             .collect();
+        // Another database, `app/main/ltx/b`, has come further. Its commits don't count here.
+        ltx_keys.push(format!("app/main/ltx/b/ltx/{:016x}.ltx", 5000));
         let store = CountingMockStore {
             manifest_body: serde_json::to_vec(&manifest).unwrap(),
             ltx_keys,

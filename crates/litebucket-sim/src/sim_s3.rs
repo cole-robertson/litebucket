@@ -198,9 +198,15 @@ impl SimulatedS3 {
     }
 
     /// Without late PUTs, what is still on its way arrives now: a quiet network holds nothing back.
+    /// A mutant stays one: otherwise a step without faults proves nothing about it.
     pub fn set_faults(&self, faults: SimFaultConfig) {
         let mut g = self.inner.lock();
-        g.faults = faults;
+        let before = g.faults;
+        g.faults = SimFaultConfig {
+            mutant_disable_if_none_match: before.mutant_disable_if_none_match || faults.mutant_disable_if_none_match,
+            mutant_disable_if_match: before.mutant_disable_if_match || faults.mutant_disable_if_match,
+            ..faults
+        };
         while faults.late_put_per_mille == 0 && !g.late.is_empty() {
             g.deliver_late_puts();
         }

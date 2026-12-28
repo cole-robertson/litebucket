@@ -53,6 +53,7 @@ jobs:
         # One test per line, sorted: two pull requests that each add a test then rarely conflict.
         run: >-
           cargo test -p litebucket-vfs
+          --test backups_of_v081
           --test big_rollback
           --test branch_during_compaction
           --test branch_markers
@@ -84,8 +85,10 @@ jobs:
           --test merge_history
           --test missing_branch_file
           --test multiprocess_os_chaos
+          --test names_with_double_slashes
           --test one_file_one_name
           --test one_version
+          --test only_its_own_files
           --test open_race
           --test other_page_sizes
           --test overtaken_compaction
@@ -175,7 +178,7 @@ jobs:
         run: seq 1000 125 2375 | xargs -P 4 -I{} sh -c './target/release/litebucket-sim run --world batched --seeds {}..$(({}+124))'
       - name: Replay the seeds that once found a bug
         run: ./target/release/litebucket-sim regressions
-      - name: Verify 29/29 fault-injection mutants killed
+      - name: Verify 30/30 fault-injection mutants killed
         run: ./target/release/litebucket-sim mutate --seeds 10
 
   test-mac-branches:

@@ -25,6 +25,7 @@ pub const DEFAULT_SNAPSHOT_CHUNK_PAGES: u32 = 4_096;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotChunk {
     pub chunk_idx: u32,
+    #[serde(deserialize_with = "crate::ops::names_in_json::one")]
     pub key: String,
     pub txid: u64,
     pub page_count: u32,

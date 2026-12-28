@@ -99,6 +99,8 @@ namespace :litebucket do
 
     seen_prefixes = {}
     dbs.each do |entry|
+      # From a variable or the command line: it goes to the library as it is, so the backup stays where it is.
+      entry[:prefix] = LiteBucket.as_it_is(entry[:prefix])
       norm = entry[:prefix].to_s.gsub(%r{\A/+|/+\z}, "")
       abort("Invalid empty LiteBucket replication prefix for #{entry[:path].inspect}") if norm.empty?
       if seen_prefixes.key?(norm)

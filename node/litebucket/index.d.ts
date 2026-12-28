@@ -132,6 +132,10 @@ export function prefixExists(prefix: string): boolean;
  * bucket keeps, and copies, stay.
  */
 export function shredPrefix(prefix: string): Record<string, unknown>;
+export class CheckpointMovedError extends Error {
+  readonly older: string;
+  readonly deleted: number | null;
+}
 export function branch(
   fromPrefix: string,
   toPrefix: string,

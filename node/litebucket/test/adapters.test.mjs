@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import os from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
-import { openDatabase, branch, gcBranches, prefixExists, LocalBranchRepo } from '../index.mjs';
+import { openDatabase, branch, gcBranches, prefixExists, shredPrefix, CheckpointMovedError, databaseUri, LocalBranchRepo } from '../index.mjs';
 import {
   createDrizzleProxy,
   wrapBetterSqlite3,
@@ -118,8 +118,7 @@ test('Drizzle sqlite-proxy, better-sqlite3 compat, AgentStateBrancher CoW sandbo
     verifyBase.close();
 
     // 4. Branch with 1s TTL -> wait 1.15s -> gcBranches reaps it automatically!
-    const ephemPrefix = `${basePrefix}/sandboxes/ephemeral-ttl`;
-    const br = branch(basePrefix, ephemPrefix, { ttlSeconds: 1, force: true });
+    const { prefix: ephemPrefix, report: br } = agent.fork('for one second', { ttlSeconds: 1 });
     assert.equal(br.ok, true);
     assert.equal(prefixExists(ephemPrefix), true);
 
@@ -131,7 +130,7 @@ test('Drizzle sqlite-proxy, better-sqlite3 compat, AgentStateBrancher CoW sandbo
     assert.equal(prefixExists(ephemPrefix), false);
 
     // 5. Git-for-SQLite workflow: fork -> speculative write -> diff(tables) -> setTtl(null) -> atomic promote!
-    const { prefix: goodBranch, report: forkRep } = agent.fork('good-tool-call', { ttlSeconds: 60 });
+    const { prefix: goodBranch, report: forkRep } = agent.fork('a good step', { ttlSeconds: 60 });
     const goodDb = agent.openBranch(goodBranch);
     goodDb.exec("INSERT INTO tasks (title) VALUES ('promoted-from-agent')");
     goodDb.close();
@@ -157,7 +156,7 @@ test('Drizzle sqlite-proxy, better-sqlite3 compat, AgentStateBrancher CoW sandbo
 
     // 6. Parallel agent 3-way merge + row-level diff!
     const { prefix: brA } = agent.fork('parallel-a', { ttlSeconds: 60 });
-    const { prefix: brB } = agent.fork('parallel-b', { ttlSeconds: 60 });
+    const { prefix: brB } = agent.fork('agent b', { ttlSeconds: 60 });
     const dbA = agent.openBranch(brA);
     dbA.exec("INSERT INTO tasks (id, title) VALUES (10, 'agent-a-row')");
     dbA.close();
@@ -183,6 +182,79 @@ test('Drizzle sqlite-proxy, better-sqlite3 compat, AgentStateBrancher CoW sandbo
     assert.equal(verifyMerged.prepare('SELECT COUNT(*) AS c FROM tasks').get().c, 6);
     assert.equal(verifyMerged.prepare('SELECT title FROM tasks WHERE id = 1').get().title, 'plan-updated-by-b');
     verifyMerged.close();
+
+    // 7. One place for each label.
+    const long = 'x'.repeat(48);
+    const characters = [...Array.from({ length: 95 }, (_, n) => String.fromCharCode(32 + n)), '\n', '\u00e9', 'e\u0301', '\u{1f600}'];
+    const labels = [...new Set([...characters, ...characters.map((c) => `a${c}b`), long, `${long}1`, `${long}2`])];
+    const place = (label) => agent.fork(label).prefix;
+    const places = labels.map(place);
+    assert.equal(new Set(places).size, labels.length);
+    for (const [n, label] of labels.entries()) {
+      const name = places[n].slice(`${basePrefix}/sandboxes/`.length);
+      const fits = /^[a-zA-Z0-9_-]{1,48}$/.test(label);
+      assert.deepEqual([name === label, name.includes('/')], [fits, false], JSON.stringify(label));
+      assert.ok(fits || /\.id-[0-9a-f]{32}$/.test(name), JSON.stringify(label));
+    }
+    for (const n of [0, 1, labels.length - 1]) {
+      assert.deepEqual([place(labels[n]), place(places[n].split('/').at(-1)) === places[n]], [places[n], false]);
+    }
+    assert.notEqual(place(''), place(''));
+
+    // Places that must never change. The same list as in Python: python/litebucket/tests/test_prefixes.py
+    for (const [label, name] of [
+      ['step-1', 'step-1'],
+      ['-Run_7-', '-Run_7-'],
+      ['x'.repeat(48), 'x'.repeat(48)],
+      ['x'.repeat(49), `${'x'.repeat(48)}.id-55bb9823e68e05f71c105395b87283af`],
+      ['a b', 'a-b.id-c8687a08aa5d6ed2044328fa6a697ab8'],
+      ['Step 7: \u20ac 5', 'Step-7----5.id-3104100b886e8fcbb1fdd3cff2cb63d6'],
+      ['\u00e9', '.id-4a99557e4033c3539de2eb65472017ca'],
+      ['\u65e5\u672c', '.id-cf2abf0c5be326cb922a70f8163f9107'],
+      ['\u{1f600}!', '.id-5fa5bf2cb48196ebb13a353253082934'],
+      ['/home/user/projects/a-long-name/of-a-folder/and-its-file.py', 'home-user-projects-a-long-name-of-a-folder-and-i.id-7609188254d25326d9f1139d7770164f'],
+      ['-a b-', 'a-b.id-430e5029b74d70b5cc39869ae32cda17'],
+      [`${'x'.repeat(47)}-yz`, `${'x'.repeat(47)}-.id-71d98d61b30ddab8d9def5cc6640c99a`],
+    ]) {
+      assert.equal(place(label), `${basePrefix}/sandboxes/${name}`, JSON.stringify(label));
+    }
+    for (const label of ['a\ud800', '\udc80']) assert.throws(() => place(label), /it isn't valid text/);
+
+    // 8. Deleting takes exactly the name that it gets.
+    for (const name of ['a#', 'a;', 'a?', 'a&', 'a%', 'a ']) {
+      const copy = `${basePrefix}-copies/${name}`;
+      branch(basePrefix, copy);
+      assert.equal(prefixExists(copy), true, name);
+      shredPrefix(copy);
+      assert.equal(prefixExists(copy), false, name);
+    }
+    assert.deepEqual(shredPrefix(`${basePrefix}-copies/none`), { deleted_objects: 0 });
+    assert.throws(() => shredPrefix(`${basePrefix}-copies/a `), /^Error: Nothing was deleted/);
+
+    // 9. Up to v0.8.1, a label like this had another place. Nobody gets an empty database there, or hears that it's deleted, without a word.
+    const older = `${basePrefix}/sandboxes/label-nine`;
+    const { prefix: now } = agent.fork('label nine');
+    agent.openBranch(now).close();
+    assert.deepEqual(shredPrefix(now).deleted_objects > 0, true);
+    branch(basePrefix, older, { copy: true });
+    for (const take of [() => agent.openBranch(now), () => openDatabase(`litebucket://${now}`), () => shredPrefix(now), () => agent.promote(now)]) {
+      assert.throws(take, (e) => e instanceof CheckpointMovedError && e.older === older && e.deleted === null);
+    }
+    // Both lines in the error, as they stand.
+    const [, copy, begin] = (() => { try { agent.openBranch(now); } catch (e) { return e.message.match(/copy them: (branch\(.*?\))\. If they are .* a new one: (new .*)$/); } })();
+    const db = new Function('DatabaseSync', 'databaseUri', `return ${begin}`)(DatabaseSync, databaseUri);
+    db.exec('CREATE TABLE mine (x)');
+    db.close();
+    const mine = agent.openBranch(now);
+    assert.deepEqual(mine.prepare('SELECT count(*) AS n FROM mine').get().n, 0);
+    mine.close();
+    assert.throws(() => shredPrefix(now), CheckpointMovedError);
+    new Function('branch', copy)(branch);
+    agent.openBranch(now).close();
+    assert.throws(() => shredPrefix(now), (e) => e.older === older && e.deleted > 0 && /^\d+ objects were deleted under/.test(e.message));
+    assert.deepEqual([prefixExists(now), prefixExists(older)], [false, true]);
+    shredPrefix(older);
+    assert.deepEqual(shredPrefix(now), { deleted_objects: 0 });
   } finally {
     for (const k of Object.keys(process.env)) {
       if (!(k in prevEnv)) delete process.env[k];

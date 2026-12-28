@@ -2,9 +2,14 @@ import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   openDatabase,
+  checkName,
   branch,
   gcBranches,
+  refusalOf,
+  sayOnce,
   shredPrefix,
+  target,
+  validText,
   diffPrefixes,
   promoteBranch,
   mergeBranch,
@@ -110,6 +115,15 @@ export function wrapBetterSqlite3(db) {
   };
 }
 
+/** After a promotion or a merge. The rows are saved by then, so nothing may throw any more, but a branch that stays isn't silent. */
+function deleteTheBranch(prefix) {
+  try {
+    shredPrefix(prefix);
+  } catch (error) {
+    sayOnce(`left ${refusalOf(error) ?? error.name}`, `a branch is still there after it was promoted or merged: ${error.message}. Each reason is only said once.`);
+  }
+}
+
 /**
  * 1-PUT virtual Copy-on-Write SQLite state brancher for AI agents & ephemeral tool sandboxes.
  *
@@ -119,16 +133,28 @@ export function wrapBetterSqlite3(db) {
  */
 export class AgentStateBrancher {
   constructor(basePrefix, { defaultTtlSeconds = 3600, openOptions = {} } = {}) {
-    this.basePrefix = String(basePrefix).replace(/^\/+|\/+$/g, '');
+    // Only the places below it are put into an address. The base itself can be `backups/app.db`, whatever the variables say, and a space at
+    // its end has always been a part of it here.
+    this.basePrefix = checkName(basePrefix, { address: true, base: true });
     this.defaultTtlSeconds = defaultTtlSeconds;
     this.openOptions = { sync: 'strict', diskCacheMb: 0, ...openOptions };
   }
 
   fork(label = null, { ttlSeconds = this.defaultTtlSeconds, force = true } = {}) {
-    const cleanLabel = (label || crypto.randomUUID().slice(0, 8))
-      .replace(/[^a-zA-Z0-9_-]/g, '-')
-      .slice(0, 48);
-    const branchPrefix = `${this.basePrefix}/sandboxes/${cleanLabel}`;
+    const given = label instanceof String ? String(label) : label || crypto.randomUUID().slice(0, 8);
+    if (given !== given.trim()) sayOnce('label with a space', "a label begins or ends with a space or a line break. That's a part of the label now.");
+    if (/\.id-[0-9a-f]{32}$/.test(given)) {
+      sayOnce('label like a place', "a label looks like the last part of a sandbox's name, and is taken as a new label. For that sandbox, give the whole name to openBranch.");
+    }
+    const name = given.replace(/[^a-zA-Z0-9_-]/gu, '-');
+    // A label that fits is the name of its place. Every other one gets the name that Python gave it up to v0.8.1, and a hash behind it.
+    // It's the same in Python, and has to stay so.
+    let [start, end] = [0, name.length];
+    while (name[start] === '-') start++;
+    while (end > start && name[end - 1] === '-') end--;
+    const place = name === given && name.length <= 48 ? name : `${name.slice(start, Math.min(end, start + 48))}.id-${crypto.createHash('sha256').update(validText(given)).digest('hex').slice(0, 32)}`;
+    const branchPrefix = `${this.basePrefix}/sandboxes/${place}`;
+    if (place !== given) target(branchPrefix, `${this.basePrefix}/sandboxes/${name.slice(0, 48)}`); // up to v0.8.1, it was there
     const report = branch(this.basePrefix, branchPrefix, {
       copy: false,
       force,
@@ -188,11 +214,7 @@ export class AgentStateBrancher {
       force,
     });
     if (shredAfter) {
-      try {
-        shredPrefix(branchPrefix);
-      } catch {
-        // best-effort cleanup after atomic promote
-      }
+      deleteTheBranch(branchPrefix);
     }
     return rep;
   }
@@ -220,11 +242,7 @@ export class AgentStateBrancher {
       dryRun,
     });
     if (shredAfter && rep.applied && !dryRun) {
-      try {
-        shredPrefix(branchPrefix);
-      } catch {
-        // best-effort cleanup after clean 3-way merge
-      }
+      deleteTheBranch(branchPrefix);
     }
     return rep;
   }
