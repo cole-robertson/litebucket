@@ -1885,6 +1885,8 @@ struct DbInner {
     look_failed: bool,
     /// When the look in the background began. `None`: it waits in the queue.
     look_began: Option<Instant>,
+    /// When the background has made a LIST last, and not only asked for the next commit.
+    listed_at: Option<Instant>,
     standby_unchanged_polls: u32,
     sync_mode: SyncMode,
     flush_interval_ms: u64,
@@ -2371,9 +2373,13 @@ impl DbInner {
             && self.pin_txid.is_none()
             && !self.look_failed
             && self.looked_at.is_some_and(|t| t.elapsed() >= pause)
-            && !self.lease_held_until.is_some_and(|t| t > Instant::now()) // then nobody else has written
+            && !self.has_the_lease() // then nobody else has written
             && self.idle_for_swap()
             && !looks_fail().lock().get(&self.s3.bucket_scope()).is_some_and(|t| t.elapsed() < NOBODY_WAITS_AFTER_A_FAILURE)
+    }
+
+    fn has_the_lease(&self) -> bool {
+        self.lease_held_until.is_some_and(|t| t > Instant::now())
     }
 
     /// Nobody reads or writes, and nothing waits for its upload: another version can take the place of this one.
@@ -12658,6 +12664,10 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
     }
 }
 
+/// While we have the lease, only somebody who writes without it can have made a commit. It would have the next number, and to ask for that one
+/// file costs a small part of a LIST. So we make a LIST only this often, for whatever doesn't leave that file.
+const LISTS_WITH_THE_LEASE: Duration = Duration::from_secs(5);
+
 /// Whether the bucket has answered. `None`: it wasn't asked, or our own commits came first.
 fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
             let (
@@ -12675,6 +12685,7 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
                 force_full_reload,
                 failed_commits,
                 starts_over,
+                only_the_next,
             ) = {
                 let g = inner.lock();
                 if g.has_staged() || !g.flushing_pages.is_empty() {
@@ -12697,16 +12708,44 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
                     force_reload,
                     g.failed_commits,
                     g.starts_over(),
+                    (g.has_the_lease() && g.listed_at.is_some_and(|t| t.elapsed() < LISTS_WITH_THE_LEASE)).then(|| g.ltx_key(g.current_txid + 1)),
                 )
             };
             let mut has_gap = force_full_reload || starts_over;
+            let mut ahead = None;
+            if let Some(next) = only_the_next
+                && !has_gap
+            {
+                match fetch_ltx_entry_store(s3.as_ref(), &next, None) {
+                    Err(VfsError::S3(S3Error::NotFound(_))) => {
+                        let mut g = inner.lock();
+                        g.standby_unchanged_polls = g.standby_unchanged_polls.saturating_add(1).min(3);
+                        return Some(true);
+                    }
+                    Err(VfsError::S3(e)) if e.is_retryable() => return Some(false),
+                    Ok(entry) => ahead = Some((next, entry)),
+                    _ => {} // it's there, or we can't tell: S3 says 403 for a missing file to a key that may not list
+                }
+            }
             let mut items = Vec::new();
             let mut listed = Vec::new();
             let mut fetched = Vec::new();
             if !has_gap {
-                let Ok(objects) = list_own_files_after(s3.as_ref(), &ltx_prefix, start_after.as_deref()) else {
+                let began = Instant::now();
+                // The file has been read already, so a manifest from now on tells whether it's a real one.
+                let mut seen_now = seen.clone();
+                let (objects, manifest) = if ahead.is_some() && s3.supports_parallel_io() {
+                    std::thread::scope(|scope| {
+                        let look = scope.spawn(|| SeenSnapshot::look(&mut seen_now, s3.as_ref(), &manifest_key).is_ok());
+                        (list_own_files_after(s3.as_ref(), &ltx_prefix, start_after.as_deref()), look.join().unwrap_or(false))
+                    })
+                } else {
+                    (list_own_files_after(s3.as_ref(), &ltx_prefix, start_after.as_deref()), false)
+                };
+                let Ok(objects) = objects else {
                     return Some(false);
                 };
+                inner.lock().listed_at = Some(began);
                 match frames_after(objects, base_txid, pin_txid) {
                     Some(newer) => {
                         listed.extend(newer.iter().map(|obj| ETag::new(&obj.etag)));
@@ -12715,7 +12754,17 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
                     None => has_gap = true,
                 }
                 if !items.is_empty() {
-                    let found = fetch_the_real_ones(&s3, &manifest_key, &items, &listed, &mut seen);
+                    let only_that_one = |(key, (hdr, .., etag)): &(String, FetchedLtxEntry)| {
+                        manifest && items.len() == 1 && items[0].0 == *key && etag.is_some_and(|etag| etag.proves(listed[0]))
+                            && seen_now.as_ref().is_none_or(|snapshot| hdr.max_txid > snapshot.txid || snapshot.ends_with(hdr.max_txid, hdr.tag()))
+                    };
+                    let found = match ahead.take_if(|ahead| only_that_one(ahead)) {
+                        Some((_, entry)) => {
+                            seen = seen_now;
+                            Ok(Some(vec![entry]))
+                        }
+                        None => fetch_the_real_ones(&s3, &manifest_key, &items, &listed, &mut seen),
+                    };
                     inner.lock().seen_snapshot = seen;
                     match found {
                         Ok(Some(real)) => fetched = real,
@@ -15141,6 +15190,7 @@ impl DbInner {
             looked_at: None,
             look_failed: false,
             look_began: None,
+            listed_at: None,
             standby_unchanged_polls: 0,
             sync_mode: opts.sync_mode,
             flush_interval_ms: opts.flush_interval_ms,
@@ -18943,6 +18993,7 @@ fn open_dynamic_uri_state(
         looked_at: None,
         look_failed: false,
         look_began: None,
+        listed_at: None,
         standby_unchanged_polls: 0,
         sync_mode,
         flush_interval_ms,
@@ -27603,12 +27654,15 @@ mod tests {
         down: AtomicBool,
         /// How long each LIST takes, in ms.
         slow: AtomicU64,
+        /// Says 403 for a missing file, as S3 does to a key that may not list.
+        hides: AtomicBool,
         lists: AtomicUsize,
     }
 
     impl SlowRefreshStore {
         fn new(mem: Arc<MemStore>) -> Arc<Self> {
-            Arc::new(Self { mem, gate: Mutex::new(None), down: AtomicBool::new(false), slow: AtomicU64::new(0), lists: AtomicUsize::new(0) })
+            let (down, hides) = (AtomicBool::new(false), AtomicBool::new(false));
+            Arc::new(Self { mem, gate: Mutex::new(None), down, slow: AtomicU64::new(0), hides, lists: AtomicUsize::new(0) })
         }
 
         fn takes(&self, ms: u64) {
@@ -27637,7 +27691,10 @@ mod tests {
             self.up(key)?.get_object(key)
         }
         fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
-            self.up(key)?.get_range(key, start, end_inclusive)
+            self.up(key)?.get_range(key, start, end_inclusive).map_err(|e| match e {
+                S3Error::NotFound(key) if self.hides.load(Ordering::SeqCst) => S3Error::Status { status: 403, key, body: "AccessDenied".into() },
+                e => e,
+            })
         }
         fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
             self.up("")?.put_object(key, body)
@@ -28008,6 +28065,86 @@ mod tests {
         assert!(g.lease_held_until.is_some() && !g.look_is_overdue());
         g.lease_held_until = None;
         assert!(g.look_is_overdue());
+    }
+
+    /// A has the lease and is in use. B writes without it.
+    fn alone_and_a_stranger() -> (Arc<SlowRefreshStore>, S3SqliteDb, S3SqliteDb) {
+        let bucket = SlowRefreshStore::new(Arc::new(MemStore::default()));
+        let mut opts = S3VfsOptions::new("mine");
+        (opts.sync_mode, opts.auto_refresh_on_lock, opts.refresh_interval_ms) = (SyncMode::Batched, true, 20);
+        (opts.write_lease, opts.write_lease_ttl_ms) = (true, 60_000);
+        let a = S3SqliteDb::open_with_store(Arc::clone(&bucket) as Arc<dyn BlockingObjectStore>, opts).unwrap();
+        a.conn().execute_batch("CREATE TABLE t (who TEXT); INSERT INTO t VALUES ('a1')").unwrap();
+        a.flush().unwrap();
+        let b = S3SqliteDb::open_with_store(Arc::clone(&bucket.mem) as Arc<dyn BlockingObjectStore>, S3VfsOptions::new("mine")).unwrap();
+        a.state.inner.lock().listed_at = Some(Instant::now());
+        (bucket, a, b)
+    }
+
+    /// Queries for so long, until they show `want`.
+    fn shows(db: &S3SqliteDb, want: &str, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        while Instant::now() < until {
+            if rows(db).unwrap() == want {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        false
+    }
+
+    const SOONER_THAN_THE_NEXT_LIST: Duration = Duration::from_secs(3);
+
+    /// An app that is alone made a LIST every `refresh_ms`, for nothing. Now it asks for the one file that a stranger's commit would be.
+    #[test]
+    fn whoever_has_the_lease_makes_no_list_and_still_sees_a_stranger() {
+        let (bucket, a, b) = alone_and_a_stranger();
+        let before = bucket.lists.load(Ordering::SeqCst);
+        assert!(!shows(&a, "nothing", Duration::from_millis(500)));
+        assert_eq!(bucket.lists.load(Ordering::SeqCst), before);
+        assert!(insert(&b, "b1"));
+        assert!(shows(&a, "a1 b1", SOONER_THAN_THE_NEXT_LIST));
+        assert!(insert(&a, "a2"));
+        a.flush().expect("A builds on B's commit");
+    }
+
+    /// A cleanup has merged the next commit and deleted its file. Only a LIST tells, so there is still one now and then.
+    #[test]
+    fn whoever_has_the_lease_sees_with_a_list_what_a_cleanup_has_merged() {
+        let (bucket, a, b) = alone_and_a_stranger();
+        let next = { let g = a.state.inner.lock(); g.ltx_key(g.current_txid + 1) };
+        for who in ["b1", "b2"] {
+            assert!(insert(&b, who));
+        }
+        b.compact_and_gc().unwrap();
+        bucket.mem.delete_object(&next).unwrap(); // whatever the cleanup keeps
+        assert!(!shows(&a, "a1 b1 b2", Duration::from_millis(300)));
+        a.state.inner.lock().listed_at = Instant::now().checked_sub(LISTS_WITH_THE_LEASE);
+        assert!(shows(&a, "a1 b1 b2", SOONER_THAN_THE_NEXT_LIST));
+    }
+
+    /// Then a missing file and a forbidden one look the same. That's neither a commit nor an outage.
+    #[test]
+    fn whoever_has_the_lease_lists_as_before_if_the_bucket_does_not_say_what_is_missing() {
+        let (bucket, a, b) = alone_and_a_stranger();
+        bucket.hides.store(true, Ordering::SeqCst);
+        let before = bucket.lists.load(Ordering::SeqCst);
+        assert!(!shows(&a, "nothing", Duration::from_millis(500)));
+        assert!(bucket.lists.load(Ordering::SeqCst) > before + 3 && !a.state.inner.lock().look_failed);
+        assert!(insert(&b, "b1"));
+        assert!(shows(&a, "a1 b1", SOONER_THAN_THE_NEXT_LIST));
+    }
+
+    /// No answer is a look that has failed.
+    #[test]
+    fn whoever_has_the_lease_notices_an_outage() {
+        let (bucket, a, _b) = alone_and_a_stranger();
+        bucket.down.store(true, Ordering::SeqCst);
+        let until = Instant::now() + SOONER_THAN_THE_NEXT_LIST;
+        while !a.state.inner.lock().look_failed {
+            assert!(Instant::now() < until && rows(&a).unwrap() == "a1");
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// A forked child gets the parent's lock as it was, and nobody there gives it back. SQLite has such
