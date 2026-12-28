@@ -64,7 +64,7 @@ The replicator refuses to upload a very small database (up to 64 pages, usually 
 
 If yours is the right one, start it once with `--force-overwrite`. **That counts for all databases and all tenants until it ends, also for tenants that appear later: each new, empty one replaces its backup too.**
 
-**Without containers, for example with Capistrano: give it the shared folder,** as in `bundle exec litebucket-replicate /var/www/app/shared/storage`, and restart it with each deploy. Without a path, it uses `./storage` in the release where it was started. Once that release is deleted, nothing is backed up any more, without a message. If the database file itself is a link (`linked_files`), it needs v0.8.3 or newer: older ones miss the newest rows, and copies can be damaged.
+**Without containers, for example with Capistrano: give it the shared folder,** as in `bundle exec litebucket-replicate /var/www/app/shared/storage`, and restart it with each deploy. Without a path, it uses `./storage` in the release where it was started. Once that release is deleted, nothing is backed up any more, without a message. If the database file itself is a link (`linked_files`), it needs a version newer than v0.8.3: up to that one, the newest rows are missing, and copies can be damaged.
 
 ### Moving to a new server
 
