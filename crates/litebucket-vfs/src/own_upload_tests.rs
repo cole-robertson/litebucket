@@ -243,6 +243,31 @@ fn a_flush_knows_whose_change_it_is_while_the_others_have_the_lease() {
     }
 }
 
+/// The others have put their change into a snapshot, too. It names its last commit by its content and time, and both are the same as ours.
+#[test]
+fn a_flush_knows_whose_change_is_in_the_snapshot() {
+    let (bucket, node, ours) = first_process(true, None);
+    ours.conn().execute_batch(ADD_ONE).unwrap();
+    *node.fault.lock() = Some(Fault::NotStored(Box::new(|| ())));
+    ours.flush().unwrap_err();
+    lease_runs_out(&bucket, &ours);
+    let (_, theirs) = open(&bucket, true, None);
+    theirs.conn().execute_batch(ADD_ONE).unwrap();
+    theirs.flush().unwrap();
+    theirs.compact_and_gc().unwrap();
+    in_the_same_millisecond(&node);
+    {
+        let mut objects = bucket.objects.lock();
+        let (body, etag) = objects.get_mut("app/manifest.json").unwrap();
+        let mut manifest: SnapshotManifest = serde_json::from_slice(body).unwrap();
+        manifest.last_ltx = Some(LtxHeader::decode(node.sent.lock().last().unwrap()).unwrap().tag());
+        (*body, *etag) = (serde_json::to_vec(&manifest).unwrap().into(), "\"same millisecond\"".into());
+    }
+    let told = ours.flush();
+    assert_eq!(counter(&bucket, None), 1);
+    assert!(matches!(told, Err(VfsError::Fenced)), "our change is gone, and the flush says {told:?}");
+}
+
 /// A `COMMIT` that uploads itself, but another flush of this process is first, and gets no answer.
 #[test]
 fn a_commit_does_not_take_the_same_change_of_another_process_for_ours() {
