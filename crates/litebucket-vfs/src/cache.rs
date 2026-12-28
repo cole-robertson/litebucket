@@ -269,7 +269,7 @@ impl LruPageCache {
             return;
         }
         self.ghost.push_back(pgno);
-        while self.ghost_set.len() > g_cap {
+        while self.ghost.len() > g_cap {
             let Some(old) = self.ghost.pop_front() else {
                 break;
             };
@@ -473,7 +473,7 @@ impl SharedRamInner {
             return;
         }
         self.ghost.push_back(key);
-        while self.ghost_set.len() > g_cap {
+        while self.ghost.len() > g_cap {
             let Some(old) = self.ghost.pop_front() else {
                 break;
             };
