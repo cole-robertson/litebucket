@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use bytes::Bytes;
 use chrono::Utc;
-use reqwest::header::{AUTHORIZATION, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
+use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap, HeaderName, IF_MATCH, IF_NONE_MATCH, RANGE};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -1022,6 +1022,8 @@ pub enum S3Error {
     PreconditionFailed(String),
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("too slow: {0}")]
+    TooSlow(String),
     #[error("s3 status {status} on {key}: {body}")]
     Status { status: u16, key: String, body: String },
     #[error("json error: {0}")]
@@ -1033,7 +1035,7 @@ impl S3Error {
     /// NEVER true for `PreconditionFailed (412)`, `NotFound (404)`, `301`, or `403`.
     pub fn is_retryable(&self) -> bool {
         match self {
-            S3Error::Http(_) => true,
+            S3Error::Http(_) | S3Error::TooSlow(_) => true,
             S3Error::Status { status, .. } => {
                 matches!(status, 307 | 408 | 429 | 500 | 502 | 503 | 504)
             }
@@ -2139,6 +2141,38 @@ impl S3Client {
     }
 }
 
+/// An upload gets the request timeout plus the time its size takes at this speed. The HTTP client
+/// can't tell whether an upload still moves, so one that gets no answer takes that long to fail.
+const SLOWEST_UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
+
+/// At most so much is read at once.
+const READ_BYTES: usize = 64 * 1024;
+
+/// What has arrived of a download so far, and the first answer. The next request only asks for the rest.
+#[derive(Default)]
+struct Partial {
+    status: u16,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Partial {
+    /// How long the whole answer is.
+    fn len(&self) -> u64 {
+        header(&self.headers, CONTENT_LENGTH).parse().unwrap_or(0)
+    }
+
+    /// The rest has to come from the same object. Without a (strong) ETag, only the whole of it can be fetched again.
+    fn can_go_on(&self) -> bool {
+        let etag = header(&self.headers, ETAG);
+        !etag.is_empty() && !etag.starts_with("W/") && self.len() > 0
+    }
+}
+
+fn header(headers: &HeaderMap, name: HeaderName) -> &str {
+    headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default()
+}
+
 fn shared_blocking_http_client(
     connect_timeout_ms: u64,
     request_timeout_ms: u64,
@@ -2391,25 +2425,7 @@ impl BlockingS3Client {
     }
 
     pub fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
-        let mut attempt = 0;
-        let mut token_refreshed = false;
-        loop {
-            match self.get_object_once(key, None) {
-                Ok(Some(d)) => return Ok(d),
-                Ok(None) => return Err(S3Error::NotFound(key.to_string())),
-                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
-                    token_refreshed = true;
-                    let _ = self.creds.force_refresh_blocking()?;
-                    continue;
-                }
-                Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
-                    self.metrics.retries.fetch_add(1, Ordering::Relaxed);
-                    std::thread::sleep(retry_backoff(attempt));
-                    attempt += 1;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        self.get(key, None, None)?.ok_or_else(|| S3Error::NotFound(key.to_string()))
     }
 
     /// Conditional GET with `If-None-Match: <etag>`. Returns `Ok(None)` on HTTP `304 Not Modified`
@@ -2419,92 +2435,7 @@ impl BlockingS3Client {
         key: &str,
         etag: &str,
     ) -> Result<Option<ObjectData>, S3Error> {
-        let cond = if etag.trim().is_empty() { None } else { Some(etag.trim()) };
-        let mut attempt = 0;
-        let mut token_refreshed = false;
-        loop {
-            match self.get_object_once(key, cond) {
-                Ok(d) => return Ok(d),
-                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
-                    token_refreshed = true;
-                    let _ = self.creds.force_refresh_blocking()?;
-                    continue;
-                }
-                Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
-                    self.metrics.retries.fetch_add(1, Ordering::Relaxed);
-                    std::thread::sleep(retry_backoff(attempt));
-                    attempt += 1;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    fn get_object_once(
-        &self,
-        key: &str,
-        if_none_match: Option<&str>,
-    ) -> Result<Option<ObjectData>, S3Error> {
-        let creds = self.request_creds()?;
-        let path = self.config.object_path(key)?;
-        let host = self.config.host_header()?;
-        let mut extra = Vec::new();
-        if let Some(etag) = if_none_match {
-            extra.push(("if-none-match".to_string(), etag.to_string()));
-        }
-        creds.append_session_header(&mut extra);
-        let signed = sign_request(
-            "GET",
-            &host,
-            &path,
-            &[],
-            &extra,
-            &[],
-            &creds.access_key,
-            &creds.secret_key,
-            &self.config.region,
-            Utc::now(),
-        );
-        let url = self.config.full_url(&path, &[])?;
-        self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
-        let mut req = self
-            .http
-            .get(url)
-            .header("x-amz-date", signed.amz_date)
-            .header("x-amz-content-sha256", signed.content_sha256)
-            .header(AUTHORIZATION, signed.authorization);
-        if let Some(etag) = if_none_match {
-            req = req.header(IF_NONE_MATCH, etag);
-        }
-        if let Some(ref tok) = creds.session_token {
-            req = req.header("x-amz-security-token", tok);
-        }
-        let resp = req.send()?;
-        let status = resp.status().as_u16();
-        if status == 304 && if_none_match.is_some() {
-            let _ = resp.bytes();
-            return Ok(None);
-        }
-        if status == 404 {
-            let _ = resp.bytes();
-            return Err(S3Error::NotFound(key.to_string()));
-        }
-        if status != 200 {
-            let headers = resp.headers().clone();
-            let body = resp.text().unwrap_or_default();
-            return Err(self.config.status_error(status, key, &headers, body));
-        }
-        let etag = resp
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let body = resp.bytes()?;
-        self.metrics
-            .bytes_downloaded
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
-        Ok(Some(ObjectData { body, etag }))
+        self.get(key, None, Some(etag.trim()).filter(|etag| !etag.is_empty()))
     }
 
     pub fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
@@ -2518,37 +2449,69 @@ impl BlockingS3Client {
         start: u64,
         end_inclusive: u64,
     ) -> Result<(Bytes, String), S3Error> {
+        let got = self.get(key, Some((start, end_inclusive)), None)?;
+        got.map(|got| (got.body, got.etag)).ok_or_else(|| S3Error::NotFound(key.to_string()))
+    }
+
+    /// Every download. `None` is the answer "304 Not Modified".
+    fn get(
+        &self,
+        key: &str,
+        range: Option<(u64, u64)>,
+        if_none_match: Option<&str>,
+    ) -> Result<Option<ObjectData>, S3Error> {
+        let mut got = Partial::default();
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
-            match self.get_range_once(key, start, end_inclusive) {
-                Ok(b) => return Ok(b),
+            let before = got.body.len();
+            match self.get_once(key, range, if_none_match, &mut got) {
+                Ok(data) => return Ok(data),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                     token_refreshed = true;
                     let _ = self.creds.force_refresh_blocking()?;
-                    continue;
                 }
-                Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
+                Err(e) if e.is_retryable() => {
+                    // On a slow network, each request brings a part. It has only failed if that's too little, or if it stopped.
+                    let came = got.body.len().saturating_sub(before) as u64;
+                    let failed = !matches!(e, S3Error::TooSlow(_)) || came <= got.len() / 16;
+                    if failed && attempt >= self.config.max_retries {
+                        return Err(e);
+                    }
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(retry_backoff(attempt));
-                    attempt += 1;
+                    attempt += u32::from(failed);
                 }
                 Err(e) => return Err(e),
             }
         }
     }
 
-    fn get_range_once(
+    /// One request of a download. It only asks for what isn't in `got` yet, and leaves there what has arrived if it fails.
+    fn get_once(
         &self,
         key: &str,
-        start: u64,
-        end_inclusive: u64,
-    ) -> Result<(Bytes, String), S3Error> {
+        range: Option<(u64, u64)>,
+        if_none_match: Option<&str>,
+        got: &mut Partial,
+    ) -> Result<Option<ObjectData>, S3Error> {
         let creds = self.request_creds()?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
-        let range_val = format!("bytes={start}-{end_inclusive}");
-        let mut extra = vec![("range".to_string(), range_val.clone())];
+        let have = got.body.len() as u64;
+        let from = have + range.map_or(0, |(start, _)| start);
+        let mut extra = Vec::new();
+        match range {
+            Some((_, end)) => extra.push(("range".to_string(), format!("bytes={from}-{end}"))),
+            None if have > 0 => extra.push(("range".to_string(), format!("bytes={from}-"))),
+            None => {}
+        }
+        if have > 0 {
+            extra.push(("if-match".to_string(), header(&got.headers, ETAG).to_string()));
+        } else if let Some(etag) = if_none_match {
+            extra.push(("if-none-match".to_string(), etag.to_string()));
+        }
+        let ranged = have > 0 || range.is_some();
         creds.append_session_header(&mut extra);
         let signed = sign_request(
             "GET",
@@ -2563,35 +2526,109 @@ impl BlockingS3Client {
             Utc::now(),
         );
         let url = self.config.full_url(&path, &[])?;
-        self.metrics.range_requests.fetch_add(1, Ordering::Relaxed);
+        let requests = if ranged { &self.metrics.range_requests } else { &self.metrics.get_requests };
+        requests.fetch_add(1, Ordering::Relaxed);
         let mut req = self
             .http
             .get(url)
-            .header(RANGE, range_val)
             .header("x-amz-date", signed.amz_date)
             .header("x-amz-content-sha256", signed.content_sha256)
             .header(AUTHORIZATION, signed.authorization);
-        if let Some(ref tok) = creds.session_token {
-            req = req.header("x-amz-security-token", tok);
+        for (name, value) in &extra {
+            req = req.header(name, value);
         }
         let resp = req.send()?;
         let status = resp.status().as_u16();
-        let headers = resp.headers().clone();
+        if status == 304 && if_none_match.is_some() && have == 0 {
+            let _ = resp.bytes();
+            return Ok(None);
+        }
         if status == 404 {
             let _ = resp.bytes();
             return Err(S3Error::NotFound(key.to_string()));
         }
-        if status != 200 && status != 206 {
+        let goes_on = status == 206
+            && header(resp.headers(), CONTENT_RANGE).starts_with(&format!("bytes {from}-"))
+            && header(resp.headers(), ETAG) == header(&got.headers, ETAG);
+        if have > 0 && !goes_on && matches!(status, 200 | 206 | 412 | 416) {
+            *got = Partial::default();
+            return Err(S3Error::Status {
+                status: 502,
+                key: key.to_string(),
+                body: "the object was replaced during its download, or the bucket can't send the rest of it".into(),
+            });
+        }
+        if status != 200 && !(status == 206 && ranged) {
+            let headers = resp.headers().clone();
             let body = resp.text().unwrap_or_default();
             return Err(self.config.status_error(status, key, &headers, body));
         }
-        let body = resp.bytes()?;
-        let validated = validate_range_response(key, status, start, end_inclusive, &headers, body)?;
-        self.metrics
-            .bytes_downloaded
-            .fetch_add(validated.len() as u64, Ordering::Relaxed);
-        let etag = headers.get(ETAG).and_then(|v| v.to_str().ok()).unwrap_or_default();
-        Ok((validated, etag.to_string()))
+        if have == 0 {
+            (got.status, got.headers) = (status, resp.headers().clone());
+        }
+        // A bucket that answers a range with the whole object has sent another part than the one asked for.
+        let can_go_on = got.can_go_on() && got.status == if range.is_some() { 206 } else { 200 };
+        if let Err(e) = self.read_body(key, resp, &mut got.body, can_go_on) {
+            if !can_go_on {
+                *got = Partial::default();
+            }
+            return Err(e);
+        }
+        let whole = std::mem::take(got);
+        if have > 0 && whole.body.len() as u64 != whole.len() {
+            return Err(S3Error::Status {
+                status: 502,
+                key: key.to_string(),
+                body: format!("expected {} bytes, got {}", whole.len(), whole.body.len()),
+            });
+        }
+        let etag = header(&whole.headers, ETAG).to_string();
+        let mut body = Bytes::from(whole.body);
+        if let Some((start, end)) = range {
+            body = validate_range_response(key, whole.status, start, end, &whole.headers, body)?;
+        }
+        self.metrics.bytes_downloaded.fetch_add(body.len() as u64, Ordering::Relaxed);
+        Ok(Some(ObjectData { body, etag }))
+    }
+
+    /// Reads an answer to its end, unless its connection is too slow: that's one that isn't through after the request timeout, or not
+    /// even half through after half of it, if the next request can go on from there, over another connection.
+    fn read_body(
+        &self,
+        key: &str,
+        mut resp: reqwest::blocking::Response,
+        body: &mut Vec<u8>,
+        can_go_on: bool,
+    ) -> Result<(), S3Error> {
+        let limit = Duration::from_millis(self.config.request_timeout_ms);
+        let (began, before) = (Instant::now(), body.len());
+        let len = resp.content_length().unwrap_or(u64::MAX);
+        body.reserve_exact(len.min(64 * 1024 * 1024) as usize + 1);
+        loop {
+            let at = body.len();
+            // One byte more than there is, to see the end.
+            let left = len.saturating_sub((at - before) as u64);
+            body.resize(at + left.clamp(1, READ_BYTES as u64) as usize, 0);
+            let read = std::io::Read::read(&mut resp, &mut body[at..]);
+            body.truncate(at + *read.as_ref().unwrap_or(&0));
+            match read {
+                Ok(0) => {
+                    body.shrink_to_fit(); // it can stay in a cache
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(match e.downcast::<reqwest::Error>() {
+                        Ok(e) => S3Error::Http(e),
+                        Err(e) => S3Error::Config(format!("cannot read the answer: {e}")),
+                    });
+                }
+            }
+            let (took, came) = (began.elapsed(), (body.len() - before) as u64);
+            if came < len && (took > limit || (can_go_on && took > limit / 2 && came < len / 2)) {
+                return Err(S3Error::TooSlow(format!("{came} of {len} bytes of {key} came in {} s", took.as_secs())));
+            }
+        }
     }
 
     fn put_internal(
@@ -2683,10 +2720,11 @@ impl BlockingS3Client {
         if let Some(v) = if_match {
             req = req.header(IF_MATCH, v);
         }
-        if let Some(t) = timeout {
-            req = req.timeout(t);
-        }
-        let resp = req.send()?;
+        let timeout = timeout.unwrap_or_else(|| {
+            Duration::from_millis(self.config.request_timeout_ms)
+                + Duration::from_secs(body_len / SLOWEST_UPLOAD_BYTES_PER_SEC)
+        });
+        let resp = req.timeout(timeout).send()?;
         let status = resp.status().as_u16();
         let is_conditional = if_none_match.is_some() || if_match.is_some();
         if status == 412 || (status == 409 && is_conditional) {
@@ -4568,6 +4606,274 @@ mod tests {
         assert_eq!(client.metrics().snapshot().put_requests, 1);
         done_tx.send(()).unwrap();
         srv.join().unwrap();
+    }
+
+    type Conn = std::io::BufReader<std::net::TcpStream>;
+
+    /// A client with this request timeout and no retries, and the heads of all requests so far. `serve` gets each with its number, its
+    /// head in small letters, and the length of its body.
+    fn client_of(
+        timeout_ms: u64,
+        serve: impl Fn(usize, &str, &mut Conn, usize) + Send + Sync + 'static,
+    ) -> (BlockingS3Client, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // The system must not take in megabytes ahead of a server that reads slowly.
+        #[cfg(unix)]
+        unsafe {
+            let (size, fd) = (65_536i32, std::os::fd::AsRawFd::as_raw_fd(&listener));
+            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, (&raw const size).cast(), 4);
+        }
+        let mut config = cfg(&format!("http://{}", listener.local_addr().unwrap()), true);
+        config.request_timeout_ms = timeout_ms;
+        config.max_retries = 0;
+        let (heads, serve) = (Arc::new(std::sync::Mutex::new(Vec::new())), Arc::new(serve));
+        let seen = heads.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let (seen, serve) = (seen.clone(), serve.clone());
+                std::thread::spawn(move || {
+                    let mut sock = std::io::BufReader::new(sock.unwrap());
+                    let mut head = String::new();
+                    while sock.read_line(&mut head).unwrap() > 2 {}
+                    let head = head.to_lowercase();
+                    let n = { let mut seen = seen.lock().unwrap(); seen.push(head.clone()); seen.len() - 1 };
+                    serve(n, &head, &mut sock, field(&head, "content-length").parse().unwrap_or(0));
+                });
+            }
+        });
+        (BlockingS3Client::new(config).unwrap(), heads)
+    }
+
+    fn field<'a>(head: &'a str, name: &str) -> &'a str {
+        head.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(": ")).unwrap_or_default()
+    }
+
+    /// Reads that much of an upload, in pieces with a pause before each. `false` once the client has gone.
+    fn take(sock: &mut Conn, len: usize, piece: usize, pause_ms: u64) -> bool {
+        let mut buf = vec![0; piece];
+        (0..len / piece).all(|_| {
+            std::thread::sleep(Duration::from_millis(pause_ms));
+            std::io::Read::read_exact(sock, &mut buf).is_ok()
+        })
+    }
+
+    fn say_ok(sock: &mut Conn) {
+        let _ = std::io::Write::write_all(sock.get_mut(), b"HTTP/1.1 200 OK\r\netag: \"v1\"\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+    }
+
+    /// Answers a download as S3 does, in pieces with a pause before each.
+    fn give(head: &str, sock: &mut Conn, object: &[u8], etag: &str, piece: usize, pause_ms: u64) {
+        use std::io::Write;
+        let wanted = field(head, "if-match");
+        if !wanted.is_empty() && wanted != etag {
+            let _ = sock.get_mut().write_all(b"HTTP/1.1 412 Precondition Failed\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+            return;
+        }
+        let etag = if etag.is_empty() { String::new() } else { format!("etag: {etag}\r\n") };
+        let (status, body) = match field(head, "range").strip_prefix("bytes=").and_then(|range| range.split_once('-')) {
+            Some((from, to)) => {
+                let (from, to) = (from.parse::<usize>().unwrap(), to.parse::<usize>().unwrap_or(object.len() - 1));
+                (format!("206 Partial Content\r\ncontent-range: bytes {from}-{to}/{}", object.len()), &object[from..=to])
+            }
+            None => ("200 OK".to_string(), object),
+        };
+        let head = format!("HTTP/1.1 {status}\r\n{etag}connection: close\r\ncontent-length: {}\r\n\r\n", body.len());
+        let _ = sock.get_mut().write_all(head.as_bytes());
+        for piece in body.chunks(piece) {
+            std::thread::sleep(Duration::from_millis(pause_ms));
+            if sock.get_mut().write_all(piece).is_err() {
+                return;
+            }
+        }
+    }
+
+    const MB: usize = 1024 * 1024;
+
+    fn retrying(mut client: BlockingS3Client, times: u32) -> BlockingS3Client {
+        client.config.max_retries = times;
+        client
+    }
+
+    fn an_object(seed: u32) -> Vec<u8> {
+        (0..MB as u32 / 4).flat_map(|i| (i ^ seed).to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn a_slow_but_steady_upload_is_not_cut_off() {
+        // 512 KiB in 1.6 s, with a request timeout of 0.5 s.
+        let (client, _) = client_of(500, |_, _, sock, len| {
+            if take(sock, len, len / 8, 200) {
+                say_ok(sock);
+            }
+        });
+        let body = vec![7; MB / 2];
+        assert_eq!(client.put_object("chunk", body.clone()).unwrap(), "\"v1\"");
+        assert_eq!(client.put_if_none_match("chunk", body).unwrap(), "\"v1\"");
+    }
+
+    #[test]
+    fn an_upload_that_gets_no_answer_still_ends() {
+        let (client, _) = client_of(500, |_, _, sock, len| {
+            take(sock, len, len, 0);
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        // A small upload has only the request timeout, a big one gets the time for its size on top.
+        for (len, at_most) in [(1024, 1_900), (256 * 1024, 10_000)] {
+            let started = Instant::now();
+            let err = client.put_object("chunk", vec![7; len]).unwrap_err();
+            let took = started.elapsed().as_millis();
+            assert!(err.is_retryable(), "{err:?}");
+            assert!(took < at_most, "{len} bytes took {took} ms");
+        }
+    }
+
+    #[test]
+    fn a_slow_download_goes_on_where_it_was_cut_off() {
+        // Each connection needs 1.6 s for all of it, with a request timeout of 1 s.
+        let object = an_object(0);
+        let served = object.clone();
+        let (client, heads) = client_of(1_000, move |_, head, sock, _| give(head, sock, &served, "\"v1\"", MB / 32, 50));
+        assert!(client.get_object("chunk").unwrap().body == object);
+        assert!(client.get_object_if_none_match("chunk", "\"v0\"").unwrap().unwrap().body == object);
+        assert!(client.get_range("chunk", 1_000, 900_000).unwrap() == object[1_000..=900_000]);
+        let heads = heads.lock().unwrap();
+        let rest: Vec<_> = heads.iter().filter(|head| field(head, "if-match") == "\"v1\"").collect();
+        assert!(rest.len() >= 3 && rest.iter().all(|head| !field(head, "range").is_empty()), "{heads:?}");
+    }
+
+    #[test]
+    fn a_small_download_keeps_no_more_memory_than_it_needs() {
+        for length in ["content-length: 1000\r\n", ""] {
+            let (client, _) = client_of(1_000, move |_, _, sock, _| {
+                let _ = std::io::Write::write_all(sock.get_mut(), format!("HTTP/1.1 200 OK\r\n{length}connection: close\r\n\r\n").as_bytes());
+                let _ = std::io::Write::write_all(sock.get_mut(), &[7; 1000]);
+            });
+            let got = Vec::from(client.get_object("commit").unwrap().body);
+            assert!(got == [7; 1000] && got.capacity() < 1100, "{} bytes for {}", got.capacity(), got.len());
+        }
+    }
+
+    #[test]
+    fn a_download_leaves_a_slow_connection() {
+        let object = an_object(0);
+        let served = object.clone();
+        let (client, heads) = client_of(2_000, move |n, head, sock, _| {
+            let pause_ms = if n % 2 == 0 { 20 } else { 0 };
+            give(head, sock, &served, "\"v1\"", 1024, pause_ms)
+        });
+        let client = retrying(client, 1);
+        // Each of them leaves it after 1 s.
+        let started = Instant::now();
+        assert!(client.get_object("chunk").unwrap().body == object);
+        assert!(client.get_range("chunk", 1_000, 900_000).unwrap() == object[1_000..=900_000]);
+        assert!(started.elapsed() < Duration::from_millis(3_800), "took {:?}", started.elapsed());
+        assert_eq!(heads.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_download_never_mixes_two_objects() {
+        // The object is replaced while the first request of each download is on its way. The second bucket doesn't look at `If-Match`,
+        // and the third one has no ETags.
+        for (old, new, looks) in [("\"v1\"", "\"v2\"", true), ("\"v1\"", "\"v2\"", false), ("", "", true)] {
+            let second = an_object(!0);
+            for range in [None, Some((1_000, 900_000))] {
+                let served = [an_object(0), second.clone()];
+                let (client, _) = client_of(1_000, move |n, head, sock, _| {
+                    let head = if looks { head.to_string() } else { head.replace("if-match", "x-unknown") };
+                    match n {
+                        0 => give(&head, sock, &served[0], old, MB / 32, 50),
+                        _ => give(&head, sock, &served[1], new, MB, 0),
+                    }
+                });
+                let client = retrying(client, 2);
+                let (body, etag) = match range {
+                    Some((from, to)) => client.get_range_with_etag("chunk", from, to).unwrap(),
+                    None => client.get_object("chunk").map(|got| (got.body, got.etag)).unwrap(),
+                };
+                let (from, to) = range.unwrap_or((0, MB as u64 - 1));
+                assert!(body == second[from as usize..=to as usize] && etag == new, "{old} {looks} {range:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_download_that_hardly_moves_still_ends() {
+        // Always a bit, so it never stops.
+        let object = an_object(0);
+        let (client, heads) = client_of(500, move |_, head, sock, _| give(head, sock, &object, "\"v1\"", 1024, 20));
+        assert!(retrying(client, 2).get_object("chunk").unwrap_err().is_retryable());
+        assert_eq!(heads.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_download_refuses_a_rest_that_is_not_the_one_it_asked_for() {
+        use std::io::Write;
+        // It's the whole object, or ends too early, or is another part of the same length, or there is none. The third request gets everything.
+        for (moved, missing) in [(usize::MAX, 0), (0, 1), (1, 1), (9, 0)] {
+            let object = an_object(0);
+            let served = object.clone();
+            let (client, heads) = client_of(1_000, move |n, head, sock, _| {
+                if n != 1 {
+                    return give(head, sock, &served, "\"v1\"", MB / 32, if n == 0 { 50 } else { 0 });
+                }
+                if moved == 9 {
+                    let _ = sock.get_mut().write_all(b"HTTP/1.1 416 X\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+                    return;
+                }
+                let asked: usize = field(head, "range")[6..].split('-').next().unwrap().parse().unwrap();
+                let (from, to) = (asked.saturating_sub(moved), MB - 1 - missing);
+                let body = &served[from..=to];
+                let head = format!("bytes {from}-{to}/{MB}\r\netag: \"v1\"\r\nconnection: close\r\ncontent-length: {}", body.len());
+                let _ = sock.get_mut().write_all(format!("HTTP/1.1 206 OK\r\ncontent-range: {head}\r\n\r\n").as_bytes());
+                let _ = sock.get_mut().write_all(body);
+            });
+            assert!(retrying(client, 1).get_object("chunk").unwrap().body == object);
+            assert_eq!(heads.lock().unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_download_that_cannot_go_on_keeps_its_time() {
+        use std::io::Write;
+        // Almost everything comes after 1.7 s, with a request timeout of 3 s. The answer has no ETag, or no length, or it's
+        // the whole object where a part was asked for.
+        for more in ["content-length: 1048576", "etag: \"v1\"", "content-length: 1048576\r\netag: \"v1\""] {
+            let object = an_object(0);
+            let served = object.clone();
+            let (client, heads) = client_of(3_000, move |_, _, sock, _| {
+                let _ = sock.get_mut().write_all(format!("HTTP/1.1 200 OK\r\n{more}\r\nconnection: close\r\n\r\n").as_bytes());
+                let _ = sock.get_mut().write_all(&served[..1024]);
+                std::thread::sleep(Duration::from_millis(1_700));
+                let _ = sock.get_mut().write_all(&served[1024..]);
+            });
+            if more.contains("\r\n") {
+                assert!(client.get_range("chunk", 1_000, 900_000).unwrap() == object[1_000..=900_000]);
+            } else {
+                assert!(client.get_object("chunk").unwrap().body == object);
+            }
+            assert_eq!(heads.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_download_that_stops_in_the_middle_still_ends() {
+        use std::io::Write;
+        // Each answer stops after half of what is still missing: every time counts, whatever it has brought.
+        let (client, heads) = client_of(500, |_, head, sock, _| {
+            let from: usize = field(head, "range").trim_start_matches("bytes=").split('-').next().unwrap().parse().unwrap_or(0);
+            let (status, rest) = (if from > 0 { "206 OK" } else { "200 OK" }, MB - from);
+            let head = format!("HTTP/1.1 {status}\r\ncontent-range: bytes {from}-{}/{MB}\r\netag: \"v1\"\r\ncontent-length: {rest}\r\n\r\n", MB - 1);
+            let _ = sock.get_mut().write_all(head.as_bytes());
+            let _ = sock.get_mut().write_all(&vec![7; rest / 2]);
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let started = Instant::now();
+        let err = retrying(client, 2).get_object("chunk").unwrap_err();
+        let took = started.elapsed();
+        assert!(err.is_retryable(), "{err:?}");
+        assert!((Duration::from_millis(1_500)..Duration::from_secs(5)).contains(&took), "took {took:?}");
+        assert_eq!(heads.lock().unwrap().len(), 3);
     }
 
     #[test]
