@@ -536,11 +536,11 @@ impl LocalBranchRepo {
     fn shares_its_file_with(&self, cat: &Connection, name: &str) -> Result<Option<String>, VfsError> {
         let other = "SELECT name FROM branches WHERE name = ?1 COLLATE NOCASE AND name NOT IN (?1, 'main') AND status = 'active'";
         let other: Option<String> = cat.query_row(other, params![name], |r| r.get(0)).optional()?;
-        // Ask for the files themselves: `branches` can be a link to another disk.
-        let file = |name: &str| file_identity(&self.branch_file(name));
-        Ok(other.filter(|other| match (file(name), file(other)) {
-            (None, None) => self.catalog_dir.join("BRANCHES").exists(),
-            (mine, theirs) => mine == theirs,
+        // We never write `.SQLITE3`. If the other branch's file is there under that name, this folder folds capitals. Don't
+        // compare inode numbers: some shared folders have one for each spelling.
+        Ok(other.filter(|other| match self.branch_file(other).exists() {
+            true => self.branches_dir().join(format!("{other}.SQLITE3")).exists(),
+            false => self.catalog_dir.join("BRANCHES").exists(),
         }))
     }
 
