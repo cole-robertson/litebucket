@@ -534,11 +534,14 @@ impl LocalBranchRepo {
 
     /// Another branch whose file is the same one, because this disk, a Mac's for example, takes `try` and `Try` for one name.
     fn shares_its_file_with(&self, cat: &Connection, name: &str) -> Result<Option<String>, VfsError> {
-        if !self.catalog_dir.join("BRANCHES").exists() {
-            return Ok(None);
-        }
         let other = "SELECT name FROM branches WHERE name = ?1 COLLATE NOCASE AND name NOT IN (?1, 'main') AND status = 'active'";
-        Ok(cat.query_row(other, params![name], |r| r.get(0)).optional()?)
+        let other: Option<String> = cat.query_row(other, params![name], |r| r.get(0)).optional()?;
+        // Ask for the files themselves: `branches` can be a link to another disk.
+        let file = |name: &str| file_identity(&self.branch_file(name));
+        Ok(other.filter(|other| match (file(name), file(other)) {
+            (None, None) => self.catalog_dir.join("BRANCHES").exists(),
+            (mine, theirs) => mine == theirs,
+        }))
     }
 
     /// Not the one in the catalog either, see [`Self::branch_file`].
@@ -4495,7 +4498,7 @@ fn branch_exists(name: &str) -> VfsError {
 fn same_file(name: &str, other: &str) -> VfsError {
     VfsError::S3(S3Error::Config(format!(
         "local branch '{name}' would have the same file as '{other}', because this disk doesn't tell capitals from small \
-         letters. Nothing was changed. Take another name"
+         letters. Take another name"
     )))
 }
 
