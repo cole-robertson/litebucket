@@ -14990,6 +14990,9 @@ struct S3MainFile {
     /// Change counter of the page 1 that SQLite works from: the last one it read or committed here.
     /// A commit writes page 1 with a higher one, and a rollback puts this one back.
     page1_counter: Option<u32>,
+    /// That page 1 says that the database is in WAL mode. Then the counter stays the same from commit to commit, and what SQLite
+    /// writes here is always a checkpoint: a rollback only drops its part of the WAL.
+    page1_wal: bool,
     /// This connection has committed since it last unlocked: `locking_mode = EXCLUSIVE`. Only then
     /// does SQLite commit without writing page 1.
     committed_since_unlock: bool,
@@ -15059,7 +15062,7 @@ static MEM_IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
     xUnlock: Some(mem_noop_lock),
     xCheckReservedLock: Some(mem_check_reserved),
     xFileControl: Some(mem_file_control),
-    xSectorSize: Some(main_sector_size),
+    xSectorSize: Some(mem_sector_size),
     xDeviceCharacteristics: Some(main_device_characteristics),
     xShmMap: None,
     xShmLock: None,
@@ -15364,6 +15367,7 @@ unsafe extern "C" fn main_read(
             g.last_committed_change_counter = Some(real_cc);
             if i_ofst == 0 {
                 f.page1_counter = Some(real_cc);
+                f.page1_wal = out[18..20].contains(&2);
             }
             if prev_cc_missing {
                 g.sync_fast_read();
@@ -15584,12 +15588,16 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_FSYNC;
         }
-        let (counter, pages, look) = {
+        let (page1, pages, look) = {
             let mut g = state.inner.lock();
             f.synced_after_failure = g.failed_sync_in_txn;
-            let mut bytes = [0; 4];
-            let counter = match g.dirty_pages.copy_slice_into(1, 24, &mut bytes) {
-                Ok(true) => Some(u32::from_be_bytes(bytes)),
+            // The journal mode, for writing and for reading, and from byte 24 on the change counter.
+            let mut bytes = [0; 10];
+            let page1 = match g.dirty_pages.copy_slice_into(1, 18, &mut bytes) {
+                Ok(true) => {
+                    let [write, read, .., a, b, c, d] = bytes;
+                    Some((u32::from_be_bytes([a, b, c, d]), write == 2 || read == 2))
+                }
                 Ok(false) => None,
                 Err(e) => {
                     set_last_vfs_error(format!("dirty spill read failed for pgno 1: {e}"));
@@ -15598,8 +15606,9 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
             };
             // (After a failed commit nothing is buffered, so nothing can be told from it.)
             let rollback = !g.failed_sync_in_txn
-                && match counter {
-                    Some(_) => counter == f.page1_counter,
+                && !f.page1_wal
+                && match page1 {
+                    Some((counter, _)) => Some(counter) == f.page1_counter,
                     None => !f.committed_since_unlock,
                 };
             if rollback && !g.mutant_hooks.take_rollback_for_commit {
@@ -15613,7 +15622,7 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
                 return ffi::SQLITE_OK;
             }
             let look = std::mem::take(&mut g.look_for_lease).then(|| (Arc::clone(&g.s3), g.write_lock_key()));
-            (counter, g.dirty_pages.dirty_pgnos(), look)
+            (page1, g.dirty_pages.dirty_pgnos(), look)
         };
         if let Some((s3, lock_key)) = look {
             warn_if_others_use_the_lease(s3.as_ref(), &lock_key);
@@ -15627,7 +15636,9 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         match res {
             Ok(()) => {
                 if !f.synced_after_failure {
-                    f.page1_counter = counter.or(f.page1_counter);
+                    if let Some((counter, wal)) = page1 {
+                        (f.page1_counter, f.page1_wal) = (Some(counter), wal);
+                    }
                     f.committed_since_unlock = true;
                 }
                 ffi::SQLITE_OK
@@ -16061,7 +16072,17 @@ fn turns_sync_off(value: &str) -> bool {
     (n as u8).wrapping_add(1) & 7 <= 1
 }
 
-unsafe extern "C" fn main_sector_size(_file: *mut ffi::sqlite3_file) -> c_int {
+/// SQLite asks for this when it opens the database, and at the very end of each rollback that has written pages back. With
+/// `locking_mode = EXCLUSIVE`, nothing else tells us that the rollback is over. If an empty transaction came next, its second commit
+/// phase would fail. A commit never asks between its `xSync` and that phase. If a later SQLite did, `failed_commit` would be red.
+unsafe extern "C" fn main_sector_size(file: *mut ffi::sqlite3_file) -> c_int {
+    if !file.is_null() {
+        unsafe { (*(file as *mut S3MainFile)).synced_after_failure = false };
+    }
+    DEFAULT_PAGE_SIZE as c_int
+}
+
+unsafe extern "C" fn mem_sector_size(_file: *mut ffi::sqlite3_file) -> c_int {
     DEFAULT_PAGE_SIZE as c_int
 }
 
@@ -17408,6 +17429,7 @@ unsafe extern "C" fn vfs_open(
                 f.sqlite_text = sqlite_text_for(vfs);
                 f.synced_after_failure = false;
                 f.page1_counter = None;
+                f.page1_wal = false;
                 f.committed_since_unlock = false;
                 return ffi::SQLITE_OK;
             }
@@ -17456,6 +17478,7 @@ unsafe extern "C" fn vfs_open(
                     f.sqlite_text = sqlite_text_for(vfs);
                     f.synced_after_failure = false;
                     f.page1_counter = None;
+                    f.page1_wal = false;
                     f.committed_since_unlock = false;
                     return ffi::SQLITE_OK;
                 }
