@@ -58,22 +58,19 @@ thread_local! {
     static LAST_VFS_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+/// A thread can end with a connection that is still open. SQLite then calls us when this is gone already, and `with` would panic.
 pub(crate) fn set_last_vfs_error(msg: impl Into<String>) {
-    LAST_VFS_ERROR.with(|slot| {
-        *slot.borrow_mut() = Some(msg.into());
-    });
+    let _ = LAST_VFS_ERROR.try_with(|slot| slot.replace(Some(msg.into())));
 }
 
 fn clear_last_vfs_error() {
-    LAST_VFS_ERROR.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
+    let _ = LAST_VFS_ERROR.try_with(|slot| slot.take());
 }
 
 /// Return the last thread-local LiteBucket VFS error message (if any), e.g. why `vfs_open`
 /// returned `SQLITE_CANTOPEN` (missing S3 credentials, 403 AccessDenied, wrong encryption key).
 pub fn last_vfs_error() -> Option<String> {
-    LAST_VFS_ERROR.with(|slot| slot.borrow().clone())
+    LAST_VFS_ERROR.try_with(|slot| slot.borrow().clone()).ok().flatten()
 }
 
 pub const VFS_NAME: &str = "litebucket";
@@ -16017,6 +16014,8 @@ struct S3MainFile {
     synced_after_failure: bool,
     /// The last `xSync` was taken for the end of a rollback, and dropped pages. If it was a commit after all, phase two refuses it, too.
     taken_for_rollback: bool,
+    /// An `xSync` has saved the commit, and SQLite hasn't finished it yet. If another `xSync` comes before that, it takes it back.
+    waits_for_phase_two: bool,
     /// Change counter of the page 1 that SQLite works from: the last one it read or committed here.
     /// A commit writes page 1 with a higher one, and a rollback puts this one back.
     page1_counter: Option<u32>,
@@ -16026,6 +16025,10 @@ struct S3MainFile {
     /// This connection has committed since it last unlocked: `locking_mode = EXCLUSIVE`. Only then
     /// does SQLite commit without writing page 1.
     committed_since_unlock: bool,
+    /// See [`OpenDatabases`].
+    name: u64,
+    /// The next upload is a part of a commit with a super-journal.
+    has_super_journal: bool,
 }
 
 impl S3MainFile {
@@ -16055,7 +16058,57 @@ fn flush_connection(file_id: usize, inner: &Arc<Mutex<DbInner>>) -> Result<bool,
 #[repr(C)]
 struct MemFile {
     base: ffi::sqlite3_file,
-    data: *mut Vec<u8>,
+    data: *mut MemData,
+}
+
+/// A journal or a temporary file.
+#[derive(Default)]
+struct MemData {
+    bytes: Vec<u8>,
+    /// SQLite has written the name of a super-journal into it. A rollback reads no further than that.
+    has_name: bool,
+    /// It is a super-journal.
+    is_super: bool,
+}
+
+/// The databases that SQLite has open through us, by their full names, and how often.
+struct OpenDatabases;
+
+impl OpenDatabases {
+    fn all() -> &'static Mutex<HashMap<u64, usize>> {
+        static ALL: PerProcess<Mutex<HashMap<u64, usize>>> = PerProcess::new();
+        ALL.get_or_init(Default::default)
+    }
+
+    fn key(name: &[u8]) -> u64 {
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(name, &mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    }
+
+    /// Returns its key.
+    fn opened(z_name: *const c_char) -> u64 {
+        let key = Self::key(unsafe { CStr::from_ptr(z_name) }.to_bytes());
+        *Self::all().lock().entry(key).or_default() += 1;
+        key
+    }
+
+    fn closed(key: u64) {
+        if let std::collections::hash_map::Entry::Occupied(mut times) = Self::all().lock().entry(key) {
+            *times.get_mut() -= 1;
+            if *times.get() == 0 {
+                times.remove();
+            }
+        }
+    }
+
+    /// Whether this is what SQLite writes into a super-journal for one of them: the full name of its journal. A local file can have the same name.
+    /// Then its journal is on the disk now, and ours never is. In doubt: no.
+    fn has_journal(written: &[u8]) -> bool {
+        let Some(name) = written.strip_suffix(b"-journal\0") else { return false };
+        let on_disk = || std::str::from_utf8(&written[..written.len() - 1]).map_or(true, |journal| Path::new(journal).try_exists().unwrap_or(true));
+        Self::all().lock().contains_key(&Self::key(name)) && !on_disk()
+    }
 }
 
 static MAIN_IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
@@ -16113,6 +16166,7 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
             drop(unsafe { Box::from_raw(std::mem::replace(&mut f.unclear, ptr::null_mut())) });
         }
         if !f.state.is_null() {
+            OpenDatabases::closed(f.name);
             let state = unsafe { Box::from_raw(f.state) };
             f.state = ptr::null_mut();
             if !state.made_in.is_this_process() {
@@ -16645,6 +16699,9 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_FSYNC;
         }
+        // They only say something about this `xSync`.
+        let takes_back_what_is_saved = std::mem::take(&mut f.waits_for_phase_two);
+        let with_others = std::mem::take(&mut f.has_super_journal) && ONLY_OURS.get() != Some(true);
         let (page1, pages, look) = {
             let mut g = state.inner.lock();
             f.synced_after_failure = g.failed_sync_in_txn;
@@ -16662,11 +16719,21 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
                     return ffi::SQLITE_IOERR_FSYNC;
                 }
             };
+            if takes_back_what_is_saved && page1.is_some() {
+                // This part of the `COMMIT` is saved, but another database's isn't, and SQLite takes both back. A page 1 with an older counter
+                // can't be saved. With an I/O error, SQLite forgets its cache and reads again. (After "locked" it would go on with half of it, and
+                // crash.) Without page 1, below, the old pages are a commit like any other.
+                g.dirty_pages.clear();
+                g.pending_truncate_pages = None;
+                return ffi::SQLITE_IOERR_FSYNC;
+            }
             // (After a failed commit nothing is buffered, so nothing can be told from it.)
             let rollback = !g.failed_sync_in_txn
                 && !f.page1_wal
                 && match page1 {
-                    Some((counter, _)) => Some(counter) == f.page1_counter,
+                    // Or the page 1 from before the last commit: SQLite can take back a saved part once more before it reads. Its cache is empty
+                    // by then. If that failed, too, this connection would never read again.
+                    Some((counter, _)) => [counter, counter.wrapping_add(1)].map(Some).contains(&f.page1_counter),
                     None => !f.committed_since_unlock,
                 };
             if rollback && !g.mutant_hooks.take_rollback_for_commit {
@@ -16686,11 +16753,13 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
             warn_if_others_use_the_lease(s3.as_ref(), &lock_key);
         }
         let res = sync_commit_unlocked(&state.inner);
+        f.waits_for_phase_two = res.is_ok() && !f.synced_after_failure;
         if res.is_err() {
             let mut g = state.inner.lock();
             let old_size = g.effective_pages_for(false); // page 1 has the size, so new pages need no entry
             g.lost_pages = pages.into_iter().filter(|p| *p <= old_size).collect();
         }
+        let half_is_saved = PART_IS_SAVED.replace(PART_IS_SAVED.get() || f.waits_for_phase_two);
         match res {
             Ok(()) => {
                 if !f.synced_after_failure {
@@ -16701,8 +16770,16 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
                 }
                 ffi::SQLITE_OK
             }
-            Err(VfsError::Fenced | VfsError::Backpressure) => ffi::SQLITE_BUSY,
-            Err(_) => ffi::SQLITE_IOERR_FSYNC,
+            Err(e) => {
+                set_last_vfs_error(if half_is_saved { format!("{HALF_IS_SAVED} ({e})") } else { e.to_string() });
+                match e {
+                    // If a part is saved, the transaction must not stay open: the app would go on with that part, and save it again.
+                    // Neither if a local file can be a part of it. The name of the super-journal is in its journal by now, and what the app
+                    // changes there after that is never rolled back.
+                    VfsError::Fenced | VfsError::Backpressure if !half_is_saved && !with_others => ffi::SQLITE_BUSY,
+                    _ => ffi::SQLITE_IOERR_FSYNC,
+                }
+            }
         }
     }))
     .unwrap_or(ffi::SQLITE_IOERR_FSYNC)
@@ -16935,6 +17012,9 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
         if e_lock <= ffi::SQLITE_LOCK_SHARED && !f.state.is_null() {
             f.synced_after_failure = false;
             f.taken_for_rollback = false;
+            if std::mem::take(&mut f.waits_for_phase_two) {
+                PART_IS_SAVED.set(false);
+            }
             let state = unsafe { &*f.state };
             if !state.made_in.is_this_process() {
                 return ffi::SQLITE_OK;
@@ -17031,8 +17111,16 @@ unsafe extern "C" fn main_file_control(
         }
         if op == ffi::SQLITE_FCNTL_SYNC && !p_arg.is_null() && !f.state.is_null() {
             // With a super-journal it is a commit, and SQLite ignores what phase two says.
+            f.has_super_journal = true;
             let failed = unsafe { &*f.state }.inner.lock().failed_sync_in_txn;
+            if failed && PART_IS_SAVED.get() {
+                set_last_vfs_error(HALF_IS_SAVED);
+            }
             return if failed { ffi::SQLITE_IOERR_FSYNC } else { ffi::SQLITE_OK };
+        }
+        if op == ffi::SQLITE_FCNTL_COMMIT_PHASETWO {
+            f.waits_for_phase_two = false;
+            PART_IS_SAVED.set(false);
         }
         if op == ffi::SQLITE_FCNTL_COMMIT_PHASETWO
             && std::mem::take(&mut f.synced_after_failure) | std::mem::take(&mut f.taken_for_rollback)
@@ -17223,7 +17311,10 @@ fn turns_sync_off(value: &str) -> bool {
 /// next commit has to fail.
 unsafe extern "C" fn main_sector_size(file: *mut ffi::sqlite3_file) -> c_int {
     if !file.is_null() {
-        unsafe { (*(file as *mut S3MainFile)).taken_for_rollback = false };
+        let f = unsafe { &mut *(file as *mut S3MainFile) };
+        // (The last one can have been the commit that takes a saved part back.)
+        (f.taken_for_rollback, f.waits_for_phase_two) = (false, false);
+        PART_IS_SAVED.set(false);
     }
     DEFAULT_PAGE_SIZE as c_int
 }
@@ -17245,8 +17336,11 @@ unsafe extern "C" fn mem_close(file: *mut ffi::sqlite3_file) -> c_int {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let f = unsafe { &mut *(file as *mut MemFile) };
         if !f.data.is_null() {
-            let _ = unsafe { Box::from_raw(f.data) };
+            let data = unsafe { Box::from_raw(f.data) };
             f.data = ptr::null_mut();
+            if data.is_super {
+                ONLY_OURS.set(None); // SQLite has asked for all uploads of this commit
+            }
         }
         ffi::SQLITE_OK
     }))
@@ -17270,7 +17364,7 @@ unsafe extern "C" fn mem_read(
         if f.data.is_null() {
             return ffi::SQLITE_IOERR_READ;
         }
-        let data = unsafe { &*f.data };
+        let data = &unsafe { &*f.data }.bytes;
         let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, i_amt as usize) };
         let start = i_ofst as usize;
         if start >= data.len() {
@@ -17306,9 +17400,23 @@ unsafe extern "C" fn mem_write(
         if f.data.is_null() {
             return ffi::SQLITE_IOERR_WRITE;
         }
-        let data = unsafe { &mut *f.data };
+        let journal = unsafe { &mut *f.data };
         let src = unsafe { std::slice::from_raw_parts(buf as *const u8, i_amt as usize) };
         let start = i_ofst as usize;
+        if journal.is_super {
+            ONLY_OURS.set(Some(ONLY_OURS.get() != Some(false) && OpenDatabases::has_journal(src)));
+        }
+        if start == 0 {
+            journal.has_name = false; // the next transaction, or the end of this one
+        }
+        if SuperJournals::name_is_written(src) {
+            journal.has_name = true;
+        } else if journal.has_name && src.len() >= 512 {
+            // `COMMIT` has said "locked", and the app changes another page in the same transaction. A rollback wouldn't put that one back.
+            // With this error, SQLite rolls back now, and the page hasn't changed yet.
+            return ffi::SQLITE_IOERR_WRITE;
+        }
+        let data = &mut journal.bytes;
         let Some(end) = start.checked_add(src.len()) else {
             return ffi::SQLITE_IOERR_WRITE;
         };
@@ -17333,7 +17441,8 @@ unsafe extern "C" fn mem_truncate(
         if f.data.is_null() {
             return ffi::SQLITE_IOERR_TRUNCATE;
         }
-        let data = unsafe { &mut *f.data };
+        let journal = unsafe { &mut *f.data };
+        let data = &mut journal.bytes;
         data.truncate(size as usize);
         // Reclaim oversized heap allocations from large rollback journals / temp sorters so
         // pooled connections never pin 50-200 MB of dead `Vec` capacity in RSS forever.
@@ -17361,7 +17470,7 @@ unsafe extern "C" fn mem_file_size(
         if f.data.is_null() {
             return ffi::SQLITE_IOERR_FSTAT;
         }
-        let data = unsafe { &*f.data };
+        let data = &unsafe { &*f.data }.bytes;
         unsafe { *p_size = data.len() as i64 };
         ffi::SQLITE_OK
     }))
@@ -17586,6 +17695,11 @@ unsafe extern "C" fn router_delete(
     if unsafe { is_litebucket_routed_path(z_name) } {
         return unsafe { vfs_delete(vfs, z_name, sync_dir) };
     }
+    if sync_dir != 0 {
+        // The first database is a local file, and this ends the commit. (Without `sync_dir`, the local one has rolled back, and one of ours
+        // still has to.)
+        SuperJournals::forget(z_name);
+    }
     let parent = unsafe { (*vfs).pAppData as *mut ffi::sqlite3_vfs };
     if !parent.is_null()
         && let Some(x_delete) = unsafe { (*parent).xDelete }
@@ -17603,6 +17717,10 @@ unsafe extern "C" fn router_access(
 ) -> c_int {
     if unsafe { is_litebucket_routed_path(z_name) } {
         return unsafe { vfs_access(vfs, z_name, flags, p_res_out) };
+    }
+    if !p_res_out.is_null() && SuperJournals::is_there(z_name) {
+        unsafe { *p_res_out = 1 };
+        return ffi::SQLITE_OK;
     }
     let parent = unsafe { (*vfs).pAppData as *mut ffi::sqlite3_vfs };
     if !parent.is_null()
@@ -18781,6 +18899,8 @@ unsafe extern "C" fn vfs_open(
                 };
                 let f = unsafe { &mut *(file as *mut S3MainFile) };
                 f.base.pMethods = &MAIN_IO_METHODS;
+                f.name = OpenDatabases::opened(z_name);
+                f.has_super_journal = false;
                 f.state = Box::into_raw(Box::new(state));
                 f.lock_level = ffi::SQLITE_LOCK_NONE;
                 f.shared_commits = 0;
@@ -18795,6 +18915,7 @@ unsafe extern "C" fn vfs_open(
                 f.unclear = ptr::null_mut();
                 f.synced_after_failure = false;
                 f.taken_for_rollback = false;
+                f.waits_for_phase_two = false;
                 f.page1_counter = None;
                 f.page1_wal = false;
                 f.committed_since_unlock = false;
@@ -18814,7 +18935,7 @@ unsafe extern "C" fn vfs_open(
                 // Allow `:memory:` / anonymous temp main DBs even when s3ltx is the default VFS!
                 let f = unsafe { &mut *(file as *mut MemFile) };
                 f.base.pMethods = &MEM_IO_METHODS;
-                f.data = Box::into_raw(Box::new(Vec::new()));
+                f.data = Box::into_raw(Box::default());
                 return ffi::SQLITE_OK;
             }
             let vfs_is_read = flags & ffi::SQLITE_OPEN_URI != 0 && unsafe { sqlite_has_read_vfs(z_name) };
@@ -18852,6 +18973,8 @@ unsafe extern "C" fn vfs_open(
                     };
                     let f = unsafe { &mut *(file as *mut S3MainFile) };
                     f.base.pMethods = &MAIN_IO_METHODS;
+                    f.name = OpenDatabases::opened(z_name);
+                    f.has_super_journal = false;
                     f.state = Box::into_raw(Box::new(state));
                     f.lock_level = ffi::SQLITE_LOCK_NONE;
                     f.shared_commits = 0;
@@ -18866,6 +18989,7 @@ unsafe extern "C" fn vfs_open(
                     f.unclear = unclear.map_or(ptr::null_mut(), |name| Box::into_raw(Box::new(name)));
                     f.synced_after_failure = false;
                     f.taken_for_rollback = false;
+                    f.waits_for_phase_two = false;
                     f.page1_counter = None;
                     f.page1_wal = false;
                     f.committed_since_unlock = false;
@@ -18889,17 +19013,107 @@ unsafe extern "C" fn vfs_open(
         // Journals / temp DBs live purely in RAM (zero ephemeral disk footprint!)
         let f = unsafe { &mut *(file as *mut MemFile) };
         f.base.pMethods = &MEM_IO_METHODS;
-        f.data = Box::into_raw(Box::new(Vec::new()));
+        let is_super = flags & ffi::SQLITE_OPEN_SUPER_JOURNAL != 0;
+        if is_super {
+            ONLY_OURS.set(None);
+        }
+        f.data = Box::into_raw(Box::new(MemData { is_super, ..MemData::default() }));
         ffi::SQLITE_OK
     }))
     .unwrap_or(ffi::SQLITE_CANTOPEN)
 }
 
+/// The files that tie a commit over several databases together, by the first of these. SQLite makes one, writes its name into every
+/// journal, and deletes it once all of them are saved. If one can't be saved, that database asks whether the file is still there before it rolls
+/// back. If it isn't, SQLite takes the commit for finished, and its cache keeps pages that were never saved.
+///
+/// A few names for each first database are enough: nobody else can begin a commit there before it has rolled back. Some stay behind: if a
+/// commit is run again, or if the first database is a local file, because then another VFS deletes it.
+#[derive(Default)]
+struct SuperJournals(HashMap<String, VecDeque<String>>);
+
+impl SuperJournals {
+    const KEPT: usize = 8;
+
+    fn all() -> &'static Mutex<Self> {
+        static ALL: PerProcess<Mutex<SuperJournals>> = PerProcess::new();
+        ALL.get_or_init(Default::default)
+    }
+
+    /// The first database, if this is such a name: `<database>-mj01234A9BC`, with random digits.
+    fn database_of(name: &str) -> Option<&str> {
+        let (database, end) = name.split_at_checked(name.len().checked_sub(12)?)?;
+        (end.starts_with("-mj") && end.as_bytes()[9] == b'9').then_some(database)
+    }
+
+    fn is_written(&mut self, name: &str) {
+        if let Some(database) = Self::database_of(name) {
+            let names = self.0.entry(database.into()).or_default();
+            if !names.iter().any(|there| there == name) {
+                names.push_back(name.into());
+            }
+            if names.len() > Self::KEPT {
+                names.pop_front();
+            }
+        }
+    }
+
+    fn deleted(&mut self, name: &str) {
+        if let Some(database) = Self::database_of(name)
+            && let Some(names) = self.0.get_mut(database)
+        {
+            names.retain(|there| there != name);
+            if names.is_empty() {
+                self.0.remove(database);
+            }
+        }
+    }
+
+    /// SQLite writes something into a journal. Returns whether that is the name of a super-journal, and remembers it.
+    ///
+    /// A page can end like that as well, if somebody has written it into a row. But every page has a zero in it, and a name has none.
+    fn name_is_written(written: &[u8]) -> bool {
+        if written.len() <= 12 || !written[written.len() - 12..].starts_with(b"-mj") || written.contains(&0) {
+            return false;
+        }
+        let Some(name) = std::str::from_utf8(written).ok().filter(|name| Self::database_of(name).is_some()) else { return false };
+        Self::all().lock().is_written(name);
+        true
+    }
+
+    fn is_there(z_name: *const c_char) -> bool {
+        !z_name.is_null() && Self::all().lock().has(&unsafe { CStr::from_ptr(z_name) }.to_string_lossy())
+    }
+
+    fn forget(z_name: *const c_char) {
+        if !z_name.is_null() {
+            Self::all().lock().deleted(&unsafe { CStr::from_ptr(z_name) }.to_string_lossy());
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        Self::database_of(name).and_then(|database| self.0.get(database)).is_some_and(|names| names.iter().any(|there| there == name))
+    }
+}
+
+const HALF_IS_SAVED: &str = "this database wasn't saved, but another one of the same COMMIT was: look at both before you run it again";
+
+// A commit over several databases: SQLite asks for the uploads of all of them, one after the other and in one thread, before it finishes the
+// first one. (Without destructors, these two are there until the thread is gone. It can end with a transaction that is still open.)
+thread_local! {
+    /// One database of this commit is saved.
+    static PART_IS_SAVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The super-journal of this commit only has names of databases that are open through us. `None`: there is none, it's empty, or another VFS
+    /// has made it, because the first database is a local file.
+    static ONLY_OURS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 unsafe extern "C" fn vfs_delete(
     _vfs: *mut ffi::sqlite3_vfs,
-    _z_name: *const c_char,
+    z_name: *const c_char,
     _sync_dir: c_int,
 ) -> c_int {
+    SuperJournals::forget(z_name);
     ffi::SQLITE_OK
 }
 
@@ -18915,7 +19129,7 @@ unsafe extern "C" fn vfs_access(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let exists = if !z_name.is_null() {
             let name = unsafe { CStr::from_ptr(z_name) }.to_string_lossy();
-            registry().read().contains_key(name.as_ref())
+            registry().read().contains_key(name.as_ref()) || SuperJournals::is_there(z_name)
         } else {
             false
         };
@@ -19245,6 +19459,102 @@ mod tests {
         conn.execute_batch("PRAGMA writable_schema = ON; UPDATE sqlite_schema SET rootpage = 2 WHERE name = 'i'").unwrap();
         conn.execute_batch("PRAGMA writable_schema = RESET").unwrap();
         assert!(is_sound(&mut conn, LOOK_FOR_A_MIX).is_err());
+    }
+
+    #[test]
+    fn a_super_journal_is_there_until_it_is_deleted() {
+        let mut there = SuperJournals::default();
+        let name = |database: &str, n: usize| format!("{database}-mj{n:06X}9AB");
+        there.is_written(&name("a", 1));
+        there.is_written(&name("b", 1));
+        for n in 2..=SuperJournals::KEPT {
+            there.is_written(&name("a", n)); // none of the others can be in the way of this many
+        }
+        assert!(there.has(&name("a", 1)) && there.has(&name("b", 1)) && !there.has(&name("a", 99)) && !there.has(&name("c", 1)));
+        there.is_written(&name("a", 50));
+        assert!(!there.has(&name("a", 1)) && there.has(&name("a", 50)) && there.has(&name("b", 1)));
+        there.deleted(&name("b", 1));
+        assert!(!there.has(&name("b", 1)) && !there.0.contains_key("b"), "nothing stays behind");
+        for other in ["", "a", "a-journal", "a-wal", "file-mj000001XAB", "-mj00000", "üüüüüü"] {
+            there.is_written(other);
+            assert!(!there.has(other), "{other}");
+        }
+    }
+
+    /// "Locked" is only possible if every name in the super-journal is certainly one of ours.
+    #[test]
+    fn a_name_in_a_super_journal_is_only_ours_without_a_doubt() {
+        let file = std::env::temp_dir().join(format!("one-of-ours-{}", uuid::Uuid::new_v4()));
+        let (name, journal) = (file.display().to_string(), format!("{}-journal", file.display()));
+        let z_name = CString::new(name.clone()).unwrap();
+        let has = |written: &str| OpenDatabases::has_journal(written.as_bytes());
+        let written = format!("{journal}\0");
+        assert!(!has(&written), "nobody has it open");
+        let key = OpenDatabases::opened(z_name.as_ptr());
+        OpenDatabases::opened(z_name.as_ptr());
+        assert!(has(&written));
+        assert!(!has(&journal) && !has(&format!("{name}\0")) && !has(&format!("{name}-other-journal\0")) && !has("") && !has("\0"), "not a name of ours");
+        std::fs::write(&journal, "a local file has the same name").unwrap();
+        assert!(!has(&written), "it can be the journal of a local file");
+        std::fs::remove_file(&journal).unwrap();
+        OpenDatabases::closed(key);
+        assert!(has(&written), "one connection still has it open");
+        OpenDatabases::closed(key);
+        assert!(!has(&written), "it is closed");
+
+        let db = S3SqliteDb::open_with_store(Arc::new(MemStore::default()), S3VfsOptions::new("one-of-ours")).unwrap();
+        let written = format!("{}-journal\0", db.conn().path().unwrap());
+        assert!(has(&written));
+        drop(db);
+        assert!(!has(&written), "its last connection is closed");
+    }
+
+    /// SQLite copies the old pages into its journal, with whatever people have written into a row. We must not remember them.
+    #[test]
+    fn a_page_that_ends_like_the_name_of_a_super_journal_does_not_stay_in_memory() {
+        let db = S3SqliteDb::open_with_store(Arc::new(MemStore::default()), S3VfsOptions::new("looks-like-a-name")).unwrap();
+        let mut rows = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+            SELECT i, '' FROM n;".to_string();
+        // Each text fills a page of its own to the last byte, and the next one replaces it there.
+        let part = "-mj0123449AB";
+        for n in 0..=10 {
+            rows += &format!("UPDATE t SET v = '12345{}' || printf('%012d', {n}000 + id) || '{}';", part.repeat(100), part.repeat(280));
+        }
+        db.conn().execute_batch(&rows).unwrap();
+        let there = SuperJournals::all().lock();
+        let from_a_page = there.0.values().flatten().filter(|name| name.ends_with(part)).count();
+        assert_eq!(from_a_page, 0, "of 10,000 rows");
+    }
+
+    /// Laravel makes our router the default VFS. If the first database is a local file, SQLite asks there, also for ours.
+    #[test]
+    fn behind_the_router_a_super_journal_is_there_as_well() {
+        let mut router: ffi::sqlite3_vfs = unsafe { std::mem::zeroed() };
+        let mut ask = |name: &CStr| {
+            let mut there = -1;
+            assert_eq!(unsafe { router_access(&mut router, name.as_ptr(), ffi::SQLITE_ACCESS_EXISTS, &mut there) }, ffi::SQLITE_OK);
+            there
+        };
+        let name = c"/srv/app/local.db-mj0A1B2C9FF";
+        assert_eq!(ask(name), 0);
+        SuperJournals::name_is_written(name.to_bytes());
+        assert_eq!((ask(name), ask(c"/srv/app/local.db-mj0A1B2C9F0")), (1, 0));
+    }
+
+    /// The local file rolls back first and deletes it, without a sync. Ours still has to ask. If the commit is over, it is really gone.
+    #[test]
+    fn behind_the_router_only_the_end_of_the_commit_deletes_a_super_journal() {
+        unsafe extern "C" fn deletes(_: *mut ffi::sqlite3_vfs, _: *const c_char, _: c_int) -> c_int {
+            ffi::SQLITE_OK
+        }
+        let mut local = ffi::sqlite3_vfs { xDelete: Some(deletes), ..unsafe { std::mem::zeroed() } };
+        let mut router = ffi::sqlite3_vfs { pAppData: (&raw mut local).cast(), ..unsafe { std::mem::zeroed() } };
+        let name = c"/srv/app/other.db-mj0A1B2C9FF";
+        SuperJournals::name_is_written(name.to_bytes());
+        assert_eq!(unsafe { router_delete(&mut router, name.as_ptr(), 0) }, ffi::SQLITE_OK);
+        assert!(SuperJournals::is_there(name.as_ptr()));
+        assert_eq!(unsafe { router_delete(&mut router, name.as_ptr(), 1) }, ffi::SQLITE_OK);
+        assert!(!SuperJournals::is_there(name.as_ptr()));
     }
 
     #[test]
@@ -23373,7 +23683,7 @@ mod tests {
     fn mem_truncate_reclaims_oversized_journal_heap_capacity() {
         let mut mf = MemFile {
             base: unsafe { std::mem::zeroed() },
-            data: Box::into_raw(Box::new(Vec::<u8>::with_capacity(4 * 1024 * 1024))),
+            data: Box::into_raw(Box::new(MemData { bytes: Vec::with_capacity(4 * 1024 * 1024), ..MemData::default() })),
         };
         let payload = vec![0x5Au8; 2 * 1024 * 1024];
         unsafe {
@@ -23386,16 +23696,16 @@ mod tests {
                 ),
                 ffi::SQLITE_OK
             );
-            assert!((*mf.data).capacity() >= 2 * 1024 * 1024);
+            assert!((*mf.data).bytes.capacity() >= 2 * 1024 * 1024);
             assert_eq!(
                 mem_truncate((&mut mf as *mut MemFile).cast(), 0),
                 ffi::SQLITE_OK
             );
-            assert_eq!((*mf.data).len(), 0);
+            assert_eq!((*mf.data).bytes.len(), 0);
             assert!(
-                (*mf.data).capacity() <= 128 * 1024,
+                (*mf.data).bytes.capacity() <= 128 * 1024,
                 "mem_truncate(0) must shrink oversized capacity, still {} bytes",
-                (*mf.data).capacity()
+                (*mf.data).bytes.capacity()
             );
             assert_eq!(mem_close((&mut mf as *mut MemFile).cast()), ffi::SQLITE_OK);
         }
