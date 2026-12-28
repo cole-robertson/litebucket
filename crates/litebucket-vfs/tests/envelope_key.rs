@@ -44,10 +44,11 @@ impl Bucket {
 }
 
 /// What happens to the request that saves the key.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum KeyPut {
-    /// It fails.
+    /// It fails, however often it is tried.
     Fails,
+    FailsOnce,
     /// It arrives, but the answer gets lost.
     LosesItsAnswer,
     /// It is the last thing the process does.
@@ -58,7 +59,10 @@ enum KeyPut {
 struct Node {
     bucket: Arc<Bucket>,
     key_put: Mutex<Option<KeyPut>>,
+    key_puts: AtomicUsize,
     down: AtomicBool,
+    /// Runs once, right before the first upload.
+    before_upload: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 fn no_answer(what: &str) -> S3Error {
@@ -91,9 +95,19 @@ impl BlockingObjectStore for Node {
         self.bucket.put(key, body, |_| true)
     }
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        let before = self.before_upload.lock().unwrap().take_if(|_| !key.ends_with("/write_lock.json"));
+        if let Some(run) = before {
+            run();
+        }
         self.ask(key)?;
-        let fault = if key.ends_with("/manifest.json") { self.key_put.lock().unwrap().take() } else { None };
-        if let Some(KeyPut::Fails) = fault {
+        let fault = if key.ends_with("/manifest.json") {
+            self.key_puts.fetch_add(1, SeqCst);
+            let mut fault = self.key_put.lock().unwrap();
+            if *fault == Some(KeyPut::Fails) { *fault } else { fault.take() }
+        } else {
+            None
+        };
+        if let Some(KeyPut::Fails | KeyPut::FailsOnce) = fault {
             return Err(no_answer(key));
         }
         let done = self.bucket.put(key, body, |there| there.is_none());
@@ -157,7 +171,13 @@ fn batched_by_hand() -> S3VfsOptions {
 }
 
 fn start(bucket: &Arc<Bucket>, opts: S3VfsOptions) -> (S3SqliteDb, Arc<Node>) {
-    let node = Arc::new(Node { bucket: Arc::clone(bucket), key_put: Mutex::default(), down: AtomicBool::default() });
+    let node = Arc::new(Node {
+        bucket: Arc::clone(bucket),
+        key_put: Mutex::default(),
+        key_puts: AtomicUsize::default(),
+        down: AtomicBool::default(),
+        before_upload: Mutex::default(),
+    });
     let db = S3SqliteDb::open_with_store(Arc::clone(&node) as Arc<dyn BlockingObjectStore>, opts).unwrap();
     db.conn().busy_timeout(Duration::from_secs(10)).unwrap();
     (db, node)
@@ -251,50 +271,86 @@ fn the_background_uploader_saves_the_key_first() {
     drop(db);
 }
 
+/// The key of its own, or the main key.
+fn both_kinds(opts: S3VfsOptions) -> [S3VfsOptions; 2] {
+    [true, false].map(|own_key| S3VfsOptions { envelope_encryption: own_key, ..opts.clone() })
+}
+
 #[test]
 fn nothing_is_uploaded_while_the_key_can_not_be_saved() {
     let _by_hand = FLUSHES_BY_HAND.read().unwrap_or_else(|e| e.into_inner());
-    let bucket = Arc::new(Bucket::default());
-    let (db, node) = start(&bucket, batched_by_hand());
-    // In one transaction, so that no commit is uploaded before the flush.
-    *node.key_put.lock().unwrap() = Some(KeyPut::Fails);
-    let created = run(&db, &format!("BEGIN; {CREATE}; COMMIT"));
-    let flushed = db.flush();
-    assert!(created.is_err() || flushed.is_err(), "the key could not be saved, but nobody was told");
-    assert!(bucket.key_is_saved() || !bucket.has("/ltx/"));
-    if created.is_err() {
-        run(&db, &format!("BEGIN; {CREATE}; COMMIT")).unwrap();
+    for opts in [strict(), batched_by_hand()].into_iter().flat_map(both_kinds) {
+        let what = format!("{:?}, own key {}", opts.sync_mode, opts.envelope_encryption);
+        let bucket = Arc::new(Bucket::default());
+        let (db, node) = start(&bucket, opts);
+        // In one transaction, so that no commit is uploaded before the flush.
+        *node.key_put.lock().unwrap() = Some(KeyPut::Fails);
+        let created = run(&db, &format!("BEGIN; {CREATE}; COMMIT"));
+        let flushed = db.flush();
+        assert!(created.is_err() || flushed.is_err(), "{what}: the key could not be saved, but nobody was told");
+        assert!(!bucket.has("/ltx/") && !bucket.has("/manifest.json"), "{what}");
+        assert!(node.key_puts.load(SeqCst) > 1, "{what}: it gave up after one try");
+        *node.key_put.lock().unwrap() = None;
+        if created.is_err() {
+            run(&db, &format!("BEGIN; {CREATE}; COMMIT")).unwrap();
+        }
+        db.flush().unwrap();
+        drop(db);
+        assert_eq!(rows(&bucket), Ok(vec!["a".into()]), "{what}");
     }
-    db.flush().unwrap();
-    drop(db);
-    assert_eq!(rows(&bucket), Ok(vec!["a".into()]));
 }
 
-/// The key is there, but the process was not told. That must not look like somebody else's database.
-fn the_answer_gets_lost(opts: S3VfsOptions) {
+/// It fails once, or it arrives and the process isn't told. That must cost no commit, and not look like somebody else's database.
+#[test]
+fn one_hiccup_while_the_key_is_saved() {
     let _by_hand = FLUSHES_BY_HAND.read().unwrap_or_else(|e| e.into_inner());
-    let bucket = Arc::new(Bucket::default());
-    let (db, node) = start(&bucket, opts);
-    *node.key_put.lock().unwrap() = Some(KeyPut::LosesItsAnswer);
-    let mut acknowledged = run(&db, &format!("BEGIN; {CREATE}; COMMIT")).is_ok();
-    let _ = db.flush();
-    if !acknowledged {
-        acknowledged = run(&db, &format!("BEGIN; {CREATE}; COMMIT")).is_ok();
+    for opts in [strict(), batched_by_hand()].into_iter().flat_map(both_kinds) {
+        for hiccup in [KeyPut::FailsOnce, KeyPut::LosesItsAnswer] {
+            let what = format!("{:?}, own key {}, {hiccup:?}", opts.sync_mode, opts.envelope_encryption);
+            let bucket = Arc::new(Bucket::default());
+            let (db, node) = start(&bucket, opts.clone());
+            *node.key_put.lock().unwrap() = Some(hiccup);
+            run(&db, &format!("BEGIN; {CREATE}; COMMIT")).unwrap_or_else(|e| panic!("{what}: {e}"));
+            db.flush().unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(node.key_put.lock().unwrap().is_none(), "{what}: nothing happened");
+            drop(db);
+            assert_eq!(rows(&bucket), Ok(vec!["a".into()]), "{what}");
+        }
     }
-    assert!(acknowledged);
-    db.flush().unwrap();
-    drop(db);
+}
+
+/// The key is saved, and the upload after it is refused. The next commit doesn't begin with the key again.
+#[test]
+fn the_key_is_saved_once() {
+    for opts in both_kinds(strict()) {
+        let what = format!("own key {}", opts.envelope_encryption);
+        let bucket = Arc::new(Bucket::default());
+        let (db, node) = start(&bucket, opts);
+        *node.key_put.lock().unwrap() = Some(KeyPut::IsTheLastRequest);
+        run(&db, &format!("BEGIN; {CREATE}; COMMIT")).unwrap_err();
+        assert!(bucket.has("/manifest.json") && !bucket.has("/ltx/"), "{what}");
+        node.down.store(false, SeqCst);
+        run(&db, &format!("BEGIN; {CREATE}; COMMIT")).unwrap();
+        assert_eq!(node.key_puts.load(SeqCst), 1, "{what}");
+        drop(db);
+        assert_eq!(rows(&bucket), Ok(vec!["a".into()]), "{what}");
+    }
+}
+
+/// Another app with the same main key has died after its first step, right before ours. It's the same key, so our first COMMIT goes on.
+#[test]
+fn the_first_step_of_an_app_with_the_same_key() {
+    let bucket = Arc::new(Bucket::default());
+    let same = || S3VfsOptions { envelope_encryption: false, write_lease: false, ..strict() };
+    let ((early, early_node), (late, late_node)) = (start(&bucket, same()), start(&bucket, same()));
+    *late_node.before_upload.lock().unwrap() = Some(Box::new(move || {
+        *early_node.key_put.lock().unwrap() = Some(KeyPut::IsTheLastRequest);
+        run(&early, CREATE).unwrap_err();
+        std::mem::forget(early);
+    }));
+    run(&late, CREATE).unwrap();
+    drop(late);
     assert_eq!(rows(&bucket), Ok(vec!["a".into()]));
-}
-
-#[test]
-fn strict_the_answer_gets_lost() {
-    the_answer_gets_lost(strict());
-}
-
-#[test]
-fn batched_the_answer_gets_lost() {
-    the_answer_gets_lost(batched_by_hand());
 }
 
 /// Tries again for a while, as an application does that finds the database locked.
@@ -423,4 +479,77 @@ fn strict_at_the_same_moment() {
 #[test]
 fn batched_at_the_same_moment() {
     at_the_same_moment(batched);
+}
+
+/// The other process uses the main key itself. Both have looked, and nothing was there. Then one of them creates the database,
+/// or dies after its first step, right before the first upload of the other.
+fn own_key_next_to_the_main_key(opts: fn() -> S3VfsOptions) {
+    // With the write lease, they come one after the other.
+    let with = |own_key: bool| {
+        let mut opts = opts();
+        (opts.envelope_encryption, opts.write_lease) = (own_key, false);
+        opts
+    };
+    for (own_is_late, dies) in [(true, false), (true, true), (false, false), (false, true)] {
+        let bucket = Arc::new(Bucket::default());
+        let (own, main) = (start(&bucket, with(true)), start(&bucket, with(false)));
+        let ((early, early_node), (late, late_node)) = if own_is_late { (main, own) } else { (own, main) };
+        let (done, is_done) = std::sync::mpsc::channel();
+        *late_node.before_upload.lock().unwrap() = Some(Box::new(move || {
+            if dies {
+                *early_node.key_put.lock().unwrap() = Some(KeyPut::IsTheLastRequest);
+            }
+            let ok = run(&early, CREATE).is_ok() && early.flush().is_ok();
+            early.set_simulated_sigstop(true);
+            done.send((early, ok)).unwrap();
+        }));
+        let started = Instant::now();
+        loop {
+            // A batched commit says OK before anybody notices, and the flush reports it then.
+            keep_trying(&late, "CREATE TABLE IF NOT EXISTS t(v TEXT)").unwrap();
+            keep_trying(&late, "INSERT INTO t SELECT 'late' WHERE NOT EXISTS (SELECT 1 FROM t WHERE v = 'late')").unwrap();
+            if late.flush().is_ok() {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "it never notices");
+        }
+        let (early, ok) = is_done.try_recv().expect("nobody came in between");
+        std::mem::forget(early);
+        drop(late);
+        let mut want = vec!["late".to_string()];
+        if ok {
+            want.insert(0, "a".into());
+        }
+        let case = format!("own key late: {own_is_late}, the first one dies: {dies}, and said OK: {ok}");
+        assert_eq!(rows(&bucket), Ok(want), "{case}");
+    }
+}
+
+#[test]
+fn strict_own_key_next_to_the_main_key() {
+    own_key_next_to_the_main_key(strict);
+}
+
+#[test]
+fn batched_own_key_next_to_the_main_key() {
+    own_key_next_to_the_main_key(batched);
+}
+
+/// An app with the main key has opened the database before the other one creates it. It never writes, so it takes no first step itself.
+#[test]
+fn a_reader_with_the_main_key_finds_the_own_key_later() {
+    for opts in [strict, batched] {
+        let bucket = Arc::new(Bucket::default());
+        let (reader, _) = start(&bucket, S3VfsOptions { envelope_encryption: false, ..opts() });
+        let count = |db: &S3SqliteDb| db.conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string());
+        assert!(count(&reader).is_err(), "nothing is there yet");
+        let (own, _) = start(&bucket, opts());
+        run(&own, CREATE).unwrap();
+        own.flush().unwrap();
+        let started = Instant::now();
+        while count(&reader) != Ok(1) {
+            assert!(started.elapsed() < Duration::from_secs(20), "{:?}", count(&reader));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
