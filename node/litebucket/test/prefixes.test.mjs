@@ -263,7 +263,10 @@ test('A checkpoint that is still at its older place', async () => {
       assert.deepEqual([error.older, error.deleted, said], [OLDER, null, []], what);
     } else if (targets.includes(what) || what === 'prefixExists') {
       assert.equal(error instanceof litebucket.CheckpointMovedError, false, what);
-      assert.ok(said.length <= 1 && (said[0] ?? OLDER).includes(OLDER), what); // each place once
+      // It's said once for each place, so each function gets one of its own.
+      const there = (place) => place.replace('base', `base-${what.replace(/\W/g, '')}`);
+      const { said } = await withBucket([there(OLDER)], () => take(there(PLACE)));
+      assert.deepEqual([said.length, said[0]?.includes(there(OLDER))], [1, true], what);
     } else assert.deepEqual([asked, said], [[], []], what);
     // Something is at the new place, or nothing at both. Deleting has a test of its own.
     if (what !== 'shredPrefix') for (const there of [[PLACE, OLDER], []]) assert.equal((await withBucket(there, () => take(PLACE))).error instanceof litebucket.CheckpointMovedError, false, what);
@@ -514,10 +517,23 @@ test('A cookie between two versions', async () => {
   }
   let txid = 0;
   library = () => ++txid;
+  const { fetch } = globalThis;
+  const redirects = [];
+  globalThis.fetch = async (url, { redirect }) => { redirects.push(redirect); return new Response('other', { headers: { 'x-litebucket-txid': '70' } }); };
   try {
-    const answer = await createFetchWriteForwarding(async () => new Response('app'), { forwardSecret: 's', prefix: '/a/b/', ownerResolver: () => null })(new Request('http://x/', { method: 'POST' }));
-    assert.ok(answer.headers.get('set-cookie').startsWith(signed('/a/b/', txid)), answer.headers.get('set-cookie'));
+    for (const owner of [null, 'http://other']) {
+      const options = { forwardSecret: 's', prefix: '/a/b/', ownerResolver: () => owner, standbyPeers: ['http://standby'] };
+      const answer = await createFetchWriteForwarding(async () => new Response('app'), options)(new Request('http://x/', { method: 'POST' }));
+      const said = [answer.headers.get('set-cookie')];
+      const res = { setHeader(name, value) { if (name === 'set-cookie') said.push(value); }, end() {} };
+      const req = Object.assign((async function* () { yield Buffer.from(''); })(), { method: 'POST', url: '/', headers: {} });
+      await createWriteForwardingMiddleware(options)(req, res, () => res.end());
+      const at = owner ? [70, 70] : [2, 4];
+      assert.deepEqual(said.map((cookie, i) => cookie?.startsWith(signed('/a/b/', at[i]))), [true, true], said.join());
+    }
+    assert.deepEqual(redirects, ['manual', 'manual', 'manual']); // a notice to the standby, and two requests to the owner
   } finally {
+    globalThis.fetch = fetch;
     library = null;
   }
 });
@@ -714,7 +730,7 @@ test("The other server's answer goes to the client as it is", async () => {
   const other = http.createServer((req, res) => {
     heard.push(`${req.method} ${req.url}`);
     const [, status, packed] = req.url.split('/');
-    res.writeHead(Number(status), { location: '/elsewhere', 'set-cookie': cookies, ...(packed && { 'content-encoding': 'gzip' }) });
+    res.writeHead(Number(status), { location: '/elsewhere', 'keep-alive': 'timeout=77', 'set-cookie': cookies, ...(packed && { 'content-encoding': 'gzip' }) });
     res.end(['204', '205', '304'].includes(status) ? undefined : packed ? gzipSync('ok') : 'ok');
   });
   const start = (server) => new Promise((ready) => { server.listen(0, '127.0.0.1', () => ready(server.unref().address().port)); });
@@ -729,12 +745,12 @@ test("The other server's answer goes to the client as it is", async () => {
       http.request({ host: '127.0.0.1', port: mine, path, method: 'POST' }, async (res) => {
         let body = '';
         for await (const part of res) body += part;
-        done([res.statusCode, res.headers['set-cookie'], res.headers.location, res.headers['content-encoding'], body]);
+        done([res.statusCode, res.headers['set-cookie'], res.headers.location, res.headers['content-encoding'] ?? (res.headers['keep-alive']?.includes('77') || undefined), body]);
       }).on('error', fail).end();
     }),
     fetch: async (path) => {
       const res = await handler(new Request(`http://x${path}`, { method: 'POST' }));
-      return [res.status, res.headers.getSetCookie(), res.headers.get('location'), res.headers.get('content-encoding') ?? undefined, await res.text()];
+      return [res.status, res.headers.getSetCookie(), res.headers.get('location'), res.headers.get('content-encoding') ?? res.headers.get('keep-alive') ?? undefined, await res.text()];
     },
   };
   for (const [kind, ask] of Object.entries(kinds)) {
@@ -755,12 +771,12 @@ test("A client's own headers of ours stay here", async () => {
   const [{ fetch }, sent] = [globalThis, []];
   globalThis.fetch = async (url, { headers }) => { sent.push(Object.fromEntries(new Headers(headers))); return new Response(null, { status: 201 }); };
   try {
-    const headers = { 'x-litebucket-peer': 'http://a', 'X-LiteBucket-Forwarded': '1', 'x-litebucket-new': '1', 'x-app': '1' };
+    const headers = { 'x-litebucket-peer': 'http://a', 'x-litebucket-forwarded': '1', 'x-litebucket-new': '1', 'x-app': '1', te: 'trailers' };
     for (const make of Object.values(makers)) assert.equal(await make({ ownerResolver: () => 'http://other' })('POST', { headers }), 201);
   } finally {
     globalThis.fetch = fetch;
   }
-  for (const one of sent) assert.deepEqual([Object.keys(one).filter((name) => name.startsWith('x-')), one['x-litebucket-forwarded'] === '1'], [['x-app', 'x-litebucket-forwarded'], false]);
+  for (const one of sent) assert.deepEqual([Object.keys(one).filter((name) => /^(x-|te$)/.test(name)), one['x-litebucket-forwarded'] === '1'], [['x-app', 'x-litebucket-forwarded'], false]);
   assert.equal(sent.length, 2);
 });
 

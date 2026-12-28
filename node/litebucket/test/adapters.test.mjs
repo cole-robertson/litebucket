@@ -212,6 +212,7 @@ test('Drizzle sqlite-proxy, better-sqlite3 compat, AgentStateBrancher CoW sandbo
       ['\u00e9', '.id-4a99557e4033c3539de2eb65472017ca'],
       ['\u65e5\u672c', '.id-cf2abf0c5be326cb922a70f8163f9107'],
       ['\u{1f600}!', '.id-5fa5bf2cb48196ebb13a353253082934'],
+      ['a\u{1f600}b', 'a-b.id-6fba5b2ea783ded096fc2444d540ffbd'],
       ['/home/user/projects/a-long-name/of-a-folder/and-its-file.py', 'home-user-projects-a-long-name-of-a-folder-and-i.id-7609188254d25326d9f1139d7770164f'],
       ['-a b-', 'a-b.id-430e5029b74d70b5cc39869ae32cda17'],
       [`${'x'.repeat(47)}-yz`, `${'x'.repeat(47)}-.id-71d98d61b30ddab8d9def5cc6640c99a`],

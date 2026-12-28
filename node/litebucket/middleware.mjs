@@ -182,7 +182,7 @@ function notified(prefix, txid) {
 }
 
 /** Our own headers are only said by us. A client's could name another server as the one that wants to hear of commits. */
-const notPassedOn = (header) => HOP_BY_HOP.has(header.toLowerCase()) || /^x-litebucket-/i.test(header);
+const notPassedOn = (header) => HOP_BY_HOP.has(header.toLowerCase()) || header.toLowerCase().startsWith('x-litebucket-');
 
 /** Where the request goes on the other server. Null if the path doesn't begin with exactly one slash, or if it could be another server. */
 function forwardAddress(origin, path) {
@@ -265,6 +265,7 @@ export function createWriteForwardingMiddleware(options = {}) {
           'x-litebucket-notify-sig': sig,
         },
         body,
+        redirect: 'manual',
         signal: AbortSignal.timeout(1500),
       }).catch(() => {});
     }
