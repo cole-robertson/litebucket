@@ -22,10 +22,17 @@ struct Bucket {
     objects: RwLock<Objects>,
     etags: AtomicU64,
     scope: OnceLock<String>,
+    /// 1: main takes everything up to its next manifest. 2: nothing any more.
+    closing: AtomicU64,
 }
 
 impl Bucket {
     fn insert(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        match self.closing.load(Ordering::Relaxed) {
+            1 if key == "t/main/manifest.json" => self.closing.store(2, Ordering::Relaxed),
+            2 if key.starts_with(MAIN) => return Err(S3Error::Config("the bucket is gone".into())),
+            _ => {}
+        }
         let etag = format!("\"{}\"", self.etags.fetch_add(1, Ordering::Relaxed));
         self.objects.write().insert(key.into(), (body.into(), etag.clone()));
         Ok(etag)
@@ -407,4 +414,86 @@ fn a_target_that_was_pushed_again() {
     let (report, _, rows) = w.merge(BRANCH, MAIN, Some(fork), false);
     let full = w.merge(BRANCH, MAIN, Some(fork), true);
     assert_eq!((report, rows), (full.0, full.2));
+}
+
+/// `AUTOINCREMENT` never gives a number twice, also not after a merge.
+#[test]
+fn a_merge_keeps_the_higher_number_of_autoincrement() {
+    const POSTS: &str = "CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);";
+    const COME_AND_GONE: &str = "INSERT INTO posts (v) VALUES ('new'); DELETE FROM posts WHERE id = 6;";
+    for (what, on_branch, on_main, number, mode) in [
+        ("inserted and deleted again", COME_AND_GONE.to_string(), "", 6, "fast_forward"),
+        ("the same, and main has moved", COME_AND_GONE.to_string(), "CREATE TABLE other (v)", 6, "three_way"),
+        ("the same, and main has more", COME_AND_GONE.to_string(), "INSERT INTO posts (v) VALUES ('m'), ('m'), ('m')", 8, "noop"),
+        ("dropped and made again", format!("DROP TABLE posts; {POSTS} INSERT INTO posts (v) VALUES ('new');"), "", 5, "fast_forward"),
+        ("dropped and made again, and main has moved", format!("DROP TABLE posts; {POSTS}"), "CREATE TABLE other (v)", 5, "three_way"),
+    ] {
+        let w = World::new(8);
+        w.sql(MAIN, &format!("{POSTS} INSERT INTO posts (v) VALUES ('a'), ('b'), ('c'), ('d'), ('e');"));
+        w.branch(MAIN, BRANCH, None);
+        w.sql(BRANCH, &on_branch);
+        w.sql(MAIN, on_main);
+        let merged = merge_branch_with_store_opts(w.store(), BRANCH, MAIN, None, None, &LogicalMergeOptions::default(), None, None).unwrap();
+        assert_eq!(merged.mode, mode, "{what}: {merged:?}");
+        assert!(merged.conflicts.is_empty(), "{what}: {merged:?}");
+        let db = w.open(MAIN, 32);
+        db.conn().execute("INSERT INTO posts (v) VALUES ('next')", []).unwrap();
+        assert_eq!(db.conn().last_insert_rowid(), number + 1, "{what}");
+    }
+}
+
+/// The branch replaces main, and then the numbers are raised in a commit of their own. If that one fails, the
+/// merge is done all the same, and a line on stderr names the numbers.
+#[test]
+fn a_merge_is_done_even_if_the_numbers_cant_be_raised() {
+    let w = World::new(8);
+    w.sql(MAIN, "CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT UNIQUE); INSERT INTO posts (v) VALUES ('a'), ('b'), ('c');");
+    w.branch(MAIN, BRANCH, None);
+    // Row by row, this can't be merged: 1 gets the text that 2 still has.
+    w.sql(BRANCH, "DROP TABLE posts; CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT UNIQUE); INSERT INTO posts (v) VALUES ('b'), ('c');");
+    w.bucket.closing.store(1, Ordering::Relaxed);
+    let merged = merge_branch_with_store_opts(w.store(), BRANCH, MAIN, None, None, &LogicalMergeOptions::default(), None, None).unwrap();
+    assert!(merged.applied && merged.mode == "fast_forward", "{merged:?}");
+    assert_eq!(w.bucket.closing.swap(0, Ordering::Relaxed), 2, "main got no manifest");
+    let db = w.open(MAIN, 32);
+    let there: String = db.conn().query_row("SELECT group_concat(id || v) || (SELECT seq FROM sqlite_sequence) FROM posts", [], |r| r.get(0)).unwrap();
+    assert_eq!(there, "1b,2c2");
+}
+
+/// Everything but the rows: tables, indexes, views, triggers, and the number that apps count their migrations with.
+fn schema(db: &S3SqliteDb) -> Vec<String> {
+    let mut all = db.conn().prepare("SELECT type || ' ' || name || ' on ' || tbl_name || ': ' || coalesce(sql, '') FROM sqlite_master ORDER BY 1").unwrap();
+    let mut all: Vec<String> = all.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    all.push(format!("user_version {}", db.conn().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap()));
+    all
+}
+
+/// Whether main has moved or not: after the merge it has the whole schema of the branch.
+#[test]
+fn a_merge_in_the_bucket_brings_the_whole_schema() {
+    const MIGRATION: &str = "CREATE UNIQUE INDEX users_email ON users (email); CREATE VIEW names AS SELECT email FROM users;
+        CREATE TRIGGER never BEFORE DELETE ON posts BEGIN SELECT raise(ABORT, 'no'); END; PRAGMA user_version = 2;";
+    for (what, on_branch) in [
+        ("only the schema", ""),
+        ("and rows", "INSERT INTO users (email) VALUES ('c'); UPDATE posts SET v = 'x';"),
+        ("and a table that was dropped and made again", "DROP TABLE posts; CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO posts (v) VALUES ('new');"),
+        ("and a row that has come and gone", "INSERT INTO users (email) VALUES ('c'); DELETE FROM users WHERE email = 'c';"),
+    ] {
+        for moved in [false, true] {
+            let w = World::new(8);
+            w.sql(MAIN, "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT); INSERT INTO users (email) VALUES ('a'), ('b');
+                         CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO posts (v) VALUES ('a'), ('b'); CREATE TABLE other (v); PRAGMA user_version = 1;");
+            w.branch(MAIN, BRANCH, None);
+            w.sql(BRANCH, on_branch);
+            w.sql(BRANCH, MIGRATION);
+            if moved {
+                w.sql(MAIN, "INSERT INTO other VALUES (1)");
+            }
+            let merged = merge_branch_with_store_opts(w.store(), BRANCH, MAIN, None, None, &LogicalMergeOptions::default(), None, None);
+            let merged = merged.unwrap_or_else(|e| panic!("{what}, {moved}: {e}"));
+            assert!(merged.applied && merged.conflicts.is_empty() && merged.schema_changes.len() == 4, "{what}, {moved}: {merged:?}");
+            let (main, branch) = (w.open(MAIN, 32), w.open(BRANCH, 32));
+            assert_eq!(schema(&main), schema(&branch), "{what}, {moved}: {merged:?}");
+        }
+    }
 }

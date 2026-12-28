@@ -1,12 +1,14 @@
 //! A local `merge` works out which rows the branch changed, and then reads those rows. Both have to be
 //! about the same state of the branch, and the rows have to be looked up the way the target stores them.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use litebucket_vfs::rusqlite::types::{FromSql, Value};
 use litebucket_vfs::rusqlite::{Connection, Row};
 use litebucket_vfs::{
-    LocalBranchRepo, LogicalMergeOptions, MergeBarrierHooks, MergeConflictPolicy, apply_merge_plan_atomic, plan_three_way_merge,
+    LocalBranchRepo, LogicalMergeOptions, MergeBarrierHooks, MergeConflictPolicy, apply_merge_plan_atomic, build_logical_changeset,
+    plan_three_way_merge,
 };
 
 struct Dir(PathBuf);
@@ -126,6 +128,511 @@ fn an_insert_into_an_autoincrement_table_reads_no_other_table() {
     assert_eq!(one::<String>(&db, "SELECT group_concat(name || seq) FROM (SELECT * FROM sqlite_sequence ORDER BY name)"), "comments2,posts3,users3");
 }
 
+/// One row of a large table has changed. Whoever reads all the others comes across a text that isn't one.
+#[test]
+fn a_changeset_and_revert_read_only_what_has_changed() {
+    let dir = Dir::new();
+    let db = dir.0.join("app.sqlite3");
+    exec(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT);
+               WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 2000) INSERT INTO t SELECT i, hex(zeroblob(100)) FROM s;
+               UPDATE t SET a = CAST(x'ff' AS TEXT) WHERE id = 1000");
+    let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+    let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
+    exec(&work, "UPDATE t SET a = 'new' WHERE id = 5");
+    let changeset = repo.create_changeset("work", "main", None).unwrap();
+    assert_eq!((changeset.rows_inserted, changeset.rows_updated, changeset.rows_deleted), (0, 1, 0));
+    assert!(repo.apply_changeset(&changeset.id, &LogicalMergeOptions::default()).unwrap().applied);
+    let length = || one::<i64>(&db, "SELECT length(a) FROM t WHERE id = 5");
+    assert_eq!(length(), 3);
+    assert!(repo.revert_revisions(&changeset.base_rev_id, &changeset.source_rev_id, "main", &LogicalMergeOptions::default()).unwrap().applied);
+    assert_eq!(length(), 200);
+    // The control.
+    let everything = std::panic::catch_unwind(|| build_logical_changeset(&Connection::open(&db).unwrap(), &Connection::open(&work).unwrap(), "", "", "", None));
+    assert!(!matches!(everything, Ok(Ok(_))), "{everything:?}");
+}
+
+/// Everything but the rows, and the table in which LiteBucket writes down what it has applied.
+fn schema(path: &Path) -> Vec<String> {
+    let c = Connection::open(path).unwrap();
+    let mut all = c.prepare("SELECT type || ' ' || name || ' on ' || tbl_name || ': ' || coalesce(sql, '') FROM sqlite_master WHERE name NOT GLOB 'sqlite_stat*' AND tbl_name NOT GLOB '_litebucket_*' ORDER BY 1").unwrap();
+    let mut all: Vec<String> = all.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    all.push(format!("user_version {}", one::<i64>(path, "PRAGMA user_version")));
+    all
+}
+
+const APP: &str = "PRAGMA journal_mode = WAL; PRAGMA user_version = 1;
+    CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT, n INTEGER); INSERT INTO users (email, n) VALUES ('a@x', 1), ('b@x', 2);
+    CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT UNIQUE); INSERT INTO posts VALUES (1, 'one');
+    CREATE INDEX users_n ON users (n); CREATE VIEW names AS SELECT email FROM users;
+    CREATE TRIGGER log AFTER INSERT ON posts BEGIN SELECT 1; END;";
+
+/// `app.sqlite3` with a branch of it, both changed.
+fn app(on_branch: &str, on_target: &str) -> (Dir, PathBuf, LocalBranchRepo, PathBuf) {
+    let dir = Dir::new();
+    let db = dir.0.join("app.sqlite3");
+    exec(&db, APP);
+    let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+    let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
+    exec(&work, on_branch);
+    exec(&db, on_target);
+    (dir, db, repo, work)
+}
+
+const CHANGES: [(&str, &str); 16] = [
+    ("view", "DROP VIEW names; CREATE VIEW names AS SELECT n FROM users; CREATE TRIGGER t INSTEAD OF INSERT ON names BEGIN SELECT 1; END"),
+    ("index", "CREATE UNIQUE INDEX users_email ON users (email)"),
+    ("index", "DROP INDEX users_n"),
+    ("index", "DROP INDEX users_n; CREATE INDEX users_n ON users (n, email)"),
+    ("view", "CREATE VIEW ids AS SELECT id FROM users"),
+    ("view", "DROP VIEW names"),
+    ("view", "DROP VIEW names; CREATE VIEW names AS SELECT email, n FROM users"),
+    ("trigger", "CREATE TRIGGER never BEFORE DELETE ON users BEGIN SELECT raise(ABORT, 'it''s \"no\"; or'); END"),
+    ("trigger", "DROP TRIGGER log"),
+    ("trigger", "DROP TRIGGER log; CREATE TRIGGER log AFTER DELETE ON posts BEGIN SELECT 2; END"),
+    ("user_version", "PRAGMA user_version = 2"),
+    ("trigger", "CREATE VIEW ids AS SELECT id FROM users; CREATE TRIGGER into_ids INSTEAD OF INSERT ON ids BEGIN SELECT 1; END"),
+    ("trigger", "CREATE TABLE tags (v TEXT); CREATE TRIGGER tag AFTER INSERT ON users BEGIN INSERT INTO tags VALUES (new.email); END"),
+    ("index", "CREATE TABLE tags (v TEXT); CREATE INDEX tags_v ON tags (v); INSERT INTO tags VALUES ('v')"),
+    ("view", "ALTER TABLE posts RENAME TO articles; CREATE INDEX articles_id ON articles (id); CREATE VIEW titles AS SELECT title FROM articles"),
+    ("index", "DROP TABLE posts; CREATE VIEW posts AS SELECT 1 AS id, 'one' AS title; CREATE INDEX users_id ON users (id)"),
+];
+
+/// Indexes, views, triggers and `user_version` are what they are on the branch, and the answer names each of them. So do `diff` and `pr`.
+#[test]
+fn a_merge_brings_the_whole_schema() {
+    for (kind, change) in CHANGES {
+        for row in ["", "UPDATE users SET n = 9 WHERE id = 1"] {
+            for way in ["merge", "pr"] {
+                let what = format!("{way}, {change}; {row}");
+                let (_dir, db, repo, work) = app(&format!("{change}; {row}"), "UPDATE users SET n = 7 WHERE id = 2");
+                let opts = LogicalMergeOptions::default();
+                let names = |changes: &[String]| changes.iter().any(|sql| sql.to_lowercase().contains(kind));
+                let diff = repo.diff("main", "work", true, true, 50).unwrap();
+                assert!(names(&diff.schema_changes), "{what}: {diff:?}");
+                let merged = if way == "pr" {
+                    let pr = repo.create_pr("work", "main", "title", "me").unwrap();
+                    assert_eq!(pr.diff_summary["schema_changes"], serde_json::json!(diff.schema_changes), "{what}");
+                    repo.merge_pr(&pr.id, &opts, false).unwrap()
+                } else {
+                    let dry = repo.merge("work", "main", None, &LogicalMergeOptions { dry_run: true, ..opts.clone() }).unwrap();
+                    assert!(names(&dry.schema_changes), "{what}: {dry:?}");
+                    repo.merge("work", "main", None, &opts).unwrap()
+                };
+                assert!(merged.applied && merged.conflicts.is_empty() && names(&merged.schema_changes), "{what}: {merged:?}");
+                assert_eq!(schema(&db), schema(&work), "{what}");
+                assert_eq!(one::<String>(&db, "SELECT group_concat(n) FROM (SELECT n FROM users ORDER BY id)"), if row.is_empty() { "1,7" } else { "9,7" }, "{what}");
+                assert_eq!(one::<String>(&db, "PRAGMA integrity_check"), "ok", "{what}");
+                // There's nothing left to do.
+                assert!(repo.diff("main", "work", true, true, 50).unwrap().schema_changes.is_empty(), "{what}");
+            }
+        }
+    }
+}
+
+/// Both sides change their schema at random. Each part has to be what follows from what it was, and what each side has made of it.
+#[test]
+fn a_merge_brings_what_only_the_branch_has_changed() {
+    let seeds = std::env::var("MERGE_SEEDS").unwrap_or("0..40".into());
+    let (from, to) = seeds.split_once("..").unwrap();
+    // A part of the schema can be missing, or one of three.
+    let part = |name: &str, n: usize| match (name, n) {
+        (_, 0) => None,
+        ("i" | "j", n) => Some(format!("CREATE INDEX {name} ON {}", ["users (n)", "users (n, email)", "posts (title)"][n - 1])),
+        ("v", n) => Some(format!("CREATE VIEW v AS SELECT {n} AS n")),
+        ("on_v", n) => Some(format!("CREATE TRIGGER on_v INSTEAD OF INSERT ON v BEGIN SELECT {n}; END")),
+        (_, n) => Some(format!("CREATE TRIGGER {name} AFTER {} ON posts BEGIN SELECT {n}; END", ["INSERT", "DELETE", "UPDATE"][n - 1])),
+    };
+    let names = ["i", "j", "v", "on_v", "t"];
+    let (mut merges, mut conflicts) = (0, 0);
+    for seed in from.parse::<u64>().unwrap()..to.parse().unwrap() {
+        let mut rng = Rng((seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut some = |of: Option<&[usize; 6]>| {
+            let mut all = std::array::from_fn(|i| match of {
+                Some(of) if rng.below(3) > 0 => of[i],
+                _ => rng.below(4),
+            });
+            if all[2] == 0 {
+                all[3] = 0; // no trigger without its view
+            }
+            all
+        };
+        let base = some(None);
+        let (branch, target) = (some(Some(&base)), some(Some(&base)));
+        let sql = |all: &[usize; 6]| {
+            let drop = ["DROP INDEX IF EXISTS i", "DROP INDEX IF EXISTS j", "DROP VIEW IF EXISTS v", "DROP TRIGGER IF EXISTS t"].join("; ");
+            let make = names.iter().zip(all).filter_map(|(name, n)| part(name, *n)).collect::<Vec<_>>().join("; ");
+            format!("{drop}; {make}; PRAGMA user_version = {}", all[5])
+        };
+        let dir = Dir::new();
+        let db = dir.0.join("app.sqlite3");
+        exec(&db, &format!("{APP}; {}", sql(&base)));
+        let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+        let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
+        exec(&work, &format!("{}; UPDATE users SET n = 9 WHERE id = 1", sql(&branch)));
+        exec(&db, &sql(&target));
+        let before = (rows(&db), schema(&db));
+
+        let mut right = [0; 6];
+        let mut conflict = false;
+        for i in 0..6 {
+            right[i] = if branch[i] == base[i] { target[i] } else { branch[i] };
+            conflict |= branch[i] != base[i] && target[i] != base[i] && branch[i] != target[i];
+        }
+        // One side has removed the view, and the other has a new trigger on it.
+        conflict |= right[2] == 0 && right[3] != 0;
+        let what = format!("seed {seed}, {base:?} -> branch {branch:?}, target {target:?}");
+        let merged = repo.merge("work", "main", None, &LogicalMergeOptions::default());
+        assert_eq!(merged.as_ref().is_ok_and(|m| m.applied), !conflict, "{what}: {merged:?}");
+        if conflict {
+            conflicts += 1;
+            assert_eq!((rows(&db), schema(&db)), before, "{what}: a refused merge has changed something");
+        } else {
+            merges += 1;
+            let mut wanted: Vec<String> = names.iter().zip(&right).filter_map(|(name, n)| part(name, *n)).collect();
+            wanted.sort();
+            let there = "SELECT sql FROM sqlite_master WHERE name IN ('i', 'j', 'v', 'on_v', 't') ORDER BY 1";
+            let there: Vec<String> = Connection::open(&db).unwrap().prepare(there).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+            assert_eq!(there, wanted, "{what}: {merged:?}");
+            assert_eq!(one::<i64>(&db, "PRAGMA user_version"), right[5] as i64, "{what}");
+            assert_eq!(one::<i64>(&db, "SELECT n FROM users WHERE id = 1"), 9, "{what}");
+        }
+    }
+    assert!(merges > 0 && conflicts > 0, "{merges} merges, {conflicts} conflicts");
+    println!("{seeds}: {merges} merges, {conflicts} conflicts");
+}
+
+/// A change that only looks small is one.
+#[test]
+fn a_merge_brings_a_view_with_other_capitals_in_a_text() {
+    for (old, new) in [("'A'", "'a'"), ("\"A\"", "\"a\""), ("1 -- two\n + 2", "1 -- two + 2"), ("'a  b'", "'a b'"), ("1 + 23", "12 + 3"), ("1 /* the customer's app */ || 'A'", "1 /* the customer's app */ || 'a'"), ("1 /* a  b */", "1 /* a b */")] {
+        let view = |what: &str| format!("DROP VIEW IF EXISTS w; CREATE VIEW w AS SELECT {what}\n AS v FROM (SELECT 1 AS \"A\")");
+        let dir = Dir::new();
+        let db = dir.0.join("app.sqlite3");
+        exec(&db, &format!("{APP}; {}", view(old)));
+        let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+        let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
+        exec(&work, &view(new));
+        assert!(repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap().applied, "{old} -> {new}");
+        assert_eq!(schema(&db), schema(&work), "{old} -> {new}");
+    }
+}
+
+/// If the target has something else under the same name, the merge changes nothing and has a statement for each side.
+#[test]
+fn a_part_of_the_schema_that_both_sides_have_changed_is_a_conflict() {
+    const VIEW: &str = "CREATE TRIGGER t INSTEAD OF INSERT ON names BEGIN SELECT 1; END";
+    for (what, on_branch, on_target) in [
+        ("index 'users_n'", "DROP INDEX users_n; CREATE INDEX users_n ON users (n, email)", "DROP INDEX users_n; CREATE INDEX users_n ON users (n, id)"),
+        ("index 'users_n'", "DROP INDEX users_n; CREATE INDEX users_n ON users (n, email)", "DROP INDEX users_n"),
+        ("index 'users_n'", "DROP INDEX users_n", "DROP INDEX users_n; CREATE INDEX users_n ON users (n, id)"),
+        ("index 'i'", "CREATE INDEX i ON users (n, email)", "CREATE INDEX i ON posts (title)"),
+        ("view 'names'", "DROP VIEW names; CREATE VIEW names AS SELECT 1", "DROP VIEW names; CREATE VIEW names AS SELECT 2"),
+        ("view 'names'", "DROP VIEW names", VIEW),
+        ("trigger 'log'", "DROP TRIGGER log; CREATE TRIGGER log AFTER DELETE ON posts BEGIN SELECT 2; END", "DROP TRIGGER log"),
+        ("user_version", "PRAGMA user_version = 2", "PRAGMA user_version = 3"),
+    ] {
+        for (take, after) in [("the branch's, run this on the target: ", "To keep"), ("the target's, run this on the branch: ", "\0")] {
+            let (_dir, db, repo, work) = app(on_branch, on_target);
+            exec(&work, "UPDATE users SET n = 9 WHERE id = 1");
+            let before = (rows(&db), schema(&db));
+            let merge = || repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
+            let refused = merge();
+            assert!(!refused.applied && refused.mode == "conflict" && refused.conflicts.len() == 1, "{what}: {refused:?}");
+            assert_eq!((rows(&db), schema(&db)), before, "{what}: a refused merge has changed something");
+            let said = refused.conflicts[0].detail.clone().unwrap();
+            assert!(said.contains(&format!("changed the {what}. ")), "{said}");
+            // Somebody does what it says, for one side or the other.
+            let statement = said.split_once(take).unwrap().1.split(after).next().unwrap();
+            let on_the_target = after == "To keep";
+            exec(if on_the_target { &db } else { &work }, statement);
+            let merged = merge();
+            assert!(merged.applied && merged.conflicts.is_empty(), "{what}: {said} {merged:?}");
+            assert_eq!(schema(&db), if on_the_target { schema(&work) } else { before.1 }, "{what}: {said}");
+        }
+    }
+}
+
+/// `revert` takes back rows and new tables. It names what stays beside them, and its statements undo that.
+#[test]
+fn revert_names_what_it_leaves() {
+    for (kind, change) in CHANGES {
+        let (_dir, _, repo, work) = app("", "");
+        let before = repo.checkpoint("work", None).unwrap().rev_id;
+        let schema_before = schema(&work);
+        exec(&work, &format!("{change}; UPDATE users SET n = 9 WHERE id = 1"));
+        let after = repo.checkpoint("work", None).unwrap().rev_id;
+        let reverted = repo.revert_revisions(&before, &after, "work", &LogicalMergeOptions::default());
+        if change.contains("RENAME") || change.contains("DROP TABLE") {
+            assert!(reverted.is_err(), "{change}: {reverted:?}");
+            continue;
+        }
+        let reverted = reverted.unwrap();
+        assert!(reverted.applied && reverted.schema_changes.is_empty(), "{change}: {reverted:?}");
+        assert_eq!(one::<i64>(&work, "SELECT n FROM users WHERE id = 1"), 1, "{change}");
+        // An index goes with its new table.
+        let left = reverted.schema_not_reverted;
+        assert_eq!(left.iter().any(|sql| sql.to_lowercase().contains(kind)), !change.contains("tags_v"), "{change}: {left:?}");
+        exec(&work, &left.join(" "));
+        assert_eq!(schema(&work), schema_before, "{change}: {left:?}");
+    }
+}
+
+/// A trigger that only the target has on a view stays there if the branch makes the view anew.
+#[test]
+fn a_view_that_is_made_anew_keeps_its_triggers() {
+    let (_dir, db, repo, _) = app(
+        "DROP VIEW names; CREATE VIEW names AS SELECT email, n FROM users",
+        "CREATE TRIGGER own INSTEAD OF INSERT ON names BEGIN SELECT 1; END",
+    );
+    assert!(repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap().applied);
+    assert_eq!(one::<String>(&db, "SELECT group_concat(name) FROM (SELECT name FROM sqlite_master WHERE tbl_name = 'names' ORDER BY 1)"), "names,own");
+    exec(&db, "INSERT INTO names VALUES ('c@x', 3)");
+}
+
+/// The rows of the target can stand against a new index. Then nothing is changed, and the answer names the statement.
+#[test]
+fn a_merge_whose_index_cant_be_made_changes_nothing() {
+    let (_dir, db, repo, _) = app("CREATE UNIQUE INDEX users_email ON users (email); UPDATE posts SET title = 'new'", "INSERT INTO users (email) VALUES ('a@x')");
+    let before = (rows(&db), schema(&db));
+    let error = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap_err().to_string();
+    assert!(error.contains("CREATE UNIQUE INDEX users_email ON users (email)") && error.contains("UNIQUE constraint failed"), "{error}");
+    assert_eq!((rows(&db), schema(&db)), before);
+}
+
+/// The target has renamed a column that a new index of the branch names. In double quotes, the name would be a text for SQLite then, and the
+/// index would be one for nothing. Rails, Django and Laravel write them.
+#[test]
+fn an_index_on_a_missing_column_is_never_brought() {
+    for change in [
+        "CREATE UNIQUE INDEX \"u\" ON \"users\" (\"email\") WHERE \"n\" = 1",
+        "CREATE INDEX \"u\" ON \"users\" (\"n\")",
+        "CREATE INDEX \"u\" ON \"users\" (\"email\", \"n\" DESC)",
+        "CREATE INDEX u ON users (n)",
+    ] {
+        for renamed in [false, true] {
+            let (_dir, db, repo, work) = app(change, if renamed { "DROP INDEX users_n; ALTER TABLE users RENAME COLUMN n TO points" } else { "" });
+            let before = (rows(&db), schema(&db));
+            let merged = repo.merge("work", "main", None, &LogicalMergeOptions::default());
+            if renamed {
+                let error = merged.unwrap_err().to_string();
+                assert!(error.contains(&format!("the merge can't run this on the target: {change}; ")), "{change}: {error}");
+                assert_eq!((rows(&db), schema(&db)), before, "{change}");
+            } else {
+                assert!(merged.unwrap().applied, "{change}");
+                assert_eq!(schema(&db), schema(&work), "{change}");
+            }
+        }
+    }
+}
+
+/// A view that doesn't work on the branch either is brought as it is.
+#[test]
+fn a_view_that_is_broken_on_the_branch_is_no_reason_to_refuse() {
+    let (_dir, db, repo, work) = app("CREATE VIEW a AS SELECT * FROM names; DROP VIEW names; UPDATE users SET n = 9 WHERE id = 1", "");
+    assert!(repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap().applied);
+    assert_eq!(schema(&db), schema(&work));
+}
+
+/// A statement can have bytes that aren't UTF-8. Rows are merged all the same, and a change of such a byte isn't left out without a word.
+#[test]
+fn bytes_that_are_not_utf_8_in_a_statement() {
+    let with_byte = |path: &Path, byte: &str| {
+        exec(path, &format!(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_master SET sql = replace('CREATE VIEW names AS SELECT email, ''~'' FROM users', '~', CAST(x'{byte}' AS TEXT)) WHERE name = 'names';
+             PRAGMA writable_schema = RESET"
+        ));
+    };
+    for byte in ["ff", "fe"] {
+        for way in ["merge", "pr", "changeset"] {
+            let dir = Dir::new();
+            let db = dir.0.join("app.sqlite3");
+            exec(&db, APP);
+            with_byte(&db, "ff");
+            let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+            let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
+            exec(&work, "UPDATE users SET n = 9 WHERE id = 1");
+            with_byte(&work, byte);
+            let opts = LogicalMergeOptions::default();
+            let merged = match way {
+                "merge" => repo.merge("work", "main", None, &opts),
+                "pr" => repo.create_pr("work", "main", "title", "me").and_then(|pr| repo.merge_pr(&pr.id, &opts, false)),
+                _ => repo.create_changeset("work", "main", None).and_then(|cs| repo.apply_changeset(&cs.id, &opts)),
+            };
+            let done = one::<i64>(&db, "SELECT n FROM users WHERE id = 1") == 9;
+            assert_eq!((merged.is_ok(), done), if byte == "ff" { (true, true) } else { (false, false) }, "{way}, {byte}: {merged:?}");
+            if let Err(e) = merged {
+                assert!(e.to_string().contains("not UTF-8: CREATE VIEW names AS SELECT email, "), "{way}: {e}");
+            }
+        }
+    }
+}
+
+/// `changeset` waits for the target as long as everything else does.
+#[test]
+fn a_changeset_waits_for_a_locked_target() {
+    let (_dir, db, repo, work) = app("UPDATE users SET n = 9 WHERE id = 1", "");
+    exec(&db, "PRAGMA journal_mode = DELETE");
+    let changeset = repo.create_changeset("work", "main", None).unwrap();
+    exec(&work, "UPDATE users SET n = 8 WHERE id = 2");
+    let app = Connection::open(&db).unwrap();
+    app.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    std::thread::scope(|s| {
+        let create = s.spawn(|| repo.create_changeset("work", "main", None).map(|_| ()));
+        let apply = s.spawn(|| repo.apply_changeset(&changeset.id, &LogicalMergeOptions::default()).map(|_| ()));
+        std::thread::sleep(std::time::Duration::from_secs(7));
+        app.execute_batch("COMMIT").unwrap();
+        create.join().unwrap().unwrap();
+        apply.join().unwrap().unwrap();
+    });
+}
+
+/// What a conflict says to run: if the second statement fails, the first one isn't done either. A comment at the end swallows nothing.
+#[test]
+fn the_advice_of_a_conflict_loses_nothing() {
+    let advice = |said: &str| said.split_once("run this on the target: ").unwrap().1.split(" To keep").next().unwrap().to_string();
+    let (_dir, db, repo, _) = app(
+        "DROP INDEX users_n; CREATE UNIQUE INDEX users_n ON users (n)",
+        "DROP INDEX users_n; CREATE INDEX users_n ON users (n, id); UPDATE users SET n = 1",
+    );
+    let refused = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
+    let said = refused.conflicts[0].detail.clone().unwrap();
+    let before = schema(&db);
+    let error = Connection::open(&db).unwrap().execute_batch(&advice(&said)).unwrap_err().to_string();
+    assert!(error.contains("UNIQUE constraint failed"), "{said}: {error}");
+    assert_eq!(schema(&db), before, "{said}");
+
+    let (_dir, db, repo, work) = app(
+        "DROP VIEW names; CREATE VIEW names AS SELECT id FROM users -- the numbers\n; CREATE TRIGGER t INSTEAD OF INSERT ON names BEGIN SELECT 1; END",
+        "DROP VIEW names; CREATE VIEW names AS SELECT 2; CREATE TRIGGER t INSTEAD OF INSERT ON names BEGIN SELECT 2; END",
+    );
+    for conflict in repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap().conflicts {
+        exec(&db, &advice(&conflict.detail.unwrap()));
+    }
+    assert_eq!(schema(&db), schema(&work));
+}
+
+/// Nobody approves something that a changeset doesn't have. Rows, new tables and their indexes are fine.
+#[test]
+fn a_changeset_refuses_what_it_cant_bring() {
+    for (kind, change) in CHANGES {
+        let (_dir, db, repo, work) = app(change, "");
+        exec(&work, "UPDATE users SET n = 9 WHERE id = 1");
+        let made = repo.create_changeset("work", "main", None);
+        if change.contains("tags_v") {
+            repo.apply_changeset(&made.unwrap().id, &LogicalMergeOptions::default()).unwrap();
+            assert_eq!(schema(&db), schema(&work));
+            continue;
+        }
+        let error = made.unwrap_err().to_string();
+        let statement = error.split_once("run this on the target first: ").unwrap_or_else(|| panic!("{change}: {error}")).1;
+        assert!(statement.to_lowercase().contains(kind), "{change}: {statement}");
+        // Somebody does what it says. What refers to a table that only the branch has can't be run before.
+        if !change.contains("tags") && !change.contains("posts") {
+            exec(&db, statement.trim_end_matches(')'));
+            let applied = repo.apply_changeset(&repo.create_changeset("work", "main", None).unwrap().id, &LogicalMergeOptions::default());
+            assert!(applied.unwrap().applied, "{change}");
+            assert_eq!(schema(&db), schema(&work), "{change}");
+        }
+    }
+    // An index that went with its table isn't one of them.
+    let (_dir, _, repo, _) = app("DROP VIEW names; DROP TABLE users; CREATE VIEW names AS SELECT email FROM users", "");
+    assert_eq!(repo.create_changeset("work", "main", None).unwrap().changeset.tables_to_drop, ["users"]);
+    // A `pr` has a changeset of its own, and it can be applied by hand. An older version has stored one without a word.
+    let (_dir, db, repo, _) = app("CREATE INDEX i ON users (email); UPDATE users SET n = 9 WHERE id = 1", "");
+    let pr = repo.create_pr("work", "main", "title", "me").unwrap();
+    let before = (rows(&db), schema(&db));
+    let error = repo.apply_changeset(&pr.changeset_id, &LogicalMergeOptions::default()).unwrap_err().to_string();
+    assert!(error.contains("run this on the target first: CREATE INDEX i ON users (email);"), "{error}");
+    assert_eq!((rows(&db), schema(&db)), before);
+    exec(&db, "CREATE INDEX i ON users (email)");
+    assert!(repo.apply_changeset(&pr.changeset_id, &LogicalMergeOptions::default()).unwrap().applied);
+}
+
+/// What a merge has always done right goes on.
+#[test]
+fn a_merge_is_not_refused_for_a_schema_that_needs_nothing() {
+    for (what, on_branch, on_target) in [
+        ("only rows", "", ""),
+        ("the same on both sides", "CREATE UNIQUE INDEX i ON users (email); PRAGMA user_version = 2", "CREATE UNIQUE INDEX i ON users (email); PRAGMA user_version = 2"),
+        ("the same in another spelling", "CREATE INDEX i ON users (email, n)", "create index  i on Users( email,n )"),
+        ("both have dropped it", "DROP INDEX users_n; DROP VIEW names", "DROP VIEW names; DROP INDEX users_n"),
+        ("only the target has more", "", "CREATE INDEX own ON users (email); CREATE TRIGGER own_t AFTER DELETE ON users BEGIN SELECT 1; END; DROP VIEW names; PRAGMA user_version = 5"),
+        ("a new table with an index", "CREATE TABLE tags (id INTEGER PRIMARY KEY, v TEXT UNIQUE); CREATE INDEX tags_id ON tags (id); INSERT INTO tags VALUES (1, 'v')", ""),
+        ("a table is gone, with its trigger", "DROP TABLE posts", ""),
+        ("ANALYZE", "ANALYZE", ""),
+    ] {
+        let (_dir, db, repo, work) = app(on_branch, on_target);
+        let own = schema(&db);
+        exec(&work, "UPDATE users SET n = 9 WHERE id = 1");
+        let merged = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
+        assert!(merged.applied && merged.rows_updated == 1, "{what}: {merged:?}");
+        assert!(own.iter().all(|part| schema(&db).contains(part) || on_branch.contains("DROP TABLE posts") && part.contains("on posts")), "{what}: {:?}", schema(&db));
+    }
+}
+
+/// The numbers of `AUTOINCREMENT`. 0 is the same as none.
+fn numbers(path: &Path) -> BTreeMap<String, i64> {
+    let c = Connection::open(path).unwrap();
+    let mut all = c.prepare("SELECT name, seq FROM sqlite_sequence WHERE typeof(seq) = 'integer' AND seq <> 0").unwrap();
+    all.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// `AUTOINCREMENT` never gives a number twice, also not after a merge: the higher one of both sides stays.
+#[test]
+fn a_merge_keeps_the_higher_number_of_autoincrement() {
+    const NEW: &str = "INSERT INTO posts (v) VALUES ('new');";
+    const LAST: &str = "DELETE FROM posts WHERE id = (SELECT max(id) FROM posts);";
+    // What the branch does, what the target does, then the numbers of the target, and how the merge ends.
+    type Case = (&'static str, String, String, &'static [(&'static str, i64)], &'static str);
+    let cases: &[Case] = &[
+        ("nothing", "".into(), "".into(), &[("posts", 5), ("users", 2)], "noop"),
+        ("inserted and deleted again", format!("{NEW}{LAST}"), "".into(), &[("posts", 6), ("users", 2)], "three_way"),
+        ("the same, and more on the target", format!("{NEW}{LAST}"), format!("{NEW}{NEW}{NEW}"), &[("posts", 8), ("users", 2)], "noop"),
+        ("the same, and less on the target", format!("{NEW}{NEW}{NEW}{LAST}{LAST}{LAST}"), NEW.into(), &[("posts", 8), ("users", 2)], "three_way"),
+        ("one of three stays", format!("{NEW}{NEW}{NEW}{LAST}{LAST}"), "".into(), &[("posts", 8), ("users", 2)], "three_way"),
+        ("both insert the same row, one of them another one", format!("{NEW}{NEW}{LAST}"), NEW.into(), &[("posts", 7), ("users", 2)], "three_way"),
+        ("a conflict", format!("INSERT INTO posts (v) VALUES ('other');{NEW}{LAST}"), NEW.into(), &[("posts", 6), ("users", 2)], "conflict"),
+        ("a new table", "CREATE TABLE tags (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO tags (v) VALUES ('a'), ('b'), ('c'); DELETE FROM tags WHERE id = 3".into(), "".into(), &[("posts", 5), ("tags", 3), ("users", 2)], "three_way"),
+        ("a new table that is empty again", "CREATE TABLE tags (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO tags (v) VALUES ('a'); DELETE FROM tags".into(), "".into(), &[("posts", 5), ("tags", 1), ("users", 2)], "three_way"),
+        ("dropped and made again on the branch", "DROP TABLE users; CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)".into(), "".into(), &[("posts", 5), ("users", 2)], "three_way"),
+        ("dropped on the branch", "DROP TABLE users".into(), "".into(), &[("posts", 5)], "three_way"),
+        ("dropped on the target", "".into(), "DROP TABLE users".into(), &[("posts", 5)], "noop"),
+        ("dropped on the target, inserted and deleted on the branch", "INSERT INTO users (v) VALUES ('new'); DELETE FROM users WHERE id = 3".into(), "DROP TABLE users".into(), &[("posts", 5)], "noop"),
+        ("raised by hand on the branch", "UPDATE sqlite_sequence SET seq = 100 WHERE name = 'posts'".into(), "".into(), &[("posts", 100), ("users", 2)], "three_way"),
+        ("raised by hand on the target", "".into(), "UPDATE sqlite_sequence SET seq = 100 WHERE name = 'posts'".into(), &[("posts", 100), ("users", 2)], "noop"),
+        ("lowered by hand on the branch", "UPDATE sqlite_sequence SET seq = 1 WHERE name = 'posts'".into(), "".into(), &[("posts", 5), ("users", 2)], "noop"),
+        ("lowered by hand on the branch, and a row", "UPDATE posts SET v = 'x' WHERE id = 5; UPDATE sqlite_sequence SET seq = 1".into(), "UPDATE sqlite_sequence SET seq = 0".into(), &[("posts", 1), ("users", 1)], "three_way"),
+        ("lowered by hand on the target", "".into(), "UPDATE sqlite_sequence SET seq = 1 WHERE name = 'posts'".into(), &[("posts", 5), ("users", 2)], "three_way"),
+        ("emptied on the branch", "DELETE FROM sqlite_sequence".into(), "".into(), &[("posts", 5), ("users", 2)], "noop"),
+        ("emptied on the target", "".into(), "DELETE FROM sqlite_sequence".into(), &[("posts", 5), ("users", 2)], "three_way"),
+        ("nonsense on the target", "".into(), "UPDATE sqlite_sequence SET seq = 'many' WHERE name = 'posts'".into(), &[("posts", 5), ("users", 2)], "three_way"),
+        ("nonsense on the branch", "UPDATE sqlite_sequence SET seq = 'many' WHERE name = 'posts'; INSERT INTO sqlite_sequence VALUES (NULL, 7), ('gone', 9)".into(), "".into(), &[("posts", 5), ("users", 2)], "noop"),
+    ];
+    for (what, on_branch, on_target, expected, mode) in cases {
+        let dir = Dir::new();
+        let db = dir.0.join("app.sqlite3");
+        exec(&db, "PRAGMA journal_mode = WAL;
+                   CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO posts (v) VALUES ('a'), ('b'), ('c'), ('d'), ('e');
+                   CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO users (v) VALUES ('a'), ('b');
+                   CREATE TABLE plain (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO plain VALUES (9, 'a');");
+        let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+        let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
+        exec(&work, on_branch);
+        exec(&db, on_target);
+        let merged = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
+        assert_eq!(merged.mode, *mode, "{what}: {merged:?}");
+        assert_eq!(merged.conflicts.is_empty(), *mode != "conflict", "{what}: {merged:?}");
+        assert!(numbers(&db).iter().map(|(name, seq)| (name.as_str(), *seq)).eq(expected.iter().copied()), "{what}: {:?}", numbers(&db));
+        if *mode != "conflict" {
+            let again = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
+            assert_eq!(again.mode, "noop", "{what}, once more: {again:?}");
+        }
+        exec(&db, NEW);
+        assert_eq!(one::<i64>(&db, "SELECT max(id) FROM posts"), expected[0].1.max(5) + 1, "{what}");
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -142,7 +649,7 @@ fn change(path: &Path, rng: &mut Rng, side: &str) {
     for _ in 0..1 + rng.below(12) {
         let auto = ["auto_a".to_string(), "auto_b".to_string(), format!("one_of_many_tables_with_ids_of_its_own_{}", rng.below(60))][rng.below(3)].clone();
         let (n, id) = (rng.below(1_000), 1 + rng.below(330));
-        exec(path, &match rng.below(16) {
+        exec(path, &match rng.below(24) {
             0..=3 => format!("INSERT INTO {auto} (a) VALUES ('{side}{n}')"),
             4 => format!("DELETE FROM {auto} WHERE id = (SELECT max(id) FROM {auto})"),
             5 => format!("INSERT OR IGNORE INTO {auto} (id, a) VALUES ({}, '{side}')", id * 7),
@@ -155,6 +662,19 @@ fn change(path: &Path, rng: &mut Rng, side: &str) {
             12 => format!("INSERT OR REPLACE INTO without_rowid VALUES ('{}', '{side}')", id * 2),
             13 => format!("DELETE FROM without_rowid WHERE k = '{id}'; UPDATE by_text SET a = '{side}{n}' WHERE k = '{id}'"),
             14 => format!("CREATE TABLE IF NOT EXISTS new_{} (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); INSERT INTO new_{0} (a) VALUES ('{side}')", if n % 2 == 0 { side } else { "both" }),
+            15 => format!("DROP TABLE IF EXISTS one_to_drop_{}", n % 9),
+            16 => format!("DELETE FROM {} WHERE rowid BETWEEN {id} AND {}", ["auto_a", "auto_b", "no_key", "by_text"][n % 4], id + n / 5),
+            // Made again, often with the same root page.
+            18 => "DROP TABLE auto_b; CREATE TABLE auto_b (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); INSERT INTO auto_b (a) SELECT a FROM auto_a LIMIT 250".into(),
+            19 | 20 => {
+                let t = ["two_keys", "two_keys_without_rowid"][n % 2];
+                format!("UPDATE {t} SET v = '{side}{n}' WHERE a = '{}' AND b = {id}; DELETE FROM {t} WHERE b = {}; INSERT OR REPLACE INTO {t} VALUES ('{side}', {n}, 'new')", id % 7, id / 2)
+            }
+            // Pages that belong only to an index, and pages that move.
+            21 => "REINDEX".into(),
+            22 => "PRAGMA incremental_vacuum".into(),
+            // Changed, and changed back.
+            17 => format!("UPDATE auto_b SET a = 'x' || a WHERE id = {id}; UPDATE auto_b SET a = substr(a, 2) WHERE id = {id}"),
             _ => format!("UPDATE auto_a SET a = '{}' WHERE id = {id}", side.repeat(n * 5)),
         });
     }
@@ -166,7 +686,12 @@ fn rows(path: &Path) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     let mut names = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").unwrap();
     for t in names.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap) {
-        let id = if t == "without_rowid" { "k" } else { "rowid" };
+        // A row with a key of its own gets another rowid if it's deleted and inserted again.
+        let id = match t.as_str() {
+            "without_rowid" | "by_text" => "k",
+            "two_keys" | "two_keys_without_rowid" => "a || b",
+            _ => "rowid",
+        };
         let mut all = c.prepare(&format!("SELECT {id}, * FROM {t} ORDER BY 1, 2")).unwrap();
         let columns = all.column_count();
         let row = |r: &Row| Ok(format!("{t} {:?}", (0..columns).map(|i| r.get(i)).collect::<Result<Vec<Value>, _>>()?));
@@ -190,6 +715,7 @@ fn a_merge_misses_nothing_next_to_sqlite_sequence() {
         // On small pages, `sqlite_sequence` has several of them.
         let page = [512, 1024, 4096, 16_384, 65_536][rng.below(5)];
         let many: String = (0..60).map(|i| format!("CREATE TABLE one_of_many_tables_with_ids_of_its_own_{i} (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); INSERT INTO one_of_many_tables_with_ids_of_its_own_{i} (a) VALUES ('a'), ('b');")).collect();
+        let many = many + &(0..9).map(|i| format!("CREATE TABLE one_to_drop_{i} (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); INSERT INTO one_to_drop_{i} (a) VALUES ('a');")).collect::<String>();
         exec(&db, &format!(
             "PRAGMA page_size = {page}; PRAGMA auto_vacuum = {}; PRAGMA journal_mode = WAL; BEGIN; {many}
              CREATE TABLE auto_a (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); CREATE INDEX auto_a_a ON auto_a (a);
@@ -197,10 +723,13 @@ fn a_merge_misses_nothing_next_to_sqlite_sequence() {
              CREATE TABLE no_key (a TEXT);
              CREATE TABLE without_rowid (k TEXT PRIMARY KEY, a TEXT) WITHOUT ROWID;
              CREATE TABLE by_text (k TEXT PRIMARY KEY, a TEXT);
+             CREATE TABLE two_keys (a TEXT, b INTEGER, v TEXT, PRIMARY KEY (a, b)); CREATE INDEX two_keys_v ON two_keys (v);
+             CREATE TABLE two_keys_without_rowid (a TEXT, b INTEGER, v TEXT, PRIMARY KEY (b, a)) WITHOUT ROWID;
              WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 300) INSERT INTO auto_a (a) SELECT 'a' || i FROM s;
              INSERT INTO auto_b (a) SELECT a FROM auto_a; INSERT INTO no_key SELECT a FROM auto_a;
-             INSERT INTO without_rowid SELECT id, a FROM auto_a; INSERT INTO by_text SELECT id, a FROM auto_a; COMMIT;",
-            rng.below(2)
+             INSERT INTO without_rowid SELECT id, a FROM auto_a; INSERT INTO by_text SELECT id, a FROM auto_a;
+             INSERT INTO two_keys SELECT id % 7, id, a FROM auto_a; INSERT INTO two_keys_without_rowid SELECT * FROM two_keys; COMMIT;",
+            rng.below(3)
         ));
         let (repo, init) = LocalBranchRepo::init(&db).unwrap();
         let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
@@ -222,6 +751,7 @@ fn a_merge_misses_nothing_next_to_sqlite_sequence() {
         let conflicts = plan.has_schema_conflict || plan.has_unresolved_conflict;
         let right = if conflicts { Ok(()) } else { apply_merge_plan_atomic(&open(&whole), &plan, &[]) };
 
+        let (before, on_branch) = (numbers(&db), numbers(&work));
         let merged = repo.merge("work", "main", None, &opts);
         let what = format!("seed {seed}, pages of {page}, {policy:?}: {merged:?}");
         assert_eq!(merged.is_ok(), right.is_ok(), "{what}, but reading everything: {right:?}");
@@ -232,6 +762,31 @@ fn a_merge_misses_nothing_next_to_sqlite_sequence() {
             narrow += u32::from(merged.tables_skipped > 0);
         }
         assert_eq!(rows(&db), rows(&whole), "{what}");
+        // The higher number stays, for every table that is there, and none goes down.
+        let after = numbers(&db);
+        let there = |name: &str| one::<bool>(&db, &format!("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = '{name}')"));
+        for name in before.keys().chain(on_branch.keys()) {
+            let both = before.get(name).max(on_branch.get(name));
+            let right = if conflicts || right.is_err() { before.get(name) } else { both.filter(|_| there(name)) };
+            let new_rows_may_raise_it = right.is_some() && !conflicts;
+            assert!(after.get(name) == right || new_rows_may_raise_it && after.get(name) > right, "{what}: {name} {before:?} {on_branch:?} {after:?}");
+        }
+        // A changeset has exactly what one has that reads both completely, and `revert` takes all of it back.
+        let changeset = repo.create_changeset("work", "main", None).unwrap().changeset;
+        let source = PathBuf::from(repo.get_revision(&changeset.source_rev_id).unwrap().snapshot_path);
+        let (from, to, sha) = (&changeset.base_rev_id, &changeset.source_rev_id, &changeset.source_sha256);
+        let mut all = build_logical_changeset(&open(&base), &open(&source), from, to, sha, None).unwrap();
+        all.binding = changeset.binding.clone();
+        assert_eq!(changeset.changeset_sha256, all.compute_digest(), "{what}");
+        let reverted = repo.revert_revisions(from, to, "work", &LogicalMergeOptions::default());
+        assert_eq!(reverted.as_ref().is_ok_and(|r| r.applied || r.mode == "noop"), changeset.invertible, "{what}: {reverted:?}");
+        if changeset.invertible {
+            // `rows` gives those of `sqlite_sequence` without its name.
+            let without_numbers = |path: &Path| rows(path).into_iter().filter(|r| !r.starts_with("Text(")).collect::<BTreeSet<_>>();
+            let (now, before) = (without_numbers(&work), without_numbers(&base));
+            let other: Vec<_> = now.symmetric_difference(&before).collect();
+            assert!(other.is_empty(), "{what}: {other:?} {reverted:?}");
+        }
         // No id is given twice.
         for t in ["auto_a", "auto_b"] {
             let highest: i64 = one(&db, &format!("SELECT max(id) FROM {t}"));

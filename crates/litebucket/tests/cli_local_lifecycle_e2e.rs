@@ -207,6 +207,16 @@ fn cli_litestream_coexistence_sandbox_sql_and_compare_parity() {
     assert_eq!(cmp_json["identical"], true);
     assert!(cmp_json["changed_tables"].as_array().unwrap().is_empty());
 
+    // An index that only one of them has is a difference.
+    let other = Connection::open(&db_b).unwrap();
+    other.execute_batch("CREATE INDEX only_here ON customers (id)").unwrap();
+    let (ok, cmp_out, _) = run_cli(&["compare", db_a_s, db_b_s]);
+    let cmp_json: Value = serde_json::from_str(&cmp_out).unwrap();
+    assert!(!ok && cmp_json["identical"] == false, "{cmp_out}");
+    assert_eq!(cmp_json["schema_changes"], serde_json::json!(["CREATE INDEX only_here ON customers (id);"]));
+    other.execute_batch("DROP INDEX only_here").unwrap();
+    drop(other);
+
     // 2. Init + branch + hold a persistent Litestream-like WAL read-mark on `live.sqlite3`.
     let (ok, _, err) = run_cli(&["init", db_a_s]);
     assert!(ok, "init failed: {err}");

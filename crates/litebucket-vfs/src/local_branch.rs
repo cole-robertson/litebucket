@@ -32,7 +32,7 @@ use crate::logical::{
     LogicalMergeOptions, LogicalMergePlan, MergeConflict, MergeRowOp, PageMerkleIndex,
     PageMerkleStats, SqliteSandboxMode, SqliteTableAccessPolicy, TableDiffEntry, TableRowDiff,
     apply_merge_plan_body_and_validate,
-    build_logical_changeset, check_virtual_table_changes, compute_dirty_scope_from_modified_pages,
+    build_logical_changeset, check_virtual_table_changes, compute_dirty_scope_from_modified_pages, refuse_schema_changes, schema_left,
     diff_connections_scoped, diff_open_sqlite_files, install_query_budget,
     install_sqlite_authorizer, install_sqlite_authorizer_with_policy, invert_logical_changeset,
     merge_dirty_scopes, only_write_the_plan, plan_changeset_against_target, plan_three_way_merge,
@@ -202,6 +202,9 @@ pub struct LocalDiffReport {
     pub changed_tables: Vec<TableDiffEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_diffs: Vec<TableRowDiff>,
+    /// The statements for everything that has changed beside tables and rows: indexes, views, triggers and `user_version`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_changes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,6 +221,12 @@ pub struct LocalMergeReport {
     pub granularity: String,
     pub tables_created: Vec<String>,
     pub tables_dropped: Vec<String>,
+    /// The statements that the merge runs on the target beside tables and rows: for indexes, views, triggers and `user_version`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_changes: Vec<String>,
+    /// Only for `revert`, which takes back rows and new tables. What was changed beside them stays, and these statements would undo it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_not_reverted: Vec<String>,
     pub rows_inserted: usize,
     pub rows_updated: usize,
     pub rows_deleted: usize,
@@ -1454,6 +1463,7 @@ impl LocalBranchRepo {
             tables_skipped: logical.tables_skipped,
             changed_tables: logical.changed_tables,
             row_diffs: logical.row_diffs,
+            schema_changes: logical.schema_changes,
         })
     }
 
@@ -1655,6 +1665,8 @@ impl LocalBranchRepo {
         let vt_conflicts = check_virtual_table_changes(&c_base, &c_branch)?;
         if !vt_conflicts.is_empty() {
             return Ok(LocalMergeReport {
+                schema_changes: Vec::new(),
+                schema_not_reverted: Vec::new(),
                 branch: branch_label.to_string(),
                 target: target_branch.to_string(),
                 base_rev_id: base_rev_id.to_string(),
@@ -1701,6 +1713,8 @@ impl LocalBranchRepo {
                 "dry_run"
             };
             return Ok(LocalMergeReport {
+                schema_changes: plan.schema_changes(),
+                schema_not_reverted: Vec::new(),
                 branch: branch_label.to_string(),
                 target: target_branch.to_string(),
                 base_rev_id: base_rev_id.to_string(),
@@ -1821,6 +1835,8 @@ impl LocalBranchRepo {
                         if prev_fk != 0 { "ON" } else { "OFF" }
                     ));
                     return Ok(LocalMergeReport {
+                        schema_changes: Vec::new(),
+                        schema_not_reverted: Vec::new(),
                         branch: branch_label.to_string(),
                         target: target_branch.to_string(),
                         base_rev_id: base_rev_id.to_string(),
@@ -1904,6 +1920,8 @@ impl LocalBranchRepo {
             let _ = target_conn.execute_batch("ROLLBACK;");
             restore_fk(&target_conn);
             return Ok(LocalMergeReport {
+                schema_changes: plan.schema_changes(),
+                schema_not_reverted: Vec::new(),
                 branch: branch_label.to_string(),
                 target: target_branch.to_string(),
                 base_rev_id: base_rev_id.to_string(),
@@ -1933,6 +1951,8 @@ impl LocalBranchRepo {
             }
             restore_fk(&target_conn);
             return Ok(LocalMergeReport {
+                schema_changes: Vec::new(),
+                schema_not_reverted: Vec::new(),
                 branch: branch_label.to_string(),
                 target: target_branch.to_string(),
                 base_rev_id: base_rev_id.to_string(),
@@ -1996,6 +2016,8 @@ impl LocalBranchRepo {
         );
 
         Ok(LocalMergeReport {
+            schema_changes: plan.schema_changes(),
+            schema_not_reverted: Vec::new(),
             branch: branch_label.to_string(),
             target: target_branch.to_string(),
             base_rev_id: base_rev_id.to_string(),
@@ -2494,6 +2516,21 @@ impl LocalBranchRepo {
         bound_opts: &LogicalMergeOptions,
         allowed_tables: Option<BTreeSet<String>>,
     ) -> Result<LocalChangesetRecord, VfsError> {
+        self.create_changeset_for(branch_name, target_branch, base_rev_override, apply_mode, bound_opts, allowed_tables, false)
+    }
+
+    /// `pr` merges from the reviewed revision and names what else has changed, a changeset only has rows.
+    #[allow(clippy::too_many_arguments)]
+    fn create_changeset_for(
+        &self,
+        branch_name: &str,
+        target_branch: &str,
+        base_rev_override: Option<&str>,
+        apply_mode: ChangesetApplyMode,
+        bound_opts: &LogicalMergeOptions,
+        allowed_tables: Option<BTreeSet<String>>,
+        pr: bool,
+    ) -> Result<LocalChangesetRecord, VfsError> {
         self.retry_if_removed(|made| {
             self.try_create_changeset(
                 branch_name,
@@ -2502,6 +2539,7 @@ impl LocalBranchRepo {
                 apply_mode,
                 bound_opts,
                 allowed_tables.clone(),
+                pr,
                 made,
             )
         })
@@ -2516,6 +2554,7 @@ impl LocalBranchRepo {
         apply_mode: ChangesetApplyMode,
         bound_opts: &LogicalMergeOptions,
         allowed_tables: Option<BTreeSet<String>>,
+        pr: bool,
         made: &mut String,
     ) -> Result<LocalChangesetRecord, VfsError> {
         let cat = self.open_catalog()?;
@@ -2571,14 +2610,19 @@ impl LocalBranchRepo {
 
         let c_base = Connection::open_with_flags(&base_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let c_src = Connection::open_with_flags(&source_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let dirty_hint = compute_changed_pages_scope(&c_base, &c_src).map(|s| s.dirty_tables);
+        if !pr {
+            let target = open_existing(&self.branch_path(target_branch)?)?;
+            target.busy_timeout(Duration::from_secs(10))?;
+            refuse_schema_changes(&c_base, &target, &c_src)?;
+        }
+        let dirty_scope = compute_changed_pages_scope(&c_base, &c_src);
         let mut cs = build_logical_changeset(
             &c_base,
             &c_src,
             &base_rev.rev_id,
             &source_rev.rev_id,
             &source_rev.sha256,
-            dirty_hint.as_ref(),
+            dirty_scope.as_ref(),
         )?;
         // Enforce allowed_tables scope immediately at creation time as well as apply time!
         if let Some(ref allowed) = allowed_tables {
@@ -2933,6 +2977,14 @@ impl LocalBranchRepo {
             ))));
         }
 
+        // One that an older version has stored, or that a `pr` has made.
+        let base_rev = self.get_revision(&rec.base_rev_id)?;
+        let read = |path: &str| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY);
+        let target = open_existing(&self.branch_path(&rec.target_branch)?)?;
+        target.busy_timeout(Duration::from_secs(10))?;
+        refuse_schema_changes(&read(&base_rev.snapshot_path)?, &target, &read(&source_rev.snapshot_path)?)?;
+        drop(target);
+
         // The catalog and the target are separate SQLite transactions. Hold an
         // OS claim through the final catalog update so another caller cannot
         // mistake a live writer in the COMMIT-to-catalog window for a crash.
@@ -3050,14 +3102,8 @@ impl LocalBranchRepo {
         author: &str,
         bound_opts: &LogicalMergeOptions,
     ) -> Result<DataPullRequest, VfsError> {
-        let cs_rec = self.create_changeset_with_binding(
-            branch_name,
-            target_branch,
-            None,
-            ChangesetApplyMode::Reconcile,
-            bound_opts,
-            None,
-        )?;
+        let cs_rec =
+            self.create_changeset_for(branch_name, target_branch, None, ChangesetApplyMode::Reconcile, bound_opts, None, true)?;
         let diff = self.diff(target_branch, branch_name, true, true, 50)?;
         let id = format!("pr-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let now_ms = Utc::now().timestamp_millis();
@@ -3849,7 +3895,7 @@ impl LocalBranchRepo {
             from_rev_id,
             to_rev_id,
             &to_rev.sha256,
-            None,
+            compute_changed_pages_scope(&c_from, &c_to).as_ref(),
         )?;
         let inv = invert_logical_changeset(&forward)?;
         let target_path = self.branch_path(target_branch)?;
@@ -3858,6 +3904,14 @@ impl LocalBranchRepo {
 
         let target_conn = open_existing(&target_path)?;
         target_conn.busy_timeout(Duration::from_secs(10))?;
+        let schema_not_reverted = schema_left(&c_to, &target_conn, &c_from)?;
+        if !schema_not_reverted.is_empty() {
+            let line = format!(
+                "revert takes back rows, not indexes, views, triggers or user_version. To undo those too, run this on '{target_branch}': {}",
+                schema_not_reverted.join(" ")
+            );
+            crate::vfs::say_on_stderr(&line, std::time::Instant::now() + Duration::from_secs(1));
+        }
 
         if opts.dry_run {
             let plan = plan_changeset_against_target(&target_conn, &inv, opts)?;
@@ -3867,6 +3921,8 @@ impl LocalBranchRepo {
                 "dry_run"
             };
             return Ok(LocalMergeReport {
+                schema_changes: plan.schema_changes(),
+                schema_not_reverted: schema_not_reverted.clone(),
                 branch: format!("revert:{to_rev_id}..{from_rev_id}"),
                 target: target_branch.to_string(),
                 base_rev_id: to_rev_id.to_string(),
@@ -3911,6 +3967,8 @@ impl LocalBranchRepo {
                 if prev_fk != 0 { "ON" } else { "OFF" }
             ));
             return Ok(LocalMergeReport {
+                schema_changes: plan.schema_changes(),
+                schema_not_reverted: schema_not_reverted.clone(),
                 branch: format!("revert:{to_rev_id}..{from_rev_id}"),
                 target: target_branch.to_string(),
                 base_rev_id: to_rev_id.to_string(),
@@ -3962,6 +4020,8 @@ impl LocalBranchRepo {
         );
 
         Ok(LocalMergeReport {
+            schema_changes: plan.schema_changes(),
+            schema_not_reverted: schema_not_reverted.clone(),
             branch: format!("revert:{to_rev_id}..{from_rev_id}"),
             target: target_branch.to_string(),
             base_rev_id: to_rev_id.to_string(),

@@ -543,6 +543,7 @@ module LiteBucket
       conn.open_timeout = @open_timeout
       conn.read_timeout = @read_timeout
       conn.keep_alive_timeout = 30
+      conn.max_retries = 0 # Net::HTTP sends a PUT or DELETE without an answer again by itself, and it may have been done
       conn.start
       [key, conn]
     end

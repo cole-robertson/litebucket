@@ -752,6 +752,33 @@ class TestPrefixes(unittest.TestCase):
                 answer = middleware._forward_http_sync(f"http://127.0.0.1:{listener.getsockname()[1]}", "/", "POST", {}, bytes(9_000_000), 5)
                 self.assertEqual((answer[0], answer[2]), (413, b"too large"))
 
+    def test_the_other_server_closes_after_a_small_write(self) -> None:
+        """Otherwise each write keeps one of our ports for a minute. The answer arrives all the same, also if nobody has read the body."""
+        asked = []
+
+        def refuses(listener: socket.socket) -> None:
+            while True:
+                try:
+                    client = listener.accept()[0]
+                except OSError:
+                    return
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    head += client.recv(1024)
+                closes = b"\r\nconnection: close\r\n" in head.lower()
+                asked.append(closes)
+                client.sendall(b"HTTP/1.1 401 X\r\nContent-Length: 4\r\n\r\nwho?")
+                while not closes and client.recv(65_536):
+                    pass
+                client.close()
+
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            threading.Thread(target=refuses, args=(listener,), daemon=True).start()
+            for size, closes in ((0, True), (500, True), (65_536, True), (65_537, False)):
+                for _ in range(20):
+                    answer = middleware._forward_http_sync(f"http://127.0.0.1:{listener.getsockname()[1]}", "/", "POST", {}, bytes(size), 5)
+                    self.assertEqual((answer[0], answer[2], asked.pop()), (401, b"who?", closes), size)
+
     def test_the_time_runs_while_the_other_server_takes_no_more_of_the_body(self) -> None:
         got = []
 

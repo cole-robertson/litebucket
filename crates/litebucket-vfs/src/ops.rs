@@ -152,6 +152,9 @@ pub struct DiffReport {
     pub fork_txid: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_diffs: Vec<TableRowDiff>,
+    /// The statements for everything that has changed beside tables and rows: indexes, views, triggers and `user_version`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_changes: Vec<String>,
 }
 
 /// Report returned by [`merge_branch_with_store`] (`litebucket merge`).
@@ -172,6 +175,9 @@ pub struct MergeReport {
     pub granularity: String,
     pub tables_created: Vec<String>,
     pub tables_dropped: Vec<String>,
+    /// The statements that the merge runs on the target beside tables and rows: for indexes, views, triggers and `user_version`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_changes: Vec<String>,
     pub rows_inserted: usize,
     pub rows_updated: usize,
     pub rows_deleted: usize,
@@ -3511,6 +3517,7 @@ pub fn diff_prefixes_with_store_opts(
         )?
     } else {
         LogicalDiffResult {
+            schema_changes: Vec::new(),
             total_tables_compared: 0,
             tables_skipped: 0,
             changed_tables: Vec::new(),
@@ -3539,6 +3546,7 @@ pub fn diff_prefixes_with_store_opts(
         changed_tables: logical.changed_tables,
         fork_txid,
         row_diffs: logical.row_diffs,
+        schema_changes: logical.schema_changes,
     })
 }
 
@@ -4044,6 +4052,7 @@ pub fn merge_branch_with_store_opts(
 
     if plan.has_schema_conflict || plan.has_unresolved_conflict {
         return Ok(MergeReport {
+            schema_changes: plan.schema_changes(),
             branch_prefix: branch_prefix.to_string(),
             target_prefix: target_prefix.to_string(),
             base_txid,
@@ -4068,6 +4077,7 @@ pub fn merge_branch_with_store_opts(
 
     if merge_opts.dry_run {
         return Ok(MergeReport {
+            schema_changes: plan.schema_changes(),
             branch_prefix: branch_prefix.to_string(),
             target_prefix: target_prefix.to_string(),
             base_txid,
@@ -4092,6 +4102,7 @@ pub fn merge_branch_with_store_opts(
 
     if plan.is_noop() {
         return Ok(MergeReport {
+            schema_changes: Vec::new(),
             branch_prefix: branch_prefix.to_string(),
             target_prefix: target_prefix.to_string(),
             base_txid,
@@ -4116,6 +4127,18 @@ pub fn merge_branch_with_store_opts(
 
     // Fast-forward shortcut: when target hasn't moved since base_txid and no custom SQL invariant
     // validators need transactional evaluation on target, try zero-copy CAS promote!
+    let target_opts = || {
+        let mut opts = S3VfsOptions::new(target_prefix);
+        opts.sync_mode = crate::vfs::SyncMode::Strict;
+        opts.encryption_key = target_key.clone();
+        opts.disk_cache_bytes = 0;
+        if let Some(ref m) = target_manifest_opt
+            && m.chunk_pages > 0
+        {
+            opts.snapshot_chunk_pages = m.chunk_pages;
+        }
+        opts
+    };
     if target_head_txid == base_txid && merge_opts.validate_sql.is_empty() {
         match promote_branch_at(
             Arc::clone(&store),
@@ -4128,8 +4151,30 @@ pub fn merge_branch_with_store_opts(
             // The version the plan above is about, and the caller approved.
             Some((branch_head_txid, branch_manifest_opt.as_ref())),
         ) {
-            Ok(promo) => {
+            Ok(mut promo) => {
+                // `sqlite_sequence` is that of the branch now. With a lower number there, `AUTOINCREMENT` would give an id again.
+                if !plan.higher_on_target.is_empty() {
+                    let numbers = LogicalMergePlan { sequences: plan.higher_on_target.clone(), ..Default::default() };
+                    let raise = || {
+                        let db = S3SqliteDb::open_with_store(Arc::clone(&store), target_opts())?;
+                        apply_merge_plan_atomic(db.conn(), &numbers, &[])?;
+                        Ok::<_, VfsError>(db.stats().current_txid)
+                    };
+                    match raise() {
+                        Ok(txid) => promo.new_target_txid = txid,
+                        Err(e) => {
+                            let numbers: Vec<_> = numbers.sequences.iter().map(|(table, seq)| format!("{seq} for {table}")).collect();
+                            let line = format!(
+                                "'{branch_prefix}' is merged, but AUTOINCREMENT can give an id again: in sqlite_sequence of '{target_prefix}', set seq to at least {}. {e}",
+                                numbers.join(", ")
+                            );
+                            crate::vfs::say_on_stderr(&line, std::time::Instant::now() + std::time::Duration::from_secs(1));
+                        }
+                    }
+                    crate::vfs::invalidate_prefetched_prefix(target_prefix);
+                }
                 return Ok(MergeReport {
+                    schema_changes: plan.schema_changes(),
                     branch_prefix: branch_prefix.to_string(),
                     target_prefix: target_prefix.to_string(),
                     base_txid,
@@ -4158,16 +4203,7 @@ pub fn merge_branch_with_store_opts(
         }
     }
 
-    let mut t_opts = S3VfsOptions::new(target_prefix);
-    t_opts.sync_mode = crate::vfs::SyncMode::Strict;
-    t_opts.encryption_key = target_key;
-    t_opts.disk_cache_bytes = 0;
-    if let Some(ref m) = target_manifest_opt
-        && m.chunk_pages > 0
-    {
-        t_opts.snapshot_chunk_pages = m.chunk_pages;
-    }
-    let target_db = S3SqliteDb::open_with_store(Arc::clone(&store), t_opts)?;
+    let target_db = S3SqliteDb::open_with_store(Arc::clone(&store), target_opts())?;
     let live_txid = target_db.stats().current_txid;
     if live_txid != target_head_txid {
         return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
@@ -4180,6 +4216,7 @@ pub fn merge_branch_with_store_opts(
     crate::vfs::invalidate_prefetched_prefix(target_prefix);
 
     Ok(MergeReport {
+        schema_changes: plan.schema_changes(),
         branch_prefix: branch_prefix.to_string(),
         target_prefix: target_prefix.to_string(),
         base_txid,

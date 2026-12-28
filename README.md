@@ -222,6 +222,19 @@ Two limits:
 - **Tables are written in alphabetical order.** If a branch adds lines to a journal and then posts it, a trigger "lines only for a draft journal" refuses the merge, because `journals` is written before `lines`. Merge the lines first, and post afterwards.
 - **A trigger can't see what another trigger wrote a moment before,** because those writes are left out.
 
+### What a merge brings besides rows
+
+`merge` and `pr` bring the branch's tables, rows, indexes, views, triggers and `user_version`. `diff`, `pr` and the merge's answer list every statement that this takes, as `schema_changes`.
+
+- **If only the branch has changed one of them,** the target gets what the branch has. If only the target has, it stays.
+- **If both have changed the same one in different ways,** the merge refuses. It has a statement for each side: run the one you want, and merge again.
+- **`changeset create` refuses, and so does `changeset apply`:** a changeset only has rows and new tables. Use `merge` or `pr`, or run the statement on the target first.
+- **If a statement can't run on the target,** the merge changes nothing and names it: a unique index over doubles, for example, or an index on a column that the target has renamed. `--dry-run` lists the statements, but doesn't try them.
+- **SQLite takes a view or a trigger that names a missing column,** and so does the merge. It fails when it's used: a trigger stops every write to its table then. If the target has renamed or dropped a column, look at the new views and triggers in `schema_changes`.
+- **`revert` takes back rows and new tables.** What was changed beside them stays. The answer lists it as `schema_not_reverted`, with the statements that undo it.
+- **What `ANALYZE` has measured isn't brought.** Run it on the target after a large merge.
+- **An index is built while the target is locked for writing.** For a large table, create the index on the target first: then the merge finds it there.
+
 ## Standalone CLI (`litebucket`)
 
 Install prebuilt binaries (Linux `x86_64`/`aarch64` & macOS `arm64`/`x86_64`) in ~2 seconds:
