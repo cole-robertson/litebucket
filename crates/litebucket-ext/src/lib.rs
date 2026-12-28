@@ -961,8 +961,9 @@ unsafe fn replicate_start_here(
                 for out in outcomes {
                     if let Err((pfx, e)) = out {
                         let line = format!("{pfx}: {e}");
-                        // Once per database and start. The others go on, also if nobody reads stderr.
-                        if line.contains("refusing to overwrite populated remote DB") && refused.insert(pfx.clone()) {
+                        // Each one once per start. The others go on, also if nobody reads stderr.
+                        let says_why = ["refusing to overwrite populated remote DB", "NOTHING IS UPLOADED"].iter().any(|why| line.contains(why));
+                        if says_why && refused.insert(line.clone()) {
                             litebucket_vfs::vfs::say_on_stderr(&line, until);
                         }
                         last_err = Some(line);
