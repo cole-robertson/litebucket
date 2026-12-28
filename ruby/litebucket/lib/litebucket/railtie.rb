@@ -120,6 +120,11 @@ module LiteBucket
       end
     end
 
+    # Again after each reload in development: the classes are new ones then.
+    config.to_prepare do
+      LiteBucket::LooksFirst.install! if LiteBucket.rails_config_uses_litebucket?(Rails.application)
+    end
+
     rake_tasks do
       load File.expand_path("../tasks/litebucket.rake", __dir__)
     end

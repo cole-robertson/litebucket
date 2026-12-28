@@ -280,7 +280,9 @@ jobs:
         with:
           ruby-version: "3.4"
       - name: Install Ruby test dependencies
-        run: gem install sqlite3 minitest webrick ffi solid_queue puma --no-document
+        run: |
+          gem install sqlite3 minitest webrick ffi solid_queue solid_cable puma --no-document
+          for old in 1.0.0 1.1.2; do gem install solid_queue -v $old --no-document; done # see test_looks_first.rb
       - name: Build release liblitebucket.so & litebucket CLI
         run: cargo build --release -p litebucket-ext -p litebucket
       - name: Run Ruby gem unit tests & gemspec check

@@ -411,3 +411,37 @@ fn a_locked_database_does_not_hold_up_the_leases_of_others() {
         });
     }
 }
+
+/// Polling isn't writing, but it's a sign that somebody can take the lease. Another process that only opens write transactions and saves
+/// nothing, as Solid Queue does once a second, makes each `COMMIT` here wait for its upload. If it said OK from memory, and our uploads
+/// failed from then on, the other one would get the lease after ten seconds, write, and all that said OK here would be gone: 29 of 29 commits.
+#[test]
+fn next_to_somebody_who_only_polls_ok_means_that_it_is_in_the_bucket() {
+    let _one = alone();
+    let bucket = Arc::new(Bucket::default());
+    let ours = leased(&bucket, leased_opts("polled"));
+    let polls = open(&bucket, leased_opts("polled"));
+    for db in [&ours, &polls] {
+        db.conn().busy_timeout(Duration::from_secs(20)).unwrap();
+    }
+    polls.conn().execute_batch("BEGIN IMMEDIATE; COMMIT").unwrap();
+    insert(&ours, 2).unwrap(); // the lease is ours again
+    bucket.hold();
+    let said_ok = &std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            insert(&ours, 3).unwrap();
+            said_ok.store(true, SeqCst);
+        });
+        let since = Instant::now();
+        while !bucket.holds("polled") {
+            assert!(since.elapsed() < Duration::from_secs(20), "HANGS: nothing is uploaded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let too_early = said_ok.load(SeqCst);
+        bucket.let_all_go();
+        assert!(!too_early, "the commit said OK, and it isn't in the bucket");
+    });
+    assert_eq!(rows(&bucket, "polled"), [1, 2, 3]);
+}
