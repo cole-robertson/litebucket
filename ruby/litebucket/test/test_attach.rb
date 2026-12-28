@@ -24,7 +24,7 @@ class AttachTest < Minitest::Test
       raise "#{name} was attached"
     rescue SQLite3::CantOpenException
     end
-    raise LiteBucket.last_error unless LiteBucket.last_error.include?('Up to v0.8.3, that was the database "shop/primary"')
+    raise LiteBucket.last_error unless LiteBucket.last_error.include?('Up to v0.8.1, that was the database "shop/primary"')
     app.execute("ATTACH ? AS x", ["file:#{File.expand_path("import.db")}?vfs=unix"])
     app.execute("DELETE FROM x.t")
     raise [rows(app), rows(local)].inspect unless [rows(app), rows(local)] == [["the app"], []]

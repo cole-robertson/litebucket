@@ -273,7 +273,7 @@ pub(crate) fn name_in_bucket(typed: &str) -> String {
 }
 
 /// The name of a database that somebody typed. Whoever keeps it as it was typed compares it with names from the bucket sooner
-/// or later, and they never match: up to v0.8.3, the cleanup took pieces that `x//y` still needed for old ones.
+/// or later, and they never match: up to v0.8.1, the cleanup took pieces that `x//y` still needed for old ones.
 pub(crate) fn real_prefix(typed: &str) -> String {
     let real = name_in_bucket(typed);
     if real.trim_matches('/') == typed.trim_matches('/') {
@@ -290,7 +290,7 @@ pub(crate) fn real_prefix(typed: &str) -> String {
 fn another_name(typed: &str, real: &str) -> Option<String> {
     static SAID: PerProcess<crate::sync::Mutex<BTreeSet<String>>> = PerProcess::new();
     SAID.get_or_init(Default::default).lock().insert(typed.to_string()).then(|| {
-        format!("the database '{typed}' is '{real}' in the bucket. Please use that name everywhere: v0.8.3 and older can delete parts of a backup called '{typed}'")
+        format!("the database '{typed}' is '{real}' in the bucket. Please use that name everywhere: v0.8.1 and older can delete parts of a backup called '{typed}'")
     })
 }
 
@@ -299,7 +299,7 @@ pub fn in_quotes(name: &str) -> String {
     format!("'{}'", name.replace('\'', "'\\''"))
 }
 
-/// For names in JSON. Up to v0.8.3, they are in there as somebody typed them.
+/// For names in JSON. Up to v0.8.1, they are in there as somebody typed them.
 pub(crate) mod names_in_json {
     use serde::{Deserialize, Deserializer};
 
@@ -374,7 +374,7 @@ pub(crate) fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &
 /// `None`, or that something wasn't found, means that there is no backup, and a replicator begins a new one. So only a missing
 /// manifest without any commits may be that. If anything else is gone, a cleanup was faster, or the backup is damaged.
 ///
-/// The last one is true if nobody can restore that: the commits begin above 1 without a snapshot, or v0.8.3 or older has counted
+/// The last one is true if nobody can restore that: the commits begin above 1 without a snapshot, or v0.8.1 or older has counted
 /// those of a database below `ltx/`, too.
 pub(crate) fn discover_remote_head_with_store(
     store: &Arc<dyn BlockingObjectStore>,
@@ -2634,7 +2634,7 @@ pub(crate) fn own_files_and_others(folder: &str, files: Vec<ListedObject>) -> Re
     Ok(files.into_iter().partition(|file| database_of(&name_in_bucket(&file.key)) == owner))
 }
 
-/// For whoever copies `prefix` without opening it: opening refuses what v0.8.3 or older has mixed with a database below.
+/// For whoever copies `prefix` without opening it: opening refuses what v0.8.1 or older has mixed with a database below.
 fn refuse_a_mix(store: &Arc<dyn BlockingObjectStore>, prefix: &str, key: &Option<EncryptionKey>) -> Result<(), VfsError> {
     let mut opts = S3VfsOptions::new(prefix);
     opts.encryption_key = key.clone();

@@ -17,7 +17,7 @@ On a connection to the bucket, SQLite gives the names in `ATTACH` and `VACUUM IN
 
 **Any other name is a database in the bucket.** `VACUUM INTO 'backup-2026'` says OK, and there is no file on this machine. The first time, stderr says that it's a new database in the bucket.
 
-**Up to v0.8.3, nothing was refused.** `ATTACH '/data/import.db'` opened a database in the bucket. If `LITEBUCKET_PREFIX` or `S3_PREFIX` was set, that was the one it names, so a `DELETE` meant for the file emptied production. With these versions, never leave `file:` and `?vfs=unix` out.
+**Up to v0.8.1, nothing was refused.** `ATTACH '/data/import.db'` opened a database in the bucket. If `LITEBUCKET_PREFIX` or `S3_PREFIX` was set, that was the one it names, so a `DELETE` meant for the file emptied production. With these versions, never leave `file:` and `?vfs=unix` out.
 
 ## A file on this machine
 
@@ -33,7 +33,7 @@ Write its name twice, in front and behind `prefix=`. Without `prefix=`, a name w
 
 ## Where are the rows that I wrote that way until now?
 
-The message says it: `Up to v0.8.3, that was the database "…" in the bucket.` Look there first, with that name behind `prefix=`:
+The message says it: `Up to v0.8.1, that was the database "…" in the bucket.` Look there first, with that name behind `prefix=`:
 
 ```sql
 ATTACH 'file:x?vfs=litebucket&prefix=litebucket:/acme' AS old;

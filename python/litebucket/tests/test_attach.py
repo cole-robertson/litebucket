@@ -28,7 +28,7 @@ for name in ["import.db", os.path.abspath("import.db"), "file:import.db?vfs=lite
         assert "unable to open database" in str(error), error
     else:
         raise AssertionError(name)
-assert 'Up to v0.8.3, that was the database "shop/primary"' in litebucket.last_error(), litebucket.last_error()
+assert 'Up to v0.8.1, that was the database "shop/primary"' in litebucket.last_error(), litebucket.last_error()
 app.execute(f"ATTACH 'file:{os.path.abspath('import.db')}?vfs=unix' AS x")
 app.execute("DELETE FROM x.t")
 app.commit()

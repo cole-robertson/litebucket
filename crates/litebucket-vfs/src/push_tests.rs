@@ -1105,7 +1105,7 @@ fn a_running_app_goes_on_with_what_somebody_else_has_put_there() {
         ("an app with the main key", &|b| {
             let db = app(&Client::new(b), App { own_key: false, ..STRICT }).unwrap();
             db.conn().execute_batch(&format!("{TABLE}; INSERT INTO t VALUES (1, 'theirs', x'00')")).unwrap();
-            // Up to v0.8.2, it left none.
+            // Up to v0.8.1, it left none.
             dy(b).delete_object("p/manifest.json").unwrap();
             vec![(1, "theirs".into(), vec![0])]
         }),
