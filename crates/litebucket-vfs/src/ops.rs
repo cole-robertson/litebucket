@@ -12,7 +12,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use litebucket_cas::{BlockingObjectStore, BlockingS3Client, ListedObject, S3Config, S3Error};
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::EncryptionKey;
+use crate::crypto::{AES_GCM_OVERHEAD, EncryptionKey};
 pub use crate::logical::{
     LogicalDiffResult, LogicalMergeOptions, LogicalMergePlan, MergeConflict, MergeConflictPolicy,
     MergeGranularity, RowChange, TableDiffEntry, TableRowDiff,
@@ -22,7 +22,8 @@ use crate::logical::{
     diff_connections_scoped, merge_dirty_scopes, plan_three_way_merge,
 };
 use crate::ltx::{
-    LTX_FLAG_INCREMENTAL, LTX_HEADER_SIZE, LtxHeader, encode_chunk_commit_ltx, encode_ltx_with_key,
+    LTX_FLAG_INCREMENTAL, LTX_HEADER_SIZE, LtxHeader, decode_chunk_commit_payload, encode_chunk_commit_ltx,
+    encode_ltx_with_key,
 };
 use crate::page_index::DEFAULT_SNAPSHOT_CHUNK_PAGES;
 use crate::restore_base::{self, Bases, Runs};
@@ -315,14 +316,33 @@ pub(crate) fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &
 
 /// Discover only the latest remote `(txid, commit_pages)` in O(1) S3 calls (`manifest.json` +
 /// `list_prefix_after(manifest_txid)` + 1 Range GET on the highest LTX frame), avoiding an O(N)
-/// scan of retained PITR history on replicator cold start.
+/// scan of retained PITR history on replicator cold start. An error if `key` doesn't fit, see [`check_backup_key`].
+///
+/// `None`, or that something wasn't found, means that there is no backup, and a replicator begins a new one. So only a missing
+/// manifest without any commits may be that. If anything else is gone, a cleanup was faster, or the backup is damaged.
 pub(crate) fn discover_remote_head_with_store(
     store: &Arc<dyn BlockingObjectStore>,
     prefix: &str,
+    key: Option<&EncryptionKey>,
+) -> Result<Option<(u64, u32)>, VfsError> {
+    remote_head(store, prefix, key).map_err(|e| match e {
+        VfsError::S3(S3Error::NotFound(object)) => VfsError::S3(S3Error::Config(format!(
+            "NOTHING IS UPLOADED for '{prefix}': {object} is missing in the bucket. A cleanup may just have removed it, so the next \
+             pass looks again. If this line stays, the backup is damaged. Start the replicator under a new name then"
+        ))),
+        e => e,
+    })
+}
+
+fn remote_head(
+    store: &Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    key: Option<&EncryptionKey>,
 ) -> Result<Option<(u64, u32)>, VfsError> {
     let ps = canonical_prefix_slash(prefix, true)?;
     let mut head: Option<(u64, u32)> = None;
     let mut start_after: Option<String> = None;
+    let mut snapshot = None;
     match store.get_object(&format!("{ps}manifest.json")) {
         Ok(obj) => {
             if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body) {
@@ -330,6 +350,7 @@ pub(crate) fn discover_remote_head_with_store(
                 if m.snapshot_txid > 0 {
                     start_after = Some(format!("{ps}ltx/{:016x}.ltx", m.snapshot_txid));
                 }
+                snapshot = Some(m);
             }
         }
         Err(S3Error::NotFound(_)) => {}
@@ -337,19 +358,106 @@ pub(crate) fn discover_remote_head_with_store(
     }
     let mut ltx_objs = store.list_prefix_after(&format!("{ps}ltx/"), start_after.as_deref())?;
     ltx_objs.sort_by(|a, b| a.key.cmp(&b.key));
-    let latest = ltx_objs
-        .into_iter()
-        .rev()
-        .find_map(|o| parse_txid_from_key_pub(&o.key).map(|tx| (tx, o.key)));
-    if let Some((tx, key)) = latest
-        && tx > head.map(|h| h.0).unwrap_or(0)
-    {
-        let fetched = fetch_ltx_headers_batch_pub(store, &[key])?;
-        if let Some((hdr, _)) = fetched.into_iter().next() {
-            return Ok(Some((hdr.max_txid, hdr.commit_pages)));
+    ltx_objs.retain(|o| parse_txid_from_key_pub(&o.key).is_some_and(|tx| tx > head.map_or(0, |h| h.0)));
+    let mut newest = None;
+    if let Some(latest) = ltx_objs.pop() {
+        let (hdr, pgnos) = header(store, &latest.key)?;
+        head = Some((hdr.max_txid, hdr.commit_pages));
+        if hdr.is_chunk_commit() {
+            // It brings a whole snapshot. The manifest gets it right after, or never if that upload fails.
+            let commit = store.get_object(&latest.key)?.body;
+            snapshot = serde_json::from_slice(decode_chunk_commit_payload(&commit)?.1).ok();
+        } else {
+            newest = Some((latest.key, hdr, pgnos));
+        }
+        // One that only makes the database shorter has no page that a key could be tried on.
+        while newest.as_ref().is_some_and(|(_, _, pgnos)| pgnos.is_empty()) {
+            let before = ltx_objs.pop().map(|o| header(store, &o.key).map(|(hdr, pgnos)| (o.key, hdr, pgnos)));
+            newest = before.transpose()?;
         }
     }
+    check_backup_key(store, prefix, key, snapshot, &ltx_objs, newest)?;
     Ok(head)
+}
+
+type Commit = (String, LtxHeader, Vec<u32>);
+
+/// A replicator encrypts with the key it has, or not at all, whatever is there. If that doesn't fit, it would say OK, and nobody
+/// could restore the backup. Without a key, everybody could also read what it has uploaded. So it uploads nothing then.
+///
+/// `newest`: the newest commit, unless it brings a snapshot. `older`: those between the snapshot and that one.
+fn check_backup_key(
+    store: &Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    key: Option<&EncryptionKey>,
+    snapshot: Option<SnapshotManifest>,
+    older: &[ListedObject],
+    newest: Option<Commit>,
+) -> Result<(), VfsError> {
+    let refused = |why: &str| Err(VfsError::S3(S3Error::Config(format!("NOTHING IS UPLOADED for '{prefix}': {why}"))));
+    if snapshot.as_ref().is_some_and(|m| m.wrapped_dek.is_some()) {
+        // Also if an older version has gone on with the main key since: then nobody can restore the newest state.
+        return refused(
+            "this backup has a key of its own, from `rekey --envelope` or from an app, and a replicator can't write with that yet. Use \
+             a new name for the backup",
+        );
+    }
+    let chunks = snapshot.map(|m| m.chunks).unwrap_or_default();
+    // A commit in plain text with a snapshot that is encrypted, or the other way round, and nobody can restore them.
+    let has_plain_text = chunks.iter().any(|c| !c.encrypted) || newest.as_ref().is_some_and(|(_, hdr, _)| !hdr.is_encrypted());
+    let mut encrypted = None;
+    if let Some((commit, hdr, pgnos)) = newest {
+        if hdr.is_encrypted() {
+            encrypted = Some((commit, hdr, pgnos));
+        } else {
+            // Encrypted pages are a little longer, so the list shows which of the older ones can be encrypted.
+            let page = 4 + u64::from(hdr.page_size) + AES_GCM_OVERHEAD as u64;
+            let can_be = |o: &&ListedObject| o.size.checked_sub(LTX_HEADER_SIZE as u64).is_some_and(|len| len > 0 && len % page == 0);
+            for older in older.iter().rev().filter(can_be) {
+                let (hdr, pgnos) = header(store, &older.key)?;
+                if hdr.is_encrypted() {
+                    encrypted = Some((older.key.clone(), hdr, pgnos));
+                    break;
+                }
+            }
+        }
+    }
+    if encrypted.is_none()
+        && let Some(chunk) = chunks.into_iter().find(|c| c.encrypted)
+    {
+        let (hdr, pgnos) = header(store, &chunk.key)?;
+        encrypted = Some((chunk.key, hdr, pgnos));
+    }
+    if let Some((object, hdr, pgnos)) = encrypted {
+        let Some(key) = key else {
+            return refused(
+                "this backup is encrypted, and no key is set here. Set LITEBUCKET_ENCRYPTION_KEY to the key that it was made with. For \
+                 a backup without encryption, use a new name",
+            );
+        };
+        let (start, end) = hdr.page_byte_range(0);
+        let stored = store.get_range(&object, start, end)?;
+        let pgno = pgnos.first().copied().unwrap_or(0);
+        if key.decrypt_page(hdr.min_txid, hdr.max_txid, pgno, hdr.page_size, hdr.is_snapshot(), &stored).is_err() {
+            return refused(
+                "this backup is encrypted, and the key that is set here doesn't open it. Set LITEBUCKET_ENCRYPTION_KEY to the key that \
+                 it was made with. If another key was set here for a while, set that one as LITEBUCKET_PREVIOUS_ENCRYPTION_KEY, too, or \
+                 use a new name. To change the key, run `litebucket rekey` first",
+            );
+        }
+    }
+    if key.is_some() && has_plain_text {
+        return refused(
+            "a key is set here, and this backup isn't encrypted, or not all of it. Start the replicator under a new name, with the key: \
+             then the whole database is uploaded there. If none of it is encrypted, you can also stop the replicator and run `litebucket \
+             rekey` with only the new key",
+        );
+    }
+    Ok(())
+}
+
+fn header(store: &Arc<dyn BlockingObjectStore>, object: &String) -> Result<(LtxHeader, Vec<u32>), VfsError> {
+    Ok(fetch_ltx_headers_batch_pub(store, std::slice::from_ref(object))?.remove(0))
 }
 
 /// List all restorable historical points (compacted snapshot + incremental LTX frames) sorted by txid.
