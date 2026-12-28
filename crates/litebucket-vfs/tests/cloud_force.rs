@@ -182,6 +182,7 @@ fn an_app_with_the_old_database_open_does_no_harm_to_the_new_one() {
                     let new = state(&b, DEV, None);
                     assert_eq!(new, state(&b, MAIN, None));
                     // Most of them are refused. After that, the app may go on with the new one.
+                    app.conn().busy_timeout(std::time::Duration::ZERO).unwrap();
                     for _ in 0..3 {
                         let _ = app.conn().execute("INSERT INTO t (a) VALUES ('late')", []);
                         let _ = app.flush();
