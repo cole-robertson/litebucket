@@ -310,3 +310,46 @@ fn a_pool_goes_on_replicating_after_a_late_upload() {
     assert!(pool.fenced_prefixes().is_empty(), "the replicator took its own upload for a rival's");
     rig.assert_backup_is_complete();
 }
+
+/// A deploy points the link at a copy of the file. It has the same place in the WAL, but other rows after it. What was
+/// still on its way is about the old file.
+#[cfg(unix)]
+#[test]
+fn a_link_that_moves_to_another_file_starts_over() {
+    for (name, cfg) in configs() {
+        for (lost, arrives) in [(0, None), (1, None)].into_iter().chain(MOMENTS.map(|at| (1, Some(at)))) {
+            let case = format!("{name}, {lost} lost, arrives {arrives:?}");
+            let mut rig = Rig::new(cfg.clone());
+            let [link, copy] = ["link.sqlite3", "new.sqlite3"].map(|file| rig.dir.join(file));
+            let point_at = |file: &Path| {
+                let _ = std::fs::remove_file(&link);
+                std::os::unix::fs::symlink(file, &link).unwrap();
+            };
+            point_at(&rig.db);
+            rig.rep = WalReplicator::with_config(Arc::clone(&rig.store), &link, PREFIX, None, cfg.clone());
+            rig.sync().unwrap();
+            for end in ["", "-wal"] {
+                let of = |file: &Path| format!("{}{end}", file.display());
+                // Not in this process, which would lose its locks on the file.
+                assert!(std::process::Command::new("cp").args([of(&rig.db), of(&copy)]).status().unwrap().success());
+            }
+            rig.bucket.0.lock().lose = lost;
+            rig.write(1);
+            assert_eq!(rig.sync().is_err(), lost > 0, "{case}");
+
+            point_at(&copy);
+            rig.app = Connection::open(&copy).unwrap();
+            rig.app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+            rig.db = copy;
+            rig.write(2);
+            rig.bucket.0.lock().arrives = arrives;
+            for n in 3..6 {
+                rig.sync().unwrap_or_else(|e| panic!("{case}: {e}"));
+                rig.assert_backup_is_complete();
+                rig.write(n);
+            }
+            rig.sync().unwrap();
+            rig.assert_backup_is_complete();
+        }
+    }
+}

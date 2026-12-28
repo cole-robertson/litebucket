@@ -40,7 +40,7 @@ use rusqlite::{Connection, ffi};
 use crate::vfs::{VfsError, collect_schema_root_pages, open_local_sqlite_ro};
 use crate::wal_replicator::{
     CommittedWal, WAL_HEADER_SIZE, WalHeader, normalize_page1_for_vfs, parse_committed_wal_up_to,
-    wal_path_for,
+    real_path, wal_path_for,
 };
 
 const DB_HEADER_SIZE: usize = 100;
@@ -86,6 +86,8 @@ impl LocalSnapshot {
         path: &Path,
         stamp_of: fn(&Path) -> Option<(u64, u64)>,
     ) -> Result<Self, VfsError> {
+        // Once for all, as a link can be pointed at another file meanwhile.
+        let path = &real_path(path);
         let conn = open_local_sqlite_ro(path)?;
         conn.busy_timeout(Duration::from_millis(250))?;
         begin_read(&conn)?;

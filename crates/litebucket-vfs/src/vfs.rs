@@ -8952,6 +8952,8 @@ fn pull_file(
     refuse_damaged: bool,
     for_replication: bool,
 ) -> Result<PullReport, VfsError> {
+    // Renaming the copy to a link would replace the link, and the next release would link to the old file again.
+    let (given_path, out_path) = (out_path, &crate::real_path(out_path));
     let mut opts = S3VfsOptions::new(prefix);
     opts.pin_txid = pin_txid;
     opts.readahead_pages = 64;
@@ -8969,7 +8971,7 @@ fn pull_file(
         if g.current_txid == 0 && g.commit_pages == 0 {
             return Ok(PullReport {
                 prefix: prefix.to_string(),
-                output_path: out_path.display().to_string(),
+                output_path: given_path.display().to_string(),
                 txid: 0,
                 page_size: g.page_size as u32,
                 commit_pages: 0,
@@ -9226,7 +9228,7 @@ fn pull_file(
 
     Ok(PullReport {
         prefix: prefix.to_string(),
-        output_path: out_path.display().to_string(),
+        output_path: given_path.display().to_string(),
         txid,
         page_size: page_size as u32,
         commit_pages,

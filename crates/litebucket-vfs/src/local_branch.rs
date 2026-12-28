@@ -42,6 +42,7 @@ use crate::logical::{
 use crate::local_snapshot::borrow_main_file;
 use crate::ops::format_ts_iso;
 use crate::vfs::VfsError;
+use crate::wal_replicator::wal_path_for;
 use crate::wip_copy::WipCopy;
 
 thread_local! {
@@ -1363,9 +1364,7 @@ impl LocalBranchRepo {
         };
 
         let is_wal_empty = |p: &Path, allow_truncate: bool| -> bool {
-            let mut w = p.as_os_str().to_os_string();
-            w.push("-wal");
-            let wp = PathBuf::from(w);
+            let wp = wal_path_for(p);
             if fs::metadata(&wp).map(|m| m.len() == 0).unwrap_or(true) {
                 return true;
             }
@@ -1506,9 +1505,7 @@ impl LocalBranchRepo {
         let br_path = self.branch_file(branch_name);
         self.check_branch_file(&br_path)?;
         let br_wal_empty = {
-            let mut w = br_path.as_os_str().to_os_string();
-            w.push("-wal");
-            let wp = PathBuf::from(w);
+            let wp = wal_path_for(&br_path);
             if fs::metadata(&wp).map(|m| m.len() == 0).unwrap_or(true) {
                 true
             } else if self.is_private_branch_path(&br_path) {
@@ -4368,11 +4365,7 @@ impl LocalBranchRepo {
 }
 
 fn sqlite_files_identical_clean_wal(live: &Path, snap: &Path) -> bool {
-    let wal_path = {
-        let mut w = live.as_os_str().to_os_string();
-        w.push("-wal");
-        PathBuf::from(w)
-    };
+    let wal_path = wal_path_for(live);
     if fs::metadata(&wal_path).map(|m| m.len() > 0).unwrap_or(false) {
         return false;
     }
@@ -4521,9 +4514,7 @@ fn widen_scopes_for_target(target: &Connection, opts: &mut LogicalMergeOptions) 
 
 /// True when every committed page of `db` is in the database file itself.
 fn wal_is_empty(db: &Path) -> bool {
-    let mut wal = db.as_os_str().to_os_string();
-    wal.push("-wal");
-    fs::metadata(PathBuf::from(wal)).map_or(true, |m| m.len() == 0)
+    fs::metadata(wal_path_for(db)).map_or(true, |m| m.len() == 0)
 }
 
 fn compute_local_two_way_dirty_scope(
@@ -4906,11 +4897,7 @@ fn capture_consistent_snapshot_with_conn(
     // bound the fast-path lock wait to 5 ms and skip completely if `src_conn` already has
     // an open transaction (e.g. fenced restore's `BEGIN EXCLUSIVE`).
     let mut reflink_ok = false;
-    let wal_path = {
-        let mut w = src.as_os_str().to_os_string();
-        w.push("-wal");
-        PathBuf::from(w)
-    };
+    let wal_path = wal_path_for(src);
     if src_conn.is_autocommit() {
         let already_clean_wal = fs::metadata(&wal_path).map(|m| m.len() == 0).unwrap_or(true);
         let prev_busy_ms: i64 = src_conn
