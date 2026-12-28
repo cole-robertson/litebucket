@@ -2058,6 +2058,9 @@ struct DbInner {
     lease_wanted: Option<Wait>,
     /// The last sign of another process that writes: see [`SHARED_FOR`].
     lease_shared_at: Option<Instant>,
+    /// The last claim or renewal was so slow that the next one can come too late. Until one is fast again, `Batched` commits are uploaded
+    /// before they are acknowledged: otherwise whoever gets the lease then would throw them out.
+    slow_lease: bool,
     last_write_at: Option<Instant>,
     last_activity_at: Instant,
     last_lease_poll: Option<Instant>,
@@ -10955,6 +10958,10 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
             || (g.write_lease_enabled && g.lease_held_until.is_none_or(|t| t <= Instant::now()))
             // They get the lease as soon as they ask for it, and if this upload failed then, it would have no place any more.
             || g.lease_is_shared()
+            || g.slow_lease
+            // Or the bucket has only just become slow: the check that would renew the lease hasn't come back for too long.
+            || (g.lease_poll_in_flight.load(Ordering::SeqCst)
+                && g.last_lease_poll.is_some_and(|at| is_too_slow(g.write_lease_ttl_ms, at, 2)))
             // Whatever the lease says: the app must not go on hearing OK while nothing gets out of here.
             || g.is_stuck()
             || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages)
@@ -12794,7 +12801,8 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
 
 enum LeaseClaim {
     Claimed {
-        etag: Option<String>,
+        /// What we wrote into its file, and the ETag we got for that. `None`: we had it already.
+        written: Option<(WriteLockRecord, String)>,
         epoch: u64,
         /// Somebody else has had it since we did, or waits for it.
         shared: bool,
@@ -12847,7 +12855,7 @@ fn try_claim_or_request_yield(
             };
             let body = serde_json::to_vec(&rec).unwrap();
             match s3.put_if_none_match(lock_key, body) {
-                Ok(etag) => LeaseClaim::Claimed { etag: Some(etag), epoch: 1, shared: false },
+                Ok(etag) => LeaseClaim::Claimed { written: Some((rec, etag)), epoch: 1, shared: false },
                 Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                     owner_id: None,
                     owner_addr: None,
@@ -12872,7 +12880,7 @@ fn try_claim_or_request_yield(
                 };
                 unclean(None);
                 return match s3.put_if_match(lock_key, serde_json::to_vec(&fresh).unwrap(), &obj.etag) {
-                    Ok(etag) => LeaseClaim::Claimed { etag: Some(etag), epoch: 1, shared: false },
+                    Ok(etag) => LeaseClaim::Claimed { written: Some((fresh, etag)), epoch: 1, shared: false },
                     Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                         owner_id: None,
                         owner_addr: None,
@@ -12912,12 +12920,7 @@ fn try_claim_or_request_yield(
                     unclean(Some(&rec));
                 }
                 match s3.put_if_match(lock_key, serde_json::to_vec(&claimed).unwrap(), &obj.etag) {
-                    Ok(etag) => LeaseClaim::Claimed {
-                        // With the ETag, the next check would only say "unchanged", and miss who waits.
-                        etag: claimed.yield_to.is_none().then_some(etag),
-                        epoch: next_epoch,
-                        shared,
-                    },
+                    Ok(etag) => LeaseClaim::Claimed { written: Some((claimed, etag)), epoch: next_epoch, shared },
                     Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                         owner_id: None,
                         owner_addr: None,
@@ -12960,6 +12963,55 @@ fn try_claim_or_request_yield(
     }
 }
 
+/// How long we may use the lease after a request for it. That ends before the time that the others see: clocks differ.
+fn lease_use(ttl_ms: i64) -> Duration {
+    Duration::from_millis(((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64)
+}
+
+/// So many requests in a row have taken more than a fifth of that time each: 0.6 s with the usual lease. The next renewal needs two, and
+/// two more if somebody writes their wish in between. Then it can come too late.
+fn is_too_slow(ttl_ms: i64, since: Instant, requests: u32) -> bool {
+    since.elapsed() > lease_use(ttl_ms) * requests / 5
+}
+
+/// While somebody waits, there is none: with it, the next check would only say "unchanged", and miss them.
+fn etag_to_ask_with(written: Option<(WriteLockRecord, String)>) -> Option<String> {
+    written.filter(|(rec, _)| rec.yield_to.is_none()).map(|(_, etag)| etag)
+}
+
+/// With a slow bucket, our claim is over before we have looked what others wrote. Beginning again would take as long, so nobody would
+/// ever write. But whoever takes the lease changes its file. So if that is still the one that we wrote, nobody else has had the
+/// lease since, and what we have seen still holds. Returns until when we may use it now.
+fn renew_claim(
+    s3: &dyn BlockingObjectStore,
+    lock_key: &str,
+    ttl_ms: i64,
+    (rec, etag): &mut (WriteLockRecord, String),
+) -> Option<Instant> {
+    for _ in 0..2 {
+        let req_started = Instant::now();
+        rec.expires_at_ms = Utc::now().timestamp_millis() + ttl_ms;
+        match s3.put_if_match(lock_key, serde_json::to_vec(rec).unwrap(), etag) {
+            Ok(new) => {
+                *etag = new;
+                return Some(req_started + lease_use(ttl_ms));
+            }
+            // Somebody who waits writes their wish into it. Without this, two processes would throw each other out for good. Every
+            // owner counts the epoch up, so with ours, nobody else has had it.
+            Err(S3Error::PreconditionFailed(_)) => {
+                let there = s3.get_object(lock_key).ok()?;
+                let theirs: WriteLockRecord = serde_json::from_slice(&there.body).ok()?;
+                if theirs.owner != rec.owner || theirs.epoch != rec.epoch {
+                    return None;
+                }
+                (*rec, *etag) = (theirs, there.etag);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// Single cooperative lease poll/handoff/renewal step for deterministic simulation (`litebucket-sim`). Returns `true`
 /// if the lease was handed off to another waiting container.
 fn poll_write_lease_unlocked(arc: &Arc<Mutex<DbInner>>) -> bool {
@@ -12971,6 +13023,7 @@ const RENEWAL_TRIES: u32 = 8;
 
 /// Renews the lease in time. `Some`: another container waits for it, and the handover has to run.
 fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
+    let started = Instant::now();
     let (held, epoch, prev_held_until, prev_etag, s3, lock_key, node_id, advertise_addr, ttl_ms) = {
         let g = arc.lock();
         (
@@ -13115,10 +13168,10 @@ fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
                     etag = new_etag;
                     let mut g = arc.lock();
                     if g.lease_held_until.is_some() {
-                        let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
                         // It can be over by the time the answer is here. In the bucket the lease is still ours, so the next
                         // check has to go on from there.
-                        g.lease_held_until = Some(req_started + Duration::from_millis(safety_ms));
+                        g.lease_held_until = Some(req_started + lease_use(ttl_ms));
+                        g.slow_lease = is_too_slow(ttl_ms, started, 2);
                         // With the ETag, the next check would only say "unchanged", and forget who waits.
                         g.lease_etag = asked.is_none().then(|| etag.clone());
                     }
@@ -13580,7 +13633,7 @@ fn ensure_write_lease_unlocked(
     let req_started = Instant::now();
     let claimant = Claimant { node_id: &node_id, advertise_addr: advertise_addr.as_deref(), ttl_ms, last_epoch, insist, stuck };
     let claim = match held {
-        Some(epoch) => LeaseClaim::Claimed { etag: None, epoch, shared: false },
+        Some(epoch) => LeaseClaim::Claimed { written: None, epoch, shared: false },
         None => try_claim_or_request_yield(&s3, &lock_key, claimant, |last| {
             let mut g = inner.lock();
             g.unclean_takeover = true;
@@ -13601,7 +13654,7 @@ fn ensure_write_lease_unlocked(
         }),
     };
     match claim {
-        LeaseClaim::Claimed { etag, epoch, shared } => {
+        LeaseClaim::Claimed { mut written, epoch, shared } => {
             {
                 let mut g = inner.lock();
                 if shared {
@@ -13627,9 +13680,15 @@ fn ensure_write_lease_unlocked(
                 // `NONE -> SHARED` lock catches up cleanly after `SHARED` unlocks, and return
                 // `SQLITE_BUSY`!
                 let remote_unchanged = look();
+                let mut candidate = req_started + lease_use(ttl_ms);
+                if remote_unchanged.is_some()
+                    && candidate <= Instant::now()
+                    && let Some(written) = &mut written
+                    && let Some(until) = renew_claim(s3.as_ref(), &lock_key, ttl_ms, written)
+                {
+                    candidate = until;
+                }
                 let mut g = inner.lock();
-                let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
-                let candidate = req_started + Duration::from_millis(safety_ms);
                 if g.yielding || (held.is_none() && candidate <= Instant::now()) {
                     if !held_reserved_before {
                         release_tentative_writer(&mut g);
@@ -13644,7 +13703,8 @@ fn ensure_write_lease_unlocked(
                     // Record the newly claimed lease so the immediate retry after `SHARED` unlocks
                     // catches up via `force_fence_catchup` and re-enters `RESERVED` in ~50 ns!
                     g.lease_held_until = Some(candidate);
-                    g.lease_etag = etag;
+                    g.slow_lease = is_too_slow(ttl_ms, req_started, 4);
+                    g.lease_etag = etag_to_ask_with(written);
                     g.lease_epoch = epoch;
                     g.known_owner_id = Some(g.node_id.clone());
                     g.known_owner_addr = g.advertise_addr.clone();
@@ -13744,8 +13804,7 @@ fn ensure_write_lease_unlocked(
                 g.pending_ambiguous_flush = None;
                 g.sync_fast_read();
             }
-            let safety_ms = ((ttl_ms * 3) / 4).min(ttl_ms - 800).max(400) as u64;
-            let candidate = req_started + Duration::from_millis(safety_ms);
+            let candidate = req_started + lease_use(ttl_ms);
             if candidate <= Instant::now() {
                 // Claim + catch-up took longer than our lease safety margin; force a clean retry!
                 release_tentative_writer(&mut g);
@@ -13754,7 +13813,9 @@ fn ensure_write_lease_unlocked(
                 return Err(ffi::SQLITE_BUSY);
             }
             g.lease_held_until = Some(candidate);
-            g.lease_etag = etag;
+            // Loading what others wrote takes more than four requests. Rather upload once too often.
+            g.slow_lease = is_too_slow(ttl_ms, req_started, 4);
+            g.lease_etag = etag_to_ask_with(written);
             g.lease_epoch = epoch;
             g.known_owner_id = Some(g.node_id.clone());
             g.known_owner_addr = g.advertise_addr.clone();
@@ -15142,6 +15203,7 @@ impl DbInner {
             lease_wait: None,
             lease_wanted: None,
             lease_shared_at: None,
+            slow_lease: false,
             last_write_at: None,
             last_activity_at: Instant::now(),
             last_lease_poll: None,
@@ -18930,6 +18992,7 @@ fn open_dynamic_uri_state(
         lease_wait: None,
         lease_wanted: None,
         lease_shared_at: None,
+        slow_lease: false,
         last_write_at: None,
         last_activity_at: Instant::now(),
         last_lease_poll: None,
@@ -22858,7 +22921,7 @@ mod tests {
         let claim = try_claim_or_request_yield(&store_dyn, "crit2/write_lock.json", claimant(1), |_| {
             panic!("nobody was killed")
         });
-        assert!(matches!(claim, LeaseClaim::Claimed { etag: None, epoch: 4, shared: true }));
+        assert!(matches!(claim, LeaseClaim::Claimed { epoch: 4, shared: true, .. }));
         let stored: WriteLockRecord =
             serde_json::from_slice(&store.get_object("crit2/write_lock.json").unwrap().body).unwrap();
         assert_eq!(stored.yield_to.as_deref(), Some("node-b"));
