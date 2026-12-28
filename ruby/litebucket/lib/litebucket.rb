@@ -872,13 +872,16 @@ module LiteBucket
       deleted
     end
 
-    # GDPR-shred a tenant database under `template` (default `"tenants/%{tenant}/main"`), and everything
+    # Delete a tenant database under `template` (default `"tenants/%{tenant}/main"`) from the bucket, and everything
     # below that place. The name counts exactly as `tenanted_database_uri` opens it: `Acme` and `acme` are
     # two customers. Returns the number of deleted S3/R2 objects. If a run breaks off, the next one deletes
     # the rest.
     #
-    # Close the customer's connections first, in every process. One that still has the database open puts
-    # a file back with its next commit. Then nobody can open the name until it is shredded again.
+    # Close the customer's connections first, in every process. One that still has the database open writes the
+    # old rows into the bucket again, without a message, and the name can be opened as before.
+    #
+    # It doesn't delete old versions that the bucket keeps, copies under other names, the backup of
+    # `litebucket-replicate`, or a persistent disk cache. The README says how to find them.
     #
     # Raises TenantNotFoundError if nothing is there: it was deleted already, or never there. The bucket
     # doesn't show which of the two it is. A job that may be repeated says:

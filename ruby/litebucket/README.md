@@ -172,16 +172,25 @@ Rails 8 starts it with `BEGIN IMMEDIATE` by itself. With Rails 7.1 and 7.2, add 
 
 ### Delete a customer's database
 
-If each customer has a database of their own (`LiteBucket.tenanted_database_uri`), this deletes one for good, with all of its old states:
+If each customer has a database of their own (`LiteBucket.tenanted_database_uri`), this deletes the files of one from the bucket, with the older states that LiteBucket could restore:
 
 ```ruby
 LiteBucket.shred_tenant!("Acme")
 ```
 
-- **Close the customer's connections first, in every process.** An app that still has the database open puts a file back with its next commit, and that commit says OK. After that, nobody can open the name. A second `shred_tenant!` removes the file.
+- **Close the customer's connections first, in every process on every server, and make sure that nothing opens this name again.** Otherwise the customer comes back: an app that still has the database open writes all of the old rows into the bucket again, with the default settings after at most 16 more uploads. The deletion and those commits say OK, there is no message, and the name can be opened as before. If the database is larger than 16 MB, it can also be only a part of the rows. If you aren't sure, restart the app everywhere, and run `shred_tenant!` again.
 - **The name counts exactly as your app opens it:** `Acme` and `acme` are two customers, for `tenant_exists?` as well. If your template isn't `tenants/%{tenant}/main`, add it: `template: "app/%{tenant}/db"`.
-- **If nothing is there, it raises `LiteBucket::TenantNotFoundError`:** the database was deleted already, or it was never there under this name.
 - **If it breaks off, run it again.** The next run deletes the rest.
+- **If nothing is there, it raises `LiteBucket::TenantNotFoundError`:** the database was deleted already, or it was never there under this name.
+
+**If you have to prove that the data is gone, don't use `tenant_exists?` for it.** It can say `false` while files of the customer are still there, for example after a deletion that broke off. Run `shred_tenant!` a second time with the same name, after the app has restarted everywhere: `TenantNotFoundError` then means that no file is left at this place.
+
+**It doesn't delete these. Look for them yourself:**
+
+- **Old versions of the files, if your bucket keeps them** (versioning). The deletion says OK, but everything can be brought back. Delete the old versions too, or let a lifecycle rule do it. In S3, `aws s3api list-object-versions --bucket <bucket> --prefix tenants/Acme/main/` must not list anything any more. If the bucket has a retention lock, the versions stay until it runs out.
+- **Copies under other names:** clones and branches with `copy: true`, files from `litebucket pull`, and backups or replicas of the whole bucket. If a branch still needs the customer's data, `shred_tenant!` raises an error and deletes nothing. Delete the branch first.
+- **The backup that `litebucket-replicate` makes of a local file.** It's in another place, with the name in small letters. Stop the replicator, delete the local file, and then run `LiteBucket.shred_tenant!("acme", template: "litebucket/tenants/%{tenant}")`. Before that, make sure that it isn't the backup of another customer whose name differs only in capitals.
+- **The servers' disk cache, if you use `disk_cache_persistent`.** Pages of the customer stay in the files `l2-persist-*`, in `LITEBUCKET_DISK_CACHE_DIR` or in `litebucket-cache-<user id>` in the temp folder. All databases share these files. Stop the app on each server, delete them, and start it again: it only has to load the pages once more. Without this option, the cache goes when the process ends.
 
 A job that may be repeated:
 
