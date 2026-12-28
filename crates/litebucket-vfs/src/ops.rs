@@ -849,7 +849,10 @@ pub fn clone_sqlite_prefix_with_store_keys(
         // while the snapshot is still the same one, and that is asked now: the pieces can take long, and their names are never used twice.
         let mut copied = Vec::new();
         let mut head_txid = src_manifest.snapshot_txid;
+        let mut wrapped_dek = None;
         if tail_compatible && !dst_exists {
+            // A wrong key says so here. What had been copied by then would be in the way of the next try.
+            wrapped_dek = rewrap_dek(&src_manifest, from_prefix, to_prefix, &src_encryption_key, &dst_encryption_key)?;
             for (t, key) in &tail_objs {
                 let dst_ltx_key = format!("{dst_ps}ltx/{}", key.rsplit('/').next().unwrap_or("frame.ltx"));
                 store.copy_object(key, &dst_ltx_key)?;
@@ -867,7 +870,6 @@ pub fn clone_sqlite_prefix_with_store_keys(
         // chunk is strictly validated inside `{src_ps}snapshots/`. A database that is there is
         // replaced below, as `push --force` does it: it stays until the new one is complete.
         if tail_compatible && !dst_exists {
-            let wrapped_dek = rewrap_dek(&src_manifest, from_prefix, to_prefix, &src_encryption_key, &dst_encryption_key)?;
             // Copy all immutable snapshot chunks server-side inside S3/R2!
             let mut new_chunks = Vec::with_capacity(src_manifest.chunks.len());
             for c in &src_manifest.chunks {

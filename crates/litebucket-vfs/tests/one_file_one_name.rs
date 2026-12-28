@@ -1035,7 +1035,10 @@ fn no_copy_has_the_commit_that_was_refused() {
             gate.open();
         }
         let what = format!("{name}, step {step}, side by side {side_by_side}, old pieces can't be deleted {pieces_stay}");
-        if copies.join().unwrap().is_ok() {
+        let made = copies.join().unwrap();
+        // It has copied the newest commits and starts over. What it had copied must not be in its own way.
+        assert!(!matches!(made, Err(VfsError::Fenced)), "{what}: its own files stop it");
+        if made.is_ok() {
             let look = |conn: &rusqlite::Connection| -> (Vec<String>, i64, i64, String) {
                 let t = conn.prepare("SELECT v FROM t").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
                 let number = |sql: &str| conn.query_row(sql, [], |r| r.get(0)).unwrap();
