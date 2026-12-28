@@ -13907,7 +13907,8 @@ fn ensure_write_lease_unlocked(
 }
 
 const GLOBAL_FLUSH_WORKERS: usize = 4;
-const GLOBAL_BG_WORKERS: usize = 4;
+/// They renew the leases. Four, and with more open databases one for each, up to 16.
+const GLOBAL_BG_WORKERS: std::ops::RangeInclusive<usize> = 4..=16;
 
 fn standby_idle_timeout() -> Option<Duration> {
     let secs = env_parse::<u64>("LITEBUCKET_STANDBY_IDLE_SECS").unwrap_or(30);
@@ -14027,66 +14028,69 @@ fn global_bg_queue() -> &'static JobQueue<GlobalBgTask> {
 }
 
 fn ensure_global_bg_workers_started() {
-    static INIT: PerProcess<Once> = PerProcess::new();
-    INIT.get_or_init(Once::new).call_once(|| {
-        let _ = global_bg_queue();
-        for idx in 0..GLOBAL_BG_WORKERS {
-            let _ = std::thread::Builder::new()
-                .name(format!("litebucket-bg-{idx}"))
-                .spawn(move || {
-                    let q = global_bg_queue();
-                    loop {
-                        let task = q.pop();
-                        match task {
-                            GlobalBgTask::Refresh(arc, flag) => {
-                                run_background_catch_up(arc, flag);
+    static STARTED: PerProcess<Mutex<usize>> = PerProcess::new();
+    let needed = open_dbs().lock().len().clamp(*GLOBAL_BG_WORKERS.start(), *GLOBAL_BG_WORKERS.end());
+    let mut started = STARTED.get_or_init(Default::default).lock();
+    while *started < needed {
+        let thread = std::thread::Builder::new()
+            .name(format!("litebucket-bg-{started}"))
+            .spawn(move || {
+                let q = global_bg_queue();
+                loop {
+                    let task = q.pop();
+                    match task {
+                        GlobalBgTask::Refresh(arc, flag) => {
+                            run_background_catch_up(arc, flag);
+                        }
+                        GlobalBgTask::LeasePoll(arc, flag) => {
+                            let _guard = AtomicClearGuard(flag);
+                            if let Some(handover) = poll_write_lease(&arc) {
+                                // It waits for uploads. This thread has other leases to renew, and this one.
+                                let thread = std::thread::Builder::new().name("litebucket-bg-handover".into());
+                                let _ = thread.spawn(move || handover.run());
                             }
-                            GlobalBgTask::LeasePoll(arc, flag) => {
-                                let _guard = AtomicClearGuard(flag);
-                                if let Some(handover) = poll_write_lease(&arc) {
-                                    // It waits for uploads. This thread has other leases to renew, and this one.
-                                    let thread = std::thread::Builder::new().name("litebucket-bg-handover".into());
-                                    let _ = thread.spawn(move || handover.run());
+                        }
+                        GlobalBgTask::StandbyPeerProbe(arc, flag) => {
+                            let _guard = AtomicClearGuard(flag);
+                            let peer_probe = {
+                                let g = arc.lock();
+                                if g.advertise_addr.is_some() {
+                                    Some((
+                                        Arc::clone(&g.s3),
+                                        g.write_lock_key(),
+                                        g.node_id.clone(),
+                                    ))
+                                } else {
+                                    None
                                 }
-                            }
-                            GlobalBgTask::StandbyPeerProbe(arc, flag) => {
-                                let _guard = AtomicClearGuard(flag);
-                                let peer_probe = {
-                                    let g = arc.lock();
-                                    if g.advertise_addr.is_some() {
-                                        Some((
-                                            Arc::clone(&g.s3),
-                                            g.write_lock_key(),
-                                            g.node_id.clone(),
-                                        ))
-                                    } else {
-                                        None
-                                    }
-                                };
-                                if let Some((s3_p, lock_key, my_id)) = peer_probe
-                                    && let Ok(obj) = s3_p.get_object(&lock_key)
-                                    && let Ok(rec) =
-                                        serde_json::from_slice::<WriteLockRecord>(&obj.body)
+                            };
+                            if let Some((s3_p, lock_key, my_id)) = peer_probe
+                                && let Ok(obj) = s3_p.get_object(&lock_key)
+                                && let Ok(rec) =
+                                    serde_json::from_slice::<WriteLockRecord>(&obj.body)
+                            {
+                                let now = Utc::now().timestamp_millis();
+                                let mut g = arc.lock();
+                                if !rec.owner.is_empty()
+                                    && rec.owner != my_id
+                                    && rec.expires_at_ms > now
                                 {
-                                    let now = Utc::now().timestamp_millis();
-                                    let mut g = arc.lock();
-                                    if !rec.owner.is_empty()
-                                        && rec.owner != my_id
-                                        && rec.expires_at_ms > now
-                                    {
-                                        g.known_owner_id = Some(rec.owner);
-                                        g.known_owner_addr = sanitize_owner_addr(rec.owner_addr);
-                                    } else if rec.owner.is_empty() || rec.expires_at_ms <= now {
-                                        g.known_owner_id = None;
-                                        g.known_owner_addr = None;
-                                    }
+                                    g.known_owner_id = Some(rec.owner);
+                                    g.known_owner_addr = sanitize_owner_addr(rec.owner_addr);
+                                } else if rec.owner.is_empty() || rec.expires_at_ms <= now {
+                                    g.known_owner_id = None;
+                                    g.known_owner_addr = None;
                                 }
                             }
                         }
                     }
-                });
+                }
+            });
+        if thread.is_err() {
+            break;
         }
-    });
+        *started += 1;
+    }
 }
 
 fn enqueue_global_bg_task(task: GlobalBgTask) {
