@@ -3762,7 +3762,7 @@ mod tests {
     fn a_backup_with_commits_that_are_not_encrypted_takes_nothing() {
         for rows in [5, 100] {
             let (server, plain, store) = (Server::new(rows), Arc::new(MemStore::default()), Arc::new(MemStore::default()));
-            for n in 0..4 {
+            for n in 0..5 {
                 server.starts(&plain, None, false).unwrap();
                 if n < 3 {
                     server.starts(&store, Some(key_no(1)), false).unwrap();
@@ -3770,12 +3770,14 @@ mod tests {
             }
             let one_page = |commit: &Vec<u8>| LtxHeader::decode(commit).is_ok_and(|hdr| hdr.is_encrypted() && hdr.page_count == 1);
             assert!(all(&store).values().any(one_page), "that's the shortest one that the list can show");
-            let commit = format!("app/ltx/{:016x}.ltx", 4);
-            let without_the_key = plain.objs.read()[&commit].clone();
-            assert!(store.objs.write().insert(commit, without_the_key).is_none());
-            refuses(&server, &store, None, "no key is set here");
-            refuses(&server, &store, Some(key_no(1)), "Start the replicator under a new name, with the key");
-            refuses(&server, &store, Some(key_no(2)), "the key that is set here doesn't open it");
+            for txid in [4, 5] {
+                let commit = format!("app/ltx/{txid:016x}.ltx");
+                let without_the_key = plain.objs.read()[&commit].clone();
+                assert!(store.objs.write().insert(commit, without_the_key).is_none());
+                refuses(&server, &store, None, "no key is set here");
+                refuses(&server, &store, Some(key_no(1)), "Start the replicator under a new name, with the key");
+                refuses(&server, &store, Some(key_no(2)), "the key that is set here doesn't open it");
+            }
         }
     }
 
