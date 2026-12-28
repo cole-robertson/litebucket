@@ -29,6 +29,9 @@ module LiteBucket
   # connection since its last flush. The last one may be safe, so check before you write it again.
   class LostCommitError < StandardError; end
 
+  # `shred_tenant!` found nothing under exactly this name: it was deleted already, or never there.
+  class TenantNotFoundError < StandardError; end
+
   @loaded = false
   @loaded_path = nil
   @raw_database_url = nil
@@ -849,11 +852,11 @@ module LiteBucket
       rc == 1
     end
 
-    # Check whether a tenant database exists under `template` (default `"tenants/%{tenant}/main"`),
-    # enforcing `sanitize_tenant_id` first and prefetching its Wave 1 index for zero-RTT open.
+    # Check whether a tenant database exists under `template` (default `"tenants/%{tenant}/main"`), and
+    # prefetch its Wave 1 index for zero-RTT open. The name counts exactly as `tenanted_database_uri`
+    # opens it: `Acme` and `acme` are two customers.
     def tenant_exists?(tenant, template: "tenants/%{tenant}/main")
-      clean = sanitize_tenant_id(tenant)
-      prefix_exists?(render_tenant_prefix(template, clean))
+      prefix_exists?(render_tenant_prefix(template, tenant))
     end
 
     # Delete every LTX, snapshot, manifest, and write-lock object under `prefix` in S3/R2. Returns the
@@ -871,11 +874,40 @@ module LiteBucket
       deleted
     end
 
-    # GDPR-shred a tenant database under `template` (default `"tenants/%{tenant}/main"`),
-    # enforcing `sanitize_tenant_id` first. Returns the number of deleted S3/R2 objects.
+    # Delete a tenant database under `template` (default `"tenants/%{tenant}/main"`) from the bucket, and everything
+    # below that place. The name counts exactly as `tenanted_database_uri` opens it: `Acme` and `acme` are
+    # two customers. Returns the number of deleted S3/R2 objects. If a run breaks off, the next one deletes
+    # the rest.
+    #
+    # Close the customer's connections first, in every process. One that still has the database open writes the
+    # old rows into the bucket again, without a message, and the name can be opened as before.
+    #
+    # It doesn't delete old versions that the bucket keeps, copies under other names, the backup of
+    # `litebucket-replicate`, or a persistent disk cache. The README says how to find them.
+    #
+    # Raises TenantNotFoundError if nothing is there: it was deleted already, or never there. The bucket
+    # doesn't show which of the two it is. A job that may be repeated says:
+    #
+    #   discard_on(LiteBucket::TenantNotFoundError) { |_job, error| logger.error(error.message) }
+    #   def perform(name) = LiteBucket.shred_tenant!(name)
+    #
+    # Then it also ends quietly for a wrong name, so it has to log it.
     def shred_tenant!(tenant, template: "tenants/%{tenant}/main")
-      clean = sanitize_tenant_id(tenant)
-      shred_prefix!(render_tenant_prefix(template, clean))
+      prefix = render_tenant_prefix(template, tenant)
+      deleted = shred_prefix!(prefix)
+      return deleted if deleted.positive?
+
+      name = tenant.to_s
+      other = [name.downcase, name.capitalize, name.upcase].find do |spelling|
+        spelling != name && prefix_exists?(render_tenant_prefix(template, spelling))
+      end
+      if other
+        hint = " #{render_tenant_prefix(template, other)} is there, but it may be another customer's, so it wasn't touched."
+        hint += " (`litebucket replicate` writes names in small letters.)" if other == name.downcase
+      end
+      raise TenantNotFoundError,
+            "nothing of the customer #{name.inspect} is in the bucket under #{prefix}, and nothing was deleted. " \
+            "It was deleted already, or never there: the name counts exactly, capitals too.#{hint}"
     end
 
     # Force an immediate S3/R2 durability barrier (`PRAGMA litebucket_flush`) on the given connection.
@@ -1420,12 +1452,21 @@ module LiteBucket
       false
     end
 
-    def render_tenant_prefix(template, clean_tenant)
+    # Where `tenanted_database_uri` puts the database of this customer: the name stays as it is. Refused is what
+    # can't be a name there, because it would lead somewhere else, or because SQLite reads it as a part of the address.
+    def render_tenant_prefix(template, tenant)
       unless template.include?("%{tenant}") || template.include?("{tenant}")
         raise ArgumentError, "tenant prefix template must include `%{tenant}` or `{tenant}`"
       end
 
-      template.gsub("%{tenant}", clean_tenant).gsub("{tenant}", clean_tenant)
+      name = tenant.to_s
+      if name.strip.empty? || %w[. ..].include?(name) || name.match?(%r{[/\\%?#&;[:cntrl:]]})
+        raise ArgumentError,
+              "invalid LiteBucket tenant #{tenant.inspect}: must not be empty, `.` or `..`, " \
+              "nor contain / \\ % ? # & ; or control characters"
+      end
+
+      template.gsub(/%?\{tenant\}/) { name }
     end
 
     def flush_all_active_record_via_pragma!
