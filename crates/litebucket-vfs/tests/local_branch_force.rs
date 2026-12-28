@@ -159,3 +159,38 @@ fn gc_does_not_take_a_new_branch_for_the_expired_one() {
         r.gc_branches(Some(later), false).unwrap();
     }
 }
+
+/// On a Mac, for example, `try.sqlite3` and `Try.sqlite3` are one file. Elsewhere, both branches are possible, as they always were.
+#[test]
+fn a_branch_never_takes_the_file_of_one_in_other_capitals() {
+    let (dir, r) = repo("WAL");
+    std::fs::write(dir.0.join("capitals"), "").unwrap();
+    let one_file = dir.0.join("CAPITALS").exists();
+    assert!(one_file || std::env::var_os("LITEBUCKET_TEST_ONE_FILE").is_none(), "this disk tells them apart");
+    let rows = |branch: &str| state(&r.open_branch_conn(branch).unwrap());
+    let names = || r.list_branches().unwrap().into_iter().map(|b| b.name).collect::<Vec<_>>();
+
+    r.branch("main", "try", None, None, false).unwrap();
+    run(&r, "try", "UPDATE t SET v = 'try'");
+    for force in [false, true] {
+        let made = r.branch("main", "Try", None, None, force);
+        assert_eq!(rows("try"), "ok try=4000", "force: {force}");
+        if one_file {
+            let said = made.unwrap_err().to_string();
+            assert!(said.contains("'Try' would have the same file as 'try'"), "{said}");
+            assert_eq!(names(), ["main", "try"]);
+        } else {
+            made.unwrap();
+            assert_eq!(rows("Try"), "ok old=4000");
+            run(&r, "Try", "UPDATE t SET v = 'Try'");
+        }
+    }
+    // It can still be replaced itself. `main` has its file elsewhere, and a name is free again once its branch is gone.
+    r.branch("main", "try", None, None, true).unwrap();
+    r.branch("main", "Main", None, None, false).unwrap();
+    run(&r, "Main", "UPDATE t SET v = 'Main'");
+    assert_eq!([rows("try"), rows("main"), rows("Main")], ["ok old=4000", "ok old=4000", "ok Main=4000"]);
+    r.shred_branch("try").unwrap();
+    r.branch("main", "TRY", None, None, true).unwrap();
+    assert_eq!(rows("TRY"), "ok old=4000");
+}

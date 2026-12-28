@@ -175,6 +175,20 @@ jobs:
       - name: Verify 28/28 fault-injection mutants killed
         run: ./target/release/litebucket-sim mutate --seeds 10
 
+  test-mac-branches:
+    name: Local Branches on a Mac, whose Disk Doesn't Tell Capitals Apart
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Local branches
+        env:
+          LITEBUCKET_TEST_ONE_FILE: "1"
+        run: cargo test -p litebucket-vfs --test local_branch_force
+
   test-node-sqlite:
     name: Node.js 24 (node:sqlite) Dual-Load VFS & WAL Replicator
     runs-on: ubuntu-latest
@@ -308,7 +322,7 @@ jobs:
   every-test-ran:
     name: Every test file has run
     # Every job that runs tests belongs here: the check reads their logs.
-    needs: [test-core, test-program, test-dst-mutants, test-node-sqlite, test-python-sqlite, test-laravel-rust, test-ruby-multireplica-s3]
+    needs: [test-core, test-program, test-dst-mutants, test-mac-branches, test-node-sqlite, test-python-sqlite, test-laravel-rust, test-ruby-multireplica-s3]
     runs-on: ubuntu-latest
     permissions:
       actions: read
