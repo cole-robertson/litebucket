@@ -1850,6 +1850,195 @@ fn cli_local_native_branching_column_merge_pr_and_invariants_zero_s3_creds() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// With an address in `DATABASE_URL` that LiteBucket can't use, no command may go on with the default name `app/db`: that can be
+/// another database.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unusable_database_url_stops_every_command() {
+    let s3 = MockS3::default();
+    let (addr, _srv) = s3.clone().start().await;
+    let endpoint = format!("http://{addr}");
+    let tmp = TempDirGuard::new("database-url");
+    rusqlite::Connection::open(tmp.path().join("app.sqlite3"))
+        .unwrap()
+        .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'new');")
+        .unwrap();
+    std::fs::create_dir(tmp.path().join("litestream")).unwrap();
+    let run = |url: Option<&str>, args: &str| {
+        let mut cmd = cli_cmd(&endpoint);
+        cmd.current_dir(tmp.path()).args(args.split(' ')).env_remove("LITEBUCKET_PREFIX").env_remove("S3_PREFIX");
+        cmd.env("LITEBUCKET_ENCRYPTION_KEY", "11".repeat(32));
+        if let Some(url) = url {
+            cmd.env("DATABASE_URL", url);
+        }
+        let out = cmd.output().unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    // Without any name, the default still counts.
+    let (ok, said) = run(None, "push app.sqlite3");
+    assert!(ok, "{said}");
+    assert!(run(None, "sql --rw INSERT/**/INTO/**/t/**/VALUES(2,'more')").0);
+    let before = s3.objects.lock().unwrap().clone();
+    assert!(before.keys().all(|key| key.starts_with("app/db/")) && before.len() > 1, "{:?}", before.keys());
+    let writing = [
+        "push --force app.sqlite3",
+        "restore --txid 1",
+        "sql --rw DELETE/**/FROM/**/t",
+        "shred --yes",
+        "rekey",
+        "rekey --envelope",
+        "clone --to copy",
+        "branch --to copy",
+        "ttl --ttl 1h",
+        "compact",
+        "repair",
+        "import-litestream --from litestream",
+    ];
+    let reading = ["verify", "history", "inspect", "pull -o out.sqlite3", "sql SELECT/**/1", "sync-local --once -o out.sqlite3", "tail --once"];
+    let secret = "do-not-print-this";
+    for (url, shown) in [
+        ("litebucket://x//y".to_string(), "litebucket://x//y"),
+        ("litebucket://../app/db".into(), "litebucket://../app/db"),
+        (format!("litebucket://x#{secret}"), "litebucket://x..."),
+        ("litebucket://".into(), "litebucket://"),
+        (format!("LITEBUCKET://x//y?encryption_key={secret}"), "litebucket://x//y..."),
+        (format!("litebucket://me:{secret}@host//x"), "litebucket://...@host//x"),
+    ] {
+        for args in writing.iter().chain(&reading) {
+            let (ok, said) = run(Some(&url), args);
+            assert!(!ok, "{url}, {args}: {said}");
+            assert!(said.contains(&format!("DATABASE_URL is '{shown}'")) || *args == "shred --yes", "{url}, {args}: {said}");
+            assert!(!said.contains(secret), "{url}, {args}: {said}");
+            assert!(*s3.objects.lock().unwrap() == before, "{url}, {args} has changed something: {said}");
+        }
+        // Whoever has to repair something can still say which database is meant.
+        for args in ["verify --prefix app/db", "inspect --prefix=app/db", "branch --from app/db --to copy", "shred --prefix copy --yes", "replicate --once --db app.sqlite3=copy", "shred --prefix copy --yes"] {
+            let (ok, said) = run(Some(&url), args);
+            assert!(ok, "{url}, {args}: {said}");
+        }
+        s3.objects.lock().unwrap().retain(|key, _| before.contains_key(key));
+        assert!(*s3.objects.lock().unwrap() == before, "{url}");
+    }
+    // These can be used, and then they mean that database.
+    for (url, name) in [("LITEBUCKET://prod", "prod"), ("litebucket://my app/db", "my app/db"), ("litebucket://prod/2?something=new", "prod/2")] {
+        let (ok, said) = run(Some(url), "push app.sqlite3");
+        assert!(ok, "{url}: {said}");
+        let objects = s3.objects.lock().unwrap().clone();
+        assert!(objects.keys().any(|key| key.starts_with(&format!("{name}/"))), "{url}: {:?}", objects.keys());
+        assert!(before.iter().all(|(key, object)| objects.get(key) == Some(object)), "{url}");
+    }
+}
+
+/// `litebucket run` gives its child the name twice, in LITEBUCKET_PREFIX and in an address. A `litebucket` in the child has to end
+/// up at the same database, whatever is in the name.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_and_its_child_mean_the_same_database() {
+    let s3 = MockS3::default();
+    let (addr, _srv) = s3.clone().start().await;
+    let endpoint = format!("http://{addr}");
+    let tmp = TempDirGuard::new("run-name");
+    rusqlite::Connection::open(tmp.path().join("app.sqlite3")).unwrap().execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('new');").unwrap();
+    let run = |env: &[(&str, &str)], app: &str| {
+        let mut cmd = cli_cmd(&endpoint);
+        cmd.current_dir(tmp.path()).env_remove("LITEBUCKET_PREFIX").env_remove("S3_PREFIX").envs(env.iter().copied());
+        let out = cmd.args(["run", "--", "sh", "-c", app]).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let program = env!("CARGO_BIN_EXE_litebucket");
+    let push = format!("{program} push --force app.sqlite3");
+    let show = "echo \"$DATABASE_URL $LITEBUCKET_PREFIX\"";
+    let touched = |s3: &MockS3| s3.objects.lock().unwrap().keys().filter(|key| !key.ends_with("lease.json")).cloned().collect::<Vec<_>>();
+    for (name, there) in [
+        ("app/production", "app/production"),
+        ("app//production", "app/production"),
+        ("/app///production/", "app/production"),
+        ("50% off/main", "50% off/main"),
+        ("a;b/main", "a;b/main"),
+        ("a&b//main", "a&b/main"),
+        ("a#b/main", "a#b/main"),
+        ("my app/main", "my app/main"),
+        ("my+app/main", "my+app/main"),
+    ] {
+        for variable in ["LITEBUCKET_PREFIX", "S3_PREFIX"] {
+            // Ruby, Python and Node take no address with a double slash.
+            let (_, out, _) = run(&[(variable, name)], show);
+            assert_eq!(out.trim(), format!("litebucket://{there}?sync=batched {there}"));
+            for (env, app) in [(vec![(variable, name)], &*push), (vec![(variable, name), ("MIGRATE_CMD", &push)], "echo THE APP RUNS")] {
+                s3.objects.lock().unwrap().clear();
+                let (ok, out, err) = run(&env, app);
+                assert!(ok, "{env:?}: {out}{err}");
+                let touched = touched(&s3);
+                assert!(!touched.is_empty() && touched.iter().all(|key| key.starts_with(&format!("{there}/"))), "{env:?}: {touched:?}");
+                assert!(s3.objects.lock().unwrap().keys().all(|key| key.starts_with(&format!("{there}/"))), "{env:?}: the lease is somewhere else");
+            }
+        }
+    }
+    // In an address, a `?` ends the name: the app opens `a`, as it did before.
+    s3.objects.lock().unwrap().clear();
+    let (ok, out, err) = run(&[("LITEBUCKET_PREFIX", "a?b/main")], &format!("{show}; {push}"));
+    assert!(ok && out.contains("litebucket://a?b/main?sync=batched a?b/main"), "{out}{err}");
+    assert!(err.contains("opens 'a', as up to now, and the lease lies at 'a?b/main'") && err.contains("v0.9.0"), "{err}");
+    assert!(touched(&s3).iter().all(|name| name.starts_with("a/")), "{:?}", touched(&s3));
+    assert!(s3.objects.lock().unwrap().contains_key("a?b/main/lease.json"));
+
+    // An address for many databases, as the gem takes it. The app puts the tenant in, so nobody may stop it.
+    for (url, given, lease) in [
+        ("litebucket://tenants/%{tenant}/main", None, "app/db"),
+        ("litebucket://tenants/%{tenant}/main?tenant_key_id=%{tenant}", Some("shop"), "shop"),
+        ("litebucket://%{tenant}", None, "app/db"),
+    ] {
+        s3.objects.lock().unwrap().clear();
+        let mut env = vec![("DATABASE_URL", url)];
+        env.extend(given.map(|name| ("LITEBUCKET_PREFIX", name)));
+        let (ok, out, err) = run(&env, show);
+        assert!(ok && out.contains(&format!("{url} {lease}")), "{url}: {out}{err}");
+        assert!(err.contains("many databases") && err.contains(&format!("'{lease}'")), "{url}: {err}");
+        assert_eq!(s3.objects.lock().unwrap().keys().cloned().collect::<Vec<_>>(), [format!("{lease}/lease.json")], "{url}");
+        // Which one of them does a command mean? It has to be told.
+        let (ok, out, err) = run(&env, &push);
+        assert!(!ok && err.contains("DATABASE_URL is 'litebucket://") && touched(&s3).is_empty(), "{url}: {out}{err}");
+        let (ok, out, err) = run(&env, &format!("{program} push --prefix tenants/acme/main app.sqlite3"));
+        assert!(ok && touched(&s3).iter().all(|name| name.starts_with("tenants/acme/main")), "{url}: {out}{err}");
+    }
+    // Nothing to say about these.
+    let (ok, out, err) = run(&[("DATABASE_URL", "litebucket://prod/main?sync=strict"), ("LITEBUCKET_PREFIX", "other")], show);
+    assert!(ok && out.contains(" prod/main") && !err.contains("up to now"), "{out}{err}");
+    // This one names a single database.
+    let (ok, out, err) = run(&[("DATABASE_URL", "litebucket://acme/main?tenant_key_id=%{tenant}")], show);
+    assert!(ok && out.contains(" acme/main") && !err.contains("many databases"), "{out}{err}");
+    // Whatever has started up to v0.8.2 goes on starting, with the same database, and says that it's wrong.
+    for (url, says) in [
+        ("litebucket://x//y?key=secret", "DATABASE_URL is 'litebucket://x//y...'"),
+        ("litebucket://prod%2Fmain", "DATABASE_URL is 'litebucket://prod%2Fmain'"),
+        ("litebucket://tenants//%{tenant}", "DATABASE_URL is 'litebucket://tenants//%{tenant}'"),
+        ("LITEBUCKET://prod/main", "DATABASE_URL names 'prod/main'"),
+    ] {
+        for given in [None, Some("shop/given")] {
+            let name = given.unwrap_or("app/db");
+            let mut env = vec![("DATABASE_URL", url)];
+            env.extend(given.map(|name| ("LITEBUCKET_PREFIX", name)));
+            let loud = |err: &str| err.contains(says) && err.contains(&format!("'{name}', as up to now")) && err.contains("v0.9.0") && !err.contains("secret");
+            s3.objects.lock().unwrap().clear();
+            let (ok, out, err) = run(&env, show);
+            assert!(ok && out.contains(&format!("{url} {name}")) && loud(&err), "{env:?}: {out}{err}");
+            assert_eq!(s3.objects.lock().unwrap().keys().cloned().collect::<Vec<_>>(), [format!("{name}/lease.json")], "{env:?}");
+            let mut cmd = cli_cmd(&endpoint);
+            cmd.current_dir(tmp.path()).env_remove("LITEBUCKET_PREFIX").env_remove("S3_PREFIX").envs(env.iter().copied());
+            let out = cmd.args(["replicate", "--db", "app.sqlite3", "--", "echo", "THE APP RUNS"]).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("THE APP RUNS") && loud(&err), "{env:?}: {err}");
+            assert!(touched(&s3).iter().any(|key| key.starts_with(&format!("{name}/ltx/"))), "{env:?}: {err}");
+            // These two stand in front of an app. They get as far as the address that nobody can listen on.
+            for args in [&["serve-metrics", "--listen", "nowhere"][..], &["forward", "--listen", "nowhere", "--upstream", "http://127.0.0.1:1"]] {
+                let mut cmd = cli_cmd(&endpoint);
+                let out = cmd.env_remove("LITEBUCKET_PREFIX").env_remove("S3_PREFIX").envs(env.iter().copied()).args(args).output().unwrap();
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(loud(&err) && err.contains("socket address") && !err.contains("nothing was done"), "{env:?}, {args:?}: {err}");
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 #[path = "support/live_app.rs"]
 mod live_app;

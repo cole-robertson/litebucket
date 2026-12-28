@@ -4730,6 +4730,40 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_commands_refuse_an_unusable_database_url() {
+        const EXPECTED: &str = "LITEBUCKET_TEST_EXPECTED_NAME";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            let name = |typed: Option<&str>| resolve_prefix_and_tenant(typed.map(String::from), None, None).map(|(name, _)| name);
+            assert_eq!(name(Some("shop/typed")).as_deref(), Ok("shop/typed"));
+            match name(None) {
+                Ok(name) => assert_eq!(name, expected),
+                Err(why) => assert!(expected.is_empty() && why.contains("nothing was done"), "{why}"),
+            }
+            return;
+        }
+        // Each in a process of its own: other tests read the same variable.
+        for (url, also, expected) in [
+            ("litebucket://x//y", "", ""),
+            ("litebucket://shop/main?sync=strict", "", "shop/main"),
+            ("sqlite://database/local.sqlite3", "", "app/db"),
+            // `litebucket run` gives its child both.
+            ("litebucket://50% off/main?sync=batched", "50% off/main", "50% off/main"),
+            ("litebucket://50% off/main?sync=batched", "other", ""),
+        ] {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::sqlite_commands_refuse_an_unusable_database_url"])
+                .env("DATABASE_URL", url)
+                .env(EXPECTED, expected)
+                .env("LITEBUCKET_PREFIX", also)
+                .env_remove("S3_PREFIX")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && said.contains("1 passed"), "{url}: {said}");
+        }
+    }
+
+    #[test]
     fn artisan_cli_tenant_shortcut_pitr_hyphens_limit_compact_and_pull() {
         use clap::Parser;
 
