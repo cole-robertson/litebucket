@@ -354,7 +354,8 @@ ${table(['Helper', 'What it returns / does'], [
   ['<code>encode_bookmark(prefix, txid)</code> / <code>decode_bookmark(token)</code> / <code>catch_up_to_bookmark(…)</code>', 'Opaque prefix-bound causal session bookmarks (<code>lb1:&lt;hash&gt;:&lt;txid&gt;</code>) for explicit cross-replica / API read-your-writes consistency.'],
   ['<code>write_owner_addr()</code> / <code>write_owner_addr_for(prefix)</code>', 'Returns the private URL of the replica holding the write lease (~50 ns in RAM), or <code>None</code> when local. Cold multi-tenant DBs automatically probe <code>write_lock.json</code> via a 3 s RAM cache.'],
 ])}
-${callout('Tip', '<p>Set <code>LITEBUCKET_PREFIX</code> explicitly for single-DB apps. The CLI and Artisan commands default to <code>app/db</code>, so an explicit prefix keeps your app and your tooling pointed at the same database.</p>')}
+${callout('Tip', '<p>Set <code>LITEBUCKET_PREFIX</code> explicitly for single-DB apps. The CLI and Artisan commands default to <code>app/db</code>, so an explicit prefix keeps your app and your tooling pointed at the same database. Up to v0.8.3, look first whether you attach local files, see below.</p>')}
+${callout('A local file next to a database in the bucket', `<p><strong>In <code>ATTACH</code> and <code>VACUUM INTO</code>, it needs <code>file:</code> in front and <code>?vfs=unix</code>:</strong> <code>ATTACH 'file:/data/import.db?vfs=unix' AS x</code>, <code>VACUUM INTO 'file:/data/copy.db?vfs=unix'</code>. Without them, a name that looks like a file is refused. <strong>Up to v0.8.3, it isn&rsquo;t:</strong> it opens a database in the bucket, or even your production database, and a <code>DELETE</code> meant for the file empties it. <a href="https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md">How to attach files and other databases</a>.</p>`, 'warn')}
 `);
 
 const DIAGRAM = `

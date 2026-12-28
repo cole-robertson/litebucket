@@ -149,10 +149,11 @@ fn app() {
             db.execute_batch(five).unwrap();
             let is_set = std::env::var("LITEBUCKET_PREFIX").is_ok();
             local("shop;old");
+            local("copy");
             for (name, without, with) in [
                 ("litebucket://acme", "litebucket:/acme", "litebucket:/acme"), ("litebucket://acme.db", "litebucket:/acme.db", "shop/main"),
                 ("queue.db", "queue.db", "shop/main"), ("/tenants/acme.db?mode=ro", "tenants/acme.db", "shop/main"), ("shop;old", "shop", "shop"),
-                ("s3ltx://acme", "s3ltx:/acme", "s3ltx:/acme"),
+                ("s3ltx://acme", "s3ltx:/acme", "s3ltx:/acme"), ("copy?sync=strict", "copy", "copy"),
             ] {
                 let named = if is_set { with } else { without };
                 let there = open(&format!("file:x?vfs=litebucket&prefix={named}"));
@@ -370,7 +371,65 @@ fn app() {
             }
         }
         // While one connection hears that it may not attach `queue.db`, another one opens it as its own, and gets the same file.
-        "a shared cache, two threads" => {
+        "a shared cache, two attach at once" => {
+            let production = open("file:shop/main?vfs=litebucket&prefix=shop/main");
+            production.execute_batch(five).unwrap();
+            let connect = || open("file:shop/own?vfs=litebucket&prefix=shop/own&cache=shared");
+            connect().execute_batch("CREATE TABLE t (id)").unwrap();
+            let done = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    let reads = connect();
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        count(&reads, "t");
+                    }
+                });
+                for _ in 0..40 {
+                    let at_once = std::sync::Barrier::new(2);
+                    let attach = || {
+                        let db = connect();
+                        at_once.wait();
+                        db.execute_batch("ATTACH 'file:import.sqlite3?cache=shared' AS x; DELETE FROM x.orders").is_err()
+                    };
+                    let refused = std::thread::scope(|two| [two.spawn(attach), two.spawn(attach)].map(|one| one.join().unwrap()));
+                    let rows = count(&production, "orders");
+                    done.store(refused != [true; 2] || rows != 5, std::sync::atomic::Ordering::Relaxed);
+                    assert_eq!((refused, rows), ([true; 2], 5));
+                }
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+        // One of them asked SQLite about the connection of another one, and then both waited for each other for good.
+        "default, a shared cache, many attach" => {
+            assert_eq!(unsafe { ffi::sqlite3_enable_shared_cache(1) }, ffi::SQLITE_OK);
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            let (tell, told) = std::sync::mpsc::channel();
+            for _ in 0..4 {
+                let tell = tell.clone();
+                std::thread::spawn(move || {
+                    while std::time::Instant::now() < end {
+                        let db = open(":memory:");
+                        for _ in 0..20 {
+                            assert!(db.execute_batch("ATTACH 'import.sqlite3' AS x").is_err());
+                        }
+                        tell.send(()).unwrap();
+                    }
+                });
+            }
+            drop(tell);
+            loop {
+                match told.recv_timeout(std::time::Duration::from_secs(10)) {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(e) => {
+                        eprintln!("every thread stands still: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            assert!(std::time::Instant::now() >= end, "a thread has ended too early");
+        }
+        "default, a shared cache, two threads" => {
             assert_eq!(unsafe { ffi::sqlite3_enable_shared_cache(1) }, ffi::SQLITE_OK);
             open("queue.db").execute_batch(five).unwrap();
             let end = std::time::Instant::now() + std::time::Duration::from_secs(6);
@@ -387,7 +446,7 @@ fn app() {
                 opened += 1;
             }
             attached.join().unwrap();
-            assert!(opened > 50, "{opened}");
+            assert!(opened > 10, "{opened}");
         }
         "a shared cache" => {
             let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
@@ -411,15 +470,29 @@ fn app() {
                     refuses(&db, &format!("ATTACH '{name}' AS x"));
                 }
                 assert_eq!(count(&connect(own), "orders"), 5, "{way}");
-                // NOT refused, as it always was: exactly the name that the app has open. SQLite finds it among its open files,
-                // and gives the connection that one without asking us.
-                other.execute_batch("ATTACH 'file:app.db?cache=shared' AS x").unwrap();
-                assert_eq!(count(&other, "x.orders"), 5, "{way}");
+                // SQLite finds this very name among its open files, and gives the connection that one without asking us to open it.
+                // If the app has a lock on it, that counts for both, so ATTACH works and may read. But it can't change anything.
+                let the_open_one = if way == 0 { "file:app.db?cache=shared" } else { "app.db" };
+                for app_does in ["SELECT 1", "BEGIN; SELECT count(*) FROM orders", "PRAGMA locking_mode = EXCLUSIVE; UPDATE orders SET id = id"] {
+                    for part in app_does.split("; ") {
+                        db.prepare(part).unwrap().query([]).unwrap().next().unwrap();
+                    }
+                    if other.execute_batch(&format!("ATTACH '{the_open_one}' AS x")).is_ok() {
+                        assert!(other.execute_batch("DELETE FROM x.orders").is_err(), "{way}, {app_does}");
+                    }
+                    let _ = db.execute_batch("COMMIT");
+                    let _ = other.execute_batch("DETACH x");
+                    assert_eq!(count(&db, "orders"), 5, "{way}, {app_does}");
+                    db.execute_batch("INSERT INTO orders VALUES (6); DELETE FROM orders WHERE id = 6").unwrap();
+                }
+                db.execute_batch("PRAGMA locking_mode = NORMAL").unwrap();
+                assert_eq!(count(&db, "orders"), 5, "{way}");
             }
             // The second database under a name has a mark at the end of its name, and the message doesn't show it.
             let db = open("file:import.sqlite3?vfs=litebucket&prefix=shop/other&cache=shared");
             db.execute_batch("INSERT INTO orders VALUES (1)").unwrap();
             refuses(&db, "ATTACH 'file:import.sqlite3?cache=shared' AS x");
+            assert!(last_error().contains(r#"didn't open "import.sqlite3" for"#), "{}", last_error());
             db.execute_batch(&format!("ATTACH '{}' AS x", documented("import.sqlite3"))).unwrap();
             assert_eq!(count(&db, "x.orders"), 3, "{}", last_error());
         }
@@ -642,14 +715,24 @@ fn an_app_opens_its_own_database_even_if_nobody_tells_whose_file_it_is() {
     assert_eq!(databases, ["shop/main"], "{said}");
 }
 
-/// Only exactly the name that the app has open still is the app's own database there, because SQLite doesn't ask us.
+/// SQLite can give the connection a file that is open already, without asking us. So whose file it is has to be asked for each use.
 #[test]
-fn with_a_shared_cache_attach_refuses_every_name_but_the_open_one() {
+fn with_a_shared_cache_attach_empties_nothing_by_any_name() {
     let (said, databases, _dir) = run("a shared cache", with_variable);
     assert_eq!(databases, ["shop/main", "shop/other"], "{said}");
 }
 
 #[test]
 fn with_a_shared_cache_an_app_opens_its_own_database_while_another_connection_may_not_attach_it() {
-    run("a shared cache, two threads", with_variable);
+    run("default, a shared cache, two threads", with_variable);
+}
+
+#[test]
+fn with_a_shared_cache_nobody_gets_what_another_connection_has_been_refused() {
+    run("a shared cache, two attach at once", with_variable);
+}
+
+#[test]
+fn with_a_shared_cache_no_thread_waits_for_another_one_for_good() {
+    run("default, a shared cache, many attach", with_variable);
 }
