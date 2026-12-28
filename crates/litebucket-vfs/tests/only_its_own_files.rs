@@ -1462,3 +1462,97 @@ fn shred_deletes_nothing_of_the_one_above() {
         assert_eq!(rows(&b, "kid"), kid, "{other}");
     }
 }
+
+/// A copy of the bucket, to try something on.
+fn fork(b: &Arc<Bucket>) -> Arc<Bucket> {
+    Arc::new(Bucket { objects: Mutex::new(b.objects.lock().clone()), writes: AtomicU64::new(1_000_000), ..Default::default() })
+}
+
+/// As v0.8.1 has left it: the marker that holds the pieces is in the folder of another name, and the parent has none.
+fn put_the_marker_where_v081_did(b: &Arc<Bucket>, parent: &str, folder: &str) -> String {
+    let markers = markers_in(b);
+    let marker = markers.iter().find(|marker| marker.starts_with(&format!("{parent}/branches/"))).unwrap();
+    let (body, _) = b.objects.lock().remove(marker).unwrap();
+    let mut pin: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    pin.as_object_mut().unwrap().remove("fork_manifest");
+    assert!(!pin["pinned_keys"].as_array().unwrap().is_empty());
+    let there = format!("{folder}{}", marker.rsplit_once('/').unwrap().1);
+    b.put(&there, serde_json::to_vec(&pin).unwrap());
+    there
+}
+
+/// New markers are in the right folder. The ones that are there already protect their branches from now on, too.
+#[test]
+fn a_branch_of_an_older_version_keeps_its_data() {
+    let file = local_file();
+    for (parent, folder) in [
+        ("db-snapshots", "db-branches/"), ("db-snapshots/prod", "db-branches/"), ("snapshots/prod", "branches/"), ("prod/snapshots", "prod/branches/"),
+        ("prod/snapshots/x", "prod/branches/"), ("prod/ltx/snapshots", "prod/ltx/branches/"),
+    ] {
+        let b = Arc::new(Bucket::default());
+        database(&b, "source", 1, 1);
+        database(&b, "prod", 3, 1);
+        branch(&b, "prod", "of-prod");
+        database(&b, parent, 3, 1);
+        branch(&b, parent, "kid");
+        let marker = put_the_marker_where_v081_did(&b, parent, folder);
+        let (kid, of_prod) = (rows(&b, "kid"), rows(&b, "of-prod"));
+        let pieces = |b: &Arc<Bucket>| -> usize {
+            let pin: serde_json::Value = serde_json::from_slice(&b.get_object(&marker).unwrap().body).unwrap();
+            let there = b.objects.lock();
+            pin["pinned_keys"].as_array().unwrap().iter().filter(|key| there.contains_key(key.as_str().unwrap())).count()
+        };
+        let all = pieces(&b);
+
+        // Whoever would delete what is there asks the branch, as with every other one.
+        let force = |b: &Arc<Bucket>, how: &str| match how {
+            "clone" => clone_sqlite_prefix_with_store(b.clone(), "source", parent, None, None, true, None).map(drop),
+            _ => branch_sqlite_prefix_with_store_ttl(b.clone(), "source", parent, None, true, None, None, true, None).map(drop),
+        };
+        for how in ["clone", "branch"] {
+            let why = force(&fork(&b), how).unwrap_err().to_string();
+            assert!(why.contains("active child branch(es): kid"), "{how} onto {parent}: {why}");
+        }
+        let pushed = fork(&b);
+        push_sqlite_file_with_store(pushed.clone(), parent, &file, true).unwrap();
+        for (what, b) in [("a cleanup", &b), ("push --force", &pushed)] {
+            for _ in 0..4 {
+                if what == "a cleanup" {
+                    work(b, parent, 12);
+                    work(b, "prod", 12);
+                }
+            }
+            assert_eq!((rows(b, "kid"), pieces(b)), (kid.clone(), all), "{what} of {parent}");
+            assert_eq!(rows(b, "of-prod"), of_prod, "{what} of {parent}");
+            // Once the branch is gone, so are the pieces. Its marker stays, because the folder isn't ours.
+            shred_prefix_with_store(b.clone(), "kid").unwrap();
+            assert!(b.objects.lock().contains_key(&marker), "{what} of {parent}");
+            if what == "a cleanup" {
+                for _ in 0..4 {
+                    work(b, parent, 12);
+                }
+            } else {
+                push_sqlite_file_with_store(b.clone(), parent, &file, true).unwrap();
+            }
+            assert_eq!(pieces(b), 0, "{what} of {parent}");
+            assert!(b.objects.lock().contains_key(&marker), "{what} of {parent}");
+        }
+    }
+    std::fs::remove_file(file).unwrap();
+}
+
+/// If nobody can say what is in that folder, the cleanup deletes nothing.
+#[test]
+fn a_cleanup_that_cannot_read_an_old_marker_deletes_nothing() {
+    for unreadable in ["db-branches/", "db-branches/0"] {
+        let b = Arc::new(Bucket::default());
+        database(&b, "db-snapshots", 3, 1);
+        b.put("db-branches/0123456789abcdef.json", if unreadable.ends_with('/') { b"{}".to_vec() } else { b"{".to_vec() });
+        if unreadable.ends_with('/') {
+            *b.unreadable.lock() = Some(unreadable.into());
+        }
+        let before: Vec<_> = b.objects.lock().keys().cloned().collect();
+        work(&b, "db-snapshots", 12);
+        assert!(before.iter().all(|key| b.objects.lock().contains_key(key)), "{unreadable}");
+    }
+}

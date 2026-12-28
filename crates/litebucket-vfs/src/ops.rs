@@ -1831,6 +1831,35 @@ fn who_needs(
     needs.map(|needs| (name, needs.trim_matches('/').to_string()))
 }
 
+/// The markers directly in this folder. It can be called `db-branches/`, too.
+fn markers_in(folder: &str, files: Vec<ListedObject>) -> Result<Vec<ListedObject>, S3Error> {
+    keep_files(folder, files, |name| is_marker(&format!("/branches/{}", &name[folder.len()..])))
+}
+
+/// The branches that still read pieces of `ps`, and which pieces, if an older version has put their marker into a wrong folder:
+/// see [`misplaced_folder`](crate::vfs::overlay::publish::misplaced_folder). Nobody may delete one there. The folder can belong
+/// to another database, as `prod/branches/` does for `prod/snapshots/x`, and the marker can hold pieces of more than one.
+pub(crate) fn held_from_elsewhere(store: &Arc<dyn BlockingObjectStore>, ps: &str) -> Result<BTreeMap<String, Vec<String>>, VfsError> {
+    let mut held: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Some(folder) = crate::vfs::overlay::publish::misplaced_folder(ps) else { return Ok(held) };
+    let ours = |key: &str| database_of(key) == Some(ps);
+    for marker in markers_in(&folder, store.list_prefix(&folder)?)? {
+        let pin = match store.get_object(&marker.key) {
+            Ok(pin) => serde_json::from_slice::<BranchPinRecord>(&pin.body)
+                .map_err(|e| VfsError::S3(S3Error::Config(format!("{}: {e}", marker.key))))?,
+            Err(S3Error::NotFound(_)) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let keys: Vec<_> = pin.pinned_keys.into_iter().filter(|key| ours(key)).collect();
+        if !keys.is_empty()
+            && let Some((branch, _)) = who_needs(store, &marker.key, &BTreeMap::new(), ours, |parent| parent == ps.trim_end_matches('/'))
+        {
+            held.entry(branch).or_default().extend(keys);
+        }
+    }
+    Ok(held)
+}
+
 /// Not before it is clear that the caller goes ahead: until then `merge`, or a branch that is just being created, still needs
 /// them.
 fn delete_markers(store: &dyn BlockingObjectStore, retired: &[String]) {
@@ -1858,6 +1887,10 @@ fn ensure_no_active_child_branch_pins(
                 }
             }
         }
+    }
+    for branch in held_from_elsewhere(store, ps)?.into_keys().filter(|branch| !names.contains(branch)).collect::<Vec<_>>() {
+        alive += 1;
+        names.push(branch);
     }
     if alive > 0 {
         let detail = if names.is_empty() {
@@ -1903,9 +1936,7 @@ fn ensure_no_branch_elsewhere_needs(
     let elsewhere: BTreeSet<String> = databases.iter().filter_map(|db| misplaced_folder(db)).filter(|folder| !folder.starts_with(ps)).collect();
     let mut misplaced = BTreeSet::new();
     for folder in &elsewhere {
-        // The folder can be called `db-branches/`, too.
-        let direct = |name: &str| is_marker(&format!("/branches/{}", &name[folder.len()..]));
-        misplaced.extend(keep_files(folder, list(folder)?, direct)?.into_iter().map(|o| o.key));
+        misplaced.extend(markers_in(folder, list(folder)?)?.into_iter().map(|o| o.key));
     }
 
     let goes = |name: &str| format!("{name}/").starts_with(ps);

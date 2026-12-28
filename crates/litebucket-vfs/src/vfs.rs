@@ -5706,6 +5706,13 @@ fn gc_and_rollup_ltx_history_with_config(
                 effective_cutoff = 0;
             }
         }
+        match crate::ops::held_from_elsewhere(s3, prefix_root) {
+            Ok(held) => pinned_branch_snap_keys.extend(held.into_values().flatten()),
+            Err(_) => {
+                safe_to_delete_orphans = false;
+                effective_cutoff = 0;
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -8900,6 +8907,9 @@ impl ReplacedDb {
                     let branch: BranchPinRecord = serde_json::from_slice(&s3.get_object(&marker.key)?.body)
                         .map_err(|e| VfsError::S3(S3Error::Config(format!("{}: {e}", marker.key))))?;
                     old.retain(|key| !branch.pinned_keys.contains(key));
+                }
+                for held in crate::ops::held_from_elsewhere(s3, ps)?.into_values() {
+                    old.retain(|key| !held.contains(key));
                 }
             }
             delete_keys_batch(s3.as_ref(), &old, true)
