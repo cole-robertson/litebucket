@@ -1209,7 +1209,7 @@ impl WalReplicator {
 
     /// The connection stays open, although that costs about four files for each database (see [`crate::open_files`]). As long as we have
     /// one, an app that closes its database isn't the last to do so. Otherwise SQLite deletes the WAL then, and the next pass has to upload
-    /// the whole database instead of one row.
+    /// the whole database instead of one row. If there are too few files for all databases, [`WalReplicatorPool::sync_pass`] closes it.
     fn release_read_mark(&mut self) {
         if self.read_mark_active {
             if let Some(ref conn) = self.read_mark_conn {
@@ -3072,6 +3072,10 @@ pub struct WalReplicatorPool {
     last_good_pass: Option<Instant>,
     /// The databases whose last sync failed.
     failing: HashSet<String>,
+    /// How many databases may keep a connection between two passes.
+    connections: usize,
+    /// It has been said that there are too few files for all.
+    said_too_few: bool,
 }
 
 impl WalReplicatorPool {
@@ -3101,13 +3105,6 @@ impl WalReplicatorPool {
                 ))));
             }
         }
-        // In passive mode, it keeps no connection.
-        if store.supports_parallel_io() && !config.replicator.passive_shadow {
-            let tenants = config.tenants_dir.as_deref().map_or(0, |dir| discover_tenant_dbs(dir).len());
-            if let Some(line) = crate::open_files::too_few_for(config.dbs.len() + tenants) {
-                say_on_stderr(&line, Instant::now() + std::time::Duration::from_secs(1));
-            }
-        }
         if store.supports_parallel_io() && config.auto_restore {
             let (store, config) = (Arc::clone(&store), config.clone());
             std::thread::spawn(move || name_tenants_left_in_bucket(store.as_ref(), &config, &mut std::io::stderr()));
@@ -3128,6 +3125,8 @@ impl WalReplicatorPool {
             last_success_unix_secs: 0,
             last_good_pass: None,
             failing: HashSet::new(),
+            connections: crate::open_files::connections(),
+            said_too_few: false,
         })
     }
 
@@ -3320,6 +3319,15 @@ impl WalReplicatorPool {
         let workers = active.len().min(max_w);
         let chunk_size = active.len().div_ceil(workers);
         let mut results: Vec<Result<WalSyncReport, (String, VfsError)>> = Vec::new();
+        // If there are too few files for all, only a database with a WAL keeps its connection, and only while there is room. Nothing is
+        // lost without one: at worst, the next upload is the whole database, as after a restart.
+        let (room, too_few) = (self.connections, active.len() > self.connections);
+        // In passive mode, it keeps none anyway.
+        if too_few && !self.said_too_few && !self.config.replicator.passive_shadow && self.store.supports_parallel_io() {
+            self.said_too_few = true;
+            say_on_stderr(&crate::open_files::too_few_for(active.len()), Instant::now() + std::time::Duration::from_secs(1));
+        }
+        let open = &AtomicUsize::new(active.iter().filter(|(_, rep)| rep.read_mark_conn.is_some()).count());
 
         std::thread::scope(|s| {
             let mut handles = Vec::new();
@@ -3327,7 +3335,17 @@ impl WalReplicatorPool {
                 handles.push(s.spawn(move || {
                     let mut local_out = Vec::with_capacity(chunk.len());
                     for (pfx, rep) in chunk.iter_mut() {
-                        match rep.sync_once() {
+                        let new = usize::from(rep.read_mark_conn.is_none());
+                        let result = rep.sync_once();
+                        if too_few && rep.read_mark_conn.is_some() {
+                            let now = open.fetch_add(new, Ordering::AcqRel) + new;
+                            if rep.last_wal_header.is_none() || now > room {
+                                rep.release_read_mark();
+                                rep.read_mark_conn = None;
+                                open.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        match result {
                             Ok(r) => local_out.push(Ok(r)),
                             Err(e) => local_out.push(Err((pfx.clone(), e))),
                         }
@@ -4895,6 +4913,55 @@ mod tests {
 
     fn count_rows(path: &Path) -> i64 {
         Connection::open(path).unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap()
+    }
+
+    /// With 1,024 open files and 1,000 databases, most backups stood still.
+    #[test]
+    fn databases_share_the_connections_that_there_is_room_for() {
+        let dir = std::env::temp_dir().join(format!("lb-wal-share-{}", uuid::Uuid::new_v4()));
+        let (tenants, store) = (dir.join("tenants"), Arc::new(MemStore::default()));
+        std::fs::create_dir_all(&tenants).unwrap();
+        let config = ReplicatePoolConfig { tenants_dir: Some(tenants.clone()), replicator: WalReplicatorConfig::default(), ..Default::default() };
+        let mut pool = WalReplicatorPool::new(store.clone(), None, config);
+        pool.connections = 3;
+        // An app that opens database `n` and writes a row.
+        let write = |n: usize| {
+            let app = open_local_sqlite(&tenants.join(format!("t{n}.sqlite3"))).unwrap();
+            app.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
+            app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS t (x); INSERT INTO t VALUES (1)").unwrap();
+            app
+        };
+        let pass = |pool: &mut WalReplicatorPool| {
+            let modes: Vec<_> = pool.sync_pass().into_iter().map(|r| r.unwrap().mode).collect();
+            (modes, pool.replicators.values().filter(|r| r.read_mark_conn.is_some()).count())
+        };
+        // They all fit. So an app that closes its database costs one whole upload, and then no more.
+        for expected in ["bootstrap", "wal_reset_sync", "incremental_wal", "incremental_wal"] {
+            (0..3).for_each(|n| drop(write(n)));
+            assert_eq!(pass(&mut pool).0, [expected; 3]);
+        }
+        // Too many: those without a WAL keep nothing, and pay with whole uploads.
+        for expected in ["bootstrap", "wal_reset_sync", "wal_reset_sync"] {
+            (3..7).for_each(|n| drop(write(n)));
+            let (modes, open) = pass(&mut pool);
+            assert_eq!((&modes[3..], open), ([expected; 4].map(String::from).as_slice(), 3));
+        }
+        // All are written to at the same time, and their apps keep them open. Some start their WAL over, some close.
+        let mut apps: Vec<_> = (0..7).map(write).collect();
+        for round in 0..6 {
+            assert!(pass(&mut pool).1 <= 3);
+            apps[round].execute_batch("INSERT INTO t VALUES (2); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES (3)").unwrap(); // or it's busy
+            apps[(round + 1) % 7] = write((round + 1) % 7);
+            apps.iter().for_each(|app| app.execute_batch("INSERT INTO t VALUES (4)").unwrap());
+        }
+        drop(apps);
+        assert!(pass(&mut pool).1 <= 3);
+        for n in 0..7 {
+            let back = dir.join(format!("back{n}"));
+            crate::pull_sqlite_file_with_store(store.clone(), &format!("tenants/t{n}"), &back, None).unwrap();
+            assert_eq!(count_rows(&back), count_rows(&tenants.join(format!("t{n}.sqlite3"))), "t{n}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The app waits for the file, and opens it as soon as it has its name.
