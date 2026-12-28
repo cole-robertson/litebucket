@@ -29,6 +29,12 @@ struct Bucket {
     /// Deleting an object is refused.
     keeps_all: AtomicBool,
     parallel: AtomicBool,
+    /// Snapshot chunks are stored, but nobody answers: their upload fails after this many ms. 0 = never.
+    silent_ms: AtomicU64,
+    /// The chunk with this number is refused at once. 0 = none.
+    refused_chunk: AtomicUsize,
+    /// Uploads of snapshot chunks that were started.
+    chunk_uploads: AtomicUsize,
 }
 
 impl Bucket {
@@ -106,6 +112,19 @@ impl BlockingObjectStore for Bucket {
     }
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         self.step()?;
+        if key.contains("/snapshots/c") {
+            self.chunk_uploads.fetch_add(1, Ordering::SeqCst);
+            let refused = self.refused_chunk.load(Ordering::SeqCst);
+            if refused > 0 && key.contains(&format!("/c{refused:08x}-")) {
+                return Err(S3Error::Status { status: 403, key: key.into(), body: "refused".into() });
+            }
+            let limit = self.silent_ms.load(Ordering::SeqCst);
+            if limit > 0 {
+                self.store_if(key, body, |there| there.is_none())?;
+                std::thread::sleep(Duration::from_millis(limit));
+                return Err(S3Error::Status { status: 408, key: key.into(), body: "no answer".into() });
+            }
+        }
         self.store_if(key, body, |there| there.is_none())
     }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
@@ -1086,7 +1105,8 @@ fn a_running_app_goes_on_with_what_somebody_else_has_put_there() {
         ("an app with the main key", &|b| {
             let db = app(&Client::new(b), App { own_key: false, ..STRICT }).unwrap();
             db.conn().execute_batch(&format!("{TABLE}; INSERT INTO t VALUES (1, 'theirs', x'00')")).unwrap();
-            assert!(b.keys("p/manifest.json").is_empty());
+            // Up to v0.8.2, it left none.
+            dy(b).delete_object("p/manifest.json").unwrap();
             vec![(1, "theirs".into(), vec![0])]
         }),
     ];
@@ -1141,14 +1161,59 @@ fn leave_an_empty_manifest(b: &Arc<Bucket>, f: &Files) {
     assert_eq!(b.keys("p/"), ["p/manifest.json"]);
 }
 
-/// A commit is encrypted before the key is saved. In between, another connection of the app can read again and give the
-/// key up. Then the commit must not go up any more. `false` if that moment was over too soon, and nothing was tested.
-fn the_key_goes_during_a_commit(f: &Files, large: bool) -> bool {
+/// What an app with a key of its own leaves when it dies between its two requests.
+fn leave_an_own_key(b: &Arc<Bucket>) {
+    let db = app(&Client::new(b), STRICT).unwrap();
+    first_write(&db).unwrap();
+    drop(db);
+    for commit in b.keys("p/ltx/") {
+        dy(b).delete_object(&commit).unwrap();
+    }
+}
+
+/// A running app with the main key looks for news. Whether it finds a commit or only a first step: another app's own key comes along.
+#[test]
+fn a_look_for_news_brings_the_key() {
+    for with_commit in [true, false] {
+        let b = Arc::new(Bucket::default());
+        let db = app(&Client::new(&b), App { own_key: false, ..STRICT }).unwrap();
+        if with_commit {
+            first_write(&app(&Client::new(&b), STRICT).unwrap()).unwrap();
+        } else {
+            leave_an_own_key(&b);
+        }
+        let mut g = db.state.inner.lock();
+        g.catch_up_inner_opts(true).unwrap();
+        assert!(g.manifest_wrapped_dek.is_some() && !g.has_open_key(), "with a commit: {with_commit}");
+    }
+}
+
+/// `rekey` wraps the key of a database anew, and another connection of the app loads that while a commit is on its way. It goes on.
+#[test]
+fn a_commit_goes_on_after_the_key_was_wrapped_anew() {
+    let own_key = || {
+        let db = app(&Client::new(&Arc::new(Bucket::default())), STRICT).unwrap();
+        first_write(&db).unwrap();
+        db
+    };
+    let (db, another) = (own_key(), own_key());
+    let used = db.state.inner.lock().manifest_wrapped_dek.clone();
+    db.state.inner.lock().manifest_wrapped_dek = another.state.inner.lock().manifest_wrapped_dek.clone();
+    settle_first_key(&db.state.inner, Some(used)).unwrap();
+}
+
+/// A commit is encrypted before the bucket says which key the database has. In between, another connection of the app can read
+/// again and take the key that is there. Then the commit must not go up any more. `false` if that moment was over too soon, and
+/// nothing was tested.
+fn the_key_goes_during_a_commit(f: &Files, own_key: bool, large: bool) -> bool {
     let b = Arc::new(Bucket::default());
     let who = Client::new(&b);
-    let db = app(&who, STRICT).unwrap();
+    let db = app(&who, App { own_key, ..STRICT }).unwrap();
     let writer = db.open_pooled_conn().unwrap();
-    leave_an_empty_manifest(&b, f);
+    match own_key {
+        true => leave_an_empty_manifest(&b, f),
+        false => leave_an_own_key(&b),
+    }
     let inner = Arc::clone(&db.state.inner);
     let mut has_written = false;
     let mut load_it_again = || {
@@ -1159,10 +1224,10 @@ fn the_key_goes_during_a_commit(f: &Files, large: bool) -> bool {
             true => who.asked.lock().iter().any(|a| a.contains("/snapshots/")),
             false => has_written && g.dirty_pages.is_empty(),
         };
-        let in_time = encrypted && g.has_unsaved_key();
+        let in_time = encrypted && g.has_open_key();
         if in_time {
             g.load_initial_index().unwrap();
-            assert!(!g.has_unsaved_key());
+            assert!(!g.has_open_key());
         }
         in_time
     };
@@ -1177,7 +1242,7 @@ fn the_key_goes_during_a_commit(f: &Files, large: bool) -> bool {
         in_time.then(|| commit.join().unwrap())
     });
     let Some(first) = first else { return false };
-    let when = format!("large {large}, the commit {first:?}");
+    let when = format!("own key {own_key}, large {large}, the commit {first:?}");
     let there = found(&b, &when);
     assert_eq!(there.is_some_and(|t| t.1), first.is_ok(), "{when}");
     first.expect_err(&when);
@@ -1189,9 +1254,9 @@ fn the_key_goes_during_a_commit(f: &Files, large: bool) -> bool {
 #[test]
 fn a_commit_with_a_key_that_was_given_up_is_refused() {
     let f = Files::new();
-    for large in [false, true] {
-        let in_time = (0..100).any(|_| the_key_goes_during_a_commit(&f, large));
-        assert!(in_time, "large {large}: never in time");
+    for (own_key, large) in [(true, false), (true, true), (false, false), (false, true)] {
+        let in_time = (0..5_000).any(|_| the_key_goes_during_a_commit(&f, own_key, large));
+        assert!(in_time, "own key {own_key}, large {large}: never in time");
     }
 }
 
@@ -1482,4 +1547,106 @@ fn the_late_first_commit_of_an_app_goes() {
     assert!(late.asked().contains(&format!("DELETE {first}")), "{:?}", late.asked());
     assert!(first_try.is_err());
     assert!(b.keys(first).is_empty(), "its file is still there");
+}
+
+// ------------------------------------------------------------------ a bucket that never answers
+
+/// A bucket that takes every chunk and never answers: an upload costs its whole time limit.
+fn silent_bucket() -> Arc<Bucket> {
+    let b = Arc::new(Bucket::default());
+    b.parallel.store(true, Ordering::SeqCst);
+    b.silent_ms.store(100, Ordering::SeqCst);
+    b
+}
+
+/// Four uploads run at a time. None may start after one has failed.
+fn assert_waited_once(b: &Bucket, started: Instant) {
+    let (uploads, took) = (b.chunk_uploads.load(Ordering::SeqCst), started.elapsed());
+    assert!(uploads <= 4 && took < Duration::from_secs(5), "{uploads} uploads in {took:?}");
+    b.silent_ms.store(0, Ordering::SeqCst);
+    b.refused_chunk.store(0, Ordering::SeqCst);
+}
+
+/// Writes on, compacts, and checks that the chunks of the failed upload are gone: each one that is there belongs to the
+/// live snapshot, or to an older one that is kept for restores.
+fn assert_cleaned_up_later(b: &Arc<Bucket>, prefix: &str) {
+    let db = open(b, prefix, None).unwrap();
+    for _ in 0..3 {
+        db.conn().execute("UPDATE t SET v = v || '+' WHERE id = 1", []).unwrap();
+    }
+    db.compact_and_gc().unwrap();
+    let kept = b.keys(&format!("{prefix}/snapshots/base-")).into_iter().chain([format!("{prefix}/manifest.json")]);
+    let used: BTreeSet<String> = kept
+        .map(|list| serde_json::from_slice::<SnapshotManifest>(&b.objects.read()[&list].0).unwrap())
+        .flat_map(|snapshot| snapshot.chunks.into_iter().map(|c| c.key))
+        .collect();
+    let there: BTreeSet<String> = b.keys(&format!("{prefix}/snapshots/c")).into_iter().collect();
+    assert_eq!(there, used, "after a compaction");
+}
+
+#[test]
+fn a_big_commit_waits_only_once_for_a_silent_bucket() {
+    let b = silent_bucket();
+    let db = open(&b, "prod", None).unwrap();
+    db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, pad BLOB)").unwrap();
+    let forty_mb = "BEGIN;
+        WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 40)
+        INSERT INTO t SELECT i, 'big', randomblob(1000000) FROM s;";
+    db.conn().execute_batch(forty_mb).unwrap();
+    let started = Instant::now();
+    db.conn().execute_batch("COMMIT").unwrap_err();
+    assert_waited_once(&b, started);
+    let _ = db.conn().execute_batch("ROLLBACK");
+
+    db.conn().execute_batch(forty_mb).unwrap();
+    db.conn().execute_batch("COMMIT").unwrap();
+    assert_eq!(remote(&b, "prod", None).unwrap().len(), 40);
+}
+
+#[test]
+fn a_push_stops_at_its_first_failed_chunk() {
+    let f = Files::new();
+    let src = f.db("src", 2000, 4096);
+    for force in [false, true] {
+        let b = silent_bucket();
+        // This one fails first, long before the others give up.
+        b.silent_ms.store(500, Ordering::SeqCst);
+        b.refused_chunk.store(2, Ordering::SeqCst);
+        let started = Instant::now();
+        let err = push(&b, "prod", &src, false, None).unwrap_err().to_string();
+        assert_waited_once(&b, started);
+        assert!(err.contains("refused"), "the first error is the one to report: {err}");
+        // Only chunks, and no manifest that would name them.
+        assert!(!b.keys("prod/snapshots/c").is_empty());
+        assert_eq!(b.keys("prod/"), b.keys("prod/snapshots/c"));
+
+        push(&b, "prod", &src, force, None).unwrap();
+        assert_eq!(remote(&b, "prod", None).unwrap(), local(&src));
+        if force {
+            assert_no_leftovers(&b, "prod", "after a forced push");
+        }
+        assert_cleaned_up_later(&b, "prod");
+    }
+}
+
+#[test]
+fn a_first_replication_waits_only_once_for_a_silent_bucket() {
+    use crate::wal_replicator::{WalReplicator, WalReplicatorConfig};
+    let f = Files::new();
+    let src = f.db("src", 2000, 4096);
+    // Without anything in the WAL, the replicator leaves its first upload to `push`.
+    let app = open_local_sqlite(&src).unwrap();
+    app.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; UPDATE t SET v = 'new' WHERE id = 7")
+        .unwrap();
+    let b = silent_bucket();
+    let cfg = WalReplicatorConfig { snapshot_chunk_pages: CHUNK, ..WalReplicatorConfig::default() };
+    let mut rep = WalReplicator::with_config(dy(&b), &src, "prod", None, cfg);
+    let started = Instant::now();
+    rep.sync_once().unwrap_err();
+    assert_waited_once(&b, started);
+
+    rep.sync_once().unwrap();
+    drop(rep);
+    assert_eq!(remote(&b, "prod", None).unwrap(), local(&src));
+    assert_cleaned_up_later(&b, "prod");
 }

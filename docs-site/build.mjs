@@ -354,7 +354,8 @@ ${table(['Helper', 'What it returns / does'], [
   ['<code>encode_bookmark(prefix, txid)</code> / <code>decode_bookmark(token)</code> / <code>catch_up_to_bookmark(…)</code>', 'Opaque prefix-bound causal session bookmarks (<code>lb1:&lt;hash&gt;:&lt;txid&gt;</code>) for explicit cross-replica / API read-your-writes consistency.'],
   ['<code>write_owner_addr()</code> / <code>write_owner_addr_for(prefix)</code>', 'Returns the private URL of the replica holding the write lease (~50 ns in RAM), or <code>None</code> when local. Cold multi-tenant DBs automatically probe <code>write_lock.json</code> via a 3 s RAM cache.'],
 ])}
-${callout('Tip', '<p>Set <code>LITEBUCKET_PREFIX</code> explicitly for single-DB apps. The CLI and Artisan commands default to <code>app/db</code>, so an explicit prefix keeps your app and your tooling pointed at the same database.</p>')}
+${callout('Tip', '<p>Set <code>LITEBUCKET_PREFIX</code> explicitly for single-DB apps. The CLI and Artisan commands default to <code>app/db</code>, so an explicit prefix keeps your app and your tooling pointed at the same database. Up to v0.8.3, look first whether you attach local files, see below.</p>')}
+${callout('A local file next to a database in the bucket', `<p><strong>In <code>ATTACH</code> and <code>VACUUM INTO</code>, it needs <code>file:</code> in front and <code>?vfs=unix</code>:</strong> <code>ATTACH 'file:/data/import.db?vfs=unix' AS x</code>, <code>VACUUM INTO 'file:/data/copy.db?vfs=unix'</code>. Without them, a name that looks like a file is refused. <strong>Up to v0.8.3, it isn&rsquo;t:</strong> it opens a database in the bucket, or even your production database, and a <code>DELETE</code> meant for the file empties it. <a href="https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md">How to attach files and other databases</a>.</p>`, 'warn')}
 `);
 
 const DIAGRAM = `
@@ -484,7 +485,7 @@ ${h3('writes', 'Writes: Batched or Strict')}
     <p>Every <code>COMMIT</code> uploads its LTX frame with <code>If-None-Match: *</code> before returning, so a <code>SIGKILL</code> can't take back what it has confirmed. <a href="https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease">The limits, above all without the write lease</a>. Set <code>LITEBUCKET_SYNC_MODE=strict</code>.</p>
   </div>
 </div>
-<p>Batched mode survives deploys, stops and hibernation if the process ends normally: then it uploads what is still in the buffer. <a href="#shutdown">Most servers do that on <code>SIGTERM</code>, some don't.</a> A hard <code>SIGKILL</code>, a power loss, or an end while the bucket can't be reached drops commits that were still staged. When a single write must be durable before you respond, flush just that one:</p>
+<p>Batched mode survives deploys, stops and hibernation if the process ends normally: then it uploads what is still in the buffer. <a href="#shutdown">Most servers do that on <code>SIGTERM</code>, some don't.</a> A hard <code>SIGKILL</code>, a power loss, or an end while the bucket can't be reached drops commits that were still staged. <strong>If the bucket has a fault at that moment, that is up to about 10 seconds of confirmed commits.</strong> After that time, <code>COMMIT</code> gives an error until uploads work again. If you can't accept that, use strict mode. When a single write must be durable before you respond, flush just that one:</p>
 ${code(SNIP_FLUSH, 'rust', 'src/http/checkout.rs')}
 
 ${h3('shutdown', 'Which servers upload the last commits on <code>SIGTERM</code>')}

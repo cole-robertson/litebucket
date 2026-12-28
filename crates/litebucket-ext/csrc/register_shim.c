@@ -18,3 +18,11 @@ int litebucket_c_register_vfs(const sqlite3_api_routines *pApi, void *vfs_ptr) {
 char *litebucket_c_host_text(const char *text) {
     return sqlite3_mprintf("%s", text);
 }
+
+const char *litebucket_c_host_db_filename(sqlite3 *db, const char *name) {
+    return sqlite3_db_filename(db, name);
+}
+
+int litebucket_c_host_txn_state(sqlite3 *db, const char *name) {
+    return sqlite3_libversion_number() >= 3034000 ? sqlite3_txn_state(db, name) : -2;
+}

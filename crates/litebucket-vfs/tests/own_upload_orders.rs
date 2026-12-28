@@ -502,13 +502,12 @@ fn the_last_upload_of_a_killed_owner_is_still_on_its_way() {
                     let to_b = Node::new(&bucket, "b");
                     let b = open(&to_b, None);
                     to_b.rule("put", ltx(n + 2 + landed), 1, Act::Late);
-                    let _ = insert(b.conn(), "b0");
-                    if landed == 1 {
-                        let _ = insert(b.conn(), "b0"); // the first try only loads
-                        insert(b.conn(), "b1").unwrap();
-                        b.flush().unwrap_err();
+                    // The first try only loads. Then each commit uploads itself, because A was there just now, until one gets no answer.
+                    for _ in 0..5 {
+                        if bucket.late.lock().unwrap().is_empty() {
+                            let _ = insert(b.conn(), "b");
+                        }
                     }
-                    let _ = insert(b.conn(), "b0");
                     assert_eq!(bucket.late.lock().unwrap().len(), 1, "B has one upload on its way");
                     std::mem::forget(b); // killed
                     lease_runs_out();
@@ -523,6 +522,34 @@ fn the_last_upload_of_a_killed_owner_is_still_on_its_way() {
         }
     }
     at_once(jobs);
+}
+
+/// Another process was there just now, so each commit uploads itself. The upload of `b0` gets no answer: the app hears an error, and it can
+/// still land. `b1` gets the same number and says OK. So it has to be in the bucket by then, and the late one is refused.
+#[test]
+fn a_late_upload_is_refused_once_the_next_commit_has_said_ok() {
+    for refresh in REFRESH {
+        let what = format!("refresh={refresh:?}");
+        let (bucket, _, a) = first(None);
+        insert(a.conn(), "a").unwrap();
+        a.flush().unwrap();
+        lease_runs_out();
+        let to_b = Node::new(&bucket, "b");
+        let b = open(&to_b, refresh);
+        let write = |v: &str| (0..20).any(|_| insert(b.conn(), v).is_ok());
+        assert!(write("b"), "{what}: B takes over");
+        let n = b.current_txid() + 1;
+        to_b.rule("put", ltx(n), 1, Act::Late);
+        insert(b.conn(), "b0").unwrap_err();
+        assert!(bucket.late.lock().unwrap().len() == 1 && !bucket.has_commit(n), "{what}: b0 is on its way");
+        assert!(write("b1"), "{what}: B can go on");
+        // A fresh process, before the late one lands and after that.
+        assert_eq!(durable(&bucket), ["a", "b", "b1"], "{what}: b1 has said OK");
+        assert_eq!(b.current_txid(), n, "{what}: b1 has the number of b0");
+        assert!(!bucket.arrive(), "{what}: the late upload has got the number");
+        assert!(write("b2"), "{what}");
+        assert_eq!(durable(&bucket), ["a", "b", "b1", "b2"], "{what}: the late one has landed");
+    }
 }
 
 /// A finds its upload, and its next write looks for others. B takes over at every moment around that, writes, and maybe

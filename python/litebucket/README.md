@@ -33,6 +33,8 @@ litebucket.branch("myapp/primary", "myapp/agent-run-42")
 
 **Several connections in one process, strict mode and the write lease:** set `LITEBUCKET_SHARED_POOL=1`, or `shared=1` in the URI. Then they share one lease. Without it, each connection has a lease of its own, and commits nearly stand still or fail with `database is locked`.
 
+**A local file in `ATTACH` or `VACUUM INTO` needs `file:` in front and `?vfs=unix`:** `ATTACH 'file:/data/import.db?vfs=unix' AS x`, `VACUUM INTO 'file:/data/copy.db?vfs=unix'`. Without them, a name that looks like a file is refused. **Up to v0.8.3, it isn't:** it opens a database in the bucket, or even your production database, and a `DELETE` meant for the file empties it. [How to attach files and other databases](https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md).
+
 ## Local overlays
 
 Use an existing SQLite file or a `litebucket://prod/main` source with read-only credentials. Close the connection before changing save states or running another process.
@@ -55,7 +57,7 @@ In the child, use `litebucket.open_database(os.environ["DATABASE_URL"])`. When `
 
 ## FastAPI: upload the last commits at shutdown
 
-With `sync="batched"`, a commit says OK from memory and is uploaded a moment later. On `SIGTERM`, uvicorn ends with the signal itself, so nothing runs that Python or LiteBucket has registered for the end of the process. Flush in the app's lifespan, otherwise every deploy can lose the last commits:
+With `sync="batched"`, a commit says OK from memory and is uploaded a moment later. **If the process dies during a fault of the bucket, commits that said OK can be lost: with the write lease, up to about 10 seconds of them, and without it, everything since the fault began.** If you can't accept that, use `sync="strict"`. With the write lease, while another process writes to the same database, too, each commit is uploaded before it says OK. On `SIGTERM`, uvicorn ends with the signal itself, so nothing runs that Python or LiteBucket has registered for the end of the process. Flush in the app's lifespan, otherwise every deploy can lose the last commits:
 
 ```python
 # main.py

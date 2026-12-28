@@ -13,6 +13,8 @@ const SQLITE_OK_LOAD_PERMANENTLY: c_int = 256;
 unsafe extern "C" {
     fn litebucket_c_register_vfs(p_api: *const c_void, vfs_ptr: *mut c_void) -> c_int;
     fn litebucket_c_host_text(text: *const c_char) -> *mut c_char;
+    fn litebucket_c_host_db_filename(db: *mut litebucket_vfs::rusqlite::ffi::sqlite3, name: *const c_char) -> *const c_char;
+    fn litebucket_c_host_txn_state(db: *mut litebucket_vfs::rusqlite::ffi::sqlite3, name: *const c_char) -> c_int;
 }
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -47,7 +49,12 @@ pub unsafe extern "C" fn sqlite3_litebucket_init(
             return SQLITE_OK_LOAD_PERMANENTLY;
         }
         let vfs_ptr = litebucket_vfs::alloc_raw_vfs();
-        litebucket_vfs::set_host_sqlite(vfs_ptr, litebucket_c_host_text);
+        let host = litebucket_vfs::HostSqlite {
+            text: litebucket_c_host_text,
+            db_filename: litebucket_c_host_db_filename,
+            txn_state: litebucket_c_host_txn_state,
+        };
+        litebucket_vfs::set_host_sqlite(vfs_ptr, host);
         let _ = litebucket_vfs::CREATE_ELSEWHERE.set(worker::create_overlay);
         let rc = unsafe { litebucket_c_register_vfs(p_api, vfs_ptr as *mut c_void) };
         if rc == SQLITE_OK_LOAD_PERMANENTLY {
