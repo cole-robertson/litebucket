@@ -43,7 +43,38 @@ class ReplicateOptionsTest < Minitest::Test
     said, status = replicate(@small, "--force-overwrite")
     assert_predicate status, :success?, said
     assert_includes said, '"replace_larger_backup" (--force-overwrite) is on'
+    assert_includes said, "THIS BACKUP IS BEING REPLACED"
     assert_equal 1, saved
+  end
+
+  # Each pass counts as an error, and a refusal lasts until somebody acts.
+  def test_the_tool_does_not_say_a_refusal_in_every_pass
+    args = ["--db", @small, "--prefix", @root, "--interval-ms", "20"]
+    said = Open3.popen2e(RbConfig.ruby, "-I#{LIB}", EXE, *args, chdir: @dir) do |_, out, tool|
+      sleep 3
+      Process.kill("TERM", tool.pid)
+      out.read
+    end
+    refusals = said.lines.grep(/refusing to overwrite/)
+    # At once, and in the last status when it ends.
+    assert_operator refusals.size, :<=, 2, said
+    assert refusals.first.to_s.start_with?("[litebucket] "), said
+    assert_equal 300, saved
+  end
+
+  # The refusal has its own line, and the tool says nothing more about it. So the status has to name the other one, whichever comes first.
+  def test_a_refusal_does_not_hide_the_error_of_another_database
+    broken = File.join(@dir, "broken.sqlite3")
+    File.write(broken, "this is no database " * 500)
+    ["a", "z"].each do |name|
+      dbs = "#{@small}=#{@root}/production,#{broken}=#{@root}/#{name}"
+      said, status = Open3.capture2e({ "LITEBUCKET_REPLICATE_DBS" => dbs }, RbConfig.ruby, "-I#{LIB}", EXE, "--once", @dir)
+      refute_predicate status, :success?
+      assert_equal 1, said.lines.grep(/\A\[litebucket\] .*refusing to overwrite/).size, said
+      last = said.lines.grep(/failing \(--once\)/).first.to_s
+      assert_includes last, "errors=2"
+      assert_includes last, "#{@root}/#{name}: ", "the other database isn't named: #{said}"
+    end
   end
 
   # OptionParser completes what is unique. For this one, only the full name may count.

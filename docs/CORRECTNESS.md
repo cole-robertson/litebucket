@@ -69,6 +69,7 @@ It is deliberately conservative: guarantees listed here are backed by determinis
 5. **Compliance:** `verify()` proves SQLite structural integrity, FK consistency, and cryptographic digest fidelity of retained snapshots. It is technical evidence for disaster-recovery drills, not by itself SOC 2 / HIPAA / ISO 27001 certification.
 6. **One write lease for all writers (Cloud VFS):** see the next section.
 7. **Forked processes (Cloud VFS):** Puma with several workers, `gunicorn --preload`, `multiprocessing` and Solid Queue fork after the app has been loaded. The child starts with nothing open, no write lease and nothing waiting. Commits that waited at the fork are uploaded by the parent, once. In the child, a connection from before the fork returns an error. That holds whatever LiteBucket's own threads are doing at that moment (`test_fork.py`, `tests/fork.rs`, the tests in `sync.rs`). **Not covered:** a thread of the parent that is inside SQLite at the fork, which includes waiting for a locked database. SQLite's own locks then stay locked in the child, and it can wait for them forever. That's the same without LiteBucket.
+8. **A delete with a condition protects nothing on MinIO:** it ignores `If-Match` on `DeleteObject` and `DeleteObjects`, says "done" (204, `Deleted`), and deletes the file also if it is another one by now (tested with RELEASE.2025-10-15T17-29-55Z). RustFS 1.1.0 and SeaweedFS 4.59 refuse it. LiteBucket never sends such a delete, and nothing here may rely on one.
 
 ## 3. All Writers of a Database Must Use the Write Lease
 

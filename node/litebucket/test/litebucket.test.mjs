@@ -701,8 +701,9 @@ test('Only replace_larger_backup: true replaces a backup by a much smaller datab
   }
   const { said, saved } = await replicate(prefix, { replace_larger_backup: true });
   assert.equal(saved, 1);
-  assert.equal(said.length, 1, said.join('\n'));
+  assert.equal(said.length, 2, said.join('\n'));
   assert.ok(said[0].includes('"replace_larger_backup" (--force-overwrite) is on'), said[0]);
+  assert.ok(said[1].includes('THIS BACKUP IS BEING REPLACED') && said[1].includes(`litebucket pull --prefix '${prefix}' --txid `), said[1]);
 });
 
 test('replace_larger_backup counts for every database of the start, and keeps the key of each tenant', () => {

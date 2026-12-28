@@ -40,7 +40,7 @@ use crate::ltx::{
     BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
     decode_ltx_pages_with_key, encode_chunk_commit_ltx, encode_ltx_entries_with_key, page_checksum,
 };
-use crate::ops::{discover_remote_head_with_store, list_own_files_after};
+use crate::ops::{discover_remote_head_with_store, in_quotes, list_own_files_after};
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 use crate::side_files::SideFiles;
 use crate::sync::Mutex;
@@ -119,6 +119,10 @@ fn file_and_folder(path: &Path) -> Option<String> {
     let real = real_path(path);
     let name = |part: Option<&std::ffi::OsStr>| part.unwrap_or_default().to_string_lossy().into_owned();
     Some(format!("{}/{}", name(real.parent().and_then(Path::file_name)), name(real.file_name())))
+}
+
+fn quoted_path(path: &Path) -> String {
+    in_quotes(&std::path::absolute(path).unwrap_or(path.into()).display().to_string())
 }
 
 /// Optional mutation-testing hooks for [`WalReplicator`] (always all-false in production).
@@ -202,6 +206,10 @@ pub struct WalReplicatorConfig {
     /// else was faster, that is [`VfsError::Fenced`].
     #[doc(hidden)]
     pub only_a_new_name: bool,
+    /// For the command of a refusal, which somebody may paste hours later: if the database isn't refused (any more), it uploads nothing.
+    /// Its upload would fence the replicator that has it by then.
+    #[doc(hidden)]
+    pub only_if_refused: bool,
     /// How long to wait at least between two looks at the backup (default: a minute). For tests.
     #[doc(hidden)]
     pub look_every: Option<std::time::Duration>,
@@ -222,6 +230,7 @@ impl Default for WalReplicatorConfig {
             async_compact: false,
             program: None,
             only_a_new_name: false,
+            only_if_refused: false,
             look_every: None,
         }
     }
@@ -245,6 +254,7 @@ impl WalReplicatorConfig {
             async_compact: true,
             program: None,
             only_a_new_name: false,
+            only_if_refused: false,
             look_every: None,
         }
     }
@@ -703,6 +713,21 @@ fn write_persisted_position_atomic(pos_path: &Path, pos: &PersistedWalPosition) 
     Ok(())
 }
 
+/// On a full disk, or in a folder that nobody may write to, there is no place for a new file, but the old one has its own. An old position
+/// would look like an older state of the database at the next start. If this is cut off halfway, there is none: it doesn't parse.
+fn overwrite_persisted_position(pos_path: &Path, pos: &PersistedWalPosition) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(pos)?;
+    // raw open: our own state file.
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+    let mut f = opts.open(pos_path)?;
+    f.write_all(&bytes)?;
+    f.set_len(bytes.len() as u64)?;
+    f.sync_all()
+}
+
 fn read_persisted_position(pos_path: &Path) -> Option<PersistedWalPosition> {
     let meta = std::fs::symlink_metadata(pos_path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -990,7 +1015,6 @@ struct AboutBroken {
 
 impl AboutBroken {
     fn lines(&self, missing: &str, now: &str) -> [String; 3] {
-        let quoted = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
         // SQLite keeps the newest rows beside the real file, not beside a link to it.
         let path = self.db_path.canonicalize().or_else(|_| std::path::absolute(&self.db_path)).unwrap_or(self.db_path.clone());
         let prefix = self.prefix.trim_matches('/');
@@ -999,11 +1023,11 @@ impl AboutBroken {
         let copy = match self.program.as_ref().filter(|_| !prefix.contains('=')) {
             Some(program) => {
                 let encrypted = if self.encrypted { " --encrypted" } else { "" };
-                let key_id = self.tenant_key_id.as_ref().map(|id| format!(" --tenant-key-id {}", quoted(id))).unwrap_or_default();
+                let key_id = self.tenant_key_id.as_ref().map(|id| format!(" --tenant-key-id {}", in_quotes(id))).unwrap_or_default();
                 format!(
                     "make a safe copy now, everything can keep running: {} safe-copy{encrypted}{key_id} --db {}",
-                    quoted(&program.display().to_string()),
-                    quoted(&format!("{path}={prefix}-copy-{now}")),
+                    in_quotes(&program.display().to_string()),
+                    in_quotes(&format!("{path}={prefix}-copy-{now}")),
                 )
             }
             None => format!("make a safe copy of {path} now, everything can keep running. There is no command for it here, but the README has one"),
@@ -1149,6 +1173,13 @@ pub struct WalReplicator {
     looking: Arc<AtomicBool>,
     /// Telemetry counters for testing & observability.
     full_sync_count: u64,
+    /// The commit of the backup that this database was too small for, the last one that a smaller database has replaced, and how often
+    /// that was.
+    refused_at: u64,
+    replaced: u64,
+    takeovers: u64,
+    /// This start has found the position of an earlier commit than the last one in the backup.
+    behind: Option<u64>,
     delta_reset_sync_count: u64,
     checkpoint_count: u64,
     compaction_count: u64,
@@ -1250,6 +1281,10 @@ impl WalReplicator {
             standstill: Standstill { looks: Standstill::LOOKS - 1, ..Default::default() },
             looking: Arc::default(),
             full_sync_count: 0,
+            refused_at: 0,
+            replaced: 0,
+            takeovers: 0,
+            behind: None,
             delta_reset_sync_count: 0,
             checkpoint_count: 0,
             compaction_count: 0,
@@ -1308,6 +1343,100 @@ impl WalReplicator {
 
     pub fn full_sync_count(&self) -> u64 {
         self.full_sync_count
+    }
+
+    /// How often a smaller or older database, or one that had been refused, has taken the place of the backup.
+    pub fn takeovers(&self) -> u64 {
+        self.takeovers
+    }
+
+    /// What to do if the refused database is the right one, for this one only. `--force-overwrite` for a whole start counts for all databases
+    /// of the process, and after a lost disk several are refused at once.
+    fn how_to_keep_the_local_one(&self) -> String {
+        // `replicate` takes everything after the first `=` for the name.
+        let Some(program) = self.config.program.as_ref().filter(|_| !self.db_path.display().to_string().contains('=')) else {
+            return "upload only this one with the `litebucket` program: the README has the command".into();
+        };
+        let mut options = self.tenant_key_id.as_ref().map(|id| format!(" --tenant-key-id {}", in_quotes(id))).unwrap_or_default();
+        // Its own line says until when the old state stays, but the running one deletes it.
+        options += &format!(" --retain-hours {}", self.config.retain_duration_secs / 3600);
+        if self.config.passive_shadow {
+            options += " --passive";
+        }
+        // Otherwise the running one doesn't find the new position.
+        if let Some(dir) = &self.config.position_dir {
+            options += &format!(" --state-dir {}", quoted_path(dir));
+        }
+        format!(
+            "this uploads only this one, and everything can keep running: {} replicate --once --force-overwrite --only-if-refused{options} --db {}",
+            in_quotes(&program.display().to_string()),
+            in_quotes(&format!("{}={}", self.db_path.display(), self.prefix.trim_matches('/')))
+        )
+    }
+
+    fn is_not_refused(&self) -> VfsError {
+        VfsError::S3(S3Error::Config(format!(
+            "'{}' isn't refused any more, so nothing was uploaded. A `replicate` that is running goes on with it by itself",
+            self.prefix
+        )))
+    }
+
+    /// A smaller or older database takes the place of the backup, or one that had been refused before. It can be the right one, or the empty
+    /// one of a new server, or the one of a server that was put back to the state of yesterday. Nobody asks for what they don't know, so this says it on stderr, with the finished command for the old state. It does so
+    /// before the upload: whoever is killed right after that can't say it any more, and the next start sees nothing special.
+    ///
+    /// The file that was uploaded last is its own, also if a VACUUM has made it a little smaller.
+    fn say_if_it_takes_over(&mut self, pages: u32, same_file: bool) {
+        let (old, old_pages) = (self.current_txid, self.last_commit_pages);
+        let is_smaller = pages < if same_file { old_pages / 2 } else { old_pages };
+        // Both are 0 without a backup. And nobody can fetch one that can't be restored.
+        if self.begin_anew_after.is_some() || old == self.replaced || !(is_smaller || old == self.refused_at || self.behind.is_some()) {
+            return;
+        }
+        (self.replaced, self.takeovers) = (old, self.takeovers + 1);
+        say_on_stderr(&self.about_the_takeover(pages), Instant::now() + std::time::Duration::from_secs(1));
+    }
+
+    fn about_the_takeover(&self, pages: u32) -> String {
+        let (old, old_pages) = (self.current_txid, self.last_commit_pages);
+        let prefix = self.prefix.trim_matches('/');
+        let page_size = read_db_header(&self.db_path).map_or(4096, |(header, _)| page_size_of(&header));
+        let kb = |pages: u32| u64::from(pages) * u64::from(page_size) / 1024;
+        let program = self.config.program.as_ref().map_or("litebucket".into(), |program| in_quotes(&program.display().to_string()));
+        let key_id = self.tenant_key_id.as_ref().map(|id| format!(" --tenant-key-id {}", in_quotes(id))).unwrap_or_default();
+        let copy = in_quotes(&format!("{}.txid-{old}", self.db_path.display()));
+        let command = format!("{program} pull --prefix {}{key_id} --txid {old} -o {copy}", in_quotes(prefix));
+        let path = quoted_path(&self.db_path);
+        let (what, if_wrong, one) = match self.behind {
+            Some(at) => {
+                let header = self.store.get_range(&format!("{}ltx/{old:016x}.ltx", prefix_slash(prefix)), 0, LTX_HEADER_SIZE as u64 - 1);
+                let time = header.ok().and_then(|raw| chrono::DateTime::from_timestamp_millis(LtxHeader::decode(&raw).ok()?.timestamp_ms));
+                (
+                    format!(
+                        "THIS BACKUP IS BEING REPLACED by an older state of the same database: {path} stands at number {at}, the backup at {old}{}",
+                        time.map(|time| time.format(", from %Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default()
+                    ),
+                    format!(
+                        "If this server was put back to an older state on purpose, or {} couldn't be written, that's fine. If not",
+                        quoted_path(&self.position_file_path())
+                    ),
+                    "newer",
+                )
+            }
+            None => (
+                format!("THIS BACKUP IS BEING REPLACED by a smaller or new database: {path}. It has {} KB, the old one had {} KB", kb(pages), kb(old_pages)),
+                "If that is wrong".into(),
+                "old",
+            ),
+        };
+        match chrono::TimeDelta::try_seconds(self.config.retain_duration_secs as i64).filter(|kept| kept.num_seconds() > 0) {
+            Some(kept) => format!(
+                "{prefix}: {what}. {if_wrong}, stop the app. Until {}, this fetches the {one} one as it was at its last commit, and \
+                 everything can keep running: {command}",
+                (Utc::now() + kept).format("%Y-%m-%d %H:%M UTC")
+            ),
+            None => format!("{prefix}: FETCH THE {} ONE NOW if you need it, the next cleanup deletes it: {command}. {what}", one.to_uppercase()),
+        }
     }
 
     pub fn delta_reset_sync_count(&self) -> u64 {
@@ -1445,7 +1574,7 @@ impl WalReplicator {
             wal_file: which_file(&wal_path_for(&self.db_path)),
             whose: file_and_folder(&self.db_path),
         };
-        if let Err(e) = write_persisted_position_atomic(&pos_path, &pos) {
+        if let Err(e) = write_persisted_position_atomic(&pos_path, &pos).or_else(|e| overwrite_persisted_position(&pos_path, &pos).map_err(|_| e)) {
             tracing::warn!(
                 prefix = %self.prefix,
                 path = %self.db_path.display(),
@@ -1473,6 +1602,14 @@ impl WalReplicator {
                 "somebody else uses this name by now, so it can't be told whether this copy counts. Nothing of theirs was changed".into(),
             ))),
         }
+    }
+
+    /// Whether nothing at all has happened to the database since this position.
+    fn stands_at(&self, pos: &PersistedWalPosition, wal_path: &Path) -> bool {
+        file_stamp(&self.db_path) == pos.main_mtime_nanos.zip(pos.main_len)
+            && read_wal_header_and_len(wal_path).is_none_or(|(now, _)| {
+                pos.wal_header.as_ref() == Some(&now) && committed_wal_frames(&self.db_path).is_ok_and(|frames| frames == pos.synced_wal_frames)
+            })
     }
 
     fn try_hydrate_from_persisted_position(
@@ -2062,6 +2199,7 @@ impl WalReplicator {
             && wal_empty_now
             && file_stamp(&self.db_path) == landed.next_main_stamp;
         self.restarted_wal = None;
+        self.behind = None;
         self.txids_since_compact += 1;
         if landed.is_full_sync {
             self.full_sync_count += 1;
@@ -2313,24 +2451,33 @@ impl WalReplicator {
             match discover_remote_head_with_store(&self.store, &self.prefix, self.encryption_key.as_ref()) {
                 Ok(Some(_)) if self.config.only_a_new_name => return Err(VfsError::Fenced),
                 Ok(Some((txid, commit_pages, cannot_be_restored))) => {
+                    // Too many open files, or half a file. The next pass has to compare, not to go on.
+                    let Some(local_pages) = local_db_committed_pages(&self.db_path, &wal_path) else {
+                        return Err(VfsError::S3(S3Error::Config(format!(
+                            "'{}' can't be read now, so nothing of it is uploaded. The next pass looks again",
+                            self.db_path.display()
+                        ))));
+                    };
                     // Cold-start anti-clobber guard: refuse to silently overwrite a populated
                     // remote production DB with a brand-new tiny/empty local SQLite file (e.g.
                     // fresh migrations before restore, or accidental dev laptop run).
-                    if !self.config.allow_destructive_shrink
-                        && txid >= 1
-                        && commit_pages >= 8
-                        && let Some(local_pages) = local_db_committed_pages(&self.db_path, &wal_path)
-                    {
-                        let fresh_vs_populated =
-                            local_pages <= 64 && local_pages.saturating_mul(4) < commit_pages;
-                        let tx1_tiny_vs_populated =
-                            txid == 1 && local_pages <= 16 && local_pages < commit_pages;
-                        if fresh_vs_populated || tx1_tiny_vs_populated {
-                            return Err(VfsError::S3(S3Error::Config(format!(
-                                "refusing to overwrite populated remote DB '{}' (txid={}, {} pages) with tiny/empty local DB ({} pages). That lasts only until the local DB has grown, past 64 pages at the latest: then it replaces the backup. So stop the app at once. To get the backup back, move the local file away together with its -wal, -shm and -litebucket-pos.json: the next start restores it, unless the app creates it again first (in tenants_dir, pull it yourself). If the local DB is the right one, start once with replace_larger_backup: true (start_replicator, startReplicator) or --force-overwrite (command line), then take it out again. That counts for ALL databases and tenants of this process, so start it with only this one database (--db)",
-                                self.prefix, txid, commit_pages, local_pages
-                            ))));
-                        }
+                    let fresh_vs_populated = local_pages <= 64 && local_pages.saturating_mul(4) < commit_pages;
+                    let tx1_tiny_vs_populated = txid == 1 && local_pages <= 16 && local_pages < commit_pages;
+                    let is_refused = txid >= 1 && commit_pages >= 8 && (fresh_vs_populated || tx1_tiny_vs_populated);
+                    if self.config.only_if_refused && !is_refused {
+                        return Err(self.is_not_refused());
+                    }
+                    if is_refused && !self.config.allow_destructive_shrink {
+                        self.refused_at = txid;
+                        return Err(VfsError::S3(S3Error::Config(format!(
+                            "refusing to overwrite populated remote DB '{}' (txid={txid}, {commit_pages} pages) with tiny/empty local DB \
+                             ({local_pages} pages). That lasts only until the local DB has grown, past 64 pages at the latest: then it \
+                             replaces the backup. So stop the app at once. To get the backup back, stop the replicator, too, move the local \
+                             file away together with its -wal, -shm and -litebucket-pos.json, and start again (in tenants_dir or with \
+                             --passive, pull it yourself). If the local DB is the right one, {}",
+                            self.prefix,
+                            self.how_to_keep_the_local_one()
+                        ))));
                     }
                     // It can't be opened right now, for example because too many files are open. That says nothing about the position, but
                     // it would look wrong, and the whole database would go up. The next pass looks again.
@@ -2340,13 +2487,24 @@ impl WalReplicator {
                     }
                     self.current_txid = txid;
                     self.last_commit_pages = commit_pages;
-                    let last = read_persisted_position(&self.position_file_path()).filter(|pos| pos.txid == txid && pos.prefix == self.prefix.trim_matches('/'));
+                    let last = read_persisted_position(&self.position_file_path()).filter(|pos| pos.prefix == self.prefix.trim_matches('/'));
+                    // Whoever is killed right after an upload is behind by one as well. But then the file has that commit.
+                    let is_behind = |pos: &PersistedWalPosition| pos.txid + 1 < txid || (pos.txid < txid && self.stands_at(pos, &wal_path));
+                    self.behind = last.as_ref().filter(|pos| is_behind(pos)).map(|pos| pos.txid);
+                    // If this start is killed after its upload as well, the next one is behind by two. So note that this commit was ours, but
+                    // no place in the file, and not which file: nobody has compared that.
+                    if let Some(pos) = last.as_ref().filter(|pos| pos.txid < txid && self.behind.is_none() && self.config.persist_position) {
+                        let ours = PersistedWalPosition { txid, main_mtime_nanos: None, file: Some((0, 0)), ..pos.clone() };
+                        let _ = write_persisted_position_atomic(&self.position_file_path(), &ours);
+                    }
+                    let last = last.filter(|pos| pos.txid == txid);
                     let same_wal = last.as_ref().is_some_and(|pos| is_the_same_wal(pos, &wal_path));
                     self.file = last.and_then(|pos| pos.file.or(self.found));
                     self.maybe_another = !self.try_hydrate_from_persisted_position(txid, commit_pages, &wal_path, header) && !same_wal;
                     self.try_load_page_hashes(txid, commit_pages);
                     self.begin_anew_after = cannot_be_restored.then_some(txid);
                 }
+                Ok(None) | Err(VfsError::S3(S3Error::NotFound(_))) if self.config.only_if_refused => return Err(self.is_not_refused()),
                 Ok(None) | Err(VfsError::S3(S3Error::NotFound(_))) => {}
                 Err(VfsError::S3(S3Error::Status {
                     status: 404,
@@ -2984,6 +3142,7 @@ impl WalReplicator {
         let compute_hashes_in_full_path = self.config.passive_shadow && precomputed_hashes.is_none();
         let mut built_hashes: Option<Vec<[u8; 16]>> = precomputed_hashes;
         let pre_upload_stamp;
+        let same_file = self.file == which_file(&self.db_path);
         let bytes_uploaded = if commit_pages <= chunk_pages && self.begin_anew_after.is_none() {
             let entries = snapshot.read_pages(1, commit_pages)?;
             if compute_hashes_in_full_path {
@@ -2998,13 +3157,14 @@ impl WalReplicator {
             // If this isn't the file that was uploaded last, it can be another database, which takes the place of the backup. Cleanup never
             // merges anything with a snapshot, so the state before it can be restored for as long as the retention says. A large database
             // goes up in pieces anyway, and nothing is merged with those either.
-            let goes_on = || {
-                self.file == which_file(&self.db_path)
-                    && (!self.maybe_another || self.has_the_last_pages_of_the_backup(&entries).unwrap_or(false))
-            };
-            let replaces = self.current_txid > 0 && self.config.retain_duration_secs > 0 && !goes_on();
+            let goes_on = || same_file && (!self.maybe_another || self.has_the_last_pages_of_the_backup(&entries).unwrap_or(false));
+            let replaces = self.current_txid > 0 && !goes_on();
+            // Only then does the old state stay, and the line can say until when.
+            if replaces {
+                self.say_if_it_takes_over(commit_pages, same_file);
+            }
             let ltx_bytes = encode_ltx_entries_with_key(
-                if replaces { LTX_FLAG_SNAPSHOT } else { LTX_FLAG_INCREMENTAL },
+                if replaces && self.config.retain_duration_secs > 0 { LTX_FLAG_SNAPSHOT } else { LTX_FLAG_INCREMENTAL },
                 page_size as u32,
                 commit_pages,
                 target_txid,
@@ -3049,6 +3209,10 @@ impl WalReplicator {
             // even on multi-GB live DBs!), emit 1-RTT `.lbp` boot_pack + `hot_page_ranges`, then
             // atomically commit `LTX_FLAG_CHUNK_COMMIT` via `If-None-Match: *` (412 fenced!).
             let hotlist_enabled = hotlist_enabled_from_env();
+            // Here the old state stays anyway.
+            if !same_file || self.maybe_another {
+                self.say_if_it_takes_over(commit_pages, same_file);
+            }
             let total_chunks = commit_pages.div_ceil(chunk_pages);
             let mut chunks = Vec::with_capacity(total_chunks as usize);
             let mut total_uploaded = 0usize;
@@ -3363,6 +3527,7 @@ impl WalReplicator {
             && file_stamp(&self.db_path) == pre_upload_stamp;
         self.restarted_wal = None;
         self.maybe_another = false;
+        self.behind = None;
         self.full_sync_count += 1;
         self.txids_since_compact += 1;
         if let Some(hashes) = built_hashes
@@ -4336,6 +4501,7 @@ impl WalReplicatorPool {
             pool: self.snapshot(),
             total_bytes_uploaded: self.total_bytes_uploaded,
             total_full_syncs: sum(WalReplicator::full_sync_count),
+            total_takeovers: sum(WalReplicator::takeovers),
             total_resumed: sum(WalReplicator::resumed_from_position_count),
             total_tail_flushes: sum(WalReplicator::checkpoint_tail_flushes),
             total_standstills: sum(|rep| rep.standstill.whole_uploads),
@@ -4370,6 +4536,7 @@ pub struct ReplicatePoolStatus {
     pool: ReplicatePoolSnapshot,
     total_bytes_uploaded: u64,
     total_full_syncs: u64,
+    total_takeovers: u64,
     total_resumed: u64,
     total_tail_flushes: u64,
     total_standstills: u64,
@@ -4405,7 +4572,7 @@ impl ReplicatePoolStatus {
     /// Render Prometheus metrics (`text/plain; version=0.0.4`) for Gear 1 WAL replication.
     pub fn prometheus_metrics(&self) -> String {
         let mut out = String::with_capacity(2048);
-        let Self { total_full_syncs, total_resumed, total_tail_flushes, total_standstills, .. } = self;
+        let Self { total_full_syncs, total_takeovers, total_resumed, total_tail_flushes, total_standstills, .. } = self;
         let lag = self.lag_seconds();
 
         out.push_str("# HELP litebucket_wal_active_databases Number of active SQLite databases tracked by Gear 1 replicator\n");
@@ -4455,6 +4622,9 @@ impl ReplicatePoolStatus {
         out.push_str(&format!(
             "litebucket_wal_full_syncs_total {total_full_syncs}\n"
         ));
+        out.push_str("# HELP litebucket_wal_takeovers_total How often a smaller, new or older database has replaced a backup. stderr says which one, and how to fetch the old state\n");
+        out.push_str("# TYPE litebucket_wal_takeovers_total counter\n");
+        out.push_str(&format!("litebucket_wal_takeovers_total {total_takeovers}\n"));
         out.push_str("# HELP litebucket_wal_resumed_positions_total Total incremental cold restarts hydrated from persisted WAL position\n");
         out.push_str("# TYPE litebucket_wal_resumed_positions_total counter\n");
         out.push_str(&format!(
@@ -4554,6 +4724,15 @@ mod tests {
         on_its_way: RwLock<Objects>,
         no_answer: AtomicBool,
         no_credentials: AtomicBool,
+        takes_no_commits: AtomicBool,
+    }
+
+    impl MemStore {
+        /// What is on its way, although its sender has given up.
+        fn arrives(&self) {
+            assert!(!self.on_its_way.read().is_empty());
+            self.objs.write().append(&mut self.on_its_way.write());
+        }
     }
 
     impl BlockingObjectStore for MemStore {
@@ -4587,8 +4766,11 @@ mod tests {
             if self.no_credentials.load(Ordering::Relaxed) {
                 return Err(S3Error::Config("credential fetch failed".into()));
             }
-            if self.no_answer.swap(false, Ordering::Relaxed) {
+            if key.contains("/ltx/") && self.no_answer.swap(false, Ordering::Relaxed) {
                 self.on_its_way.write().insert(key.into(), (body, "\"late\"".into()));
+                return Err(S3Error::Config("no answer".into()));
+            }
+            if self.takes_no_commits.load(Ordering::Relaxed) && key.contains("/ltx/") {
                 return Err(S3Error::Config("no answer".into()));
             }
             let mut g = self.objs.write();
@@ -6210,15 +6392,15 @@ mod tests {
         );
         for part in [
             "only until the local DB has grown, past 64 pages at the latest: then it replaces the backup. So stop the app at once",
-            // Not "delete": the app may have written rows that are nowhere else.
-            "move the local file away together with its -wal, -shm and -litebucket-pos.json: the next start restores it, \
-             unless the app creates it again first",
-            "start once with replace_larger_backup: true (start_replicator, startReplicator) or --force-overwrite \
-             (command line), then take it out again. That counts for ALL databases and tenants of this process, so start it \
-             with only this one database (--db)",
+            // Not "delete": the app may have written rows that are nowhere else. A start restores nothing in the last two.
+            "stop the replicator, too, move the local file away together with its -wal, -shm and -litebucket-pos.json, and start again \
+             (in tenants_dir or with --passive, pull it yourself)",
+            "If the local DB is the right one, upload only this one with the `litebucket` program: the README has the command",
         ] {
             assert!(err.to_string().contains(part), "{err}");
         }
+        // They count for all databases of the process.
+        assert!(!err.to_string().contains("force-overwrite") && !err.to_string().contains("replace_larger_backup"), "{err}");
         // Must KEEP refusing on subsequent retries too!
         assert!(rogue.sync_once().is_err());
 
@@ -7262,6 +7444,392 @@ mod tests {
         );
 
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// About one page for each row.
+    fn rows(file: &Path, rows: usize) -> Connection {
+        let c = open_local_sqlite(file).unwrap();
+        c.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS t (x)").unwrap();
+        for _ in 0..rows {
+            c.execute("INSERT INTO t VALUES (hex(randomblob(1500)))", []).unwrap();
+        }
+        c
+    }
+
+    /// Who is meant by the line, and who isn't.
+    #[test]
+    fn a_smaller_or_refused_database_that_takes_over_is_counted_once() {
+        let start = |store: &Arc<MemStore>, file: &Path, force: bool| {
+            let config = WalReplicatorConfig { allow_destructive_shrink: force, ..Default::default() };
+            WalReplicator::with_config(store.clone(), file, "t", None, config)
+        };
+        // Rows that the new server has at the first look, whether it is forced, rows that come later, and how often it is said.
+        for (at_first, force, later, said) in [
+            (30, false, 0, 1),
+            (1, true, 0, 1),
+            (1, false, 30, 1),
+            // Larger than the backup at once. The refusal before it is the only sign that it is another one.
+            (1, false, 90, 1),
+            (60, false, 5, 0),
+            (90, false, 0, 0),
+        ] {
+            let dir = std::env::temp_dir().join(format!("lb-takeover-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (store, old, new) = (Arc::new(MemStore::default()), dir.join("old"), dir.join("new"));
+            let app = rows(&old, 60);
+            let mut there = start(&store, &old, false);
+            there.sync_once().unwrap();
+            // The first backup replaces nothing. And a database that shrinks while it is watched, or beside its position, is its own.
+            app.execute_batch("DELETE FROM t WHERE rowid > 50; VACUUM").unwrap();
+            there.sync_once().unwrap();
+            assert_eq!(there.takeovers(), 0);
+            drop((app, there));
+
+            let _app = rows(&new, at_first);
+            let mut r = start(&store, &new, force);
+            let refused = r.sync_once().is_err();
+            assert_eq!(refused, at_first == 1 && !force);
+            drop(rows(&new, later));
+            // An upload that fails is tried again, without another line.
+            store.takes_no_commits.store(true, Ordering::Relaxed);
+            for _ in 0..3 {
+                assert!(r.sync_once().is_err() || (!refused && later == 0));
+            }
+            store.takes_no_commits.store(false, Ordering::Relaxed);
+            r.sync_once().unwrap();
+            drop(rows(&new, 1));
+            r.sync_once().unwrap();
+            assert_eq!(r.takeovers(), said, "{at_first} rows, forced: {force}, then {later}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A server that was put back to the disk of yesterday, or an old one that is started again. Its position says so. Everybody else who has
+    /// a position is on time, or behind by the commit that they were killed after.
+    #[test]
+    fn a_database_that_is_behind_its_backup_is_said() {
+        let start = |store: &Arc<MemStore>, file: &Path| WalReplicator::new(store.clone(), file, "t", None);
+        // Commits of another server since, what has happened to the file or its position, and whether it is said.
+        type Then = fn(&Arc<MemStore>, &Path);
+        fn an_own_commit(store: &Arc<MemStore>, file: &Path) {
+            let old = std::fs::read(wal_pos_path_for(file)).unwrap();
+            // Whoever is killed closes nothing.
+            std::mem::forget(rows(file, 1));
+            WalReplicator::new(store.clone(), file, "t", None).sync_once().unwrap();
+            std::fs::write(wal_pos_path_for(file), old).unwrap();
+        }
+        /// The first start uploads it once more, and is killed as well before it can note that.
+        fn an_own_commit_and_another_kill(store: &Arc<MemStore>, file: &Path) {
+            an_own_commit(store, file);
+            store.no_answer.store(true, Ordering::Relaxed);
+            WalReplicator::new(store.clone(), file, "t", None).sync_once().unwrap_err();
+            store.arrives();
+        }
+        let cases: [(&str, usize, Then, bool); 10] = [
+            ("an ordinary start", 0, |_, _| {}, false),
+            ("written without a replicator", 0, |_, file| drop(rows(file, 3)), false),
+            ("killed right after an upload", 0, an_own_commit, false),
+            ("killed twice in a row", 0, an_own_commit_and_another_kill, false),
+            ("yesterday", 40, |_, _| {}, true),
+            ("yesterday, one commit ago", 1, |_, _| {}, true),
+            ("yesterday, and the app has written since", 40, |_, file| drop(rows(file, 3)), true),
+            ("yesterday, copied without the time", 40, |_, file| File::open(file).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap(), true),
+            ("no position", 40, |_, file| std::fs::remove_file(wal_pos_path_for(file)).unwrap(), false),
+            ("the position is about another backup", 40, |_, file| {
+                let pos = std::fs::read_to_string(wal_pos_path_for(file)).unwrap();
+                std::fs::write(wal_pos_path_for(file), pos.replace("\"prefix\":\"t\"", "\"prefix\":\"other\"")).unwrap();
+            }, false),
+        ];
+        for journal in ["WAL", "DELETE"] {
+            for (what, commits, then, said) in cases {
+                let dir = std::env::temp_dir().join(format!("lb-behind-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let (store, old, other) = (Arc::new(MemStore::default()), dir.join("old"), dir.join("other"));
+                let app = rows(&old, 20);
+                app.execute_batch(&format!("PRAGMA journal_mode = {journal}")).unwrap();
+                let mut r = start(&store, &old);
+                r.sync_once().unwrap();
+                app.execute("INSERT INTO t VALUES (1)", []).unwrap();
+                r.sync_once().unwrap();
+                // The app is stopped first, so nothing changes the file after the last look.
+                drop((app, r));
+                if commits > 0 {
+                    crate::vfs::pull_sqlite_file_for_replication(store.clone(), "t", &other, None).unwrap();
+                    let (app, mut r) = (rows(&other, 0), start(&store, &other));
+                    for _ in 0..commits {
+                        app.execute("INSERT INTO t VALUES (2)", []).unwrap();
+                        r.sync_once().unwrap();
+                    }
+                }
+                then(&store, &old);
+                let mut r = start(&store, &old);
+                r.sync_once().unwrap();
+                assert_eq!(r.takeovers(), u64::from(said), "{what}, {journal}");
+                // It is the newest one now.
+                drop(rows(&old, 1));
+                r.sync_once().unwrap();
+                assert_eq!(r.takeovers(), u64::from(said), "{what}, {journal}, and the next commit");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// The note after the first kill says that the commit was ours. It must not say that nothing else can have happened to the file.
+    #[test]
+    fn after_a_kill_the_old_state_stays() {
+        let dir = std::env::temp_dir().join(format!("lb-killed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, file) = (Arc::new(MemStore::default()), dir.join("app"));
+        let start = || {
+            let config = WalReplicatorConfig { retain_duration_secs: 24 * 3600, ..Default::default() };
+            WalReplicator::with_config(store.clone(), &file, "t", None, config)
+        };
+        let app = rows(&file, 20);
+        // It has as many pages afterwards, so only the note says that the place is lost.
+        let commit = || app.execute("UPDATE t SET x = hex(randomblob(1500)) WHERE rowid = 3", []).unwrap();
+        start().sync_once().unwrap();
+        let before = std::fs::read(wal_pos_path_for(&file)).unwrap();
+        commit();
+        start().sync_once().unwrap();
+        std::fs::write(wal_pos_path_for(&file), before).unwrap();
+        commit();
+        store.takes_no_commits.store(true, Ordering::Relaxed);
+        start().sync_once().unwrap_err();
+        store.takes_no_commits.store(false, Ordering::Relaxed);
+        start().sync_once().unwrap();
+        let commit = store.get_object("t/ltx/0000000000000003.ltx").unwrap().body;
+        assert_eq!(LtxHeader::decode(&commit).unwrap().flags & LTX_FLAG_SNAPSHOT, LTX_FLAG_SNAPSHOT);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first whole upload of an older state arrives, but its answer doesn't. The next one replaces our own state, not the newer one.
+    #[test]
+    fn a_takeover_without_an_answer_is_said_once() {
+        let dir = std::env::temp_dir().join(format!("lb-no-answer-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, old, other) = (Arc::new(MemStore::default()), dir.join("old"), dir.join("other"));
+        let start = |file: &Path| {
+            let config = WalReplicatorConfig { snapshot_chunk_pages: 8, ..Default::default() };
+            WalReplicator::with_config(store.clone(), file, "t", None, config)
+        };
+        // Then each commit is a whole upload.
+        let app = rows(&old, 30);
+        app.execute_batch("PRAGMA journal_mode = DELETE").unwrap();
+        start(&old).sync_once().unwrap();
+        crate::vfs::pull_sqlite_file_for_replication(store.clone(), "t", &other, None).unwrap();
+        let (newer, mut r) = (rows(&other, 0), start(&other));
+        for _ in 0..3 {
+            newer.execute("INSERT INTO t VALUES (2)", []).unwrap();
+            r.sync_once().unwrap();
+        }
+        let mut r = start(&old);
+        store.no_answer.store(true, Ordering::Relaxed);
+        r.sync_once().unwrap_err();
+        store.arrives();
+        for _ in 0..2 {
+            app.execute("INSERT INTO t VALUES (1)", []).unwrap();
+            r.sync_once().unwrap();
+        }
+        assert_eq!(r.takeovers(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--once` from cron: the app has closed its database, so its place in the WAL is gone. After a VACUUM, most pages are others.
+    #[test]
+    fn a_vacuum_between_two_starts_is_said_only_if_little_is_left() {
+        for (pieces, left, said) in [(0, 50, 0), (8, 50, 0), (0, 20, 1), (8, 20, 1)] {
+            let dir = std::env::temp_dir().join(format!("lb-vacuum-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (store, file) = (Arc::new(MemStore::default()), dir.join("app"));
+            let once = || {
+                let config = WalReplicatorConfig { retain_duration_secs: 24 * 3600, snapshot_chunk_pages: pieces, ..Default::default() };
+                let mut r = WalReplicator::with_config(store.clone(), &file, "t", None, config);
+                r.sync_once().unwrap();
+                r.takeovers()
+            };
+            drop(rows(&file, 60));
+            assert_eq!(once(), 0);
+            rows(&file, 0).execute_batch(&format!("DELETE FROM t WHERE rowid <= {}; VACUUM", 60 - left)).unwrap();
+            assert_eq!(once(), said, "{left} of 60 rows left, {pieces} pages in a piece");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Here no new file can be created beside the database, because its name would be too long. On a full disk, the reason is another one.
+    #[test]
+    fn a_position_is_saved_where_no_new_file_can_be() {
+        let dir = std::env::temp_dir().join(format!("lb-full-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, file) = (Arc::new(MemStore::default()), dir.join("a".repeat(230)));
+        let at = || read_persisted_position(&wal_pos_path_for(&file)).map(|pos| pos.txid);
+        let app = rows(&file, 5);
+        let mut r = WalReplicator::new(store.clone(), &file, "t", None);
+        r.sync_once().unwrap();
+        assert_eq!(at(), None, "it can be created after all");
+        // Longer than ours, so the rest has to go.
+        std::fs::write(wal_pos_path_for(&file), "x".repeat(5000)).unwrap();
+        for txid in 2..5 {
+            app.execute("INSERT INTO t VALUES (1)", []).unwrap();
+            r.sync_once().unwrap();
+            assert_eq!(at(), Some(txid));
+        }
+        // The next start goes on where this one was.
+        drop(r);
+        app.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        let mut r = WalReplicator::new(store.clone(), &file, "t", None);
+        r.sync_once().unwrap();
+        assert_eq!((r.current_txid(), r.full_sync_count(), r.takeovers()), (5, 0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The command of a refusal, pasted hours later. By then, the running replicator has the database, and must not be fenced.
+    #[test]
+    fn the_command_of_a_refusal_uploads_only_what_is_refused() {
+        let dir = std::env::temp_dir().join(format!("lb-only-refused-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, old, new) = (Arc::new(MemStore::default()), dir.join("old"), dir.join("new"));
+        let pasted = |store: &Arc<MemStore>| {
+            let config = WalReplicatorConfig { allow_destructive_shrink: true, only_if_refused: true, ..Default::default() };
+            WalReplicator::with_config(store.clone(), &new, "t", None, config).sync_once().map(|r| r.txid).map_err(|e| e.to_string())
+        };
+        let nothing = |said: Result<u64, String>| assert!(said.as_ref().is_err_and(|e| e.contains("isn't refused any more, so nothing was uploaded")), "{said:?}");
+        let _app = rows(&new, 1);
+        nothing(pasted(&store));
+        assert!(store.objs.read().is_empty(), "there was no backup, and nobody asked for the first one");
+        drop(rows(&old, 60));
+        WalReplicator::new(store.clone(), &old, "t", None).sync_once().unwrap();
+        assert_eq!(pasted(&store), Ok(2));
+        // The running one goes on from there. If somebody pastes it once more, it isn't in its way.
+        let mut running = WalReplicator::new(store.clone(), &new, "t", None);
+        for txid in 3..5 {
+            drop(rows(&new, 1));
+            nothing(pasted(&store));
+            assert_eq!(running.sync_once().unwrap().txid, txid);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One that goes up in pieces is said by the same rules, although its old state always stays.
+    #[test]
+    fn a_database_in_pieces_that_gets_smaller_is_its_own() {
+        let dir = std::env::temp_dir().join(format!("lb-pieces-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, own, new) = (Arc::new(MemStore::default()), dir.join("own"), dir.join("new"));
+        let start = |file: &Path| {
+            let config = WalReplicatorConfig { snapshot_chunk_pages: 8, ..Default::default() };
+            WalReplicator::with_config(store.clone(), file, "t", None, config)
+        };
+        let app = rows(&own, 60);
+        // Then each commit is a whole upload.
+        app.execute_batch("PRAGMA journal_mode = DELETE").unwrap();
+        let mut r = start(&own);
+        r.sync_once().unwrap();
+        app.execute_batch("DELETE FROM t WHERE rowid > 40; VACUUM").unwrap();
+        r.sync_once().unwrap();
+        assert_eq!((r.full_sync_count(), r.takeovers()), (2, 0));
+        drop((r, app));
+        drop(rows(&new, 30));
+        let mut r = start(&new);
+        r.sync_once().unwrap();
+        assert_eq!((r.full_sync_count(), r.takeovers()), (1, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--force-overwrite` for a whole start would count for all databases of the process.
+    #[test]
+    fn the_command_that_keeps_a_small_database_is_for_that_one_only() {
+        let dir = std::env::temp_dir().join(format!("lb-wal-refused-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let command = |file: &str, key: Option<EncryptionKey>, config: WalReplicatorConfig| {
+            std::fs::write(dir.join(file), b"").unwrap();
+            let config = WalReplicatorConfig { program: Some("/bin/lb".into()), ..config };
+            let mut r = WalReplicator::with_config(Arc::new(MemStore::default()), dir.join(file), "t/acme", key.clone(), config);
+            r.tenant_key_id = key.map(|_| "acme".into());
+            r.how_to_keep_the_local_one()
+        };
+        let at = dir.display();
+        let says = "this uploads only this one, and everything can keep running: '/bin/lb' replicate --once --force-overwrite --only-if-refused";
+        let week = WalReplicatorConfig { retain_duration_secs: 7 * 24 * 3600, ..Default::default() };
+        assert_eq!(command("a.db", None, week), format!("{says} --retain-hours 168 --db '{at}/a.db=t/acme'"));
+        let all = WalReplicatorConfig { passive_shadow: true, position_dir: Some(dir.join("state")), retain_duration_secs: 5 * 3600, ..Default::default() };
+        assert_eq!(
+            command("it's.db", Some(EncryptionKey::from_bytes([7; 32])), all),
+            format!("{says} --tenant-key-id 'acme' --retain-hours 5 --passive --state-dir '{at}/state' --db '{at}/it'\\''s.db=t/acme'")
+        );
+        assert!(!command("a=b.db", None, WalReplicatorConfig::default()).contains("/bin/lb"), "it would take `b.db=t/acme` for the name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// It has to work as it stands there, also years later in a log.
+    #[test]
+    fn the_line_about_a_takeover_has_the_whole_command() {
+        let dir = std::env::temp_dir().join(format!("lb-takeover-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("it's.sqlite3");
+        drop(rows(&file, 0));
+        let line = |program: Option<&str>, key_id: Option<&str>, hours: u64| {
+            let config = WalReplicatorConfig { program: program.map(Into::into), retain_duration_secs: hours * 3600, ..Default::default() };
+            let mut r = WalReplicator::with_config(Arc::new(MemStore::default()), &file, "tenants/a b", None, config);
+            (r.tenant_key_id, r.current_txid, r.last_commit_pages) = (key_id.map(Into::into), 57, 300);
+            r.about_the_takeover(65)
+        };
+        let path = file.canonicalize().unwrap().display().to_string().replace('\'', r"'\''");
+        let what = format!("THIS BACKUP IS BEING REPLACED by a smaller or new database: '{path}'. It has 260 KB, the old one had 1200 KB");
+        let until = (Utc::now() + chrono::TimeDelta::hours(168)).format("%Y-%m-%d ");
+        let said = line(Some("/my bin/litebucket"), Some("a b"), 168);
+        assert!(said.starts_with(&format!("tenants/a b: {what}. If that is wrong, stop the app. Until {until}")), "{said}");
+        let command = format!("'/my bin/litebucket' pull --prefix 'tenants/a b' --tenant-key-id 'a b' --txid 57 -o '{path}.txid-57'");
+        assert!(said.ends_with(&format!("everything can keep running: {command}")), "{said}");
+        // Without retention, nobody can say how long it stays.
+        let command = format!("litebucket pull --prefix 'tenants/a b' --txid 57 -o '{path}.txid-57'");
+        let now = format!("tenants/a b: FETCH THE OLD ONE NOW if you need it, the next cleanup deletes it: {command}. {what}");
+        assert_eq!(line(None, None, 0), now);
+        assert!(!said.contains("  ") && !now.contains("  "), "{said}");
+
+        // The one of yesterday. The bucket knows when its last commit was.
+        let behind = |hours: u64| {
+            let config = WalReplicatorConfig { retain_duration_secs: hours * 3600, ..Default::default() };
+            let store = Arc::new(MemStore::default());
+            let commit = crate::ltx::encode_ltx_with_key(LTX_FLAG_INCREMENTAL, 4096, 1, 60, 60, 1_800_000_000_000, &BTreeMap::new(), None).unwrap();
+            store.put_if_none_match("tenants/a b/ltx/000000000000003c.ltx", commit).unwrap();
+            let mut r = WalReplicator::with_config(store, &file, "tenants/a b", None, config);
+            (r.current_txid, r.last_commit_pages, r.behind) = (60, 300, Some(20));
+            r.about_the_takeover(300)
+        };
+        let what = format!(
+            "THIS BACKUP IS BEING REPLACED by an older state of the same database: '{path}' stands at number 20, the backup at 60, from \
+             2027-01-15 08:00 UTC"
+        );
+        let command = format!("litebucket pull --prefix 'tenants/a b' --txid 60 -o '{path}.txid-60'");
+        let said = behind(168);
+        let fine = format!("If this server was put back to an older state on purpose, or '{path}-litebucket-pos.json' couldn't be written, that's fine");
+        assert!(said.starts_with(&format!("tenants/a b: {what}. {fine}. If not, stop the app. Until {until}")), "{said}");
+        assert!(said.ends_with(&format!("this fetches the newer one as it was at its last commit, and everything can keep running: {command}")), "{said}");
+        let now = format!("tenants/a b: FETCH THE NEWER ONE NOW if you need it, the next cleanup deletes it: {command}. {what}");
+        assert_eq!(behind(0), now);
+        assert!(!said.contains("  "), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// For a moment, the refused file is no database, or no more files may be opened. The next look must compare again, not go on.
+    #[test]
+    fn a_look_that_cannot_read_the_database_does_not_end_the_refusal() {
+        let dir = std::env::temp_dir().join(format!("lb-unreadable-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, old, new) = (Arc::new(MemStore::default()), dir.join("old"), dir.join("new"));
+        drop(rows(&old, 60));
+        WalReplicator::new(store.clone(), &old, "t", None).sync_once().unwrap();
+        drop(rows(&new, 1));
+        let mut r = WalReplicator::new(store.clone(), &new, "t", None);
+        r.sync_once().unwrap_err();
+        let small = std::fs::read(&new).unwrap();
+        std::fs::write(&new, vec![0; 8192]).unwrap();
+        let said = r.sync_once().unwrap_err().to_string();
+        assert!(said.contains("can't be read now"), "{said}");
+        std::fs::write(&new, small).unwrap();
+        assert!(r.sync_once().unwrap_err().to_string().contains("refusing to overwrite"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

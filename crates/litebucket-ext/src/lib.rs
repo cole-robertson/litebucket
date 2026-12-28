@@ -959,7 +959,7 @@ unsafe fn replicate_start_here(
             }
 
             let mut told = (std::time::Instant::now(), Vec::new());
-            let mut refused = std::collections::HashSet::new();
+            let mut refusals = litebucket_vfs::vfs::Refusals::default();
             let mut update_status = |pool: &litebucket_vfs::WalReplicatorPool,
                                  outcomes: &[Result<
                 litebucket_vfs::WalSyncReport,
@@ -971,12 +971,15 @@ unsafe fn replicate_start_here(
                 for out in outcomes {
                     if let Err((pfx, e)) = out {
                         let line = format!("{pfx}: {e}");
-                        // Each one once per start. The others go on, also if nobody reads stderr.
-                        let says_why = ["refusing to overwrite populated remote DB", "NOTHING IS UPLOADED"].iter().any(|why| line.contains(why));
-                        if says_why && refused.insert(line.clone()) {
+                        let is_refusal = litebucket_vfs::vfs::Refusals::is_one(&line);
+                        // The others go on, also if nobody reads stderr.
+                        if is_refusal && refusals.is_due(pfx, &line, std::time::Instant::now()) {
                             litebucket_vfs::vfs::say_on_stderr(&line, until);
                         }
-                        last_err = Some(line);
+                        // This line has said it. If another one fails as well, only the status names that.
+                        if !is_refusal || last_err.is_none() {
+                            last_err = Some(line);
+                        }
                     }
                 }
                 // The app may never ask for the status. Again each minute, as nothing changes by itself.
