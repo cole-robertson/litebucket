@@ -1,0 +1,95 @@
+//! As much of S3 as one app needs.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+/// By `<bucket>/<key>`.
+pub type Objects = Arc<Mutex<BTreeMap<String, (Vec<u8>, String)>>>;
+
+/// The objects in it, and the variables with which an app finds it.
+pub fn start() -> (Objects, Vec<(&'static str, String)>) {
+    let (objects, server) = (Objects::default(), TcpListener::bind("127.0.0.1:0").unwrap());
+    let endpoint = format!("http://{}", server.local_addr().unwrap());
+    let shared = Arc::clone(&objects);
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let objects = Arc::clone(&shared);
+            std::thread::spawn(move || answer(stream.unwrap(), &objects));
+        }
+    });
+    let given = [
+        ("AWS_REGION", "us-east-1"), ("AWS_ACCESS_KEY_ID", "k"), ("AWS_SECRET_ACCESS_KEY", "s"),
+        ("AWS_USE_PATH_STYLE_ENDPOINT", "true"), ("LITEBUCKET_BUCKET", "bucket"), ("LITEBUCKET_DISK_CACHE_MB", "0"),
+    ];
+    let given = given.map(|(name, value)| (name, value.to_string()));
+    (objects, [("AWS_ENDPOINT_URL", endpoint)].into_iter().chain(given).collect())
+}
+
+fn answer(mut stream: TcpStream, objects: &Objects) -> std::io::Result<()> {
+    let mut from = BufReader::new(stream.try_clone()?);
+    loop {
+        let (mut line, mut length, mut only_if_new, mut only_if) = (String::new(), 0, false, None);
+        if from.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        let (method, path) = line.split_once(' ').unwrap();
+        let (method, path) = (method.to_string(), path.split(' ').next().unwrap().replace("%2F", "/").replace("%3A", ":"));
+        loop {
+            let mut header = String::new();
+            from.read_line(&mut header)?;
+            let Some((name, value)) = header.trim().split_once(": ") else { break };
+            match name.to_ascii_lowercase().as_str() {
+                "content-length" => length = value.parse().unwrap(),
+                "if-none-match" => only_if_new = value == "*",
+                "if-match" => only_if = Some(value.to_string()),
+                _ => {}
+            }
+        }
+        let mut body = vec![0; length];
+        from.read_exact(&mut body)?;
+        let (path, query) = path.split_once('?').unwrap_or((&path, ""));
+        let bucket = path.trim_matches('/').split('/').next().unwrap().to_string() + "/";
+        let key = path.trim_start_matches('/').to_string();
+        let whole_bucket = key.trim_end_matches('/').len() < bucket.len();
+        let mut objects = objects.lock().unwrap();
+        let there = objects.get(&key).cloned();
+        let (status, etag, body) = match method.as_str() {
+            "GET" if whole_bucket => {
+                let prefix = query.split('&').find_map(|q| q.strip_prefix("prefix=")).unwrap_or("");
+                let there = objects.iter().filter_map(|(key, object)| Some((key.strip_prefix(&bucket)?, object)));
+                let found = there.filter(|(key, _)| key.starts_with(prefix)).map(|(key, (body, etag))| {
+                    let etag = etag.replace('"', "&quot;");
+                    format!("<Contents><Key>{key}</Key><Size>{}</Size><ETag>{etag}</ETag></Contents>", body.len())
+                });
+                let found = found.collect::<String>();
+                let list = format!("<ListBucketResult>{found}<IsTruncated>false</IsTruncated></ListBucketResult>");
+                (200, String::new(), list.into_bytes())
+            }
+            "PUT" if whole_bucket => (200, String::new(), Vec::new()),
+            "PUT" if only_if_new && there.is_some()
+                || only_if.as_ref().is_some_and(|e| there.as_ref().is_none_or(|(_, etag)| etag != e)) =>
+            {
+                (412, String::new(), Vec::new())
+            }
+            "PUT" => {
+                let etag = format!("\"{}\"", uuid::Uuid::new_v4().simple());
+                objects.insert(key, (body, etag.clone()));
+                (200, etag, Vec::new())
+            }
+            "DELETE" => {
+                objects.remove(&key);
+                (204, String::new(), Vec::new())
+            }
+            _ if whole_bucket => (200, String::new(), Vec::new()),
+            _ => there.map_or((404, String::new(), Vec::new()), |(body, etag)| (200, etag, body)),
+        };
+        drop(objects);
+        let etag = if etag.is_empty() { etag } else { format!("etag: {etag}\r\n") };
+        write!(stream, "HTTP/1.1 {status} X\r\ncontent-length: {}\r\n{etag}\r\n", body.len())?;
+        if method != "HEAD" {
+            stream.write_all(&body)?;
+        }
+    }
+}
