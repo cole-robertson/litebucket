@@ -267,3 +267,81 @@ fn names_in_other_capitals_at_the_same_moment() {
         }
     }
 }
+
+/// Also if the file of `try` is missing, or a link to a disk that is away: where capitals are folded, `Try` would be a second branch with
+/// the same file.
+#[test]
+fn a_branch_without_its_file_keeps_its_name() {
+    let (dir, r) = repo("WAL");
+    let one_file = takes_capitals_for_small_letters(&dir);
+    let file = |branch: &str| r.catalog_dir().join("branches").join(format!("{branch}.sqlite3"));
+    let names = || r.list_branches().unwrap().into_iter().map(|b| b.name).collect::<Vec<_>>();
+    r.branch("main", "try", None, None, false).unwrap();
+    std::fs::remove_file(file("try")).unwrap();
+    assert_eq!(r.branch("main", "Try", None, None, false).is_err(), one_file);
+    assert_eq!(names().contains(&"Try".to_string()), !one_file);
+
+    #[cfg(unix)]
+    if one_file {
+        r.branch("main", "try", None, None, true).unwrap();
+        r.branch("main", "another", None, None, false).unwrap();
+        let list = Connection::open(r.catalog_dir().join("catalog.sqlite3")).unwrap();
+        list.execute("UPDATE branches SET name = 'Try' WHERE name = 'another'", []).unwrap();
+        let (away, back) = (dir.0.join("away"), dir.0.join("back"));
+        std::fs::rename(file("try"), &back).unwrap();
+        std::os::unix::fs::symlink(&away, file("try")).unwrap();
+        r.shred_branch("Try").unwrap();
+        std::fs::rename(&back, &away).unwrap();
+        assert_eq!(state(&r.open_branch_conn("try").unwrap()), "ok old=4000", "the link of `try` went with `Try`");
+    }
+}
+
+/// Both are in the list, as older versions left them, and neither has its file. If `force` is refused, both are still in the list.
+#[test]
+fn a_refused_force_keeps_the_list() {
+    let (dir, r) = repo("WAL");
+    let file = |branch: &str| r.catalog_dir().join("branches").join(format!("{branch}.sqlite3"));
+    let names = || r.list_branches().unwrap().into_iter().map(|b| b.name).collect::<Vec<_>>();
+    r.branch("main", "try", None, None, false).unwrap();
+    r.branch("main", "another", None, None, false).unwrap();
+    let list = Connection::open(r.catalog_dir().join("catalog.sqlite3")).unwrap();
+    list.execute("UPDATE branches SET name = 'Try' WHERE name = 'another'", []).unwrap();
+    std::fs::remove_file(file("try")).unwrap();
+    std::fs::remove_file(file("another")).unwrap();
+    let before = names();
+    assert_eq!(r.branch("main", "Try", None, None, true).is_err(), takes_capitals_for_small_letters(&dir));
+    assert_eq!(names(), before);
+}
+
+/// `force` stops when the file has been replaced and the list has not: killed, or a full disk. Nobody may take the new file for the work of the old branch.
+#[test]
+fn a_force_that_stops_halfway_never_mixes_two_branches() {
+    let (_d, r) = repo("WAL");
+    for name in ["feat", "other"] {
+        r.branch("main", name, None, None, false).unwrap();
+        run(&r, name, &format!("UPDATE t SET v = '{name}' WHERE id = {}", name.len()));
+    }
+    // The COMMIT fails, not the INSERT.
+    let list = Connection::open(r.catalog_dir().join("catalog.sqlite3")).unwrap();
+    list.execute_batch(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (id REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER no_commit AFTER INSERT ON branches BEGIN INSERT INTO c VALUES (1); END;",
+    )
+    .unwrap();
+    let stopped = r.branch("other", "feat", None, None, true).unwrap_err().to_string();
+    assert!(stopped.contains("FOREIGN KEY"), "{stopped}");
+    let _ = r.merge("feat", "main", None, &litebucket_vfs::LogicalMergeOptions::default());
+    let main = state(&r.open_branch_conn("main").unwrap());
+    assert!(!main.contains("other"), "a merge of `feat` brought the rows of `other`: {main}");
+}
+
+/// A branch can outlive its parent, for example one that was made from a checkpoint of a deleted one. The parent's name is free all the same.
+#[test]
+fn the_name_of_a_deleted_branch_is_free_although_a_child_is_left() {
+    let (_d, r) = repo("WAL");
+    r.branch("main", "feat", None, None, false).unwrap();
+    let rev = r.checkpoint("feat", None).unwrap();
+    r.shred_branch("feat").unwrap();
+    r.branch("feat", "rescued", Some(&rev.rev_id), None, false).unwrap();
+    r.branch("main", "feat", None, None, false).unwrap();
+}
