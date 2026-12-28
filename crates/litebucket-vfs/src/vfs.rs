@@ -1887,6 +1887,8 @@ struct DbInner {
     look_began: Option<Instant>,
     /// When the background has made a LIST last, and not only asked for the next commit.
     listed_at: Option<Instant>,
+    /// The bucket doesn't say that a file is missing. S3 answers 403 if the key may not list.
+    only_lists: bool,
     standby_unchanged_polls: u32,
     sync_mode: SyncMode,
     flush_interval_ms: u64,
@@ -2340,6 +2342,12 @@ impl DbInner {
 
     fn has_the_lease(&self) -> bool {
         self.lease_held_until.is_some_and(|t| t > Instant::now())
+    }
+
+    /// While we have the lease, only somebody who writes without it can have made a commit. It would have the next number, and to ask for
+    /// that one file costs a small part of a LIST. So there is a LIST only now and then, for whatever doesn't leave that file.
+    fn asks_for_the_next(&self) -> bool {
+        self.has_the_lease() && !self.only_lists && self.listed_at.is_some_and(|t| t.elapsed() < LISTS_WITH_THE_LEASE)
     }
 
     /// Nobody reads or writes, and nothing waits for its upload: another version can take the place of this one.
@@ -12596,8 +12604,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
     }
 }
 
-/// While we have the lease, only somebody who writes without it can have made a commit. It would have the next number, and to ask for that one
-/// file costs a small part of a LIST. So we make a LIST only this often, for whatever doesn't leave that file.
+/// How often there is a LIST anyway. See [`DbInner::asks_for_the_next`].
 const LISTS_WITH_THE_LEASE: Duration = Duration::from_secs(5);
 
 /// Whether the bucket has answered. `None`: it wasn't asked, or our own commits came first.
@@ -12640,7 +12647,7 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
                     force_reload,
                     g.failed_commits,
                     g.starts_over(),
-                    (g.has_the_lease() && g.listed_at.is_some_and(|t| t.elapsed() < LISTS_WITH_THE_LEASE)).then(|| g.ltx_key(g.current_txid + 1)),
+                    g.asks_for_the_next().then(|| g.ltx_key(g.current_txid + 1)),
                 )
             };
             let mut has_gap = force_full_reload || starts_over;
@@ -12648,9 +12655,14 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
                 && !has_gap
             {
                 match s3.get_range(&next, 0, 0) {
-                    Err(S3Error::NotFound(_)) => return Some(true),
-                    Err(e) if e.is_retryable() => return Some(false),
-                    _ => {} // it's there, or we can't tell: S3 says 403 for a missing file to a key that may not list
+                    Ok(_) => {}
+                    Err(S3Error::NotFound(_)) => {
+                        // Nothing new, as after a LIST without news.
+                        let mut g = inner.lock();
+                        g.standby_unchanged_polls = g.standby_unchanged_polls.saturating_add(1).min(3);
+                        return Some(true);
+                    }
+                    Err(e) => inner.lock().only_lists |= !e.is_retryable(),
                 }
             }
             let mut items = Vec::new();
@@ -15039,6 +15051,7 @@ impl DbInner {
             look_failed: false,
             look_began: None,
             listed_at: None,
+            only_lists: false,
             standby_unchanged_polls: 0,
             sync_mode: opts.sync_mode,
             flush_interval_ms: opts.flush_interval_ms,
@@ -17212,7 +17225,10 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                         // until all readers unlock!
                         Some(Arc::clone(&state.inner))
                     } else {
-                        let due = g.last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_millis(g.refresh_interval_ms));
+                        // If the next commit is there, there's still a LIST to make. So that it doesn't show later than with a LIST at
+                        // once, we ask more often: with a stranger's commit on top of an old state, our own next one would be lost.
+                        let every = g.refresh_interval_ms / if g.asks_for_the_next() { 3 } else { 1 };
+                        let due = g.last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_millis(every));
                         if start_over || due && !g.starts_over() {
                             g.last_refresh = Some(Instant::now());
                             Some(Arc::clone(&state.inner))
@@ -18828,6 +18844,7 @@ fn open_dynamic_uri_state(
         look_failed: false,
         look_began: None,
         listed_at: None,
+        only_lists: false,
         standby_unchanged_polls: 0,
         sync_mode,
         flush_interval_ms,
@@ -27930,13 +27947,64 @@ mod tests {
     #[test]
     fn whoever_has_the_lease_makes_no_list_and_still_sees_a_stranger() {
         let (bucket, a, b) = alone_and_a_stranger();
-        let before = bucket.lists.load(Ordering::SeqCst);
+        a.state.inner.lock().listed_at = None; // the first look is a LIST
+        let (lists, gets) = (|| bucket.lists.load(Ordering::SeqCst), || bucket.mem.metrics_snapshot().range_requests);
+        let before = (lists(), gets());
         assert!(!shows(&a, "nothing", Duration::from_millis(500)));
-        assert_eq!(bucket.lists.load(Ordering::SeqCst), before);
+        assert_eq!(lists(), before.0 + 1);
+        assert!(gets() > before.1 + 5, "{} GETs", gets() - before.1);
+        {
+            let g = a.state.inner.lock();
+            assert!(!g.look_failed && g.standby_unchanged_polls == 3, "nothing new is an answer like any other");
+        }
         assert!(insert(&b, "b1"));
         assert!(shows(&a, "a1 b1", SOONER_THAN_THE_NEXT_LIST));
         assert!(insert(&a, "a2"));
         a.flush().expect("A builds on B's commit");
+    }
+
+    /// It takes one more request until a stranger's commit shows. To make up for that, it asks three times as often as there would be LISTs.
+    #[test]
+    fn whoever_has_the_lease_asks_three_times_as_often() {
+        let (_bucket, a, _b) = alone_and_a_stranger();
+        let looks_after = |ago: u64, asks: bool| {
+            {
+                let mut g = a.state.inner.lock();
+                g.refresh_interval_ms = 3_000;
+                g.listed_at = asks.then(Instant::now);
+                g.last_refresh = Instant::now().checked_sub(Duration::from_millis(ago));
+            }
+            rows(&a).unwrap();
+            let looks = a.state.inner.lock().last_refresh.unwrap().elapsed() < Duration::from_millis(500);
+            while a.state.inner.lock().refresh_in_flight.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            looks
+        };
+        assert_eq!((looks_after(800, true), looks_after(1_000, true)), (false, true));
+        assert_eq!((looks_after(2_500, false), looks_after(3_000, false)), (false, true));
+    }
+
+    /// Without the lease, others write all the time. They clean up, too, and then only a LIST shows what there is.
+    #[test]
+    fn whoever_has_lost_the_lease_lists_as_before() {
+        let (bucket, a, b) = alone_and_a_stranger();
+        a.state.inner.lock().lease_held_until = None;
+        let before = (bucket.lists.load(Ordering::SeqCst), bucket.mem.metrics_snapshot().range_requests);
+        assert!(!shows(&a, "nothing", Duration::from_millis(500)));
+        assert!(bucket.lists.load(Ordering::SeqCst) > before.0 + 3);
+        assert_eq!(bucket.mem.metrics_snapshot().range_requests, before.1);
+        assert!(insert(&b, "b1"));
+        assert!(shows(&a, "a1 b1", SOONER_THAN_THE_NEXT_LIST));
+    }
+
+    /// Then the state here can't be trusted, whether there is a next commit or not.
+    #[test]
+    fn whoever_has_the_lease_loads_everything_again_if_it_has_to() {
+        let (_bucket, a, _b) = alone_and_a_stranger();
+        a.state.inner.lock().pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
+        run_background_catch_up(Arc::clone(&a.state.inner), Arc::new(AtomicBool::new(true)));
+        assert!(!matches!(a.state.inner.lock().pending_refresh, Some(PendingRemoteRefresh::NeedsReload)));
     }
 
     /// A cleanup has merged the next commit and deleted its file. Only a LIST tells, so there is still one now and then.
@@ -27949,6 +28017,7 @@ mod tests {
         }
         b.compact_and_gc().unwrap();
         bucket.mem.delete_object(&next).unwrap(); // whatever the cleanup keeps
+        a.state.inner.lock().listed_at = Some(Instant::now());
         assert!(!shows(&a, "a1 b1 b2", Duration::from_millis(300)));
         a.state.inner.lock().listed_at = Instant::now().checked_sub(LISTS_WITH_THE_LEASE);
         assert!(shows(&a, "a1 b1 b2", SOONER_THAN_THE_NEXT_LIST));
@@ -27959,9 +28028,10 @@ mod tests {
     fn whoever_has_the_lease_lists_as_before_if_the_bucket_does_not_say_what_is_missing() {
         let (bucket, a, b) = alone_and_a_stranger();
         bucket.hides.store(true, Ordering::SeqCst);
-        let before = bucket.lists.load(Ordering::SeqCst);
+        let before = (bucket.lists.load(Ordering::SeqCst), bucket.mem.metrics_snapshot().range_requests);
         assert!(!shows(&a, "nothing", Duration::from_millis(500)));
-        assert!(bucket.lists.load(Ordering::SeqCst) > before + 3 && !a.state.inner.lock().look_failed);
+        assert!(bucket.lists.load(Ordering::SeqCst) > before.0 + 3 && !a.state.inner.lock().look_failed);
+        assert_eq!(bucket.mem.metrics_snapshot().range_requests, before.1 + 1, "once is enough to know that");
         assert!(insert(&b, "b1"));
         assert!(shows(&a, "a1 b1", SOONER_THAN_THE_NEXT_LIST));
     }
@@ -27976,6 +28046,17 @@ mod tests {
             assert!(Instant::now() < until && rows(&a).unwrap() == "a1");
             std::thread::sleep(Duration::from_millis(2));
         }
+        // And it goes on asking when the bucket is back.
+        bucket.down.store(false, Ordering::SeqCst);
+        let until = Instant::now() + SOONER_THAN_THE_NEXT_LIST;
+        while a.state.inner.lock().look_failed {
+            assert!(Instant::now() < until && rows(&a).unwrap() == "a1");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        a.state.inner.lock().listed_at = Some(Instant::now());
+        let before = bucket.lists.load(Ordering::SeqCst);
+        assert!(!shows(&a, "nothing", Duration::from_millis(300)));
+        assert_eq!(bucket.lists.load(Ordering::SeqCst), before);
     }
 
     /// A forked child gets the parent's lock as it was, and nobody there gives it back. SQLite has such
