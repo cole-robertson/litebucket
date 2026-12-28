@@ -95,6 +95,9 @@ struct PersistedWalPosition {
     /// Which file this is about, see [`which_file`]. Up to v0.8.3, a position didn't say that. Then it counts as the same one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file: Option<(u64, u64)>,
+    /// The same for its `-wal`, if there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wal_file: Option<(u64, u64)>,
     /// The database with its folder. In a `position_dir`, two files that differ only in capitals or in their ending have the same position.
     #[serde(default)]
     whose: Option<String>,
@@ -109,10 +112,6 @@ fn which_file(path: &Path) -> Option<(u64, u64)> {
     #[cfg(not(unix))]
     let number = 0;
     Some((number, created.map_or(0, |t| t.as_nanos() as u64)))
-}
-
-fn quoted_path(path: &Path) -> String {
-    in_quotes(&std::path::absolute(path).unwrap_or(path.into()).display().to_string())
 }
 
 /// It stays the same if the folders above it are mounted elsewhere.
@@ -478,6 +477,22 @@ pub fn wal_pos_path_for(db_path: &Path) -> PathBuf {
     beside_real_file(db_path, "-litebucket-pos.json")
 }
 
+/// Whether the app has gone on in the WAL of this position, although our place in it is lost: it has copied everything into the database, or
+/// started the WAL over. Then it is the same database. The frames that were uploaded last are still in it, or SQLite has added 1 to its first
+/// salt each time that it started over.
+///
+/// The salt alone proves nothing: if somebody puts an older copy back with its WAL, that counts on from the older number and can get past
+/// ours. But the copy is another `-wal` file. Beside an app that is still open, it stays the same one.
+fn is_the_same_wal(pos: &PersistedWalPosition, wal_path: &Path) -> bool {
+    let has_ours = |wal| pos.synced_wal_frames > 0 && verify_wal_synced_boundary(wal_path, wal, pos.synced_wal_frames, pos.running_wal_cksum);
+    let before = pos.restarted_wal.map(|wal| wal.0).or(pos.wal_header.as_ref().map(|wal| wal.salt1));
+    let now = read_wal_header_and_len(wal_path).map(|(wal, _)| wal.salt1);
+    pos.wal_header.as_ref().is_some_and(has_ours)
+        || (pos.wal_file.is_some()
+            && pos.wal_file == which_file(wal_path)
+            && before.zip(now).is_some_and(|(before, now)| (1..1 << 16).contains(&now.wrapping_sub(before))))
+}
+
 /// Verify in O(1) (a single 24-byte seek) that the WAL file at `wal_path` still has `hdr` and
 /// that the last synced commit frame (`synced_wal_frames`, 1-based) carries the exact expected
 /// salt and cumulative checksum.
@@ -768,6 +783,7 @@ pub(crate) fn prepare_unnamed_db(
         follows_links: true,
         counts_our_pages: true,
         file: which_file(file),
+        wal_file: None,
         whose: file_and_folder(db_path),
     };
     if let Err(e) = write_persisted_position_atomic(&wal_pos_path_for(db_path), &pos) {
@@ -1426,6 +1442,7 @@ impl WalReplicator {
             follows_links: true,
             counts_our_pages: true,
             file: self.file,
+            wal_file: which_file(&wal_path_for(&self.db_path)),
             whose: file_and_folder(&self.db_path),
         };
         if let Err(e) = write_persisted_position_atomic(&pos_path, &pos) {
@@ -2323,9 +2340,10 @@ impl WalReplicator {
                     }
                     self.current_txid = txid;
                     self.last_commit_pages = commit_pages;
-                    let last = read_persisted_position(&self.position_file_path());
-                    self.file = last.filter(|pos| pos.txid == txid && pos.prefix == self.prefix.trim_matches('/')).and_then(|pos| pos.file.or(self.found));
-                    self.maybe_another = !self.try_hydrate_from_persisted_position(txid, commit_pages, &wal_path, header);
+                    let last = read_persisted_position(&self.position_file_path()).filter(|pos| pos.txid == txid && pos.prefix == self.prefix.trim_matches('/'));
+                    let same_wal = last.as_ref().is_some_and(|pos| is_the_same_wal(pos, &wal_path));
+                    self.file = last.and_then(|pos| pos.file.or(self.found));
+                    self.maybe_another = !self.try_hydrate_from_persisted_position(txid, commit_pages, &wal_path, header) && !same_wal;
                     self.try_load_page_hashes(txid, commit_pages);
                     self.begin_anew_after = cannot_be_restored.then_some(txid);
                 }

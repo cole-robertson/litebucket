@@ -6,6 +6,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 
@@ -408,6 +409,96 @@ fn a_start_goes_on_if_that_many_changes_are_usual() {
         drop((r, app));
         opens_and_closes(everything_changes);
         assert_eq!(start().1, 3, "{rows} rows");
+    }
+}
+
+/// `--once` from cron beside an app that stays open. SQLite starts the WAL over now and then, so small uploads and whole ones take turns. After a
+/// small one, the last pages are the busiest ones, and those have always changed again. It is the same database all the same.
+#[test]
+fn a_start_goes_on_if_the_wal_has_only_started_over() {
+    let salt_in = |file: &std::path::Path| {
+        let mut header = [0; 20];
+        std::fs::File::open(format!("{}-wal", file.display())).unwrap().read_exact(&mut header).unwrap();
+        u32::from_be_bytes(header[16..].try_into().unwrap())
+    };
+    for then in ["the app goes on", "yesterday's copy goes on", "another customer's goes on", "yesterday's copy in the same three files"] {
+        let (s, file) = (Bucket::new(), tmp("app"));
+        let open = |path: &std::path::Path| {
+            let app = Connection::open(path).unwrap();
+            app.execute_batch("PRAGMA wal_autocheckpoint = 100; PRAGMA synchronous = OFF").unwrap();
+            app
+        };
+        let busy = |app: &Connection, times: usize| {
+            for i in 0..times {
+                app.execute("UPDATE sessions SET v = hex(randomblob(700)) WHERE id = 1 + ?1 % 40", [i as i64]).unwrap();
+            }
+        };
+        let once = || {
+            let mut r = WalReplicator::with_config(s.clone(), &file, "app", None, WalReplicatorConfig { async_compact: false, ..WalReplicatorConfig::production() });
+            r.sync_once().unwrap();
+            r.full_sync_count()
+        };
+        let mut app = open(&file);
+        app.execute_batch(
+            "PRAGMA journal_mode = WAL; CREATE TABLE sessions (id INTEGER PRIMARY KEY, v TEXT);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40) INSERT INTO sessions SELECT i, hex(randomblob(700)) FROM n",
+        )
+        .unwrap();
+        let wal_of = |path: &std::path::Path| std::path::PathBuf::from(format!("{}-wal", path.display()));
+        let copy = file.with_extension("copy");
+        let (mut whole, rounds) = (0, 16);
+        for round in 0..rounds {
+            busy(&app, 60);
+            whole += once();
+            if round == rounds - 4 {
+                std::fs::copy(&file, &copy).unwrap();
+                std::fs::copy(wal_of(&file), wal_of(&copy)).unwrap();
+            }
+        }
+        assert!((3..rounds - 3).contains(&(whole as usize)), "both kinds: {whole} of {rounds} were whole ones");
+        assert_eq!(whole_ones(&s), 0, "nothing has replaced it");
+        // The last upload is a small one, with more than 16 pages. And all of them will change.
+        while once() > 0 {
+            busy(&app, 36);
+        }
+
+        let uploaded = salt_in(&file);
+        if then != "the app goes on" {
+            drop(app);
+            if then.starts_with("another") {
+                let other = open(&copy);
+                other.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+                busy(&other, 60);
+                std::fs::write(&file, std::fs::read(&copy).unwrap()).unwrap();
+                std::fs::copy(wal_of(&copy), wal_of(&file)).unwrap();
+            } else {
+                std::fs::write(&file, std::fs::read(&copy).unwrap()).unwrap();
+                std::fs::copy(wal_of(&copy), wal_of(&file)).unwrap();
+            }
+            app = open(&file);
+        }
+        #[cfg(unix)]
+        if then.ends_with("the same three files") {
+            // Whoever is killed leaves its WAL there. `cp` writes into that file then. A test can't be killed, so it says so in the position.
+            use std::os::unix::fs::MetadataExt;
+            let (pos, wal) = (litebucket_vfs::wal_pos_path_for(&file), std::fs::metadata(wal_of(&file)).unwrap());
+            let created = wal.created().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+            let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&pos).unwrap()).unwrap();
+            json["wal_file"] = serde_json::json!([wal.ino(), created]);
+            std::fs::write(pos, json.to_string()).unwrap();
+            assert!((salt_in(&file).wrapping_sub(uploaded) as i32) < 0, "it hasn't caught up yet");
+            assert_eq!((once(), whole_ones(&s)), (1, 1), "{then}");
+            continue;
+        }
+        // Until SQLite counts further than what was uploaded last.
+        for _ in 0..10_000 {
+            busy(&app, 50);
+            if salt_in(&file).wrapping_sub(uploaded) as i32 > 0 {
+                break;
+            }
+        }
+        assert!((1..1000).contains(&salt_in(&file).wrapping_sub(uploaded)), "{then}");
+        assert_eq!((once(), whole_ones(&s)), (1, usize::from(then != "the app goes on")), "{then}");
     }
 }
 
