@@ -172,6 +172,29 @@ impl std::fmt::Debug for EncryptionKey {
     }
 }
 
+/// More than this isn't tried. A few milliseconds' worth, and only if the key doesn't fit.
+const MOST_SPELLINGS: usize = 10_000;
+
+/// `name` with up to 64 more slashes, the fewest first. If it has many parts, there are too many ways to spread them, so it
+/// ends earlier: after 19 with five parts.
+fn other_spellings(name: &str) -> impl Iterator<Item = String> {
+    let (slashes, mut so_far) = (name.matches('/').count(), 1);
+    let fits = move |more: &usize| {
+        so_far = so_far * (slashes + more) / more;
+        slashes > 0 && so_far <= MOST_SPELLINGS
+    };
+    (1..=64).take_while(fits).flat_map(move |more| with_more_slashes(name, more))
+}
+
+/// `name` with `more` slashes on top of its own, in every way to spread them.
+fn with_more_slashes(name: &str, more: usize) -> Vec<String> {
+    let Some((first, rest)) = name.split_once('/') else {
+        return if more == 0 { vec![name.into()] } else { Vec::new() };
+    };
+    let here = |n: usize| with_more_slashes(rest, more - n).into_iter().map(move |rest| format!("{first}{}{rest}", "/".repeat(n + 1)));
+    (0..=more).flat_map(here).collect()
+}
+
 impl EncryptionKey {
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         let cipher = Aes256Gcm::new_from_slice(&bytes).expect("32-byte AES-256 key is always valid");
@@ -219,7 +242,7 @@ impl EncryptionKey {
         kek_id: Option<String>,
     ) -> Result<WrappedDek, String> {
         let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-        let aad = Self::dek_aad(prefix);
+        let aad = Self::dek_aad(&crate::ops::name_in_bucket(prefix));
         let ct = self
             .cipher
             .encrypt(
@@ -260,15 +283,11 @@ impl EncryptionKey {
             .decode(wrapped.ciphertext_b64.trim())
             .map_err(|e| format!("invalid wrapped DEK ciphertext base64: {e}"))?;
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let aad = Self::dek_aad(prefix);
-        let try_cipher = |cipher: &Aes256Gcm| -> Option<EncryptionKey> {
+        let try_one = |cipher: &Aes256Gcm, aad: &[u8]| -> Option<EncryptionKey> {
             let mut plain = cipher
                 .decrypt(
                     nonce,
-                    Payload {
-                        msg: &ct,
-                        aad: &aad,
-                    },
+                    Payload { msg: &ct, aad },
                 )
                 .ok()?;
             if plain.len() != 32 {
@@ -282,12 +301,14 @@ impl EncryptionKey {
             zeroize_bytes(&mut raw);
             Some(k)
         };
-        if let Some(k) = try_cipher(&self.cipher) {
-            return Ok(k);
-        }
-        for (_, fb_cipher) in &self.fallback_keys {
-            if let Some(k) = try_cipher(fb_cipher) {
-                return Ok(k);
+        let real = crate::ops::name_in_bucket(prefix);
+        // Up to v0.8.3, a key was bound to the name as somebody typed it, such as `x//y`, and nothing in the bucket says how
+        // that was. All of these are names of the same database, so trying them lets nobody else in.
+        let names = std::iter::once(real.clone()).chain([prefix.to_string()]).chain(other_spellings(real.trim_matches('/')));
+        for aad in names.map(|name| Self::dek_aad(&name)) {
+            let mut ciphers = std::iter::once(&self.cipher).chain(self.fallback_keys.iter().map(|(_, cipher)| cipher));
+            if let Some(key) = ciphers.find_map(|cipher| try_one(cipher, &aad)) {
+                return Ok(key);
             }
         }
         Err("DEK unwrap failed: wrong KEK, wrong prefix, or tampered manifest envelope".into())
@@ -769,5 +790,50 @@ mod tests {
         assert!(kek_v1.unwrap_dek(&wrapped_v2, "tenants/acme/main").is_err());
         let unwrapped_v2 = kek_v2.unwrap_dek(&wrapped_v2, "tenants/acme/main").unwrap();
         assert_eq!(unwrapped_v2.decrypt_page(1, 1, 1, 4096, false, &ct).unwrap(), page);
+    }
+
+    /// Up to v0.8.3, a key was bound to the name as somebody typed it.
+    #[test]
+    fn a_key_opens_under_every_spelling_of_its_database() {
+        let kek = EncryptionKey::from_bytes([0x11; 32]);
+        let next = EncryptionKey::from_bytes([0x22; 32]).with_previous(kek.clone());
+        let dek = EncryptionKey::generate_random();
+        // As v0.8.1 did it.
+        let sealed_for = |name: &str| {
+            let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+            let aad = format!("litebucket-dek-v1:{}", name.trim_matches('/'));
+            let sealed = kek.cipher.encrypt(&nonce, Payload { msg: &dek.raw_bytes, aad: aad.as_bytes() }).unwrap();
+            let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+            WrappedDek { version: 1, kek_id: None, nonce_b64: b64(&nonce), ciphertext_b64: b64(&sealed) }
+        };
+        let spellings = ["x/y/z", "x//y/z", "x/y//z", "/x//y//z/", "x///y/z", "x/////y/z", "x//////y/z", "x///////////y////////////z"];
+        for made in spellings {
+            for (what, wrapped) in [("old", sealed_for(made)), ("new", kek.wrap_dek(&dek, made, None).unwrap())] {
+                for opened in spellings {
+                    for key in [&kek, &next] {
+                        assert_eq!(key.unwrap_dek(&wrapped, opened).unwrap().raw_bytes, dek.raw_bytes, "{what}, {made}, {opened}");
+                    }
+                }
+                let v081 = |name: &str| {
+                    let b64 = |text: &str| base64::engine::general_purpose::STANDARD.decode(text).unwrap();
+                    let aad = format!("litebucket-dek-v1:{name}");
+                    let payload = Payload { msg: &b64(&wrapped.ciphertext_b64), aad: aad.as_bytes() };
+                    kek.cipher.decrypt(Nonce::from_slice(&b64(&wrapped.nonce_b64)), payload).is_ok()
+                };
+                assert_eq!(v081("x/y/z"), what == "new" || made == "x/y/z", "{what}, {made}: v0.8.1 can open it under the bucket's name");
+                for other in ["x/y", "x/z/y", "xy/z", "x/yz", "x/y/z/z", "x//y/zz"] {
+                    assert!(kek.unwrap_dek(&wrapped, other).is_err(), "{what}, {made}, {other}");
+                }
+            }
+        }
+        let many = "/".repeat(65);
+        for (made, real) in [(format!("a{many}b"), "a/b"), ("a//b//c//d//e//f///g".into(), "a/b/c/d/e/f/g")] {
+            assert_eq!(kek.unwrap_dek(&sealed_for(&made), real).unwrap().raw_bytes, dek.raw_bytes, "{made}");
+        }
+        assert_eq!(with_more_slashes("a/b/c", 1), ["a/b//c", "a//b/c"]);
+        assert_eq!(with_more_slashes("a", 1), Vec::<String>::new());
+        let most = |name: &str| other_spellings(name).map(|other| other.len() - name.len()).max();
+        assert_eq!([most("a"), most("a/b"), most("a/b/c"), most("a/b/c/d/e"), most(&["a"; 400].join("/"))], [None, Some(64), Some(64), Some(19), Some(1)]);
+        assert!(["a/b/c", "a/b/c/d/e", "a/b/c/d/e/f/g/h/i"].iter().all(|name| other_spellings(name).count() < MOST_SPELLINGS));
     }
 }

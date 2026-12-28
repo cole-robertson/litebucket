@@ -61,7 +61,7 @@ pub(crate) struct LocalSnapshot {
     /// Holds the read transaction, and the only descriptor pages are read through.
     conn: Mutex<Connection>,
     path: PathBuf,
-    pub(crate) wal_mode: bool,
+    wal_mode: bool,
     pub(crate) page_size: usize,
     pub(crate) file_len: u64,
     main_pages: u32,
@@ -301,7 +301,7 @@ pub(crate) fn page_size_of(page1: &[u8]) -> u32 {
     }
 }
 
-fn change_counter_of(page1: &[u8]) -> u32 {
+pub(crate) fn change_counter_of(page1: &[u8]) -> u32 {
     u32::from_be_bytes([page1[24], page1[25], page1[26], page1[27]])
 }
 

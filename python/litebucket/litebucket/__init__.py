@@ -5,11 +5,13 @@ Zero runtime dependencies (uses Python's built-in ``sqlite3`` + ``ctypes`` over 
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import mmap
 import os
 import platform
+import re
 import sqlite3
 import subprocess
 import sys
@@ -252,10 +254,242 @@ def _lib() -> ctypes.CDLL:
     return _LIB
 
 
-def _c_opt_str(val: str | None) -> bytes | None:
-    if val is None or val == "":
+def _utf8(name: str) -> bytes:
+    try:
+        return name.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _refused(
+            "it isn't valid text",
+            f"Invalid LiteBucket name {_shown(name, 200)}: it isn't valid text. It was cut in the middle of a character, or it isn't UTF-8. "
+            "To go on with its database, write .encode('utf-8', 'surrogateescape').decode('utf-8', 'replace') behind the name. Go on cutting or "
+            "reading the names as you do: in another way, others mean another database",
+        ) from None
+
+
+# LiteBucket keeps files of its own under these names below a database. S3 compares exactly, and above the first part there is never
+# a database. `x/branches/name` stays allowed: our playground makes such names.
+_OUR_FOLDERS = ("ltx", "snapshots")
+_OVERLAY_PINS = "_litebucket_overlay_pins"
+
+
+def _our_folder(name: str) -> str | None:
+    """The folder with LiteBucket's own files in which a database of this name would be."""
+    parts = name.split("/")
+    if parts[0] == _OVERLAY_PINS:
+        return _OVERLAY_PINS
+    for i, part in enumerate(parts):
+        if i and (part in _OUR_FOLDERS or part == "branches" and i == len(parts) - 1):
+            return "/".join(parts[: i + 1])
+    return None
+
+
+def _shown(name: Any, most: int = 1024) -> str:
+    """A name in an error. S3 takes no key with more than 1,024 bytes, so nothing is lost if a line for a longer name is no use. An address
+    can have a password in it, and errors end up in logs."""
+    if isinstance(name, str) and "://" in name:
+        name = name.partition("://")[0] + "://..."
+    text = repr(re.sub(r"(\A|/)([^/:]*):[^/]*@", r"\1\2:...@", name) if isinstance(name, str) else name)
+    return text if len(text) <= most + 2 else f"{text[:most]}... ({len(text)} characters)"
+
+
+def _refused(kind: str, text: str) -> ValueError:
+    """`kind` is the reason without the name, for whoever only wants to say each reason once."""
+    error = ValueError(text)
+    error.kind = kind  # type: ignore[attr-defined]
+    return error
+
+
+def _text(given: Any, address: bool) -> str:
+    """Up to v0.8.1, an address took `str(given)`, and every other function `given.encode()`. For an `Enum`, these aren't the same."""
+    if address:
+        return str(given or "")
+    if issubclass(type(given), str):
+        return str.__str__(given)
+    if given is None:
+        return ""
+    if not hasattr(given, "encode"):  # Django's lazy text has it
+        raise _refused("it isn't text", f"Invalid LiteBucket name {_shown(given, 200)}: it isn't text, but {type(given).__name__}")
+    return given.encode("utf-8").decode("utf-8")
+
+
+def _same(name: str) -> str:
+    """The library leaves out these parts."""
+    return "/".join(part for part in name.split("/") if part not in ("", "."))
+
+
+def _librarys_name(given: Any) -> str:
+    """The name that the library makes of it, without a slash too many. For whoever only looks up the owner of a database: nothing is opened
+    with it, and the app may have built its address by hand."""
+    name = _text(given, False)
+    return _name(_same(name), value=name)
+
+
+_OURS = ("DATABASE_URL", "LITEBUCKET_PREFIX", "S3_PREFIX")
+_SEEN = set(map(os.environ.get, _OURS))
+
+
+def _is_our_variable(value: Any) -> bool:
+    """Whoever runs the app writes these variables. A value that is passed on as a whole means the same database as it always has, also when
+    the app has taken the variable away in the meantime."""
+    text = str(value or "")
+    if not text.strip():
+        return False
+    now = text in map(os.environ.get, _OURS)
+    if now and len(_SEEN) < 100:
+        _SEEN.add(text)
+    return now or text in _SEEN
+
+
+def _name(
+    given: Any,
+    *,
+    address: bool = False,
+    target: bool = False,
+    deletes: bool = False,
+    spaces: bool = True,
+    base: bool = False,
+    value: str | None = None,
+    trust: bool = True,
+) -> str:
+    """The one check for the name of a database. Every function that takes one comes here before it does anything.
+
+    A name is taken exactly as it is, or refused. In an `address`, SQLite reads some characters as something else. A space at either
+    end is a part of the name, except where it was taken off up to v0.8.1: in an address, and with `spaces=False`. A `target` is written.
+    `value` is the whole address, and `base` the base of a store.
+
+    The value of one of our variables goes to the library exactly as it always has, so it can't move. Not where something is deleted or
+    replaced (`trust=False`): there, a name with an empty part of its own can be the same text by chance.
+    """
+    name = _text(given, address)
+    if trust and not (target or deletes) and _is_our_variable(name if value is None else value):
+        if not address:
+            return name
+        name = name.strip().strip("/")
+        if base:  # each method of the store checks it again, where it uses it
+            return name if "://" in name else "/".join(filter(None, name.split("/")))
+    _utf8(name)
+    parts, kind, more = name.split("/"), "", ""
+    if not name.strip(" "):
+        kind, more = "it's empty", " Perhaps a variable isn't set."
+    elif "://" in name:
+        kind = "it's an address, and not the name of a database"
+        if name.startswith("litebucket://"):
+            more = f" The name in it is {_shown(_same(name[len('litebucket://') :].partition('?')[0]))}."
+    elif any(ord(c) < 32 or 127 <= ord(c) < 160 for c in name):
+        kind = "it has a line break or another control character"
+        more = " If it comes from a file, take that off where you read it, with .strip()."
+    elif "" in parts or "." in parts or ".." in parts:
+        kind = "it begins or ends with a slash, or it has a part that is empty, `.` or `..` (path traversal)"
+        if _same(name) and not {".", ".."}.intersection(parts):  # with a dot, there has never been a database
+            more = f" Without that, it's {_shown(_same(name))}, the same database."
+    elif (address or not spaces) and name != name.strip():
+        kind = "it begins or ends with a space"
+        more = " If it comes from a file, take that off where you read it, with .strip()."
+        if name.strip():
+            more += f" Without that, it's {_shown(name.strip())}, the same database."
+    else:
+        kind = next((f"it has a {c!r}" for c in ("\\#;?&%" if address else "\\") if c in name), "")
+    if kind:
+        raise _refused(kind, f"Invalid LiteBucket prefix {_shown(name, 200)}: {kind}.{more} If a customer or somebody else has chosen it, refuse it, and don't change it")
+    ours = _our_folder(name)
+    if ours and (address or target):
+        raise _refused(
+            "our folder",
+            f"Invalid LiteBucket prefix {_shown(name, 200)}: LiteBucket keeps files of its own under {_shown(ours, 200)}, so a database needs another name. If there is "
+            f"one already, copy it, with the same encryption variables: litebucket.branch({_shown(name)}, 'another/name', copy=True). If its address "
+            "has a tenant_key_id, set LITEBUCKET_TENANT_KEY_ID to it for that",
+        )
+    if deletes and len(parts) > 1 and parts[-1] in (*_OUR_FOLDERS, "branches"):
+        raise _refused(
+            "our folder",
+            f"Invalid LiteBucket prefix {_shown(name, 200)}: nothing was deleted. LiteBucket keeps files of the database {_shown('/'.join(parts[:-1]), 200)} there, "
+            "and they would be deleted, too. A later version can delete only the database with this name",
+        )
+    return name
+
+
+def _refuse_the_variables_database(name: str, params: Any, value: Any) -> None:
+    """While one of the two variables is set, the library takes a name that ends like a file for the variable's database, except in an
+    old state or an overlay."""
+    if _is_our_variable(value):
+        return
+    exact = any(key.lower().startswith("overlay") or key in ("base", "txid", "at") for key in params)  # as the library has it
+    if name.lower().endswith((".db", ".sqlite", ".sqlite3")) and not exact:
+        variable = next((v for v in ("LITEBUCKET_PREFIX", "S3_PREFIX") if os.environ.get(v, "").strip()), None)
+        value = os.environ[variable].strip().strip("/") if variable else ""
+        its = _same(value)
+        if variable and name != its:
+            # With a slash too many or a dot in it, only the library takes it, and no address.
+            line = f"os.environ.get({variable!r}, {_shown(name)})" if its == value else _shown(its)
+            line = line if its else "'default'"
+            raise ValueError(
+                f"Invalid LiteBucket prefix {_shown(name, 200)}: {variable} is set, and then a name that ends like a file (.db, .sqlite, .sqlite3) "
+                f"opens the database in {variable}, not one that is called like that. To go on with that one, write "
+                f"{line}. If a customer or somebody else has chosen the name, refuse it"
+            )
+
+
+def _exists(name: str) -> bool:
+    rc = int(_lib().litebucket_prefix_exists(name.encode("utf-8")))
+    if rc < 0:
+        raise RuntimeError(last_error() or "prefix_exists failed")
+    return rc == 1
+
+
+class CheckpointMovedError(LookupError):
+    """v0.8.1 and older had this checkpoint or sandbox at another place, `older`. `deleted`: how many objects have been deleted at the new one."""
+
+    def __init__(self, name: str, older: str, deleted: int | None = None) -> None:
+        super().__init__(name, older, deleted)
+        self.name, self.older, self.deleted = name, older, deleted
+
+    def __str__(self) -> str:
+        name, older = _shown(self.name), _shown(self.older)
+        done, more = f"{self.deleted} objects were deleted under {name}, so nothing is there any more", "delete them, too"
+        if self.deleted is None:
+            done, more = f"Nothing is saved under {name}", f"copy them: litebucket.branch({older}, {name}, copy=True). If they are another id's, this begins a new one: sqlite3.connect(litebucket.database_uri({name}), uri=True)"
+        return f"{done}. But v0.8.1 and older had it at {older}, and something is still there. Several ids could have the same name there, so look whose rows they are. "\
+            f"Never let your app do this by itself for an id that somebody else has chosen. If they are its own, {more}"
+
+
+def _older_place(name: str) -> str | None:
+    """Where v0.8.1 and older had the checkpoint or sandbox at this place, if that was another one."""
+    folder, _, place = name.rpartition("/")
+    if not folder.endswith(("/checkpoints", "/sandboxes")):
         return None
-    return val.encode("utf-8")
+    older, sign, digest = place.rpartition(".id-")
+    if not sign or len(digest) != 32 or digest.strip("0123456789abcdef"):
+        older = place.strip("-")
+    return f"{folder}/{older}" if older not in ("", place) else None
+
+
+def _hidden(name: str) -> str | None:
+    """The older place, if something is there and nothing at this one."""
+    older = _older_place(name)
+    return older if older and not _exists(name) and _exists(older) else None
+
+
+def _there(name: str) -> str:
+    """For each function that needs a database that is there already. Nobody hears that all is well, or gets an empty one, while a checkpoint
+    is still at its older place."""
+    if older := _hidden(name):
+        raise CheckpointMovedError(name, older)
+    return name
+
+
+def _target(name: str) -> bytes:
+    """The place that `branch`, `promote_branch` or `merge_branch` writes. Something new there hides what is at the older place."""
+    if older := _hidden(name):
+        _say_once(f"older {name}", f"v0.8.1 and older had {_shown(name, 200)} at {_shown(older, 200)}, and something is still there. Look whose rows they are.")
+    return name.encode("utf-8")
+
+
+def _c_str(name: str) -> bytes:
+    return _name(name).encode("utf-8")
+
+
+def _c_opt_str(name: str | None) -> bytes | None:
+    return None if name is None or name == "" else _c_str(name)  # here, an empty name has always meant that none is given
 
 
 def _read_c_buf(call_fn: Any, initial_cap: int = 4096) -> str:
@@ -289,18 +523,6 @@ def _run_json_op(call_fn: Any) -> str:
     return ctypes.string_at(buf, n).decode("utf-8")
 
 
-def _sanitize_prefix(prefix: str) -> str:
-    cleaned = str(prefix or "").strip().strip("/")
-    if not cleaned:
-        raise ValueError("LiteBucket prefix must be non-empty")
-    for ch in ("\0", "\\", "#", ";", "?", "&", "%"):
-        if ch in cleaned:
-            raise ValueError(f"Invalid character {ch!r} in LiteBucket prefix")
-    if any(seg in ("", ".", "..") for seg in cleaned.split("/")):
-        raise ValueError(f"Invalid path traversal segment in LiteBucket prefix: {prefix!r}")
-    return cleaned
-
-
 def database_uri(
     prefix: str,
     *,
@@ -308,7 +530,7 @@ def database_uri(
     **options: Any,
 ) -> str:
     """Build a SQLite URI (`file:<prefix>?vfs=litebucket&...`) for ``sqlite3.connect(..., uri=True)``."""
-    clean = _sanitize_prefix(prefix)
+    name = _name(prefix, address=True)
     params: list[tuple[str, str]] = [("vfs", VFS_NAME)]
     if read_only:
         params.append(("mode", "ro"))
@@ -320,32 +542,37 @@ def database_uri(
             params.append((mapped, "1" if raw else "0"))
         else:
             params.append((mapped, str(raw)))
-    return f"file:{clean}?{urlencode(params)}"
+    _refuse_the_variables_database(name, dict(params), prefix)
+    return f"file:{name}?{urlencode(params)}"
 
 
 def parse_database_url(url: str | None) -> str | None:
     """Convert ``litebucket://<prefix>[?k=v]`` to a SQLite URI, or return ``None`` if not LiteBucket."""
     if not url:
         return None
-    trimmed = url.strip()
+    trimmed = url.lstrip()
     if not trimmed.startswith("litebucket://"):
         return None
     rest = trimmed[len("litebucket://") :]
     if "?" in rest:
         raw_prefix, raw_query = rest.split("?", 1)
-        raw_query = raw_query.split("#", 1)[0]
+        raw_query = raw_query.rstrip().split("#", 1)[0]
     else:
         raw_prefix, raw_query = rest, ""
-    clean = _sanitize_prefix(raw_prefix)
+    name = _name(raw_prefix, address=True, value=url)
     params: list[tuple[str, str]] = [("vfs", VFS_NAME)]
     if raw_query:
         # A native overlay URL contains a literal absolute path, not form data.
         if "overlay=" in raw_query:
             raw_query = raw_query.replace("+", "%2B")
         for k, v in parse_qsl(raw_query, keep_blank_values=True):
+            if k == "prefix" and not _is_our_variable(url):
+                line = "litebucket://" + _shown(v.replace(" ", "+")).strip("'\"")  # the library leaves a + as it is
+                raise ValueError(f"Invalid LiteBucket address: the name of the database can't stand behind the ?. Write {line}, and the other options behind a ?")
             if k != "vfs":
                 params.append((k, v))
-    return f"file:{clean}?{urlencode(params)}"
+    _refuse_the_variables_database(name, dict(params), url)
+    return f"file:{name}?{urlencode(params)}"
 
 
 def open_database(
@@ -362,6 +589,8 @@ def open_database(
         assert uri is not None
     else:
         uri = database_uri(prefix_or_url, read_only=read_only, **options)
+    if "bucket=" not in uri:  # another one can't be asked
+        _there(uri[len("file:") :].partition("?")[0])
     return sqlite3.connect(uri, uri=True, check_same_thread=check_same_thread)
 
 
@@ -407,32 +636,37 @@ def write_owner_addr(prefix: str | None = None) -> str | None:
     return s or None
 
 
-def write_owner_addr_or_probe(prefix: str) -> str | None:
+def write_owner_addr_or_probe(prefix: str | None) -> str | None:
     if not prefix:
         return None
     s = _read_c_buf(
-        lambda ptr, cap: _lib().litebucket_write_owner_addr_or_probe(prefix.encode("utf-8"), ptr, cap)
+        lambda ptr, cap: _lib().litebucket_write_owner_addr_or_probe(_c_str(prefix), ptr, cap)
     )
     return s or None
 
 
 def invalidate_cached_owner(prefix: str) -> None:
     if prefix:
-        _lib().litebucket_invalidate_cached_owner(prefix.encode("utf-8"))
+        _lib().litebucket_invalidate_cached_owner(_c_str(prefix))
 
 
 def notify_remote_commit(prefix: str, min_txid: int) -> bool:
-    rc = int(_lib().litebucket_notify_remote_commit(prefix.encode("utf-8"), int(min_txid)))
+    if prefix == "":
+        return False
+    rc = int(_lib().litebucket_notify_remote_commit(_c_str(prefix), int(min_txid)))
     if rc < 0:
         raise ValueError("invalid arguments to notify_remote_commit")
     return rc == 1
 
 
 def prefix_exists(prefix: str) -> bool:
-    rc = int(_lib().litebucket_prefix_exists(prefix.encode("utf-8")))
-    if rc < 0:
-        raise RuntimeError(last_error() or "prefix_exists failed")
-    return rc == 1
+    if prefix == "":
+        return False
+    name = _name(prefix)
+    found = _exists(name)
+    if not found:
+        _target(name)  # it only says so
+    return found
 
 
 def shred_prefix(prefix: str) -> dict[str, int]:
@@ -441,9 +675,15 @@ def shred_prefix(prefix: str) -> dict[str, int]:
     Close it in every process first: an app that still has it open can write all of the old rows into the
     bucket again, without a message. Old versions that the bucket keeps, and copies, stay.
     """
+    prefix = _there(_name(prefix, deletes=True))
     n = int(_lib().litebucket_shred_prefix(prefix.encode("utf-8")))
     if n < 0:
         raise RuntimeError(last_error() or "shred_prefix failed")
+    if n == 0 and prefix != prefix.strip():
+        raise ValueError(f"Nothing was deleted: there is nothing under {_shown(prefix)}. The name begins or ends with a space")
+    older = _older_place(prefix)
+    if older and _exists(older):
+        raise CheckpointMovedError(prefix, older, n)
     return {"deleted_objects": n}
 
 
@@ -456,10 +696,12 @@ def branch(
     ttl_seconds: int | None = None,
 ) -> dict[str, Any]:
     ttl_u64 = max(0, int(ttl_seconds)) if ttl_seconds is not None else 0
+    source, to = _name(from_prefix), _name(to_prefix, target=True)
+    source, target = _there(source).encode("utf-8"), _target(to)
     raw = _run_json_op(
         lambda ptr, cap: _lib().litebucket_branch_with_ttl(
-            from_prefix.encode("utf-8"),
-            to_prefix.encode("utf-8"),
+            source,
+            target,
             1 if copy else 0,
             1 if force else 0,
             ttl_u64,
@@ -479,9 +721,12 @@ def gc_branches(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Reap expired ephemeral CoW branches (`branch(..., ttl_seconds=...)`)."""
+    if parent_prefix == "":
+        raise ValueError("Invalid LiteBucket prefix '': it's empty. For the whole bucket, leave it out or pass None")
+    parent = None if parent_prefix is None else _there(_name(parent_prefix, spaces=False, trust=False)).encode("utf-8")
     raw = _run_json_op(
         lambda ptr, cap: _lib().litebucket_gc_branches(
-            _c_opt_str(parent_prefix),
+            parent,
             1 if dry_run else 0,
             ptr,
             cap,
@@ -502,10 +747,12 @@ def diff_prefixes(
     max_rows_per_table: int = 200,
 ) -> dict[str, Any]:
     """Compare a base prefix and branch prefix directly in S3/R2 (chunk delta + optional table/row diff)."""
+    names = [_name(base_prefix), _name(branch_prefix)]
+    base, other = (_there(name).encode("utf-8") for name in names)
     raw = _run_json_op(
         lambda ptr, cap: _lib().litebucket_diff_prefixes_rows(
-            base_prefix.encode("utf-8"),
-            branch_prefix.encode("utf-8"),
+            base,
+            other,
             1 if include_tables else 0,
             1 if include_rows else 0,
             max(1, int(max_rows_per_table)),
@@ -533,12 +780,14 @@ def merge_branch(
 ) -> dict[str, Any]:
     """Logical SQL 3-way merge of a diverged branch back into ``target_prefix``."""
     payload: dict[str, Any] = {
-        "branch_prefix": branch_prefix,
-        "target_prefix": target_prefix,
+        "branch_prefix": _name(branch_prefix),
+        "target_prefix": _name(target_prefix, target=True),
         "on_conflict": on_conflict,
         "granularity": granularity,
         "dry_run": bool(dry_run),
     }
+    _there(payload["branch_prefix"])
+    _target(payload["target_prefix"])
     if base_txid is not None:
         payload["base_txid"] = int(base_txid)
     if expect_branch_txid is not None:
@@ -577,7 +826,10 @@ class OverlaySession:
         at: str | None = None, txid: int | None = None,
     ) -> "OverlaySession":
         session = cls(path)
-        session._op("create", source=os.fspath(source), at=at, txid=txid)
+        source = os.fspath(source)
+        if str(source).startswith("litebucket://"):  # otherwise it's a local file
+            source = "litebucket://" + _there(_name(str(source)[len("litebucket://") :], value=str(source)))
+        session._op("create", source=source, at=at, txid=txid)
         return session
 
     def _op(self, op: str, **args: Any) -> Any:
@@ -949,10 +1201,12 @@ def promote_branch(
 ) -> dict[str, Any]:
     """Atomically CAS fast-forward promote a branch onto a target prefix."""
     exp = -1 if expect_target_txid is None else int(expect_target_txid)
+    source, to = _name(branch_prefix), _name(target_prefix, target=True)
+    source, target = _there(source).encode("utf-8"), _target(to)
     raw = _run_json_op(
         lambda ptr, cap: _lib().litebucket_promote_branch(
-            branch_prefix.encode("utf-8"),
-            target_prefix.encode("utf-8"),
+            source,
+            target,
             exp,
             1 if force else 0,
             ptr,
@@ -971,9 +1225,10 @@ def set_branch_ttl(
 ) -> dict[str, Any]:
     """Update or clear (`ttl_seconds=None`) a branch's TTL via 1-PUT `If-Match` CAS."""
     ttl_u64 = 0 if not ttl_seconds or ttl_seconds <= 0 else int(ttl_seconds)
+    name = _there(_name(prefix, trust=False)).encode("utf-8")
     raw = _run_json_op(
         lambda ptr, cap: _lib().litebucket_set_branch_ttl(
-            prefix.encode("utf-8"),
+            name,
             ttl_u64,
             ptr,
             cap,
@@ -1038,9 +1293,40 @@ class ReplicatorHandle:
         self.stop()
 
 
+_SAID: set[str] = set()
+
+
+def _say_once(kind: str, line: str) -> None:
+    """A line on stderr, once for each kind. It never raises, and never fills a disk."""
+    if kind not in _SAID and len(_SAID) < 1000:
+        _SAID.add(kind)
+        with contextlib.suppress(Exception):
+            print(f"LiteBucket: {line}", file=sys.stderr, flush=True)
+
+
+def _say_if_another_databases_files_are_there(name: str, ours: str | None) -> None:
+    """A backup goes on, but not without a word."""
+    if ours:
+        _say_once(f"backup {name}", f"{name}: LiteBucket keeps files of another database under {ours}. Give this backup another name.")
+
+
 def start_replicator(config: Mapping[str, Any]) -> ReplicatorHandle:
     """Start a Gear 1 WAL replicator pool. It runs in a process of its own, which ends with this one."""
-    cfg_json = json.dumps(dict(config)).encode("utf-8")
+    config = dict(config)
+    if config.get("prefix_root") and config.get("tenants_dir"):  # no customer chooses it: it stays as it is
+        root = str(config["prefix_root"])
+        if {".", ".."}.intersection(root.split("/")):  # the library has always refused it, but the other databases go on
+            _say_once(
+                f"backup {root}",
+                f"no customer in tenants_dir is backed up, because prefix_root {_shown(root, 200)} has a part that is `.` or `..`. Write it without that.",
+            )
+        else:
+            _say_if_another_databases_files_are_there(root, _our_folder(_same(f"{root}/x")))
+    if config.get("dbs"):
+        config["dbs"] = [{**db, "prefix": _name(db.get("prefix"))} for db in config["dbs"]]
+    for db in config.get("dbs") or []:
+        _say_if_another_databases_files_are_there(db["prefix"], _our_folder(_same(db["prefix"])))
+    cfg_json = json.dumps(config).encode("utf-8")
     err_buf = ctypes.create_string_buffer(4096)
     hid = int(_lib().litebucket_replicate_start(cfg_json, ctypes.byref(err_buf), 4096))
     if hid <= 0:
@@ -1052,6 +1338,7 @@ def start_replicator(config: Mapping[str, Any]) -> ReplicatorHandle:
 __all__ = [
     "VFS_NAME",
     "BranchRepository",
+    "CheckpointMovedError",
     "LocalBranchRepo",
     "LostCommitError",
     "OverlaySession",

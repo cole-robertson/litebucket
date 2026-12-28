@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import hmac
 import json
 import os
+import string
 import time
 import urllib.error
 import urllib.parse
@@ -14,6 +16,9 @@ import urllib.request
 from typing import Any, Callable
 
 from . import (
+    _librarys_name,
+    _same,
+    _say_once,
     catch_up_to_txid,
     effective_txid,
     invalidate_cached_owner,
@@ -144,15 +149,38 @@ def _parse_ryw_cookie(secret: str, cookie_header: str | None, expected_prefix: s
         if not hmac.compare_digest(sig, expected_sig) or ":" not in payload:
             continue
         pfx, txid_s = payload.rsplit(":", 1)
-        if expected_prefix and pfx != expected_prefix:
+        if expected_prefix and _same(pfx) != expected_prefix:  # v0.8.1 and older signed the text that the app gave, and so do we
             continue
         try:
             txid = int(txid_s)
         except ValueError:
             continue
         if txid > 0:
-            return pfx, txid
+            return _same(pfx), txid
     return None
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """The answer of the other server is the client's, also if it's a redirect."""
+
+    def redirect_request(self, *_: Any) -> None:
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_NoRedirects)
+
+
+def _forward_address(origin: str, path: str, query: bytes) -> str | None:
+    """Where the request goes on the other server. None if the path doesn't begin with exactly one slash, or if it could be another server."""
+    if path[:1] != "/" or path[1:2] in ("/", "\\") or any(ord(c) < 32 or ord(c) == 127 for c in path + query.decode("latin-1")):
+        return None
+    address = origin + urllib.parse.quote(path, safe="/:@!$&'()*+,;=")  # the server has decoded it
+    if query:
+        address += "?" + urllib.parse.quote(query, safe=string.punctuation)
+    request = urllib.request.Request(address)
+    return address if f"{request.type}://{request.host}" == origin else None
 
 
 def _forward_http_sync(
@@ -164,7 +192,7 @@ def _forward_http_sync(
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
     req = urllib.request.Request(url, data=body if body else None, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _opener().open(req, timeout=timeout) as resp:
             status = resp.status
             resp_headers = [
                 (k.lower().encode("latin-1"), v.encode("latin-1"))
@@ -196,20 +224,34 @@ class WriteForwardingMiddleware:
     ) -> None:
         self.app = app
         self.prefix = prefix
+        if prefix and not callable(prefix) and owner_resolver is None:
+            _librarys_name(prefix)  # one that is refused stops at the start. The app can change it later, so nothing is kept
         self.secret = _resolve_secret(forward_secret)
         self.ryw_max_wait_ms = ryw_max_wait_ms
         self.timeout_secs = timeout_secs
         self.owner_resolver = owner_resolver
 
-    def _get_prefix(self, scope: dict[str, Any]) -> str | None:
-        if callable(self.prefix):
-            return self.prefix(scope)
-        return self.prefix
+    def _get_prefix(self, scope: dict[str, Any], reads: bool) -> tuple[Any, str | None]:
+        """What the app has given, for its own `owner_resolver`, and the name for our functions. That one is empty if it's refused. Our
+        functions can't open it either, so the request goes on without us, and the app hears it where it opens the database. What isn't
+        text is an error of the app."""
+        given = self.prefix(scope) if callable(self.prefix) else self.prefix
+        if not given:
+            return given, None
+        try:
+            return given, _librarys_name(given)
+        except ValueError as error:
+            kind = getattr(error, "kind", None) or type(error).__name__
+            if self.owner_resolver is None or reads:
+                if kind == "it isn't text" and not reads:
+                    raise
+                _say_once(f"request {kind}", f"write forwarding leaves out a request, because the name of its database was refused: {kind}. Each reason is only said once.")
+            return given, ""
 
-    def _resolve_owner(self, prefix: str | None) -> str | None:
+    def _resolve_owner(self, given: Any, prefix: str | None) -> str | None:
         if self.owner_resolver is not None:
-            return self.owner_resolver(prefix)
-        cached = write_owner_addr(prefix)
+            return self.owner_resolver(given)
+        cached = write_owner_addr(prefix or None)
         if cached:
             return cached
         if prefix:
@@ -245,11 +287,17 @@ class WriteForwardingMiddleware:
             if not _verify_notify_sig(self.secret, headers_map.get("x-litebucket-notify-sig"), pfx, txid):
                 await _send_plain(send, 403, b"forbidden")
                 return
-            woken = notify_remote_commit(pfx, txid)
+            try:
+                woken = notify_remote_commit(_librarys_name(pfx), txid)
+            except ValueError:
+                woken = False
             await _send_json(send, 200, {"ok": True, "woken": woken})
             return
 
-        prefix = self._get_prefix(scope)
+        given, prefix = self._get_prefix(scope, method not in MUTATING_METHODS)
+        if prefix == "" and (self.owner_resolver is None or method not in MUTATING_METHODS):
+            await self.app(scope, receive, send)
+            return
 
         # 2. Read-your-writes cookie catch-up on read requests
         if method not in MUTATING_METHODS:
@@ -264,7 +312,7 @@ class WriteForwardingMiddleware:
 
         # 3. Mutating request: forward to active write-lease owner if not self
         already_forwarded = _verify_loop_token(self.secret, headers_map.get("x-litebucket-forwarded"))
-        raw_owner = None if already_forwarded else self._resolve_owner(prefix)
+        raw_owner = None if already_forwarded else self._resolve_owner(given, prefix)
         owner_origin = validate_peer_origin(raw_owner) if raw_owner else None
         self_origin = (
             validate_peer_origin(os.environ["LITEBUCKET_ADVERTISE_ADDR"])
@@ -274,10 +322,12 @@ class WriteForwardingMiddleware:
 
         replay_body: bytes | None = None
         if owner_origin and owner_origin != self_origin:
+            target_url = _forward_address(owner_origin, path, scope.get("query_string", b""))
+            if target_url is None:
+                await _send_plain(send, 400, b"Invalid request path")
+                return
             replay_body = await _read_asgi_body(receive)
-            qs = scope.get("query_string", b"").decode("latin-1")
-            target_url = f"{owner_origin}{path}" + (f"?{qs}" if qs else "")
-            fwd_headers = {k: v for k, v in headers_map.items() if k not in HOP_BY_HOP}
+            fwd_headers = {k: v for k, v in headers_map.items() if k not in HOP_BY_HOP and not k.startswith("x-litebucket-")}
             if self.secret:
                 fwd_headers["x-litebucket-forwarded"] = _sign_loop_token(self.secret, int(time.time()))
             if self_origin:
@@ -302,7 +352,7 @@ class WriteForwardingMiddleware:
                                     catch_up_to_txid, prefix, committed_tx, self.ryw_max_wait_ms
                                 )
                                 if self.secret:
-                                    cookie = f"_lb_txid={_sign_ryw_cookie(self.secret, prefix, committed_tx)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax"
+                                    cookie = f"_lb_txid={_sign_ryw_cookie(self.secret, str(given), committed_tx)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax"
                                     resp_headers.append((b"set-cookie", cookie.encode("latin-1")))
                         except Exception:
                             pass
@@ -335,7 +385,7 @@ class WriteForwardingMiddleware:
                     hdrs = list(message.get("headers", []))
                     hdrs.append((b"x-litebucket-txid", str(tx_after).encode("latin-1")))
                     if self.secret:
-                        cookie = f"_lb_txid={_sign_ryw_cookie(self.secret, prefix, tx_after)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax"
+                        cookie = f"_lb_txid={_sign_ryw_cookie(self.secret, str(given), tx_after)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax"
                         hdrs.append((b"set-cookie", cookie.encode("latin-1")))
                     message = {**message, "headers": hdrs}
             await send(message)

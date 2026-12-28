@@ -483,6 +483,19 @@ pub fn run_mutation_suite(seed_start: u64, seed_count: usize) -> Vec<MutantResul
         },
     ));
 
+    // 30. A batched zombie writes over the new primary's commit, instead of being refused!
+    results.push(eval_mutant(
+        "zombie_overwrites_new_primary",
+        "batched",
+        seed_start,
+        seed_count,
+        |seed| {
+            let mut f = base_faults;
+            f.mutant_disable_if_none_match = true;
+            run_batched_world(seed, 60, f, VfsMutantHooks::default(), false)
+        },
+    ));
+
     results
 }
 
