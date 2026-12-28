@@ -3712,7 +3712,9 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     if once {
         let pass = run_pool_pass.clone();
         let all_ok = tokio::task::spawn_blocking(move || pass(single_explicit_mode)).await??;
-        return Ok(if all_ok { 0 } else { 1 });
+        // Each of those was named on stderr.
+        let left_out = pool.lock().unwrap_or_else(|e| e.into_inner()).snapshot().databases_left_out;
+        return Ok(if all_ok && left_out == 0 { 0 } else { 1 });
     }
     {
         let pass = run_pool_pass.clone();

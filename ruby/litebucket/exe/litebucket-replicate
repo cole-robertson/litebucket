@@ -298,8 +298,9 @@ end
 final_errors = final["total_errors"].to_i
 final_fenced = Array(final["fenced_prefixes"])
 if opts[:once]
-  if final_errors > 0 || !final_fenced.empty?
-    warn "[litebucket-replicate] failing (--once): errors=#{final_errors} fenced=#{final_fenced.inspect} last_error=#{final['last_error'].inspect}"
+  left_out = final["databases_left_out"].to_i
+  if final_errors > 0 || !final_fenced.empty? || left_out > 0
+    warn "[litebucket-replicate] failing (--once): errors=#{final_errors} fenced=#{final_fenced.inspect} left_out=#{left_out} last_error=#{final['last_error'].inspect}"
     exit 1
   end
 elsif !stop_requested
