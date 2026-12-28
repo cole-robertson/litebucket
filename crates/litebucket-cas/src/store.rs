@@ -24,6 +24,16 @@ pub trait BlockingObjectStore: Send + Sync {
         }
     }
     fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error>;
+    /// `get_range`, and the ETag that came with the answer: empty if it had none. LiteBucket uses it to notice that
+    /// another file is under the same name by now. `None`, the default: this store can't tell, and nothing is compared.
+    fn get_range_with_etag(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<(Bytes, Option<String>), S3Error> {
+        Ok((self.get_range(key, start, end_inclusive)?, None))
+    }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
     /// `put_if_none_match` bounded by a per-request `timeout` that overrides the client-wide
@@ -97,6 +107,15 @@ impl BlockingObjectStore for BlockingS3Client {
     }
     fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
         BlockingS3Client::get_range(self, key, start, end_inclusive)
+    }
+    fn get_range_with_etag(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<(Bytes, Option<String>), S3Error> {
+        let (bytes, etag) = BlockingS3Client::get_range_with_etag(self, key, start, end_inclusive)?;
+        Ok((bytes, Some(etag)))
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         BlockingS3Client::put_object(self, key, body)

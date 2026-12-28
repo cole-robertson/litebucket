@@ -2508,6 +2508,16 @@ impl BlockingS3Client {
     }
 
     pub fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+        self.get_range_with_etag(key, start, end_inclusive).map(|(bytes, _)| bytes)
+    }
+
+    /// `get_range`, and the ETag of the answer: empty if it had none.
+    pub fn get_range_with_etag(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<(Bytes, String), S3Error> {
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
@@ -2528,7 +2538,12 @@ impl BlockingS3Client {
         }
     }
 
-    fn get_range_once(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+    fn get_range_once(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<(Bytes, String), S3Error> {
         let creds = self.request_creds()?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
@@ -2575,7 +2590,8 @@ impl BlockingS3Client {
         self.metrics
             .bytes_downloaded
             .fetch_add(validated.len() as u64, Ordering::Relaxed);
-        Ok(validated)
+        let etag = headers.get(ETAG).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        Ok((validated, etag.to_string()))
     }
 
     fn put_internal(
@@ -3297,29 +3313,36 @@ fn unescape_xml(s: &str) -> String {
     let mut rest = s;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
-        let after = &rest[amp..];
-        if let Some(rem) = after.strip_prefix("&amp;") {
-            out.push('&');
-            rest = rem;
-        } else if let Some(rem) = after.strip_prefix("&lt;") {
-            out.push('<');
-            rest = rem;
-        } else if let Some(rem) = after.strip_prefix("&gt;") {
-            out.push('>');
-            rest = rem;
-        } else if let Some(rem) = after.strip_prefix("&quot;") {
-            out.push('"');
-            rest = rem;
-        } else if let Some(rem) = after.strip_prefix("&apos;") {
-            out.push('\'');
-            rest = rem;
-        } else {
-            out.push('&');
-            rest = &after[1..];
+        rest = &rest[amp + 1..];
+        match rest.split_once(';').and_then(|(name, behind)| Some((xml_character(name)?, behind))) {
+            Some((character, behind)) => {
+                out.push(character);
+                rest = behind;
+            }
+            None => out.push('&'),
         }
     }
     out.push_str(rest);
     out
+}
+
+/// What stands between `&` and `;`. MinIO and other servers written in Go send `'` as `&#39;` and `"` as `&#34;`.
+fn xml_character(name: &str) -> Option<char> {
+    let Some(number) = name.strip_prefix('#') else {
+        return match name {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => None,
+        };
+    };
+    let (digits, radix) = number.strip_prefix('x').map_or((number, 10), |hex| (hex, 16));
+    if !digits.chars().all(|digit| digit.is_digit(radix)) {
+        return None; // `from_str_radix` takes a sign, too
+    }
+    char::from_u32(u32::from_str_radix(digits, radix).ok()?)
 }
 
 fn escape_xml(s: &str) -> String {
@@ -3803,6 +3826,9 @@ mod tests {
         // 2. Single-pass XML unescape must NOT double-unescape `&amp;lt;` into `<`
         assert_eq!(unescape_xml("a&amp;lt;b&amp;amp;c"), "a&lt;b&amp;c");
         assert_eq!(unescape_xml("&lt;tag&gt;&quot;&apos;"), "<tag>\"'");
+        // Characters by their number, as MinIO sends them
+        assert_eq!(unescape_xml("O&#39;Brien &#34;&#x27;&#xA;&#13;&#xe9;&#128512;"), "O'Brien \"'\n\r\u{e9}\u{1f600}");
+        assert_eq!(unescape_xml("&amp;#39; &#39 &#; &#x; &#+39; &#-1; &#xD800; &#99999999999; &nbsp; & ;"), "&#39; &#39 &#; &#x; &#+39; &#-1; &#xD800; &#99999999999; &nbsp; & ;");
 
         // 3. Respect <IsTruncated>false</IsTruncated> even if a stray NextContinuationToken appears
         let not_trunc = r#"<ListBucketResult>

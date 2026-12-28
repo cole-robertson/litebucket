@@ -159,3 +159,111 @@ fn gc_does_not_take_a_new_branch_for_the_expired_one() {
         r.gc_branches(Some(later), false).unwrap();
     }
 }
+
+fn takes_capitals_for_small_letters(dir: &Tmp) -> bool {
+    std::fs::write(dir.0.join("capitals"), "").unwrap();
+    let one_file = dir.0.join("CAPITALS").exists();
+    assert!(one_file || std::env::var_os("LITEBUCKET_TEST_ONE_FILE").is_none(), "this disk tells them apart");
+    one_file
+}
+
+/// On a Mac, for example, `try.sqlite3` and `Try.sqlite3` are one file. Elsewhere, both branches are possible, as they always were.
+#[test]
+fn a_branch_never_takes_the_file_of_one_in_other_capitals() {
+    let (dir, r) = repo("WAL");
+    let one_file = takes_capitals_for_small_letters(&dir);
+    let rows = |branch: &str| state(&r.open_branch_conn(branch).unwrap());
+    let names = || r.list_branches().unwrap().into_iter().map(|b| b.name).collect::<Vec<_>>();
+
+    r.branch("main", "try", None, None, false).unwrap();
+    run(&r, "try", "UPDATE t SET v = 'try'");
+    for force in [false, true] {
+        let made = r.branch("main", "Try", None, None, force);
+        assert_eq!(rows("try"), "ok try=4000", "force: {force}");
+        if one_file {
+            let said = made.unwrap_err().to_string();
+            assert!(said.contains("'Try' would have the same file as 'try'"), "{said}");
+            assert_eq!(names(), ["main", "try"]);
+        } else {
+            made.unwrap();
+            assert_eq!(rows("Try"), "ok old=4000");
+            run(&r, "Try", "UPDATE t SET v = 'Try'");
+        }
+    }
+    // It can still be replaced itself. `main` has its file elsewhere, and a name is free again once its branch is gone.
+    r.branch("main", "try", None, None, true).unwrap();
+    r.branch("main", "Main", None, None, false).unwrap();
+    run(&r, "Main", "UPDATE t SET v = 'Main'");
+    assert_eq!([rows("try"), rows("main"), rows("Main")], ["ok old=4000", "ok old=4000", "ok Main=4000"]);
+    r.shred_branch("try").unwrap();
+    r.branch("main", "TRY", None, None, true).unwrap();
+    assert_eq!(rows("TRY"), "ok old=4000");
+
+    // An older version may have made both. Whichever goes first, the file stays for the other one.
+    for (gone, stays) in [("one", "ONE"), ("TWO", "two")] {
+        r.branch("main", &stays.to_lowercase(), None, None, false).unwrap();
+        run(&r, &stays.to_lowercase(), "UPDATE t SET v = 'work'");
+        r.branch("main", "another", None, None, false).unwrap();
+        let list = Connection::open(r.catalog_dir().join("catalog.sqlite3")).unwrap();
+        list.execute("UPDATE branches SET name = upper(?1) WHERE name = 'another'", [stays]).unwrap();
+        if one_file {
+            let said = r.branch("main", stays, None, None, true).unwrap_err().to_string();
+            assert!(said.contains(&format!("'{stays}' would have the same file as '{gone}'")), "{said}");
+            r.shred_branch(gone).unwrap();
+            assert_eq!(rows(stays), "ok work=4000");
+        }
+        r.shred_branch(stays).unwrap();
+        assert!(r.open_branch_conn(stays).is_err());
+        let file = r.catalog_dir().join("branches").join(format!("{stays}.sqlite3"));
+        assert!(!file.exists(), "nobody uses {} any more", file.display());
+    }
+}
+
+/// The list can be on a disk that folds capitals while `branches` is a link to one that doesn't. `BRANCHES` stands for such a disk.
+#[test]
+fn a_branch_without_its_file_takes_no_name_from_others() {
+    let (dir, r) = repo("WAL");
+    if takes_capitals_for_small_letters(&dir) {
+        return; // two spellings are one file here
+    }
+    std::fs::create_dir(r.catalog_dir().join("BRANCHES")).unwrap();
+    let file = |branch: &str| r.catalog_dir().join("branches").join(format!("{branch}.sqlite3"));
+    r.branch("main", "try", None, None, false).unwrap();
+    r.branch("main", "Try", None, None, false).unwrap();
+    std::fs::remove_file(file("try")).unwrap();
+
+    r.branch("main", "Try", None, None, true).unwrap();
+    r.branch("main", "TRY", None, None, false).unwrap();
+    for name in ["Try", "TRY"] {
+        assert_eq!(state(&r.open_branch_conn(name).unwrap()), "ok old=4000", "{name}");
+        r.shred_branch(name).unwrap();
+        assert!(!file(name).exists(), "{name} is deleted, and its rows are still there");
+    }
+}
+
+/// Each of them looks before it copies, and once more when it writes the branch down.
+#[test]
+fn names_in_other_capitals_at_the_same_moment() {
+    let (dir, r) = repo("WAL");
+    let one_file = takes_capitals_for_small_letters(&dir);
+    let names = ["race", "Race", "RACE", "rAcE"];
+    for round in 0..8 {
+        let start = std::sync::Barrier::new(names.len());
+        let made: Vec<&str> = std::thread::scope(|s| {
+            let all = names.map(|name| {
+                let (start, path) = (&start, dir.0.join("app.sqlite3"));
+                s.spawn(move || {
+                    let (r, _) = LocalBranchRepo::init(&path).unwrap();
+                    start.wait();
+                    r.branch("main", name, None, None, false).is_ok().then_some(name)
+                })
+            });
+            all.into_iter().filter_map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(made.len(), if one_file { 1 } else { names.len() }, "round {round}: {made:?}");
+        for name in made {
+            assert_eq!(state(&r.open_branch_conn(name).unwrap()), "ok old=4000", "round {round}: {name}");
+            r.shred_branch(name).unwrap();
+        }
+    }
+}

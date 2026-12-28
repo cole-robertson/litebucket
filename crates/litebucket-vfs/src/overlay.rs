@@ -686,6 +686,11 @@ mod tests {
         };
         assert_eq!(id(1), id(2));
         assert_eq!(query(&Connection::open(make(2)).unwrap()), "second");
+        // Nor a WAL, which would only be in memory.
+        let c = Connection::open(make(2)).unwrap();
+        c.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; UPDATE t SET value='third'").unwrap();
+        drop(c);
+        assert_eq!(query(&Connection::open(make(2)).unwrap()), "third");
         assert_eq!(query(&open_local_sqlite_ro(&path).unwrap()), "base");
         for suffix in [
             "&overlay=/bad",
