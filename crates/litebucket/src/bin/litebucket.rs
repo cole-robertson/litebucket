@@ -2584,6 +2584,19 @@ async fn cmd_rekey(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
         let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
                 Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+            // A replicator doesn't know the own key that a database gets here, and goes on with the main one.
+            let manifest = client.get_object(&format!("{}/manifest.json", prefix.trim_matches('/')));
+            let has_own_key = manifest.is_ok_and(|m| {
+                serde_json::from_slice::<litebucket_vfs::SnapshotManifest>(&m.body).is_ok_and(|m| m.wrapped_dek.is_some())
+            });
+            if !has_own_key {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "If `litebucket replicate` or another replicator writes '{prefix}', stop it now, and start it under a new \
+                     name. Once it goes on here, a backup of up to about 16 MB can't be restored any more."
+                );
+            }
             litebucket_vfs::rekey_envelope_with_store(client, &prefix, current_kek, new_key, kek_id)
                 .map_err(|e| e.to_string())
         })

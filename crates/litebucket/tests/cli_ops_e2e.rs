@@ -1180,6 +1180,8 @@ async fn cli_branch_ttl_gc_and_envelope_1put_rekey() {
     assert!(mig_out.status.success(), "{}", String::from_utf8_lossy(&mig_out.stderr));
     let mig_json: serde_json::Value = serde_json::from_slice(&mig_out.stdout).unwrap();
     assert_eq!(mig_json["mode"], "migrated_to_envelope");
+    let warns = |stderr: &[u8]| String::from_utf8_lossy(stderr).contains("replicator writes 'ops/main', stop it now");
+    assert!(warns(&mig_out.stderr), "{}", String::from_utf8_lossy(&mig_out.stderr));
 
     // Second rotation MUST be pure 1-PUT O(1) with 0 chunks rewritten!
     let rot_out = cli_cmd(&endpoint)
@@ -1191,6 +1193,7 @@ async fn cli_branch_ttl_gc_and_envelope_1put_rekey() {
     assert!(rot_out.status.success(), "{}", String::from_utf8_lossy(&rot_out.stderr));
     let rot_json: serde_json::Value = serde_json::from_slice(&rot_out.stdout).unwrap();
     assert_eq!(rot_json["mode"], "envelope_1put");
+    assert!(!warns(&rot_out.stderr), "it has a key of its own already");
     assert_eq!(rot_json["chunks_rewritten"], 0);
     assert_eq!(rot_json["s3_puts"], 1);
 
