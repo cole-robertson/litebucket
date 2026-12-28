@@ -32,6 +32,38 @@ module LiteBucket
   # `shred_tenant!` found nothing under exactly this name: it was deleted already, or never there.
   class TenantNotFoundError < StandardError; end
 
+  # v0.8.1 and older had this checkpoint or sandbox at another place, `older`. `deleted`: how many objects have been deleted at the new one.
+  class CheckpointMovedError < StandardError
+    attr_reader :older, :deleted
+
+    def initialize(name, older, deleted = nil)
+      @older, @deleted = older, deleted
+      done, more = deleted ? ["#{deleted} objects were deleted under", "delete them, too"] : ["nothing is saved under", "copy them: LiteBucket.branch(from: #{older.inspect}, to: #{name.inspect}, copy: true). If they are another id's, LiteBucket.database_uri begins a new one"]
+      super("#{done} #{name.inspect}. But v0.8.1 and older had it at #{older.inspect}, and something is still there. Several ids could have the same name there, so " \
+            "look whose rows they are. Never let your app do this by itself for an id that somebody else has chosen. If they are its own, #{more}")
+    end
+  end
+
+  # Python and Node make such names. In front of the hash stands the one that Python gave it up to v0.8.1.
+  MOVED = %r{\A(.*/(?:checkpoints|sandboxes)/[^/]+)\.id-[0-9a-f]{32}\z}m
+  private_constant :MOVED
+
+  # What the library takes for a file.
+  FILE_ENDING = /\.(db|sqlite3?)\z/i
+
+  # LiteBucket keeps files of its own under these names below a database. S3 compares exactly, and above the first part there is never
+  # a database. `x/branches/name` stays allowed: our playground makes such names.
+  OUR_FOLDERS = %w[ltx snapshots].freeze
+  OVERLAY_PINS = "_litebucket_overlay_pins"
+
+  # A placeholder for `format`: what stands in it, and what ends it. `%%` is none.
+  PLACEHOLDER = /%(?:%|((?:[ #+\-.*$\d]|<[^>]*>)+)([%{]?))/
+  private_constant :PLACEHOLDER
+
+  # A name that no customer chooses, because it stands in config/database.yml.
+  Trusted = Class.new(String)
+  private_constant :Trusted
+
   @loaded = false
   @loaded_path = nil
   @raw_database_url = nil
@@ -62,6 +94,134 @@ module LiteBucket
 
     def default_prefix_from_env(fallback = "app/primary")
       env_present("LITEBUCKET_PREFIX") || env_present("S3_PREFIX") || fallback
+    end
+
+    # The one that the library asks for the name of a database.
+    def the_variable = %w[LITEBUCKET_PREFIX S3_PREFIX].find { |key| env_present(key) }
+    private :the_variable
+
+    # For the functions in which an empty name has always meant that none is given.
+    def given?(name) = !name.to_s.b.strip.empty?
+    private :given?
+
+    # A name in an error. S3 takes no key with more than 1,024 bytes, so nothing is lost if a line for a longer name is no use. An address
+    # can have a password in it, and errors end up in logs.
+    def shown(name, most = 1024)
+      name = name.sub(%r{://.*}m, "://...").gsub(%r{(\A|/)([^/:]*):[^/]*@}) { "#{$1}#{$2}:...@" } if name.valid_encoding?
+      name.size > most ? "#{name[0, most].inspect}... (#{name.size} characters)" : name.inspect
+    end
+    private :shown
+
+    # What the library makes of a name in an address.
+    def same_name(name) = name.split("/").reject { |part| ["", "."].include?(part) }.join("/")
+
+    # Only for LiteBucket's own tools: it lets every name through. A name that no customer chooses, from config/database.yml, a variable or
+    # the command line, goes to the library as it is. The functions that end in `_from_env` have always taken a space off
+    # (`spaces: false`), and a template hasn't.
+    def as_it_is(name, spaces: true) # :nodoc:
+      name = name.to_s
+      return name unless name.valid_encoding?
+
+      Trusted.new(spaces ? name : name.strip)
+    end
+
+    # Whoever runs the app writes these variables. A value that is passed on as a whole means the same database as it always has.
+    def trusted?(name)
+      name.is_a?(Trusted) || (given?(name) && %w[DATABASE_URL LITEBUCKET_PREFIX S3_PREFIX].any? { |key| ENV[key]&.b == name.to_s.b })
+    end
+    private :trusted?
+
+    # The folder with LiteBucket's own files in which a database of this name would be.
+    def our_folder(name)
+      parts = name.split("/")
+      return OVERLAY_PINS if parts.first == OVERLAY_PINS
+
+      at = parts.each_index.find { |i| i.positive? && (OUR_FOLDERS.include?(parts[i]) || (parts[i] == "branches" && i == parts.size - 1)) }
+      parts[0..at].join("/") if at
+    end
+    private :our_folder
+
+    # The name that the library makes of it, without a slash too many. For whoever only looks up the owner of a database: nothing is opened
+    # with it, and the app may have built its address by hand.
+    def librarys_name(given)
+      name = given.to_s
+      check_name!(name.valid_encoding? ? same_name(name) : name, value: given)
+    end
+
+    # The one check for the name of a database. Every function that takes one comes here before it does anything. A name is taken
+    # exactly as it is, or refused. A space at either end is a part of it, except where it was taken off until now (`spaces: false`).
+    #
+    # `variable`: for an address, if LITEBUCKET_PREFIX or S3_PREFIX is set. The library takes a name that ends like a file, or begins
+    # with `./`, for the database in it. `opens`: a database is opened or made there. `address`: a part that is `.` is left out there.
+    #
+    # What no customer chooses goes to the library exactly as it always has, so it can't move. Not where something is deleted or replaced
+    # (`trust: false`): there, a name with an empty part of its own can be the same text by chance.
+    def check_name!(given, value: given, variable: nil, spaces: true, opens: false, deletes: false, trust: !deletes, address: false)
+      name = given.to_s
+      name = [Encoding::BINARY, Encoding::US_ASCII, Encoding::UTF_8].include?(name.encoding) ? name.b.force_encoding("UTF-8") : name.encode("UTF-8")
+      valid = name.valid_encoding?
+      if trust && valid && trusted?(value)
+        # A template that means the variable's database would mean the same one for all customers.
+        for_all = variable && name.include?("%{tenant}") && (name.start_with?("./") || name.match?(FILE_ENDING))
+        return spaces ? name : name.strip unless for_all || (opens && our_folder(same_name(name)))
+      end
+      if name.bytesize > 1024
+        raise ArgumentError, "invalid LiteBucket prefix #{shown(name, 200)}: it has #{name.bytesize} bytes, and S3 takes no key with more than 1,024. " \
+                             "If a customer or somebody else has chosen it, refuse it, and don't change it"
+      end
+      parts = valid ? name.split("/", -1) : []
+      same = valid ? same_name(name) : ""
+      others = variable && same.b != same_name(ENV[variable].strip).b
+      why = if !valid
+              "it isn't valid text. It was cut in the middle of a character, or it isn't UTF-8."
+            elsif name.strip.empty?
+              "it's empty. Perhaps a variable isn't set."
+            elsif name.include?("://")
+              line = if others && (name.start_with?("./") || name.match?(FILE_ENDING)) then " While #{variable} is set, it has always opened the database in #{variable}."
+                     elsif address && !parts.include?("..") then " With one slash there, it's the same database as until now."
+                     elsif name.start_with?("litebucket://") then " The name in it is #{shown(same_name(name.delete_prefix("litebucket://").split("?").first.to_s))}."
+                     end
+              "it's an address, and not the name of a database.#{line}"
+            elsif name.match?(/[[:cntrl:]]/)
+              "it has a line break or another control character. If it comes from a file, take that off where you read it, with .strip."
+            elsif others && (name.start_with?("./") || name.match?(FILE_ENDING))
+              its = ENV[variable]
+              text = its.strip
+              line = "ENV.fetch(#{variable.inspect}, #{shown(same)})"
+              line = same_name(text) == text ? "ENV[#{variable.inspect}]&.strip || #{shown(same)}" : shown(same_name(text)) if its != text
+              line = '"default"' if same_name(text).empty?
+              if name.include?("%{tenant}")
+                "#{variable} is set, and then a name that ends like a file (.db, .sqlite, .sqlite3) opens the database in #{variable}. So this template " \
+                "has meant one and the same database for every customer. To go on with that one, write LiteBucket.database_uri(#{line.sub(/\((".*?"), .*\)\z/, '(\1)')}) " \
+                "instead of the template, and take `tenanted` out of config/database.yml and the model. To give each customer a database of their own, " \
+                "take the ending off: they begin empty."
+              else
+                "#{variable} is set, and then a name that ends like a file (.db, .sqlite, .sqlite3) or begins with ./ opens the database in " \
+                "#{variable}, not one that is called like that. To go on with that one, write #{line}."
+              end
+            elsif parts.intersect?(["", ".", ".."])
+              line = " Without that, it's #{shown(same)}, the same database." unless same.empty? || parts.intersect?(address ? [".."] : [".", ".."])
+              line = " It's the database #{shown(same)}, but while #{variable} is set, no address can mean that one. Copy it to another name, with the same " \
+                     "encryption variables: LiteBucket.branch(from: #{shown(same)}, to: \"another/name\", copy: true)." if line && others && same.match?(FILE_ENDING)
+              "it begins or ends with a slash, or it has a part that is empty, `.` or `..` (path traversal).#{line}"
+            elsif !spaces && name != name.strip
+              "it begins or ends with a space. If it comes from a file, take that off where you read it, with .strip. Without that, it's " \
+              "#{shown(name.strip)}, the same database."
+            elsif name.include?("\\")
+              'it has a "\\".'
+            end
+      if !why && opens && (ours = our_folder(name))
+        raise ArgumentError, "invalid LiteBucket prefix #{shown(name, 200)}: LiteBucket keeps files of its own under #{shown(ours, 200)}, so a database needs another " \
+                             "name. If there is one already, copy it, with the same encryption variables: LiteBucket.branch(from: #{shown(name)}, " \
+                             "to: \"another/name\", copy: true). If its address has a tenant_key_id, set LITEBUCKET_TENANT_KEY_ID to it for that"
+      end
+      if !why && deletes && parts.size > 1 && [*OUR_FOLDERS, "branches"].include?(parts.last)
+        raise ArgumentError, "invalid LiteBucket prefix #{shown(name, 200)}: nothing was deleted. LiteBucket keeps files of the database " \
+                             "#{shown(parts[..-2].join("/"), 200)} there, and they would be deleted, too. A later version can delete only the database with this name"
+      end
+      return name unless why
+
+      raise ArgumentError, "invalid LiteBucket prefix #{shown(name, 200)}: #{why} If a customer or somebody else has chosen it, refuse it, and don't change it"
     end
 
     # Normalized `<cpu>-<os>` directory name used for bundled platform-native gems
@@ -200,6 +360,17 @@ module LiteBucket
       env_present("DATABASE_URL") || @raw_database_url
     end
 
+    def invalid_database_url(raw)
+      why = begin
+        check_name!(raw[13..].split("?", 2).first.to_s.gsub(%r{\A/+|/+\z}, "")) && nil
+      rescue ArgumentError => e
+        ". #{e.message}"
+      end
+      why ||= ". It can't have a space" if raw.match?(/ /)
+      ArgumentError.new("Invalid DATABASE_URL #{raw.inspect}: expected litebucket://<prefix>[?params]#{why}")
+    end
+    private :invalid_database_url
+
     # Clear cached `raw_database_url` (used in tests).
     def reset_database_url_cache!
       @raw_database_url = nil
@@ -214,7 +385,7 @@ module LiteBucket
       return nil unless raw && litebucket_url_scheme?(raw)
 
       unless dummy_build? || !parse_url(raw).nil?
-        raise ArgumentError, "Invalid DATABASE_URL #{raw.inspect}: expected litebucket://<prefix>[?params]"
+        raise invalid_database_url(raw)
       end
 
       @raw_database_url = raw
@@ -354,7 +525,7 @@ module LiteBucket
     def sanitize_tenant_id(tenant)
       clean = tenant.to_s.strip.downcase
       unless clean.match?(/\A[a-z0-9][a-z0-9_-]{0,62}\z/)
-        raise ArgumentError, "invalid LiteBucket tenant_id #{tenant.inspect}: must match /[a-z0-9][a-z0-9_-]{0,62}/"
+        raise ArgumentError, "invalid LiteBucket tenant_id #{shown(tenant.to_s, 200)}: must match /[a-z0-9][a-z0-9_-]{0,62}/"
       end
 
       clean
@@ -396,14 +567,28 @@ module LiteBucket
       txid: nil,
       at: nil
     )
+      check_template!(prefix)
       if overlay || overlay_create || base || txid || at
         params = { "overlay" => overlay, "base" => base, "at" => at, "txid" => txid, "pin_txid" => pin_txid }.compact
         params["overlay_create"] = "1" if overlay_create
-        return overlay_uri(prefix.to_s, params.transform_values(&:to_s))
+        return overlay_uri(check_name!(prefix, opens: true), params.transform_values(&:to_s))
       end
 
-      clean_prefix = validate_uri_component!("prefix", prefix)
-      raise ArgumentError, "invalid LiteBucket URI prefix: must not be empty" if clean_prefix.strip.empty?
+      name = validate_uri_component!("prefix", check_name!(prefix, variable: the_variable, opens: true, address: true))
+
+      # Placeholders for `format` may stay, such as `%{tenant}` and `%s`.
+      if !trusted?(prefix) && name.gsub(/%(\{\w+\}|<\w+>|s)/, "").include?("%")
+        raise ArgumentError, "invalid LiteBucket URI prefix #{shown(prefix.to_s, 200)}: must not contain %. If a customer or somebody else has chosen it, refuse " \
+                             "it, and don't change it. Only if your app has escaped the name itself, write URI.decode_uri_component(...) around it, and " \
+                             "each name keeps its database. A placeholder for a customer is %{name}. In a template for `format`, a number needs a name, " \
+                             "too: %<name>05d for %05d, with format(..., name: 7)"
+      end
+
+      if customers_in(name) > 1
+        raise ArgumentError, "invalid LiteBucket template #{shown(name, 200)}: the customer's name must come only once in it, also as `%<tenant>s`"
+      end
+
+      say_if_our_check_is_off if name.include?("%{tenant}")
 
       params = ["vfs=litebucket", "sync=#{validate_uri_component!('sync', sync)}"]
       params << "flush_ms=#{validate_uri_component!('flush_ms', flush_ms)}" if sync.to_s == "batched" && flush_ms
@@ -426,7 +611,7 @@ module LiteBucket
       params << "cache_pages=#{validate_uri_component!('cache_pages', cache_pages)}" if cache_pages
       params << "flush_max_pages=#{validate_uri_component!('flush_max_pages', flush_max_pages)}" if flush_max_pages
       params << "auto_refresh=#{truthy_value?(auto_refresh) ? 1 : 0}" unless auto_refresh.nil?
-      "file:#{clean_prefix}?#{params.join('&')}"
+      "file:#{name}?#{params.join('&')}"
     end
 
     # Drop-in database URI template for Basecamp's `activerecord-tenanted` (`config/database.yml`):
@@ -450,8 +635,36 @@ module LiteBucket
 
       opts = opts.dup
       opts[:tenant_key_id] = "%{tenant}" if per_tenant_key && !opts.key?(:tenant_key_id)
-      database_uri(template, **opts)
+      database_uri(as_it_is(template), **opts)
     end
+
+    # A backup goes on, but not without a word. Once for each name.
+    def say_if_another_databases_files_are_there(name, ours)
+      say_once(name, "#{name}: LiteBucket keeps files of another database under #{ours}. Give this backup another name.") if ours
+    end
+    private :say_if_another_databases_files_are_there
+
+    def say_once(name, line)
+      return if (@said_ours ||= {})[name]
+
+      @said_ours[name] = true
+      $stderr.puts "LiteBucket: #{line}"
+    rescue IOError, SystemCallError
+      nil
+    end
+    private :say_once
+
+    # The Railtie turns our check on. Without it, say so once.
+    def say_if_our_check_is_off
+      return if @said_that_our_check_is_off || defined?(LiteBucket::Railtie) || !defined?(ActiveRecord::Tenanted::VERSION)
+      return if Gem::Version.new(ActiveRecord::Tenanted::VERSION) >= Gem::Version.new("0.9")
+
+      @said_that_our_check_is_off = true
+      $stderr.puts "LiteBucket: its check of tenant names is off, because litebucket was loaded before Rails. Remove " \
+                   "`require \"litebucket\"` from config/boot.rb and load it through the Gemfile, or update activerecord-tenanted " \
+                   "to 0.9."
+    end
+    private :say_if_our_check_is_off
 
     # Return true when an S3/R2/Laravel Cloud Object Storage bucket env var (or dev defaults) is configured.
     def bucket_configured?
@@ -475,7 +688,7 @@ module LiteBucket
       if raw_db_url && litebucket_url_scheme?(raw_db_url)
         parsed = parse_url(raw_db_url)
         unless parsed
-          raise ArgumentError, "Invalid DATABASE_URL #{raw_db_url.inspect}: expected litebucket://<prefix>[?params]"
+          raise invalid_database_url(raw_db_url)
         end
         url_prefix, url_params = parsed
         if url_params.key?("overlay") || url_params.key?("overlay_create")
@@ -488,17 +701,16 @@ module LiteBucket
           raise "DATABASE_URL=litebucket://... requires a bucket env var (set LITEBUCKET_BUCKET, S3_BUCKET, LITESTREAM_BUCKET, FILESYSTEM_BUCKET, or AWS_BUCKET)"
         end
 
-        clean_arg = present_value(prefix)
-        resolved_prefix = if (preserve_prefix && clean_arg) || (clean_arg && clean_arg.include?("%{tenant}"))
-                            clean_arg
+        resolved_prefix = if given?(prefix) && (preserve_prefix || prefix.to_s.include?("%{tenant}"))
+                            as_it_is(prefix, spaces: false)
                           else
-                            url_prefix
+                            Trusted.new(url_prefix)
                           end
       else
         return fallback unless bucket_configured?
 
         url_params = {}
-        resolved_prefix = present_value(prefix) || default_prefix_from_env("app/primary")
+        resolved_prefix = as_it_is(given?(prefix) ? prefix : default_prefix_from_env("app/primary"), spaces: false)
       end
 
       sync_raw = present_value(url_params["sync"]) ||
@@ -611,7 +823,7 @@ module LiteBucket
     )
       return fallback if dummy_build?
 
-      resolved = present_value(prefix) || default_sub_prefix("queue")
+      resolved = given?(prefix) ? prefix : default_sub_prefix("queue")
       database_uri_from_env(resolved, fallback: fallback, preserve_prefix: true, **opts)
     end
 
@@ -623,7 +835,7 @@ module LiteBucket
     )
       return fallback if dummy_build?
 
-      resolved = present_value(prefix) || default_sub_prefix("cable")
+      resolved = given?(prefix) ? prefix : default_sub_prefix("cable")
       database_uri_from_env(resolved, fallback: fallback, preserve_prefix: true, **opts)
     end
 
@@ -635,7 +847,7 @@ module LiteBucket
     )
       return fallback if dummy_build?
 
-      resolved = present_value(prefix) || default_sub_prefix("cache")
+      resolved = given?(prefix) ? prefix : default_sub_prefix("cache")
       database_uri_from_env(resolved, fallback: fallback, preserve_prefix: true, **opts)
     end
 
@@ -741,12 +953,20 @@ module LiteBucket
           names = h.keys.map { |key| key.encode("UTF-8", invalid: :replace, undef: :replace).scrub }
           names.to_h { |name| [name, nil] }.merge({
             "path" => h.fetch("path").to_s,
-            "prefix" => h.fetch("prefix").to_s,
+            "prefix" => check_name!(h.fetch("prefix")),
             "tenant_key_id" => h["tenant_key_id"]&.to_s
           }.compact)
         else
           raise ArgumentError, "each dbs entry must be a Hash with :path and :prefix"
         end
+      end
+
+      normalized_dbs.each { |db| say_if_another_databases_files_are_there(db["prefix"], our_folder(same_name(db["prefix"]))) }
+      root = prefix_root.to_s
+      if tenants_dir && root.b.split("/").intersect?([".", ".."]) # the library has always refused it, but the other databases go on
+        say_once(root, "no customer in tenants_dir is backed up, because prefix_root #{shown(root, 200)} has a part that is `.` or `..`. Write it without that.")
+      elsif tenants_dir
+        say_if_another_databases_files_are_there(root, our_folder(same_name("#{root}/x")))
       end
 
       payload = {
@@ -842,6 +1062,12 @@ module LiteBucket
     # Rust HTTP/TLS pool) and prefetch `manifest.json` + `ltx/` listing for a zero-RTT handoff
     # into the immediately-following SQLite open.
     def prefix_exists?(prefix)
+      return false unless given?(prefix)
+
+      exists!(check_name!(prefix))
+    end
+
+    def exists!(prefix)
       register!(required: true)
       fn = fiddle_prefix_exists_fn
       raise "liblitebucket does not export litebucket_prefix_exists (upgrade liblitebucket.so)" unless fn
@@ -850,6 +1076,16 @@ module LiteBucket
       raise "LiteBucket.prefix_exists?(#{prefix.inspect}) failed (check S3/R2 credentials)" if rc < 0
 
       rc == 1
+    end
+    private :exists!
+
+    # For what needs a database that is there already: nobody hears that all is well while a checkpoint is still at its older place. It may be
+    # another id's, so nothing goes there by itself.
+    def there!(name)
+      older = name[MOVED, 1]
+      raise CheckpointMovedError.new(name, older) if older && !exists!(name) && exists!(older)
+
+      name
     end
 
     # Check whether a tenant database exists under `template` (default `"tenants/%{tenant}/main"`), and
@@ -864,12 +1100,18 @@ module LiteBucket
     # write all of the old rows into the bucket again, without a message. Old versions that the bucket
     # keeps, and copies, stay.
     def shred_prefix!(prefix)
+      prefix = there!(check_name!(prefix, deletes: true))
       register!(required: true)
       fn = fiddle_shred_prefix_fn
       raise "liblitebucket does not export litebucket_shred_prefix (upgrade liblitebucket.so)" unless fn
 
       deleted = fn.call(prefix.to_s)
       raise "LiteBucket.shred_prefix!(#{prefix.inspect}) failed. #{last_error}" if deleted < 0
+      if deleted.zero? && prefix != prefix.strip
+        raise ArgumentError, "nothing was deleted: there is nothing under #{prefix.inspect}. The name begins or ends with a space"
+      end
+      older = prefix[MOVED, 1]
+      raise CheckpointMovedError.new(prefix, older, deleted) if older && exists!(older)
 
       deleted
     end
@@ -920,6 +1162,7 @@ module LiteBucket
     # active write lease. When `connection:` is supplied, executes `PRAGMA litebucket_flush;`
     # through `sqlite3` (which releases Ruby's GVL during S3 I/O!).
     def flush_staged!(prefix = nil, connection: nil)
+      prefix = check_name!(prefix) unless prefix.nil? || prefix.to_s.empty? # empty has always meant that none is given
       return nil unless @loaded
 
       if connection
@@ -932,6 +1175,8 @@ module LiteBucket
 
       txid = fn.call(prefix&.to_s)
       txid >= 0 ? txid : nil
+    rescue ArgumentError
+      raise # the name
     rescue StandardError
       nil
     end
@@ -942,6 +1187,7 @@ module LiteBucket
     # Returns `nil` when it has not caught up. With `connection:` that includes an open transaction, and
     # batched commits that wait for their upload: `flush!` first.
     def catch_up_prefix!(prefix = nil, connection: nil)
+      prefix = check_name!(prefix) unless prefix.nil? || prefix.to_s.empty? # empty has always meant that none is given
       return nil unless @loaded
 
       if connection
@@ -954,6 +1200,8 @@ module LiteBucket
 
       txid = fn.call(prefix&.to_s)
       txid >= 0 ? txid : nil
+    rescue ArgumentError
+      raise # the name
     rescue StandardError
       nil
     end
@@ -962,13 +1210,17 @@ module LiteBucket
     # adaptive polling backoff) when notified that a remote primary committed `min_txid`.
     # Returns `true` if a standby was woken, `false` otherwise.
     def notify_remote_commit!(prefix, min_txid = 0)
+      return false unless given?(prefix)
+
+      prefix = check_name!(prefix)
       return false unless @loaded
-      return false if prefix.nil? || prefix.to_s.strip.empty?
 
       fn = fiddle_notify_remote_commit_fn
       return false unless fn
 
       fn.call(prefix.to_s, min_txid.to_i) == 1
+    rescue ArgumentError
+      raise # the name
     rescue StandardError
       false
     end
@@ -977,9 +1229,9 @@ module LiteBucket
     # copies, fail-closed parent GC pins) or a materialized server-side `CopyObject` clone
     # (`copy: true`) from `from` to `to`. Returns the parsed JSON report Hash.
     def branch(from:, to:, copy: false, force: false)
-      from_s = from.to_s.strip
-      to_s = to.to_s.strip
-      raise ArgumentError, "LiteBucket.branch requires non-empty from: and to: prefixes" if from_s.empty? || to_s.empty?
+      from_s = check_name!(from, spaces: false)
+      to_s = check_name!(to, spaces: false, opens: true, trust: false)
+      there!(from_s)
 
       register!(required: true)
       fn = fiddle_branch_fn
@@ -998,6 +1250,7 @@ module LiteBucket
     # Return the highest effective `txid` (including staged/in-flight batched commits) for open
     # DB(s) matching `prefix` (or all open DBs when `nil`), or `nil` if no matching DB is open.
     def effective_txid(prefix = nil)
+      prefix = check_name!(prefix) unless prefix.nil? || prefix.to_s.empty? # empty has always meant that none is given
       return nil unless @loaded
 
       fn = fiddle_effective_txid_fn
@@ -1005,6 +1258,8 @@ module LiteBucket
 
       txid = fn.call(prefix&.to_s)
       txid >= 0 ? txid : nil
+    rescue ArgumentError
+      raise # the name
     rescue StandardError
       nil
     end
@@ -1013,6 +1268,7 @@ module LiteBucket
     # to at least `target_txid`, waiting up to `max_wait_ms` (default 500 ms) for Primary's
     # background batched flush to land in S3/R2. Fast-paths in ~50 ns with 0 S3 calls when warm.
     def catch_up_to_txid!(prefix, target_txid, max_wait_ms: 500)
+      prefix = check_name!(prefix) unless prefix.nil? || prefix.to_s.empty? # empty has always meant that none is given
       return nil unless @loaded
 
       fn = fiddle_catch_up_to_txid_fn
@@ -1020,6 +1276,8 @@ module LiteBucket
 
       txid = fn.call(prefix&.to_s, target_txid.to_i, max_wait_ms.to_i)
       txid >= 0 ? txid : nil
+    rescue ArgumentError
+      raise # the name
     rescue StandardError
       nil
     end
@@ -1088,6 +1346,7 @@ module LiteBucket
     # Fast (~50 ns) C-ABI lookup into `liblitebucket.so`: returns the private LAN URL of the
     # peer replica currently holding `write_lock.json`, or nil when this process owns writes locally.
     def write_owner_addr(prefix = nil)
+      prefix = check_name!(prefix) unless prefix.nil? || prefix.to_s.empty? # empty has always meant that none is given
       return nil unless @loaded_path
 
       fn = fiddle_write_owner_fn
@@ -1096,6 +1355,8 @@ module LiteBucket
       buf = NativeABI::OutBuf.new(512)
       n = fn.call(prefix&.to_s, buf, buf.size)
       n > 0 ? buf.read_bytes(n) : nil
+    rescue ArgumentError
+      raise # the name
     rescue StandardError
       nil
     end
@@ -1105,6 +1366,7 @@ module LiteBucket
     # probe via the shared HTTP/2 S3 client to prevent multi-tenant lease ping-pong.
     # Completely inert (returns `nil`) when `LITEBUCKET_ADVERTISE_ADDR` is unset.
     def write_owner_addr_or_probe(prefix)
+      prefix = check_name!(prefix) if prefix && !prefix.to_s.empty?
       return nil unless @loaded_path && prefix && !prefix.to_s.empty?
 
       fn = fiddle_write_owner_or_probe_fn
@@ -1113,17 +1375,22 @@ module LiteBucket
       buf = NativeABI::OutBuf.new(512)
       n = fn.call(prefix.to_s, buf, buf.size)
       n > 0 ? buf.read_bytes(n) : nil
+    rescue ArgumentError
+      raise # the name
     rescue StandardError
       nil
     end
 
     # Evict the 3s cached cold-tenant write-owner entry for `prefix` after a dead-peer connect error.
     def invalidate_cached_owner(prefix)
+      prefix = check_name!(prefix) if prefix && !prefix.to_s.empty?
       return nil unless @loaded_path && prefix && !prefix.to_s.empty?
 
       fn = fiddle_invalidate_cached_owner_fn
       fn&.call(prefix.to_s)
       nil
+    rescue ArgumentError
+      raise # the name
     rescue StandardError
       nil
     end
@@ -1358,7 +1625,7 @@ module LiteBucket
       base = if raw_url && litebucket_url_scheme?(raw_url)
                parsed = parse_url(raw_url)
                unless parsed
-                 raise ArgumentError, "Invalid DATABASE_URL #{raw_url.inspect}: expected litebucket://<prefix>[?params]"
+                 raise invalid_database_url(raw_url)
                end
 
                parsed[0]
@@ -1400,7 +1667,7 @@ module LiteBucket
       str = value.to_s
       if str.match?(/[&?#;\r\n\0]/)
         raise ArgumentError,
-              "invalid LiteBucket URI #{name} #{value.inspect}: must not contain &, ?, #, ;, CR, LF, or NUL"
+              "invalid LiteBucket URI #{name} #{shown(value.to_s, 200)}: must not contain &, ?, #, ;, CR, LF, or NUL"
       end
 
       str
@@ -1452,17 +1719,41 @@ module LiteBucket
       false
     end
 
+    # `format` fills a placeholder up to its width. S3 takes no key with more than 1,024 bytes, so a larger width or a longer template has
+    # never worked. It's refused before anything fills it in.
+    def check_template!(given)
+      template = given.to_s.b
+      return unless template.match?(/[<{]/)
+
+      large = template.bytesize > 1024 || template.scan(PLACEHOLDER).any? do |inside, last|
+        inside && (last == "{" || inside.include?("<")) && inside.gsub(/<[^>]*>/, " ").scan(/\d+/).any? { |number| number.to_i > 1024 }
+      end
+      raise ArgumentError, "invalid LiteBucket template #{shown(given.to_s, 200)}: S3 takes no key with more than 1,024 bytes" if large
+    end
+    private :check_template!
+
+    # How often `sprintf` asks for the customer's name in this template. The gem fills it in with that, and it knows more than `%{tenant}`.
+    # The widths don't matter for that, so each number is a small one here. A `0` in front of it is a flag, and has to stay.
+    def customers_in(template)
+      asked = 0
+      format(template.gsub(/[1-9]\d*/, "1"), Hash.new { |_, name| name == :tenant ? (asked += 1).to_s : "1" })
+      asked
+    rescue ArgumentError, TypeError
+      asked # it can't be filled in, so nobody opens it
+    end
+
     # Where `tenanted_database_uri` puts the database of this customer: the name stays as it is. Refused is what
     # can't be a name there, because it would lead somewhere else, or because SQLite reads it as a part of the address.
     def render_tenant_prefix(template, tenant)
-      unless template.include?("%{tenant}") || template.include?("{tenant}")
-        raise ArgumentError, "tenant prefix template must include `%{tenant}` or `{tenant}`"
+      # A second one can come from a name that was put into the template, and would lead to another database.
+      unless template.scan(/%?\{tenant\}/).one?
+        raise ArgumentError, "tenant prefix template must include `%{tenant}` or `{tenant}`, and only once"
       end
 
       name = tenant.to_s
       if name.strip.empty? || %w[. ..].include?(name) || name.match?(%r{[/\\%?#&;[:cntrl:]]})
         raise ArgumentError,
-              "invalid LiteBucket tenant #{tenant.inspect}: must not be empty, `.` or `..`, " \
+              "invalid LiteBucket tenant #{shown(name, 200)}: must not be empty, `.` or `..`, " \
               "nor contain / \\ % ? # & ; or control characters"
       end
 

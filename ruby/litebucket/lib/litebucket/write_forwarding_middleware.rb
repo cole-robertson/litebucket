@@ -67,8 +67,8 @@ module LiteBucket
       ryw_max_wait_ms: 500
     )
       @app = app
-      @prefix = prefix
-      @prefix_template = prefix_template
+      @prefix = prefix.to_s.empty? ? nil : LiteBucket.librarys_name(prefix)
+      @prefix_template = prefix_template.to_s.empty? ? prefix_template : LiteBucket.librarys_name(prefix_template)
       @tenant_resolver = tenant_resolver
       @owner_resolver = owner_resolver
       @open_timeout = open_timeout

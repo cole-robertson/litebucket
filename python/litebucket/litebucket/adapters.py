@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import hashlib
 import json
 import re
 import sqlite3
@@ -17,6 +18,11 @@ from typing import Any, Callable, Iterator, Mapping
 
 from . import (
     LocalBranchRepo,
+    _is_our_variable,
+    _name,
+    _say_once,
+    _text,
+    _utf8,
     branch,
     connect,
     database_uri,
@@ -44,6 +50,7 @@ def sqlalchemy_creator(
         engine = create_engine("sqlite://", creator=sqlalchemy_creator("myapp/primary", sync="strict"))
     """
     load()
+    _is_our_variable(prefix_or_url)  # the app may take the variable away before the first connection
 
     def _create() -> sqlite3.Connection:
         return connect(prefix_or_url, check_same_thread=check_same_thread, **options)
@@ -66,9 +73,29 @@ def django_database_config(
     }
 
 
-def _clean_slug(raw: str) -> str:
-    slug = re.sub(r"[^a-zA-Z0-9_-]", "-", raw.strip()).strip("-")
-    return (slug or uuid.uuid4().hex[:8])[:48]
+def _place_of(given: str) -> str:
+    """An id that fits is the name of its place. Every other one gets its name from v0.8.1 and older, and a hash behind it. It's the same in
+    Node, and has to stay so."""
+    if given is None:
+        raise ValueError("Invalid LiteBucket name None: a checkpoint needs an id")
+    given = _text(given, False)
+    if given == "":
+        return uuid.uuid4().hex[:8]
+    if given != given.strip():
+        _say_once("id with a space", "an id begins or ends with a space or a line break. That's a part of the id now.")
+    if re.search(r"\.id-[0-9a-f]{32}\Z", given):
+        _say_once("id like a place", "an id looks like the last part of a checkpoint's name, and is taken as a new id. For that checkpoint, give the whole name to open_branch.")
+    name = re.sub(r"[^a-zA-Z0-9_-]", "-", given)
+    return name if name == given and len(name) <= 48 else f"{name.strip('-')[:48]}.id-{hashlib.sha256(_utf8(given)).hexdigest()[:32]}"
+
+
+def _delete_the_branch(prefix: str) -> None:
+    """After a promotion or a merge. The rows are saved by then, so nothing may raise any more, but a branch that stays isn't silent."""
+    try:
+        shred_prefix(prefix)
+    except Exception as error:
+        kind = getattr(error, "kind", None) or type(error).__name__
+        _say_once(f"left {kind}", f"a branch is still there after it was promoted or merged: {error}. Each reason is only said once.")
 
 
 class AgentCheckpointStore:
@@ -90,7 +117,8 @@ class AgentCheckpointStore:
         default_ttl_seconds: int = 3600,
         open_options: dict[str, Any] | None = None,
     ) -> None:
-        self.base_prefix = str(base_prefix).strip().strip("/")
+        # Only the places below it are put into an address. The base itself can be `backups/app.db`, whatever the variables say.
+        self.base_prefix = _name(base_prefix, address=True, base=True)
         self.default_ttl_seconds = int(default_ttl_seconds)
         self.open_options: dict[str, Any] = {
             "sync": "strict",
@@ -99,11 +127,10 @@ class AgentCheckpointStore:
         }
 
     def checkpoint_prefix(self, step_id: str) -> str:
-        return f"{self.base_prefix}/checkpoints/{_clean_slug(step_id)}"
+        return f"{self.base_prefix}/checkpoints/{_place_of(step_id)}"
 
     def sandbox_prefix(self, run_id: str | None = None) -> str:
-        slug = _clean_slug(run_id or uuid.uuid4().hex[:8])
-        return f"{self.base_prefix}/sandboxes/{slug}"
+        return f"{self.base_prefix}/sandboxes/{_place_of(run_id or '')}"
 
     def save_checkpoint(
         self,
@@ -203,10 +230,7 @@ class AgentCheckpointStore:
             force=force,
         )
         if shred_after:
-            try:
-                shred_prefix(branch_prefix)
-            except Exception:
-                pass
+            _delete_the_branch(branch_prefix)
         return rep
 
     def merge(
@@ -235,10 +259,7 @@ class AgentCheckpointStore:
             dry_run=dry_run,
         )
         if shred_after and rep.get("applied") and not dry_run:
-            try:
-                shred_prefix(branch_prefix)
-            except Exception:
-                pass
+            _delete_the_branch(branch_prefix)
         return rep
 
     def set_ttl(self, branch_prefix: str, ttl_seconds: int | None = None) -> dict[str, Any]:

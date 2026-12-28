@@ -582,7 +582,7 @@ print(",".join(row[0] for row in conn.execute("SELECT v FROM t ORDER BY v")))
         verify.close()
 
         # 3. 1-second TTL checkpoint -> wait 1.15s -> reap_expired() shreds it cleanly!
-        cp = store.save_checkpoint("step-1", ttl_seconds=1)
+        cp = store.save_checkpoint("for one second", ttl_seconds=1)
         self.assertTrue(litebucket.prefix_exists(cp["prefix"]))
         time.sleep(1.15)
         gc = store.reap_expired()
@@ -591,7 +591,7 @@ print(",".join(row[0] for row in conn.execute("SELECT v FROM t ORDER BY v")))
         self.assertFalse(litebucket.prefix_exists(cp["prefix"]))
 
         # 4. Git-for-SQLite: save_checkpoint -> speculative write -> diff(tables) -> set_ttl(None) -> atomic promote!
-        cp2 = store.save_checkpoint("step-2", ttl_seconds=60)
+        cp2 = store.save_checkpoint("a good step", ttl_seconds=60)
         parent_txid = cp2["report"]["source_txid"]
         bconn = store.open_branch(cp2["prefix"])
         bconn.execute("INSERT INTO memory VALUES (2, 'promoted')")
@@ -616,7 +616,7 @@ print(",".join(row[0] for row in conn.execute("SELECT v FROM t ORDER BY v")))
 
         # 5. Parallel AI agent 3-way merge + row-level diff + conflict fail-closed & branch-wins!
         cp_a = store.save_checkpoint("parallel-a", ttl_seconds=60)
-        cp_b = store.save_checkpoint("parallel-b", ttl_seconds=60)
+        cp_b = store.save_checkpoint("agent b", ttl_seconds=60)
         ca = store.open_branch(cp_a["prefix"])
         ca.execute("INSERT INTO memory VALUES (3, 'from-agent-a')")
         ca.commit()
