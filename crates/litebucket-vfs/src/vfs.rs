@@ -4379,7 +4379,7 @@ impl DbInner {
 }
 
 fn l2_scoped_key(bucket: &str, key: &str, file: Option<FileId>, tags: &HashMap<Arc<str>, u64>) -> String {
-    // A commit's file. Not with `#`: up to v0.8.1, a page of another file under the same name could get in there, and a
+    // A commit's file. Not with `#`: up to v0.8.3, a page of another file under the same name could get in there, and a
     // persistent cache survives an update. Chunks are not affected, so theirs stay valid.
     if let Some(file) = file {
         return format!("{bucket}:{key}@{:016x}", file.tag());
