@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
-use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode};
+use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, branch_sqlite_prefix_with_store_keys};
 use rusqlite::{Connection, ErrorCode};
 
 #[derive(Default)]
@@ -691,5 +691,35 @@ fn reads_go_on_while_it_looks() {
             assert!(since.elapsed() < Duration::from_secs(5), "automatic refresh {auto}: locked");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+}
+
+/// A new branch has no commits of its own, so its list is empty. That is no sign that somebody has written and cleaned up:
+/// a cleanup always leaves the last commit there.
+#[test]
+fn a_new_branch_writes_again_too() {
+    for interval in [0, 100] {
+        let case = Case::with(Cause::Outage, |o| o.retain_txids = 0);
+        case.db.compact_and_gc().unwrap();
+        let commits = |prefix: &str| case.bucket.list_prefix(&format!("{prefix}/ltx/")).unwrap().len();
+        assert_ne!(commits(PREFIX), 0, "after a cleanup that keeps as little as it can");
+        let name = format!("{PREFIX}-branch");
+        branch_sqlite_prefix_with_store_keys(case.bucket.clone(), PREFIX, &name, None, false, None, None, true).unwrap();
+        assert_eq!(commits(&name), 0);
+        let mut o = S3VfsOptions::new(&name);
+        without_the_lease(true, Some(interval))(&mut o);
+        let db = S3SqliteDb::open_with_store(case.bucket.clone(), o).unwrap();
+        let c = db.conn();
+        c.busy_timeout(Duration::ZERO).unwrap();
+        case.spoil();
+        c.execute_batch("INSERT INTO t VALUES (2, 'refused')").unwrap_err();
+        case.bucket.down.store(false, SeqCst);
+        let since = std::time::Instant::now();
+        while let Err(e) = c.execute_batch("INSERT INTO t VALUES (3, 'next')") {
+            assert!(since.elapsed() < Duration::from_secs(5), "every {interval} ms: still {e}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        db.flush().unwrap();
+        assert_eq!(ids(c), [1, 3]);
     }
 }
