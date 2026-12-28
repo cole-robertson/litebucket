@@ -1109,6 +1109,7 @@ fn resolve_cli_target_txid(
         return Ok(Some((n, None)));
     }
     if let Some(at_spec) = at_flag {
+        use std::io::Write as _;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let target_ms = parse_pitr_timestamp(&at_spec, now_ms)?;
         let resolved = resolve_txid_at_timestamp(s3_cfg.clone(), prefix, target_ms)
@@ -1119,6 +1120,12 @@ fn resolve_cli_target_txid(
                      can be restored, and `--txid` takes one of those"
                 )
             })?;
+        // It can be much older: nobody wrote, or cleanup has merged the commits after it.
+        let _ = writeln!(
+            std::io::stderr(),
+            "--at {at_spec}: taking the state of {} (txid {}), the last one until then that can still be restored.",
+            resolved.timestamp_iso, resolved.txid
+        );
         return Ok(Some((resolved.txid, Some(resolved.timestamp_iso))));
     }
     Ok(None)
