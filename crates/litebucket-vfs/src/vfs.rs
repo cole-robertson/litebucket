@@ -7167,7 +7167,10 @@ fn fetch_pages(
     pages: impl IntoIterator<Item = u32>,
     at_once: usize,
 ) -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
-    let (spans, _) = plan_parallel_pull_spans(index, pages);
+    let (mut spans, _) = plan_parallel_pull_spans(index, pages);
+    // The calling thread takes the largest one itself. glibc keeps freed memory for each thread, so if another one got it each time, a
+    // process that restores a few times would hold several hundred MB.
+    spans.sort_unstable_by_key(|span| std::cmp::Reverse(span.fetch_end - span.fetch_start));
     let fetch_span = |span: &PullSpan| -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
         let bytes = span.fetch(s3)?;
         let mut decoded = Vec::with_capacity(span.pages.len());
@@ -7193,23 +7196,20 @@ fn fetch_pages(
         }
         return Ok(all);
     }
-    let next_span = AtomicUsize::new(0);
+    let next_span = AtomicUsize::new(1);
     type SpanFetchSlot = Mutex<Option<Result<Vec<(u32, Vec<u8>)>, VfsError>>>;
     let span_results: Vec<SpanFetchSlot> = (0..spans.len()).map(|_| Mutex::new(None)).collect();
-    std::thread::scope(|span_scope| {
-        for _ in 0..workers {
-            let next_span = &next_span;
-            let spans = &spans;
-            let span_results = &span_results;
-            let fetch_span = &fetch_span;
-            span_scope.spawn(move || loop {
-                let idx = next_span.fetch_add(1, Ordering::Relaxed);
-                if idx >= spans.len() {
-                    break;
-                }
-                *span_results[idx].lock() = Some(fetch_span(&spans[idx]));
-            });
+    let fetch_from = |mut idx: usize| {
+        while idx < spans.len() {
+            *span_results[idx].lock() = Some(fetch_span(&spans[idx]));
+            idx = next_span.fetch_add(1, Ordering::Relaxed);
         }
+    };
+    std::thread::scope(|span_scope| {
+        for _ in 1..workers {
+            span_scope.spawn(|| fetch_from(next_span.fetch_add(1, Ordering::Relaxed)));
+        }
+        fetch_from(0);
     });
     let mut all = Vec::new();
     for slot in span_results {

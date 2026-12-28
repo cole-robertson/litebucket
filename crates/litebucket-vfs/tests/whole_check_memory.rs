@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
@@ -36,6 +37,8 @@ struct Disk {
     dir: PathBuf,
     objects: Mutex<BTreeMap<String, (PathBuf, u64, String)>>,
     files: AtomicU64,
+    /// Who has fetched something large.
+    large: Mutex<Vec<ThreadId>>,
 }
 
 impl Drop for Disk {
@@ -81,6 +84,12 @@ impl BlockingObjectStore for Disk {
         file.seek(SeekFrom::Start(start)).unwrap();
         let mut part = vec![0; (end_inclusive + 1).min(len).saturating_sub(start) as usize];
         file.read_exact(&mut part).unwrap();
+        if part.len() > 2 * MB {
+            self.large.lock().unwrap().push(std::thread::current().id());
+        } else {
+            // So the others have begun before the first one is done.
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
         Ok(part.into())
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
@@ -113,7 +122,7 @@ const MB: usize = 1 << 20;
 fn restore_and_rekey_let_go_of_the_cache_before_they_build() {
     let dir = std::env::temp_dir().join(format!("whole-check-memory-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
-    let disk = Arc::new(Disk { dir, objects: Mutex::default(), files: AtomicU64::new(0) });
+    let disk = Arc::new(Disk { dir, objects: Mutex::default(), files: AtomicU64::new(0), large: Mutex::default() });
     let store = Arc::clone(&disk) as Arc<dyn BlockingObjectStore>;
     let key = EncryptionKey::from_bytes([1; 32]);
     let open = |key: Option<EncryptionKey>| {
@@ -146,6 +155,9 @@ fn restore_and_rekey_let_go_of_the_cache_before_they_build() {
         PEAK.store(already, Relaxed);
         run();
         let peak = PEAK.load(Relaxed) - already;
+        // Freed memory stays with the thread that needed it. So no other one may need much, or it adds up when a process does this again.
+        let large = std::mem::take(&mut *disk.large.lock().unwrap());
+        assert!(large.len() >= 4 && large.iter().all(|by| *by == std::thread::current().id()), "{what}: {large:?}");
         eprintln!("{what} of {} MB: at most {} MB at once", size / MB, peak / MB);
         assert!(peak < size + 6 * MB, "{what}: {} MB at once, for a database of {} MB", peak / MB, size / MB);
     };
