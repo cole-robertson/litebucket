@@ -72,11 +72,20 @@ LiteBucket.register!(required: true)
 class SolidQueueTest < Minitest::Test
   def test_every_forked_process_drains_before_it_ends
     assert_equal KINDS.to_h { |kind| [kind, "true"] }, stop_in_the_middle("fork")
+    assert_equal 1, @log.scan("Solid Queue runs in processes of its own").size, @log
   end
 
   # There they are threads of the app, which may go on after one of them has ended.
   def test_threads_leave_the_drain_to_their_process
     assert_equal KINDS.to_h { |kind| [kind, "false"] }, stop_in_the_middle("async")
+    refute_match(/processes of its own/, @log)
+  end
+
+  def test_a_queue_that_is_not_in_the_bucket_may_run_as_it_likes
+    ["storage/production_queue.sqlite3", "queue_production", nil].each do |database|
+      assert_output("", "") { LiteBucket.say_that_solid_queue_forks(database) }
+    end
+    assert_output("", /processes of its own/) { LiteBucket.say_that_solid_queue_forks(LiteBucket.database_uri("queue")) }
   end
 
   private
@@ -100,6 +109,7 @@ class SolidQueueTest < Minitest::Test
       end
       Process.kill("TERM", app)
       assert Timeout.timeout(60) { Process.wait2(app) }.last.success?, -> { File.read("#{dir}/log") }
+      @log = File.read("#{dir}/log")
 
       committed, ended = notes.call.reject { |what, _| what == "started" }.partition { |what, _| what == "committed" }
       db = SQLite3::Database.new(LiteBucket.database_uri(mode, sync: :strict), flags: SQLite3::Constants::Open::READWRITE | SQLite3::Constants::Open::URI)

@@ -666,6 +666,16 @@ module LiteBucket
     end
     private :say_if_our_check_is_off
 
+    # A worker of Solid Queue has started in a process of its own. If its database is in the bucket, all these processes wait for each other.
+    def say_that_solid_queue_forks(database = SolidQueue::Record.connection_db_config.database)
+      return if !database.to_s.include?("vfs=litebucket") || overlay?
+
+      $stderr.puts "LiteBucket: Solid Queue runs in processes of its own, and its database is in the bucket. They keep waiting for each " \
+                   "other: in our tests, 2.2 orders a second instead of 68. Run it inside a single Puma process, with " \
+                   "`solid_queue_mode :async`: https://github.com/cole-robertson/litebucket/blob/main/ruby/litebucket/README.md" \
+                   "#solid-queue-with-its-database-in-the-bucket"
+    end
+
     # Return true when an S3/R2/Laravel Cloud Object Storage bucket env var (or dev defaults) is configured.
     def bucket_configured?
       return true if truthy_env?("LITEBUCKET_DEV_DEFAULTS")
