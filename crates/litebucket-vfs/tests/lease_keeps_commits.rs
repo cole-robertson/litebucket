@@ -427,3 +427,31 @@ fn the_leases_of_many_databases_are_renewed_in_time() {
     }
     bucket.request_ms.store(0, SeqCst);
 }
+
+/// The threads that renew the leases of the parent aren't there in a forked child. It has to start its own.
+#[cfg(unix)]
+#[test]
+fn a_forked_child_renews_its_leases() {
+    let _alone = alone();
+    let parents = Arc::new(Bucket::default());
+    let _parent = leased(&parents, leased_opts("parent"));
+    // SAFETY: the child only uses what it has made itself, and ends without unwinding or running exit handlers.
+    let status = unsafe {
+        let child = libc::fork();
+        if child == 0 {
+            let renews = std::panic::catch_unwind(|| {
+                let bucket = Arc::new(Bucket::default());
+                let _db = leased(&bucket, leased_opts("child"));
+                (0..12).all(|_| {
+                    std::thread::sleep(Duration::from_millis(500));
+                    bucket.leased("child")
+                })
+            });
+            libc::_exit(if matches!(renews, Ok(true)) { 0 } else { 1 });
+        }
+        let mut status = 0;
+        assert_eq!(libc::waitpid(child, &mut status, 0), child);
+        status
+    };
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "the child doesn't renew its lease: {status}");
+}
