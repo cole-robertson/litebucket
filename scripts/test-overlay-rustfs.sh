@@ -59,9 +59,17 @@ echo "Four independent checkouts isolated against RustFS"
 
 # Capture a position strictly between two live transactions. Run the CLI in
 # another process against that point and check both sides of its row review.
-"$cli" sql --prefix prod/db --rw "UPDATE items SET value=17 WHERE id=1"
-t1=$(date +%s%3N)
-"$cli" sql --prefix prod/db --rw "UPDATE items SET value=-99 WHERE id=1"
+# A commit has the time of the machine that made it. GitHub's machines sometimes set their clock back by up to a second,
+# and then the second one is no longer after t1. So look at the times first, and only then ask for the state.
+for try in 1 2 3; do
+  "$cli" sql --prefix prod/db --rw "UPDATE items SET value=17 WHERE id=1"
+  t1=$(date +%s%3N)
+  "$cli" sql --prefix prod/db --rw "UPDATE items SET value=-99 WHERE id=1"
+  "$cli" history --prefix prod/db | jq -e --argjson t1 "$t1" '.[-2].timestamp_ms <= $t1 and .[-1].timestamp_ms > $t1' && break
+  echo "the clock was set back between two commits (try $try)" >&2
+  (( try < 3 ))
+  sleep 2
+done
 "$cli" repro --from prod/db --at "$t1" --out "$root/repro.lbo" -- \
   "$cli" sql --rw 'UPDATE items SET value=value+1 WHERE id=1' >"$root/repro.json"
 if ! jq -e '.diff.logical.row_diffs[0].changes[0] | .before.value == 17 and .after.value == 18' "$root/repro.json"; then
