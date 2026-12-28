@@ -1435,9 +1435,9 @@ impl Wait {
 /// that the app hears it. And until somebody else who has asked for the lease gets it. If the process dies during a fault of the
 /// bucket, this much is lost. The docs say so, too.
 const OK_WITHOUT_UPLOADS: Duration = Duration::from_secs(10);
-/// The same if somebody else waits for the lease and an upload has failed. They will write soon, and then what waits here is lost.
-/// A slow upload can still arrive, so that alone isn't enough.
-const OK_WHILE_OTHERS_WAIT: Duration = Duration::from_secs(2);
+/// As long as another process shares the write lease, each COMMIT uploads itself, so OK means that it is in the bucket. This long
+/// after the last sign of one: it waited for the lease, or has had it.
+const SHARED_FOR: Duration = Duration::from_secs(10);
 
 /// Commits began to wait, and since then none of our uploads has got through. It goes on if those commits are lost: the app must
 /// not hear OK for another ten seconds then.
@@ -2041,6 +2041,8 @@ struct DbInner {
     lease_wait: Option<Wait>,
     /// Others wait for our lease.
     lease_wanted: Option<Wait>,
+    /// The last sign of another process that writes: see [`SHARED_FOR`].
+    lease_shared_at: Option<Instant>,
     last_write_at: Option<Instant>,
     last_activity_at: Instant,
     last_lease_poll: Option<Instant>,
@@ -4108,9 +4110,11 @@ impl DbInner {
 
     /// None of our uploads gets through any more.
     fn is_stuck(&self) -> bool {
-        let others_wait = self.lease_wanted.is_some_and(|wait| !wait.is_over());
-        let failed = self.no_upload.as_ref().is_some_and(|none| none.failed);
-        self.time_without_uploads() >= if others_wait && failed { OK_WHILE_OTHERS_WAIT } else { OK_WITHOUT_UPLOADS }
+        self.time_without_uploads() >= OK_WITHOUT_UPLOADS
+    }
+
+    fn lease_is_shared(&self) -> bool {
+        self.lease_shared_at.is_some_and(|at| at.elapsed() < SHARED_FOR)
     }
 
     /// An upload succeeded: every commit is in the bucket except those staged since it started.
@@ -10805,6 +10809,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
             || g.unclean_takeover
             // It was there when the transaction got its lock, which SQLite asks for only once.
             || (g.write_lease_enabled && g.lease_held_until.is_none_or(|t| t <= Instant::now()))
+            // They get the lease as soon as they ask for it, and if this upload failed then, it would have no place any more.
+            || g.lease_is_shared()
             // Whatever the lease says: the app must not go on hearing OK while nothing gets out of here.
             || g.is_stuck()
             || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages)
@@ -12588,7 +12594,12 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
 }
 
 enum LeaseClaim {
-    Claimed { etag: Option<String>, epoch: u64 },
+    Claimed {
+        etag: Option<String>,
+        epoch: u64,
+        /// Somebody else has had it since we did, or waits for it.
+        shared: bool,
+    },
     Busy {
         owner_id: Option<String>,
         owner_addr: Option<String>,
@@ -12637,7 +12648,7 @@ fn try_claim_or_request_yield(
             };
             let body = serde_json::to_vec(&rec).unwrap();
             match s3.put_if_none_match(lock_key, body) {
-                Ok(etag) => LeaseClaim::Claimed { etag: Some(etag), epoch: 1 },
+                Ok(etag) => LeaseClaim::Claimed { etag: Some(etag), epoch: 1, shared: false },
                 Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                     owner_id: None,
                     owner_addr: None,
@@ -12662,7 +12673,7 @@ fn try_claim_or_request_yield(
                 };
                 unclean(None);
                 return match s3.put_if_match(lock_key, serde_json::to_vec(&fresh).unwrap(), &obj.etag) {
-                    Ok(etag) => LeaseClaim::Claimed { etag: Some(etag), epoch: 1 },
+                    Ok(etag) => LeaseClaim::Claimed { etag: Some(etag), epoch: 1, shared: false },
                     Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                         owner_id: None,
                         owner_addr: None,
@@ -12684,6 +12695,10 @@ fn try_claim_or_request_yield(
             let leaves_it = stuck && !rec.given && rec.owner == node_id && asked.is_some() && time_to_fetch;
             if !leaves_it && (ours || rec.owner.is_empty() || rec.expires_at_ms <= now) {
                 let next_epoch = rec.epoch.saturating_add(1);
+                // Giving it back is one more, too. So with two more, there was another owner in between.
+                let shared = asked.is_some()
+                    || rec.owner != node_id && !rec.owner.is_empty()
+                    || last_epoch > 0 && rec.epoch > last_epoch.saturating_add(1);
                 let claimed = WriteLockRecord {
                     owner: node_id.to_string(),
                     epoch: next_epoch,
@@ -12702,6 +12717,7 @@ fn try_claim_or_request_yield(
                         // With the ETag, the next check would only say "unchanged", and miss who waits.
                         etag: claimed.yield_to.is_none().then_some(etag),
                         epoch: next_epoch,
+                        shared,
                     },
                     Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
                         owner_id: None,
@@ -12851,6 +12867,9 @@ fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
             let waits = g.has_staged() || !g.flushing_pages.is_empty();
             let unsaved = if waits { g.commits_that_wait().max(1) } else { 0 };
             let long = asked.is_some() && Wait::goes_on(&mut g.lease_wanted, ttl_ms);
+            if asked.is_some() {
+                g.lease_shared_at = Some(Instant::now());
+            }
             (unsaved, long && (unsaved > 0 || g.writer_owner.is_some()), g.is_stuck())
         };
         if tell && let Some(ref other) = asked {
@@ -13359,7 +13378,7 @@ fn ensure_write_lease_unlocked(
     let req_started = Instant::now();
     let claimant = Claimant { node_id: &node_id, advertise_addr: advertise_addr.as_deref(), ttl_ms, last_epoch, insist, stuck };
     let claim = match held {
-        Some(epoch) => LeaseClaim::Claimed { etag: None, epoch },
+        Some(epoch) => LeaseClaim::Claimed { etag: None, epoch, shared: false },
         None => try_claim_or_request_yield(&s3, &lock_key, claimant, |last| {
             let mut g = inner.lock();
             g.unclean_takeover = true;
@@ -13380,9 +13399,12 @@ fn ensure_write_lease_unlocked(
         }),
     };
     match claim {
-        LeaseClaim::Claimed { etag, epoch } => {
+        LeaseClaim::Claimed { etag, epoch, shared } => {
             {
                 let mut g = inner.lock();
+                if shared {
+                    g.lease_shared_at = Some(Instant::now());
+                }
                 g.lease_wait = None;
                 // Even if it is over before it can be used. If somebody waits, that was our turn: claiming again and again
                 // would keep the lease from them for good.
@@ -13566,6 +13588,9 @@ fn ensure_write_lease_unlocked(
             let mut g = inner.lock();
             let mut line = None;
             if let Some(owner) = owner_id {
+                if owner != node_id {
+                    g.lease_shared_at = Some(Instant::now());
+                }
                 if owner != node_id && Wait::goes_on(&mut g.lease_wait, ttl_ms) {
                     let why = match unsaved {
                         _ if given => "it was given the lease and hasn't used it yet".to_string(),
@@ -14947,6 +14972,7 @@ impl DbInner {
             yielding: false,
             lease_wait: None,
             lease_wanted: None,
+            lease_shared_at: None,
             last_write_at: None,
             last_activity_at: Instant::now(),
             last_lease_poll: None,
@@ -18331,6 +18357,7 @@ fn open_dynamic_uri_state(
         yielding: false,
         lease_wait: None,
         lease_wanted: None,
+        lease_shared_at: None,
         last_write_at: None,
         last_activity_at: Instant::now(),
         last_lease_poll: None,
@@ -21654,7 +21681,7 @@ mod tests {
         let claim = try_claim_or_request_yield(&store_dyn, "crit2/write_lock.json", claimant(1), |_| {
             panic!("nobody was killed")
         });
-        assert!(matches!(claim, LeaseClaim::Claimed { etag: None, epoch: 4 }));
+        assert!(matches!(claim, LeaseClaim::Claimed { etag: None, epoch: 4, shared: true }));
         let stored: WriteLockRecord =
             serde_json::from_slice(&store.get_object("crit2/write_lock.json").unwrap().body).unwrap();
         assert_eq!(stored.yield_to.as_deref(), Some("node-b"));

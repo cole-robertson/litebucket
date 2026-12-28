@@ -636,20 +636,23 @@ fn the_time_without_uploads_goes_on_after_a_loss() {
     db.flush().unwrap_err();
     assert_eq!((stored(&store), inner.lock().commits_that_wait()), (vec![100], 0), "its commit has no place any more");
     other.release_write_lease();
+    // The other one has just written, so each commit uploads itself anyway. This would still be true after that.
+    assert!(inner.lock().is_stuck(), "it would say OK for another ten seconds");
     store.uploads_fail.store(true, Ordering::SeqCst);
-    assert!(!insert(&db, 3), "it says OK for another ten seconds");
+    assert!(!insert(&db, 3));
     store.uploads_fail.store(false, Ordering::SeqCst);
     assert!(insert(&db, 4));
     assert_eq!(stored(&store), [4, 100]);
+    inner.lock().lease_shared_at = None;
     store.uploads_fail.store(true, Ordering::SeqCst);
     assert!(insert(&db, 5), "one has got through, so the time begins again");
 }
 
-/// None of its uploads gets through, and somebody else has asked for the lease. After two seconds they get it, although commits
+/// None of its uploads gets through, and somebody else has asked for the lease. After ten seconds they get it, although commits
 /// wait here, and although this app goes on writing. As long as nobody asks, the lease stays.
 #[test]
 fn without_uploads_whoever_asks_gets_the_lease() {
-    for (asked, secs, renewed) in [(true, 1, true), (true, 2, false), (false, 10, true)] {
+    for (asked, secs, renewed) in [(true, 9, true), (true, 10, false), (false, 10, true)] {
         let (store, db, inner) = owner_with_a_waiting_commit();
         store.uploads_fail.store(true, Ordering::SeqCst);
         let end = now() + TTL / 10;
@@ -740,27 +743,93 @@ fn owner_that_was_cut_off(ago: i64, a_commit_waits: bool) -> (Arc<Store>, S3Sqli
     (store, db, inner)
 }
 
-/// With somebody else who waits, an app hears errors sooner. But only if an upload has failed: a slow one can still arrive.
+/// As long as another process shares the lease, OK means that the commit is in the bucket, and an upload that fails is an error.
+/// That process has asked for the lease, or has it, or has had it. Nothing is there to wait for a handover then.
+#[test]
+fn while_others_share_the_lease_ok_means_in_the_bucket() {
+    let other = |lease: &mut WriteLockRecord, epochs: u64, owner: &str, expires_at_ms: i64| {
+        (lease.owner, lease.epoch, lease.expires_at_ms) = (owner.into(), lease.epoch + epochs, expires_at_ms);
+    };
+    type Change<'a> = Box<dyn Fn(&mut WriteLockRecord) + 'a>;
+    // How the owner learns it, and whether it still has the lease then.
+    let ways: [(&str, bool, bool, Change); 8] = [
+        ("nobody is there", true, false, Box::new(|_| ())),
+        ("it has given the lease back itself", false, false, Box::new(|lease| other(lease, 1, "", 0))),
+        ("somebody asks", true, true, Box::new(|lease| lease.yield_to = Some("other".into()))),
+        ("somebody asks while we don't use it", false, true, Box::new(|lease| {
+            (lease.expires_at_ms, lease.yield_to) = (now() - 1, Some("other".into()));
+        })),
+        ("somebody was killed with it", false, true, Box::new(|lease| other(lease, 1, "other", now() - 1))),
+        ("somebody has had it, and gave it back", false, true, Box::new(|lease| other(lease, 3, "", 0))),
+        ("somebody has had it, and gave it to us", false, true, Box::new(|lease| other(lease, 3, "", 0))),
+        ("somebody has it", false, true, Box::new(|lease| other(lease, 1, "other", now() + 300))),
+    ];
+    for (way, has_it, shared, change) in ways {
+        let (store, db, inner) = owner_with_a_waiting_commit();
+        db.flush().unwrap();
+        assert!(inner.lock().lease_shared_at.is_none(), "{way}: before");
+        db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+        store.change(|lease| {
+            change(lease);
+            if way.ends_with("to us") {
+                (lease.owner, lease.given, lease.expires_at_ms) = (inner.lock().node_id.clone(), true, now() + TTL);
+            }
+        });
+        inner.lock().lease_etag = None;
+        if has_it {
+            // The handover would give it away. This is about the moment before.
+            inner.lock().lease_unused_since = Some(Instant::now());
+            assert!(poll_write_lease(&inner).is_none(), "{way}");
+        } else {
+            inner.lock().lease_held_until = None;
+        }
+        assert!(insert(&db, 2), "{way}");
+        assert_eq!(stored(&store), if shared { vec![1, 2] } else { vec![1] }, "{way}: is it in the bucket?");
+        assert_eq!(inner.lock().commits_that_wait(), u64::from(!shared), "{way}");
+        db.flush().unwrap();
+        store.uploads_fail.store(true, Ordering::SeqCst);
+        assert_eq!(insert(&db, 3), !shared, "{way}: it can't upload");
+        store.uploads_fail.store(false, Ordering::SeqCst);
+        // Ten seconds after their last sign, it says OK from memory again.
+        if shared {
+            assert!(insert(&db, 4), "{way}: the bucket is well again");
+            for (secs, waits) in [(9, 0), (10, 1)] {
+                inner.lock().lease_shared_at = Instant::now().checked_sub(Duration::from_secs(secs));
+                assert!(insert(&db, 5));
+                assert_eq!(inner.lock().commits_that_wait(), waits, "{way}: {secs} s after the last sign");
+            }
+            db.flush().unwrap();
+            assert_eq!(stored(&store), [1, 2, 4, 5, 5], "{way}");
+        }
+    }
+}
+
+/// A new process has waited for the lease. The other one has given it back since, and nobody has it. But it is still there.
+#[test]
+fn whoever_has_waited_for_the_lease_shares_it() {
+    let (store, db, _inner) = owner_with_a_waiting_commit();
+    db.flush().unwrap();
+    let mut o = S3VfsOptions::new("app");
+    (o.sync_mode, o.write_lease, o.write_lease_ttl_ms, o.flush_interval_ms) = (SyncMode::Batched, true, TTL, 0);
+    let new = S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap();
+    new.conn().busy_timeout(Duration::ZERO).unwrap();
+    assert!(!insert(&new, 2), "both have it");
+    store.change(|lease| (lease.owner, lease.epoch, lease.expires_at_ms, lease.yield_to) = (String::new(), lease.epoch + 1, 0, None));
+    assert!(insert(&new, 3));
+    assert_eq!(stored(&store), [1, 3], "it said OK from memory");
+}
+
+/// How long an app hears OK from memory while nothing gets through. It doesn't matter whether an upload has failed or has no answer yet.
 #[test]
 fn how_long_commits_say_ok_without_uploads() {
     let (_store, _db, inner) = owner_with_a_waiting_commit();
     let mut g = inner.lock();
     g.flush_interval_ms = 10;
-    for (others_wait, failed, limit) in [(false, false, 10), (false, true, 10), (true, false, 10), (true, true, 2)] {
-        g.lease_wanted = None;
-        if others_wait {
-            Wait::goes_on(&mut g.lease_wanted, TTL);
-        }
-        for (secs, stuck) in [(limit - 1, false), (limit, true)] {
-            let since = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
-            g.no_upload = Some(NoUpload { since, failed });
-            assert_eq!(g.is_stuck(), stuck, "others wait: {others_wait}, failed: {failed}, {secs} s");
-        }
+    for (failed, secs, stuck) in [(false, 9, false), (false, 10, true), (true, 9, false), (true, 10, true)] {
+        let since = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+        g.no_upload = Some(NoUpload { since, failed });
+        assert_eq!(g.is_stuck(), stuck, "failed: {failed}, {secs} s");
     }
-    // Whoever has waited may be gone.
-    g.lease_wanted.as_mut().unwrap().last = Instant::now().checked_sub(Duration::from_secs(6)).unwrap();
-    g.no_upload = Some(NoUpload { since: Instant::now().checked_sub(Duration::from_secs(9)).unwrap(), failed: true });
-    assert!(!g.is_stuck());
     g.flush_interval_ms = 0;
 }
 

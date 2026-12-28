@@ -645,7 +645,10 @@ fn the_next_commit_stays(what: &str, case: GivenUp) {
     let GivenUp { bucket, app, f, go_on, _reader, .. } = case;
     let inner = Arc::clone(&app.state.inner);
     run_background_catch_up(Arc::clone(&inner), Arc::new(AtomicBool::new(true)));
-    app.conn().execute_batch(&add(1, "next", 20)).unwrap();
+    app.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+    // As if whoever had the lease had been gone for a while. Otherwise, this commit would upload itself.
+    inner.lock().lease_shared_at = None;
+    app.conn().execute_batch(&format!("{}; COMMIT", add(1, "next", 20))).unwrap();
     assert!(inner.lock().has_staged(), "{what}: it doesn't wait");
     go_on.send(()).unwrap();
     f.join().unwrap().unwrap_or_else(|e| panic!("{what}: F says {e}"));

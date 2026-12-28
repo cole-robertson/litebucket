@@ -1250,8 +1250,8 @@ fn killing_an_old_process_that_cannot_upload_ends_the_wait() {
     new.said_on_stderr("hasn't given it back", "As far as we know: 1.");
 }
 
-/// Its uploads fail, but its requests for the lease work, and both apps go on writing. The app hears OK for two seconds, and then
-/// errors. A few seconds later the other one can write.
+/// Its uploads fail, but its requests for the lease work, and both apps go on writing. As soon as the app knows that the other one
+/// waits, it hears errors. What said OK before that keeps the lease for ten seconds. A few seconds later the other one can write.
 #[test]
 fn uploads_fail_for_good_and_another_app_wants_to_write() {
     let (world, mut old, mut new) = deploy(no_latency());
@@ -1273,8 +1273,8 @@ fn uploads_fail_for_good_and_another_app_wants_to_write() {
     let waited = started.elapsed();
     println!("RESULT uploads fail for good: {} said OK, the last one after {last_ok:?}. Others can write after {waited:?}", said_ok.len());
     assert!(new.heard("c", LONG).unwrap().ok);
-    assert!(last_ok > Duration::from_millis(1_500) && last_ok < Duration::from_secs(5), "{last_ok:?}");
-    assert!(waited > Duration::from_secs(2) && waited < Duration::from_secs(14), "{waited:?}");
+    assert!(last_ok < Duration::from_millis(2_500), "{last_ok:?}");
+    assert!(waited > Duration::from_secs(9) && waited < Duration::from_secs(16), "{waited:?}");
     new.said_on_stderr("hasn't given it back", "As far as we know: ");
     // The bucket is well again: both can write, and the old one has said that its rows are gone.
     *world.failing_uploads.lock().unwrap() = 0;
