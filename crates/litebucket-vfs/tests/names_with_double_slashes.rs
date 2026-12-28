@@ -385,4 +385,12 @@ fn a_listing_that_does_not_fit_is_an_error() {
     assert!(said.contains("the bucket answered with 'elsewhere/branches/"), "{said}");
     *b.answers_with.lock() = None;
     assert_eq!(rows(&b, "pr").len(), 60);
+
+    // And nothing may go that lies somewhere else.
+    database(&b, "alone");
+    *b.answers_with.lock() = Some("elsewhere/".into());
+    let said = shred_prefix_with_store(b.clone(), "alone").unwrap_err().to_string();
+    assert!(said.contains("the bucket answered with 'elsewhere/"), "{said}");
+    *b.answers_with.lock() = None;
+    assert_eq!(rows(&b, "alone").len(), 60);
 }

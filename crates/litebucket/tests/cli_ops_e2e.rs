@@ -1902,11 +1902,14 @@ async fn an_unusable_database_url_stops_every_command() {
         ("litebucket://".into(), "litebucket://"),
         (format!("LITEBUCKET://x//y?encryption_key={secret}"), "litebucket://x//y..."),
         (format!("litebucket://me:{secret}@host//x"), "litebucket://...@host//x"),
+        // `litebucket run` and `replicate` don't understand these, and take another database.
+        ("LITEBUCKET://prod/main".into(), ""),
     ] {
+        let why = if shown.is_empty() { "DATABASE_URL begins with LITEBUCKET: in capital letters".to_string() } else { format!("DATABASE_URL is '{shown}'") };
         for args in writing.iter().chain(&reading) {
             let (ok, said) = run(Some(&url), args);
             assert!(!ok, "{url}, {args}: {said}");
-            assert!(said.contains(&format!("DATABASE_URL is '{shown}'")) || *args == "shred --yes", "{url}, {args}: {said}");
+            assert!(said.contains(&why) || *args == "shred --yes", "{url}, {args}: {said}");
             assert!(!said.contains(secret), "{url}, {args}: {said}");
             assert!(*s3.objects.lock().unwrap() == before, "{url}, {args} has changed something: {said}");
         }
@@ -1919,13 +1922,50 @@ async fn an_unusable_database_url_stops_every_command() {
         assert!(*s3.objects.lock().unwrap() == before, "{url}");
     }
     // These can be used, and then they mean that database.
-    for (url, name) in [("LITEBUCKET://prod", "prod"), ("litebucket://my app/db", "my app/db"), ("litebucket://prod/2?something=new", "prod/2")] {
+    for (url, name) in [("litebucket://my app/db", "my app/db"), ("litebucket://prod/2?something=new", "prod/2")] {
         let (ok, said) = run(Some(url), "push app.sqlite3");
         assert!(ok, "{url}: {said}");
         let objects = s3.objects.lock().unwrap().clone();
         assert!(objects.keys().any(|key| key.starts_with(&format!("{name}/"))), "{url}: {:?}", objects.keys());
         assert!(before.iter().all(|(key, object)| objects.get(key) == Some(object)), "{url}");
     }
+}
+
+/// A commit that holds every page can be restored without the ones before it. It can also be one of an app that had read another
+/// database, so somebody has to look at the rows. Whoever doesn't ask for that commit gets an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_says_that_commits_before_it_are_missing() {
+    use litebucket_vfs::ltx::{LTX_HEADER_SIZE, LtxHeader};
+    let s3 = MockS3::default();
+    let (addr, _srv) = s3.clone().start().await;
+    let endpoint = format!("http://{addr}");
+    let tmp = TempDirGuard::new("missing");
+    let rows = |file: &str| -> String {
+        rusqlite::Connection::open(tmp.path().join(file)).unwrap().query_row("SELECT group_concat(v) FROM t", [], |r| r.get(0)).unwrap()
+    };
+    rusqlite::Connection::open(tmp.path().join("app.sqlite3")).unwrap().execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('one'), ('two');").unwrap();
+    let run = |args: &str| {
+        let out = cli_cmd(&endpoint).current_dir(tmp.path()).env_remove("LITEBUCKET_PREFIX").args(args.split(' ')).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    assert_eq!(run("push --prefix shop app.sqlite3").0, Some(0));
+    let (code, said) = run("pull --prefix shop --txid 1 -o healthy.sqlite3");
+    assert!(code == Some(0) && !said.contains("missing"), "{said}");
+
+    let mut commit = s3.objects.lock().unwrap().remove("shop/ltx/0000000000000001.ltx").unwrap();
+    let mut header = LtxHeader::decode(&commit.0).unwrap();
+    (header.min_txid, header.max_txid) = (10, 10);
+    commit.0[..LTX_HEADER_SIZE].copy_from_slice(&header.encode());
+    s3.objects.lock().unwrap().insert("shop/ltx/000000000000000a.ltx".into(), commit);
+    let (code, said) = run("pull --prefix shop -o nothing.sqlite3");
+    assert!(code == Some(1) && said.contains("no commits for txid 1..=9"), "{said}");
+    let (code, said) = run("pull --prefix shop --txid 10 -o found.sqlite3");
+    assert_eq!((code, rows("found.sqlite3")), (Some(0), "one,two".into()), "{said}");
+    let line = "[litebucket] 'shop': this begins with commit 10, which holds every page. The commits 1 to 9 before it are missing, so rows of \
+                another database can be in it, and some of its own can be missing. Look at the rows first: `litebucket push --force` deletes \
+                everything that the bucket has of 'shop'\n";
+    assert_eq!(said.matches(line).count(), 1, "{said}");
+    assert_eq!(said.matches("begins with commit").count(), 1, "{said}");
 }
 
 /// `litebucket run` gives its child the name twice, in LITEBUCKET_PREFIX and in an address. A `litebucket` in the child has to end
@@ -1992,11 +2032,16 @@ async fn run_and_its_child_mean_the_same_database() {
         env.extend(given.map(|name| ("LITEBUCKET_PREFIX", name)));
         let (ok, out, err) = run(&env, show);
         assert!(ok && out.contains(&format!("{url} {lease}")), "{url}: {out}{err}");
-        assert!(err.contains("many databases") && err.contains(&format!("'{lease}'")), "{url}: {err}");
+        // Only if nothing else names one is it worth a line which one that is.
+        assert_eq!(err.contains("many databases") && err.contains(&format!("'{lease}'")), given.is_none(), "{url}: {err}");
         assert_eq!(s3.objects.lock().unwrap().keys().cloned().collect::<Vec<_>>(), [format!("{lease}/lease.json")], "{url}");
-        // Which one of them does a command mean? It has to be told.
-        let (ok, out, err) = run(&env, &push);
-        assert!(!ok && err.contains("DATABASE_URL is 'litebucket://") && touched(&s3).is_empty(), "{url}: {out}{err}");
+        // The address names none, so a command takes the one that `run` has taken, as it always has. An app starts with it, too.
+        for (env, app) in [(env.clone(), &*push), ([&env[..], &[("MIGRATE_CMD", &push)]].concat(), "echo THE APP RUNS")] {
+            s3.objects.lock().unwrap().clear();
+            let (ok, out, err) = run(&env, app);
+            assert!(ok && !touched(&s3).is_empty() && touched(&s3).iter().all(|name| name.starts_with(&format!("{lease}/"))), "{env:?}: {out}{err}");
+        }
+        s3.objects.lock().unwrap().clear();
         let (ok, out, err) = run(&env, &format!("{program} push --prefix tenants/acme/main app.sqlite3"));
         assert!(ok && touched(&s3).iter().all(|name| name.starts_with("tenants/acme/main")), "{url}: {out}{err}");
     }
@@ -2011,7 +2056,7 @@ async fn run_and_its_child_mean_the_same_database() {
         ("litebucket://x//y?key=secret", "DATABASE_URL is 'litebucket://x//y...'"),
         ("litebucket://prod%2Fmain", "DATABASE_URL is 'litebucket://prod%2Fmain'"),
         ("litebucket://tenants//%{tenant}", "DATABASE_URL is 'litebucket://tenants//%{tenant}'"),
-        ("LITEBUCKET://prod/main", "DATABASE_URL names 'prod/main'"),
+        ("LITEBUCKET://prod/main", "DATABASE_URL begins with LITEBUCKET: in capital letters"),
     ] {
         for given in [None, Some("shop/given")] {
             let name = given.unwrap_or("app/db");

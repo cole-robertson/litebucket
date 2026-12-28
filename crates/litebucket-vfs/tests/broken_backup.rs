@@ -461,11 +461,15 @@ fn a_backup_that_can_be_restored_gets_no_line() {
     }
 }
 
-/// The client cleans `app//db`, so a list has other names than the manifest. That is no reason for a line.
+/// Up to v0.8.2, the manifest of `app//db` calls its pieces `app//db/...`, and a list has them as `app/db/...`. That is no reason for a line.
 #[test]
 fn a_name_that_the_bucket_writes_otherwise() {
     let (b, app) = (Arc::<Bucket>::default(), App::new(60));
     let mut r = WalReplicator::with_config(Node::new(&b), &app.path, "app//db", None, eager(4));
+    upload(&app, &mut r);
+    b.objects.lock().unwrap().entry(MANIFEST.into()).and_modify(|(manifest, _)| {
+        *manifest = String::from_utf8(manifest.to_vec()).unwrap().replace("app/db/", "app//db/").into();
+    });
     for _ in 0..5 {
         upload(&app, &mut r);
         assert!(!r.is_broken());

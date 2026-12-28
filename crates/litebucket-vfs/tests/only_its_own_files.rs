@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use litebucket_cas::*;
+use litebucket_vfs::ltx::{LTX_HEADER_SIZE, LtxHeader};
 use litebucket_vfs::{
-    LogicalMergeOptions, OverlayOptions, OverlaySession, S3SqliteDb, ShredReport, S3VfsOptions, VfsError, WalReplicator, WalReplicatorConfig,
+    EncryptionKey, LogicalMergeOptions, OverlayOptions, OverlaySession, S3SqliteDb, ShredReport, S3VfsOptions, VfsError, WalReplicator, WalReplicatorConfig,
     branch_sqlite_prefix_with_store_ttl, clone_sqlite_prefix_with_store, diff_prefixes_with_store,
     gc_expired_branches_with_store, inspect_prefix_with_store, list_ltx_history_with_store, merge_branch_with_store_opts, poll_cdc_events_with_store,
     promote_branch_with_store, pull_sqlite_file_with_store_opts, push_sqlite_file_with_store, s3_prefix_exists_and_prefetch, set_branch_ttl_with_store, shred_prefix_with_store,
-    verify_prefix_streaming_with_store,
+    verify_prefix_streaming_with_store, wal_pos_path_for,
 };
 use parking_lot::Mutex;
 
@@ -25,6 +26,10 @@ struct Bucket {
     scope: OnceLock<String>,
     /// Requests that read something with this in its name fail.
     unreadable: Mutex<Option<String>>,
+    /// The key may not list this folder.
+    unlistable: Mutex<Option<String>>,
+    /// The next write to this gets no answer and doesn't arrive.
+    lost: Mutex<Option<String>>,
 }
 
 impl Bucket {
@@ -60,6 +65,9 @@ impl BlockingObjectStore for Bucket {
         Ok(self.put(key, body))
     }
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        if self.lost.lock().take_if(|lost| lost.as_str() == key).is_some() {
+            return Err(S3Error::Status { status: 504, key: key.into(), body: String::new() });
+        }
         if self.objects.lock().contains_key(key) {
             return Err(S3Error::PreconditionFailed(key.into()));
         }
@@ -77,6 +85,9 @@ impl BlockingObjectStore for Bucket {
     }
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
         self.read(prefix)?;
+        if self.unlistable.lock().as_deref() == Some(prefix) {
+            return Err(S3Error::Status { status: 403, key: prefix.into(), body: "AccessDenied".into() });
+        }
         let objects = self.objects.lock();
         let found = objects.iter().filter(|(k, _)| k.starts_with(prefix));
         Ok(found.map(|(k, (b, e))| ListedObject { key: k.clone(), size: b.len() as u64, etag: e.clone() }).collect())
@@ -400,18 +411,336 @@ fn a_gap_from_an_older_version_says_why() {
     for gone in ["a/ltx/0000000000000006.ltx", "a/ltx/0000000000000007.ltx"] {
         b.objects.lock().remove(gone).unwrap();
     }
-    let said = S3SqliteDb::open_with_store(b.clone(), S3VfsOptions::new("a")).err().expect("a commit is missing").to_string();
-    for part in ["no commits for txid 6..=7", "'a/ltx/b', which lies in a folder of 'a'", "`litebucket history --prefix 'a'`", "`litebucket pull --prefix 'a' --txid <N>"] {
-        assert!(said.contains(part), "{said}");
-    }
+    says(
+        &refused(&b, "a"),
+        &[
+            "no commits for txid 6..=7, before a/ltx/0000000000000008.ltx",
+            "'a/ltx/b', which lies in a folder of 'a'",
+            "don't push yet",
+            "https://github.com/cole-robertson/litebucket/releases/tag/v0.8.0",
+            "`litebucket pull --prefix 'a' --txid 5 -o before.sqlite3`",
+            "`litebucket push --prefix 'a' --force before.sqlite3`",
+        ],
+    );
     // What it says works.
-    let last_before = list_ltx_history_with_store(b.clone(), "a").unwrap().iter().map(|c| c.txid).filter(|txid| *txid < 6).max();
-    assert_eq!(last_before, Some(5));
     let file = local_file();
     std::fs::remove_file(&file).unwrap();
-    pull_sqlite_file_with_store_opts(b.clone(), "a", &file, last_before, None).unwrap();
+    pull_sqlite_file_with_store_opts(b.clone(), "a", &file, Some(5), None).unwrap();
     assert!(rows_in(&rusqlite::Connection::open(&file).unwrap()).unwrap() == then);
+    push_sqlite_file_with_store(b.clone(), "a", &file, true).unwrap();
+    assert!(rows(&b, "a") == then);
     std::fs::remove_file(file).unwrap();
+}
+
+fn refused(b: &Arc<Bucket>, prefix: &str) -> String {
+    S3SqliteDb::open_with_store(b.clone(), S3VfsOptions::new(prefix)).err().expect("commits are missing").to_string()
+}
+
+/// With v0.8.1, an app that began to write to `a` next to `a/ltx/b` had the rows of both. That has to stop, also if its first commit
+/// has every page in it, as the one of a backup has.
+#[test]
+fn an_app_that_began_on_top_of_another_one_stops() {
+    let b = Arc::new(Bucket::default());
+    let other = open(&b, "a/ltx/b");
+    other.conn().execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", []).unwrap();
+    for id in 2..=9 {
+        other.conn().execute("INSERT INTO t VALUES (?1, 'theirs')", [id]).unwrap();
+    }
+    let commit = |folder: &str, txid: u64| format!("{folder}/ltx/{txid:016x}.ltx");
+    for txid in 1..=9 {
+        b.copy_object(&commit("a/ltx/b", txid), &commit("a", txid)).unwrap();
+    }
+    open(&b, "a").conn().execute("INSERT INTO t VALUES (10, 'mine')", []).unwrap();
+    assert_eq!(rows(&b, "a").len(), 9);
+    for txid in 1..=9 {
+        b.delete_object(&commit("a", txid)).unwrap();
+    }
+    let first = LtxHeader::decode(&b.get_object(&commit("a", 10)).unwrap().body).unwrap();
+    assert_eq!((first.page_count, first.min_txid), (first.commit_pages, 10));
+    says(
+        &refused(&b, "a"),
+        &[
+            "no commits for txid 1..=9, before a/ltx/000000000000000a.ltx",
+            "'a/ltx/b', which lies in a folder of 'a'",
+            "`litebucket pull --prefix 'a' --txid 10 -o newest.sqlite3`",
+            "Delete the rows of 'a/ltx/b' from newest.sqlite3",
+            "`litebucket push --prefix 'a' --force newest.sqlite3`",
+        ],
+    );
+    // Only `pull` of a certain commit gets that. The others name the newest one themselves, and nobody has asked for it.
+    let file = local_file();
+    std::fs::remove_file(&file).unwrap();
+    pull_sqlite_file_with_store_opts(b.clone(), "a", &file, Some(10), None).unwrap();
+    std::fs::remove_file(file).unwrap();
+    database(&b, "other", 1, 1);
+    let before = b.objects.lock().clone();
+    let overlay = std::env::temp_dir().join(format!("lb-own-{}.lbo", uuid::Uuid::new_v4()));
+    let missing = |e: VfsError| assert!(e.to_string().contains("no commits for txid 1..=9"), "{e}");
+    for txid in [None, Some(10)] {
+        let options = OverlayOptions { source: "litebucket://a".into(), txid, ..Default::default() };
+        missing(OverlaySession::create_with_store(&overlay, options, b.clone(), None).err().expect("an overlay"));
+    }
+    for (from, to) in [("a", "other"), ("other", "a")] {
+        missing(diff_prefixes_with_store(b.clone(), from, to, None, None, true).err().expect("a diff"));
+        let merged = merge_branch_with_store_opts(b.clone(), from, to, None, None, &LogicalMergeOptions::default(), None, None);
+        assert!(merged.is_err(), "merged {from} into {to}");
+    }
+    missing(open_error(&b, |o| o.pin_txid = Some(10)));
+    assert!(*b.objects.lock() == before);
+}
+
+fn open_error(b: &Arc<Bucket>, change: impl Fn(&mut S3VfsOptions)) -> VfsError {
+    let mut o = S3VfsOptions::new("a");
+    change(&mut o);
+    S3SqliteDb::open_with_store(b.clone(), o).err().expect("commits are missing")
+}
+
+/// People type such commands over ssh, without the variables of the app. The push would then replace the database with one in clear text.
+#[test]
+fn the_error_says_that_the_commands_need_the_key() {
+    for encrypted in [false, true] {
+        let b = Arc::new(Bucket::default());
+        let key = encrypted.then(|| EncryptionKey::from_bytes([7; 32]));
+        let app = open_with(&b, "a", |o| o.encryption_key = key.clone());
+        app.conn().execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", []).unwrap();
+        for id in 2..=6 {
+            app.conn().execute("INSERT INTO t VALUES (?1, 'mine')", [id]).unwrap();
+        }
+        drop(app);
+        b.delete_object("a/ltx/0000000000000003.ltx").unwrap();
+        every_txid(&b, "a/ltx/b");
+        let said = open_error(&b, |o| o.encryption_key = key.clone()).to_string();
+        says(&said, &["`litebucket pull --prefix 'a' --txid 6 -o newest.sqlite3`"]);
+        let hint = said.find("'a' is encrypted, so do this where LITEBUCKET_ENCRYPTION_KEY is set");
+        assert_eq!(hint.is_some_and(|at| at < said.find("`litebucket ").unwrap()), encrypted, "{said}");
+    }
+}
+
+/// Has all `parts`, and says what a `push` deletes before it names that command: people type while they read.
+fn says(said: &str, parts: &[&str]) {
+    for part in parts {
+        assert!(said.contains(part), "no {part} in: {said}");
+    }
+    for (at, _) in said.match_indices("push --prefix") {
+        assert!(said[..at].contains("don't push yet") && said[..at].contains("deletes everything that the bucket has of"), "too late: {said}");
+    }
+}
+
+/// The first commit after the first gap holds every page. After the second one it doesn't any more, because `a` has grown. So
+/// `pull --txid` only gets as far as the second gap.
+#[test]
+fn the_error_names_a_commit_that_can_be_read() {
+    let b = Arc::new(Bucket::default());
+    let app = open(&b, "a");
+    app.conn().execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", []).unwrap();
+    for id in 2..=8 {
+        app.conn().execute("INSERT INTO t VALUES (?1, 'x')", [id]).unwrap();
+    }
+    for id in 9..=20 {
+        app.conn().execute("INSERT INTO t VALUES (?1, hex(randomblob(1500)))", [id]).unwrap();
+    }
+    drop(app);
+    for (gone, readable) in [(vec![3, 4], 20), (vec![3, 4, 15, 16], 14)] {
+        for txid in gone {
+            b.objects.lock().remove(&format!("a/ltx/{txid:016x}.ltx"));
+        }
+        let other = Arc::new(Bucket::default());
+        every_txid(&other, "a/ltx/b");
+        b.objects.lock().extend(other.objects.lock().clone());
+        says(
+            &refused(&b, "a"),
+            &[
+                "no commits for txid 3..=4, before a/ltx/0000000000000005.ltx",
+                &format!("`litebucket pull --prefix 'a' --txid {readable} -o newest.sqlite3` gets commit {readable}."),
+                "`litebucket pull --prefix 'a' --txid 2 -o before.sqlite3`",
+            ],
+        );
+        let file = local_file();
+        for (txid, rows) in [(readable, readable - 1), (2, 1)] {
+            std::fs::remove_file(&file).unwrap();
+            pull_sqlite_file_with_store_opts(b.clone(), "a", &file, Some(txid), None).unwrap();
+            assert_eq!(rows_in(&rusqlite::Connection::open(&file).unwrap()).unwrap().len() as u64, rows, "txid {txid}");
+        }
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+/// The same with a larger one. Only an app on an older version can still show what is in there.
+#[test]
+fn a_large_one_on_top_of_another_one_stops_too() {
+    let b = Arc::new(Bucket::default());
+    let commit = |folder: &str, txid: u64| format!("{folder}/ltx/{txid:016x}.ltx");
+    // Row by row: with a large commit in `a/ltx/b`, no older version opens `a`, so an app can't write on top of it either.
+    let other = open(&b, "a/ltx/b");
+    other.conn().execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", []).unwrap();
+    for id in 2..=20 {
+        other.conn().execute("INSERT INTO t VALUES (?1, hex(randomblob(1500)))", [id]).unwrap();
+    }
+    for txid in 1..=20 {
+        b.copy_object(&commit("a/ltx/b", txid), &commit("a", txid)).unwrap();
+    }
+    open(&b, "a").conn().execute("UPDATE t SET v = 'mine' WHERE id = 7", []).unwrap();
+    for txid in 1..=20 {
+        b.delete_object(&commit("a", txid)).unwrap();
+    }
+    says(
+        &refused(&b, "a"),
+        &[
+            "no commits for txid 1..=20, before a/ltx/0000000000000015.ltx",
+            "There is no state from before the missing commits, so make new.sqlite3 yourself",
+            "`litebucket push --prefix 'a' --force new.sqlite3`",
+        ],
+    );
+    let file = local_file();
+    std::fs::remove_file(&file).unwrap();
+    let asked = pull_sqlite_file_with_store_opts(b.clone(), "a", &file, Some(21), None);
+    assert!(asked.is_err_and(|e| e.to_string().contains("no commits for txid 1..=20")));
+}
+
+/// Up to v0.8.2, `replicate` gave the next commit of `a` a number after those of `a/ltx/b`. It still says OK, and nobody can restore
+/// that. But it has the file, so it uploads it once more, as a version that needs no commit before it.
+#[test]
+fn replicate_repairs_its_own_backup() {
+    for other in ["a/ltx/b", "a/ltx/-b"] {
+        for (commits, remembers, arrives) in [(1, true, true), (1, false, true), (2, true, true), (1, true, false)] {
+            let case = format!("{other}, {commits} commits, the position is remembered: {remembers}, the manifest arrives: {arrives}");
+            let b = Arc::new(Bucket { one_by_one: true, ..Default::default() });
+            let file = local_file();
+            let app = rusqlite::Connection::open(&file).unwrap();
+            app.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+            let write = |id: u64| assert_eq!(app.execute("INSERT INTO t VALUES (?1, 'mine')", [id as i64]).unwrap(), 1);
+            let config = WalReplicatorConfig { persist_position: remembers, look_every: Some(Duration::ZERO), ..Default::default() };
+            let replicate = || WalReplicator::with_config(b.clone(), &file, "a", None, config.clone());
+            let mut old = replicate();
+            for id in 1..=commits {
+                write(id);
+                assert_eq!(old.sync_once().unwrap().txid, id);
+            }
+            drop(old);
+            // The last one, with the number that an older version would have given it.
+            let mut commit = b.objects.lock().remove(&format!("a/ltx/{commits:016x}.ltx")).unwrap().0.to_vec();
+            let mut header = LtxHeader::decode(&commit).unwrap();
+            (header.min_txid, header.max_txid) = (10, 10);
+            commit[..LTX_HEADER_SIZE].copy_from_slice(&header.encode());
+            b.put("a/ltx/000000000000000a.ltx", commit);
+            if remembers {
+                let mut position: serde_json::Value = serde_json::from_slice(&std::fs::read(wal_pos_path_for(&file)).unwrap()).unwrap();
+                position["txid"] = 10.into();
+                std::fs::write(wal_pos_path_for(&file), position.to_string()).unwrap();
+            }
+            database(&b, other, 9, 1);
+            let theirs = rows(&b, other);
+            let mine: Vec<_> = (1..=commits).map(|id| format!("{id}mine")).collect();
+            says(&refused(&b, "a"), &[&format!("no commits for txid {commits}..=9")]);
+
+            let mut new = replicate();
+            if !arrives {
+                *b.lost.lock() = Some("a/manifest.json".into());
+                let said = new.sync_once().unwrap_err().to_string();
+                assert!(said.contains("nobody can restore the backup 'a' yet"), "{case}: {said}");
+            }
+            assert!(new.sync_once().unwrap().txid > 10, "{case}");
+            assert_eq!(rows(&b, "a"), mine, "{case}");
+            assert!(open(&b, "a").verify_ltx_chain().unwrap() > 10, "{case}");
+            // Once is enough, also after a restart.
+            assert_eq!(new.sync_once().unwrap().mode, "noop", "{case}");
+            drop(new);
+            let mut new = replicate();
+            assert_eq!(new.sync_once().unwrap().bytes_uploaded == 0, remembers, "{case}");
+            for id in 11..=14 {
+                write(id);
+                assert_eq!(new.sync_once().unwrap().mode, "incremental_wal", "{case}");
+            }
+            assert_eq!(rows(&b, "a").len(), commits as usize + 4, "{case}");
+            assert!(!new.is_broken(), "{case}");
+            assert_eq!(rows(&b, other), theirs, "{case}");
+            for path in [file.clone(), wal_pos_path_for(&file)] {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// The server with the file is gone. Whoever asks for that commit still gets the backup: it is the whole file.
+#[test]
+fn a_backup_that_nobody_repairs_can_still_be_restored() {
+    for (other, commits) in [("a/ltx/b", 9), ("a/ltx/-b", 9), ("a/ltx/b", 30)] {
+        let b = Arc::new(Bucket::default());
+        let file = local_file();
+        let app = rusqlite::Connection::open(&file).unwrap();
+        app.execute("INSERT INTO t VALUES (1, 'mine')", []).unwrap();
+        let config = WalReplicatorConfig { persist_position: false, ..Default::default() };
+        WalReplicator::with_config(b.clone(), &file, "a", None, config).sync_once().unwrap();
+        let mut commit = b.objects.lock().remove("a/ltx/0000000000000001.ltx").unwrap().0.to_vec();
+        let mut header = LtxHeader::decode(&commit).unwrap();
+        (header.min_txid, header.max_txid) = (10, 10);
+        commit[..LTX_HEADER_SIZE].copy_from_slice(&header.encode());
+        b.put("a/ltx/000000000000000a.ltx", commit);
+        database(&b, other, commits, 1);
+        let theirs = rows(&b, other);
+
+        says(&refused(&b, "a"), &["`litebucket pull --prefix 'a' --txid 10 -o newest.sqlite3`", "`litebucket push --prefix 'a' --force newest.sqlite3`"]);
+        std::fs::remove_file(&file).unwrap();
+        pull_sqlite_file_with_store_opts(b.clone(), "a", &file, Some(10), None).unwrap();
+        assert_eq!(rows_in(&rusqlite::Connection::open(&file).unwrap()).unwrap(), ["1mine"], "{other}");
+        push_sqlite_file_with_store(b.clone(), "a", &file, true).unwrap();
+        assert_eq!(rows(&b, "a"), ["1mine"], "{other}");
+        assert_eq!(rows(&b, other), theirs);
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+/// It would never get rid of a manifest that nobody can read, and upload everything with each pass. So it goes on as before.
+#[test]
+fn replicate_repairs_nothing_behind_a_manifest_that_nobody_can_read() {
+    let b = Arc::new(Bucket { one_by_one: true, ..Default::default() });
+    let file = local_file();
+    let app = rusqlite::Connection::open(&file).unwrap();
+    app.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+    let config = WalReplicatorConfig { persist_position: false, ..Default::default() };
+    let replicate = || WalReplicator::with_config(b.clone(), &file, "a", None, config.clone());
+    let mut old = replicate();
+    for id in 1..=3 {
+        app.execute("INSERT INTO t VALUES (?1, 'mine')", [id]).unwrap();
+        old.sync_once().unwrap();
+    }
+    b.delete_object("a/ltx/0000000000000001.ltx").unwrap();
+    b.put("a/manifest.json", b"not a manifest".to_vec());
+    let mut new = replicate();
+    assert_ne!(new.sync_once().unwrap().mode, "bootstrap");
+    for _ in 0..3 {
+        assert_eq!(new.sync_once().unwrap().mode, "noop");
+    }
+    std::fs::remove_file(file).unwrap();
+}
+
+/// `replicate` looks whether everything is still there that a restore needs. The commits of `a/ltx/b` say nothing about that: after a
+/// cleanup, they begin far above those of `a`, and nothing is missing in between.
+#[test]
+fn a_backup_is_not_broken_because_of_another_one() {
+    for other in ["elsewhere", "a/ltx/b"] {
+        let b = Arc::new(Bucket { one_by_one: true, ..Default::default() });
+        let file = local_file();
+        let app = rusqlite::Connection::open(&file).unwrap();
+        app.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+        let config = WalReplicatorConfig { persist_position: false, look_every: Some(Duration::ZERO), ..Default::default() };
+        let mut replicator = WalReplicator::with_config(b.clone(), &file, "a", None, config);
+        // It takes more than one cleanup until its first commits are gone.
+        database(&b, other, 3, 1);
+        (0..3).for_each(|_| work(&b, other, 12));
+        let first = b.objects.lock().keys().find(|key| key.starts_with(&format!("{other}/ltx/"))).unwrap().clone();
+        assert!(first > format!("{other}/ltx/{:016x}.ltx", 9), "{first}");
+        for id in 1..=9 {
+            app.execute("INSERT INTO t VALUES (?1, 'mine')", [id]).unwrap();
+            assert_eq!(replicator.sync_once().unwrap().txid, id as u64);
+            // Two looks have to find something, and their answer comes with the next one.
+            assert_eq!(replicator.is_broken(), id == 9, "{other}, commit {id}");
+            if id == 6 {
+                b.delete_object("a/ltx/0000000000000002.ltx").unwrap();
+            }
+        }
+        std::fs::remove_file(file).unwrap();
+    }
 }
 
 /// If a commit is gone for another reason, nobody blames a database that hasn't come that far. And what the error says can be
@@ -429,7 +758,7 @@ fn a_gap_is_blamed_on_nobody_who_cannot_have_made_it() {
         let said = S3SqliteDb::open_with_store(b.clone(), S3VfsOptions::new("my app/it's a")).err().expect("a commit is missing").to_string();
         assert!(said.contains("no commits for txid 7..=7"), "{said}");
         assert_eq!(said.contains("lies in a folder of"), blamed, "{said}");
-        assert_eq!(said.contains(r"litebucket history --prefix 'my app/it'\''s a'`"), blamed, "{said}");
+        assert_eq!(said.contains(r"`litebucket pull --prefix 'my app/it'\''s a' --txid 6 -o before.sqlite3`"), blamed, "{said}");
     }
 }
 
@@ -711,7 +1040,7 @@ fn shred_asks_the_branches_of_every_database_that_goes() {
             let kid = rows(&b, "kid");
             let before = b.objects.lock().clone();
             let why = said(shred_prefix_with_store(b.clone(), name));
-            let once = format!("1 branch(es) elsewhere still need what is in '{name}': 'kid' needs '{database_there}'. ");
+            let once = format!("1 branch(es) elsewhere still need what is in '{name}': 'kid' needs '{database_there}'. To keep a branch, copy it first: ");
             assert!(why.contains(&once), "{what}: {why}");
             assert!(*b.objects.lock() == before, "{what}: something is gone");
             assert!(rows(&b, "kid") == kid, "{what}");
@@ -847,6 +1176,92 @@ fn shred_refuses_if_it_cannot_read_who_needs_something() {
     let why = said(shred_prefix_with_store(b.clone(), "prod"));
     assert!(why.contains("prod/b/branches/0123456789abcdef.json"), "{why}");
     assert_eq!(rows(&b, "prod/b").len(), 60);
+}
+
+/// Also what somebody else has put there: the exports and uploads of a customer. Below `shop/snapshots/acme` they are no files of `shop`.
+#[test]
+fn shred_deletes_what_others_have_put_there() {
+    let files = [
+        "export.csv", "uploads/ab/passport.jpg", "backup.sqlite3", "branches/list.json", "2026/scan.ltx",
+        "generations/0123456789abcdef/snapshots/00000000.snapshot.lz4", "generations/0123456789abcdef/wal/00000000_00000000.wal.lz4",
+        "0/0000000000000001-0000000000000001.ltx",
+    ];
+    // How many files of `shop` lie below that name.
+    for (name, of_shop) in [
+        ("customers/acme", false), ("shop/snapshots/acme", false), ("shop/ltx/acme", false), ("shop/branches/acme", false), ("shop/snapshots/eu/acme", false),
+        ("shop/snapshots", true), ("shop/ltx", true), ("shop/branches", true),
+    ] {
+        let b = Arc::new(Bucket::default());
+        database(&b, "shop", 3, 1);
+        branch(&b, "shop", "preview");
+        push_an_overlay(&b, "shop", "overlay");
+        // A cleanup of `shop` that was killed has left this.
+        b.put("shop/snapshots/.retiring/0b6c5a52-6d0f-4b0e-9a3e-0d8c1f7a2b11", b"[]".to_vec());
+        let shop = [rows(&b, "shop"), rows(&b, "preview"), rows(&b, "overlay")];
+        let before = b.objects.lock().clone();
+        let below = before.keys().filter(|key| key.starts_with(&format!("{name}/"))).count();
+        assert_eq!(below > 0, of_shop, "{name}");
+        database(&b, name, 1, 1);
+        for file in files {
+            b.put(&format!("{name}/{file}"), b"customer data".to_vec());
+        }
+        // What the command prints.
+        let report = serde_json::to_value(shred_prefix_with_store(b.clone(), name).unwrap()).unwrap();
+        let left = if of_shop { serde_json::json!({ "shop": below }) } else { serde_json::Value::Null };
+        assert_eq!((&report["remaining_objects"], &report["left_for_others"]), (&0.into(), &left), "{name}");
+        assert!(*b.objects.lock() == before, "{name}");
+        assert!([rows(&b, "shop"), rows(&b, "preview"), rows(&b, "overlay")] == shop, "{name}");
+    }
+}
+
+/// A file that could belong to the database above stays. Then it's not all gone, and that has to be said.
+#[test]
+fn shred_says_what_it_is_not_sure_of() {
+    for (name, file) in [("shop/snapshots", "shop/snapshots/acme.ltx"), ("shop/ltx", "shop/ltx/deadbeef.lbp")] {
+        let b = Arc::new(Bucket::default());
+        database(&b, "shop", 3, 1);
+        database(&b, name, 1, 1);
+        b.put(file, b"whose is this?".to_vec());
+        b.put(&format!("{name}/export.csv"), b"customer data".to_vec());
+        for _ in 0..2 {
+            let said = shred_prefix_with_store(b.clone(), name).unwrap_err().to_string();
+            assert!(said.contains(&format!("'{name}' is NOT fully deleted: 1 file(s) are left")) && said.contains(&format!("'{file}'")), "{said}");
+        }
+        assert!(b.objects.lock().contains_key(file));
+        assert!(!b.objects.lock().contains_key(&format!("{name}/export.csv")));
+        b.delete_object(file).unwrap();
+        assert_eq!(shred_prefix_with_store(b.clone(), name).unwrap().remaining_objects, 0);
+        assert_eq!(rows(&b, "shop").len(), 60);
+    }
+}
+
+/// Somebody whose key sees one customer, and the markers for that one, can still delete everything of that customer.
+#[test]
+fn shred_looks_at_no_other_ones_markers() {
+    for name in ["tenants/acme/main", "tenants/acme"] {
+        let b = Arc::new(Bucket::default());
+        for db in ["tenants/acme/main", "tenants/acme/cache", "tenants/other/main"] {
+            database(&b, db, 1, 1);
+        }
+        push_an_overlay(&b, "tenants/other/main", "preview");
+        *b.unlistable.lock() = Some("_litebucket_overlay_pins/".into());
+        assert_eq!(shred_prefix_with_store(b.clone(), name).unwrap().remaining_objects, 0);
+        *b.unlistable.lock() = None;
+        assert!(!b.objects.lock().keys().any(|key| key.starts_with(&format!("{name}/"))));
+        assert_eq!(rows(&b, "preview").len(), 60);
+    }
+}
+
+/// Without a look into that folder, nobody can tell whether a branch still needs it. Then it says which right is missing.
+#[test]
+fn shred_says_which_folder_a_key_has_to_see() {
+    let b = Arc::new(Bucket::default());
+    database(&b, "db-snapshots/prod", 1, 1);
+    let before = b.objects.lock().clone();
+    *b.unlistable.lock() = Some("db-branches/".into());
+    let said = said(shred_prefix_with_store(b.clone(), "db-snapshots/prod"));
+    assert!(said.contains("nothing was deleted. This key may not list 'db-branches/'") && said.contains("'db-snapshots/prod'"), "{said}");
+    assert!(*b.objects.lock() == before);
 }
 
 /// But not a file of the database above, also if the name is the folder that they lie in.

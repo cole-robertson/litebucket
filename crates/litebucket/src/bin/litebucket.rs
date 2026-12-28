@@ -4271,6 +4271,16 @@ mod tests {
             let named = env(&[("DATABASE_URL", url)]);
             assert!(resolve_prefix_from(&s(args), named).is_err(), "{args:?} {url}");
         }
+        // An address for many databases names none. Alone it's an error, and with another name that one counts.
+        let many = "litebucket://tenants/%{tenant}/main";
+        assert!(resolve_prefix_from(&[], env(&[("DATABASE_URL", many)])).is_err());
+        for variable in ["LITEBUCKET_PREFIX", "S3_PREFIX"] {
+            assert_eq!(resolve_prefix_from(&[], env(&[("DATABASE_URL", many), (variable, "shop/main")])), Ok("shop/main".into()));
+        }
+        // `run` and `replicate` don't understand capital letters. If both names are the same, there is no doubt.
+        let capitals = |name| resolve_prefix_from(&[], env(&[("DATABASE_URL", "LITEBUCKET://shop/main?sync=strict"), ("LITEBUCKET_PREFIX", name)]));
+        assert!(capitals("").is_err() && capitals("other").is_err());
+        assert_eq!(capitals("shop/main"), Ok("shop/main".into()));
         // Also not a name that comes later. But one on the command line always counts.
         let both = || env(&[("DATABASE_URL", "litebucket://x//y"), ("LITEBUCKET_PREFIX", "lb/pfx")]);
         assert!(resolve_prefix_from(&[], both()).is_err());

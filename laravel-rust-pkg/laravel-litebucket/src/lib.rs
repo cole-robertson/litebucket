@@ -4748,6 +4748,9 @@ mod tests {
             // `litebucket run` gives its child both.
             ("litebucket://50% off/main?sync=batched", "50% off/main", "50% off/main"),
             ("litebucket://50% off/main?sync=batched", "other", ""),
+            // For many databases, so it names none.
+            ("litebucket://tenants/%{tenant}/main", "shop/main", "shop/main"),
+            ("litebucket://tenants/%{tenant}/main", "", ""),
         ] {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "tests::sqlite_commands_refuse_an_unusable_database_url"])
