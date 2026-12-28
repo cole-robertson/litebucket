@@ -25,6 +25,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Instant;
 
 use chrono::Utc;
@@ -46,7 +47,7 @@ use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, GrowingBucket, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, encode_hot_page_ranges, hotlist_enabled_from_env,
     is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite,
-    open_local_sqlite_ro, push_sqlite_file_with_store_opts, restore_sqlite_file,
+    open_local_sqlite_ro, parse_txid_from_key_pub, push_sqlite_file_with_store_opts, restore_sqlite_file, say_on_stderr,
 };
 
 const WAL_MAGIC_LE: u32 = 0x377f_0682;
@@ -158,6 +159,16 @@ pub struct WalReplicatorConfig {
     /// [`Self::passive_shadow_production`], `false` in [`Default::default`] and deterministic
     /// simulators). Keeps WAL RPO at ~2s even while multi-chunk compaction runs.
     pub async_compact: bool,
+    /// The `litebucket` program, if that is what runs here. A line about a broken backup names a command only then.
+    #[doc(hidden)]
+    pub program: Option<PathBuf>,
+    /// Only ever upload the first commit of a database that nobody has created before. If there is something already, or if somebody
+    /// else was faster, that is [`VfsError::Fenced`].
+    #[doc(hidden)]
+    pub only_a_new_name: bool,
+    /// How long to wait at least between two looks at the backup (default: a minute). For tests.
+    #[doc(hidden)]
+    pub look_every: Option<std::time::Duration>,
 }
 
 impl Default for WalReplicatorConfig {
@@ -173,6 +184,9 @@ impl Default for WalReplicatorConfig {
             passive_shadow: false,
             position_dir: None,
             async_compact: false,
+            program: None,
+            only_a_new_name: false,
+            look_every: None,
         }
     }
 }
@@ -193,6 +207,9 @@ impl WalReplicatorConfig {
             passive_shadow: false,
             position_dir: None,
             async_compact: true,
+            program: None,
+            only_a_new_name: false,
+            look_every: None,
         }
     }
 
@@ -750,6 +767,183 @@ enum NextTransaction {
     SomebodyElses,
 }
 
+/// Where a restore of the newest state begins: the snapshot in the manifest and its pieces. Without a manifest, at commit 1.
+#[derive(PartialEq)]
+struct Newest {
+    txid: u64,
+    pieces: Vec<String>,
+}
+
+impl Newest {
+    fn read(store: &dyn BlockingObjectStore, ps: &str) -> Result<Self, VfsError> {
+        let there = match store.get_object(&format!("{ps}manifest.json")) {
+            Err(S3Error::NotFound(_)) => return Ok(Self { txid: 0, pieces: Vec::new() }),
+            there => there?,
+        };
+        let m: SnapshotManifest = serde_json::from_slice(&there.body)
+            .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}"))))?;
+        // A branch also uses its parent's. For the bucket, `x//y` and `x/y` are the same.
+        let clean = |key: &str| S3Config::validate_and_normalize_key(key).unwrap_or_default();
+        let ours = clean(&format!("{ps}snapshots")) + "/";
+        let pieces = m.chunks.into_iter().map(|c| c.key).filter(|key| clean(key).starts_with(&ours)).collect();
+        Ok(Self { txid: m.snapshot_txid, pieces })
+    }
+
+    /// The first file that isn't there. A list can lag behind, so whatever it doesn't have is asked for by its name.
+    fn missing(&self, store: &dyn BlockingObjectStore, ps: &str, up_to: u64) -> Result<Option<String>, VfsError> {
+        let is_there = |key: &str| match store.get_range(key, 0, 0) {
+            Ok(_) => Ok(true),
+            Err(S3Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(VfsError::S3(e)),
+        };
+        let commit = |txid: u64| format!("{ps}ltx/{txid:016x}.ltx");
+        let first_gap = |from: u64, to: u64| -> Result<Option<String>, VfsError> {
+            for txid in from..=to {
+                if !is_there(&commit(txid))? {
+                    let begins = txid == 1 && self.txid == 0;
+                    return Ok(Some(if begins { format!("{ps}manifest.json") } else { commit(txid) }));
+                }
+            }
+            Ok(None)
+        };
+        let commits = store.list_prefix_after(&format!("{ps}ltx/"), Some(&commit(self.txid)))?.into_iter();
+        let commits = commits.filter_map(|o| Some((parse_txid_from_key_pub(&o.key)?, o.key))).filter(|(txid, _)| *txid > self.txid);
+        let commits: Vec<(u64, String)> = commits.collect();
+        let mut next = self.txid + 1;
+        for (txid, key) in &commits {
+            let txid = *txid;
+            // A merged one is named after its last commit. It follows on from the one before it, only the first may not.
+            let merged = key.contains("-l1-") || key.contains("-l2-");
+            let from = match merged {
+                false => txid,
+                true if next > 1 => next,
+                true => match store.get_range(key, 0, (LTX_HEADER_SIZE - 1) as u64) {
+                    Ok(header) => LtxHeader::decode(&header)?.min_txid,
+                    Err(e) => return Err(VfsError::S3(e)),
+                },
+            };
+            if from > next
+                && let Some(missing) = first_gap(next, from - 1)?
+            {
+                return Ok(Some(missing));
+            }
+            next = next.max(txid + 1);
+        }
+        if let Some(missing) = first_gap(next, up_to)? {
+            return Ok(Some(missing));
+        }
+        // A list costs about as much as ten reads.
+        let mut listed = HashSet::new();
+        if self.pieces.len() > 10 {
+            listed.extend(store.list_prefix(&format!("{ps}snapshots/"))?.into_iter().map(|o| o.key));
+        }
+        for piece in self.pieces.iter().filter(|piece| !listed.contains(*piece)) {
+            if !is_there(piece)? {
+                // A whole upload since then replaces all of them. Its own manifest is usually there at once, but it can get lost.
+                for (_, key) in &commits {
+                    let header = store.get_range(key, 0, (LTX_HEADER_SIZE - 1) as u64)?;
+                    if LtxHeader::decode(&header)?.is_chunk_commit() {
+                        return Ok(None);
+                    }
+                }
+                return Ok(Some(piece.clone()));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// What a restore of the newest state needs and the bucket doesn't have. `None`: everything is there. Whatever only an older point
+/// in time needs doesn't count.
+fn missing_for_a_restore(store: &dyn BlockingObjectStore, ps: &str, up_to: u64) -> Result<Option<String>, VfsError> {
+    let mut now = Newest::read(store, ps)?;
+    loop {
+        let Some(missing) = now.missing(store, ps, up_to)? else { return Ok(None) };
+        // A cleanup may have replaced the manifest since, and deleted what only the old one needed.
+        let again = Newest::read(store, ps)?;
+        if again == now {
+            return Ok(Some(missing));
+        }
+        now = again;
+    }
+}
+
+/// What the looks at a backup have found so far, and what has been said about it.
+#[derive(Clone, Copy, Default)]
+struct Broken {
+    /// Looks in a row that found something missing. One alone can be a wrong answer of the bucket.
+    looks: u32,
+    said: Option<Instant>,
+    said_all: Option<Instant>,
+}
+
+impl Broken {
+    const AGAIN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+    const ALL_AGAIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+    /// How many of the three lines are due now.
+    fn lines_due(&mut self, now: Instant) -> usize {
+        let due = |last: Option<Instant>, every| last.is_none_or(|at| now.saturating_duration_since(at) >= every);
+        if self.looks < 2 || !due(self.said, Self::AGAIN) {
+            return 0;
+        }
+        self.said = Some(now);
+        if !due(self.said_all, Self::ALL_AGAIN) {
+            return 1;
+        }
+        self.said_all = Some(now);
+        3
+    }
+}
+
+/// Everything that the lines about a broken backup name.
+struct AboutBroken {
+    prefix: String,
+    db_path: PathBuf,
+    program: Option<PathBuf>,
+    encrypted: bool,
+    tenant_key_id: Option<String>,
+}
+
+impl AboutBroken {
+    fn lines(&self, missing: &str, now: &str) -> [String; 3] {
+        let quoted = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+        // SQLite keeps the newest rows beside the real file, not beside a link to it.
+        let path = self.db_path.canonicalize().or_else(|_| std::path::absolute(&self.db_path)).unwrap_or(self.db_path.clone());
+        let prefix = self.prefix.trim_matches('/');
+        let path = path.display().to_string();
+        // `safe-copy` takes everything after the last `=` for the name.
+        let copy = match self.program.as_ref().filter(|_| !prefix.contains('=')) {
+            Some(program) => {
+                let encrypted = if self.encrypted { " --encrypted" } else { "" };
+                let key_id = self.tenant_key_id.as_ref().map(|id| format!(" --tenant-key-id {}", quoted(id))).unwrap_or_default();
+                format!(
+                    "make a safe copy now, everything can keep running: {} safe-copy{encrypted}{key_id} --db {}",
+                    quoted(&program.display().to_string()),
+                    quoted(&format!("{path}={prefix}-copy-{now}")),
+                )
+            }
+            None => format!("make a safe copy of {path} now, everything can keep running. There is no command for it here, but the README has one"),
+        };
+        [
+            format!("{prefix}: nobody can restore this backup any more. Missing in the bucket: {missing}. New commits don't repair it."),
+            format!("{prefix}: {copy}"),
+            format!(
+                "{prefix}: how to repair it: README, \"A backup that nobody can restore\", \
+                 https://github.com/cole-robertson/litebucket#a-backup-that-nobody-can-restore"
+            ),
+        ]
+    }
+}
+
+struct Looking(Arc<AtomicBool>);
+
+impl Drop for Looking {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Hardened incremental SQLite WAL-frame replicator shipping native LiteBucket `LTX1` frames to S3/R2.
 pub struct WalReplicator {
     store: Arc<dyn BlockingObjectStore>,
@@ -791,6 +985,14 @@ pub struct WalReplicator {
     /// so SQLite's auto-checkpoint cannot wrap/overwrite unsynced WAL frames between sync ticks.
     read_mark_conn: Option<rusqlite::Connection>,
     read_mark_active: bool,
+    /// For the line about a broken backup: the key of this database was made for this id.
+    tenant_key_id: Option<String>,
+    /// The look that is under way, when the last one began and at which txid, and what they have found.
+    look: Option<Receiver<Broken>>,
+    looked: Option<(Instant, u64)>,
+    broken: Broken,
+    /// All databases of a pool share this, and look one after the other: the passes come first.
+    looking: Arc<AtomicBool>,
     /// Telemetry counters for testing & observability.
     full_sync_count: u64,
     delta_reset_sync_count: u64,
@@ -878,6 +1080,11 @@ impl WalReplicator {
             last_bg_compacted_txid: 0,
             read_mark_conn: None,
             read_mark_active: false,
+            tenant_key_id: None,
+            look: None,
+            looked: None,
+            broken: Broken::default(),
+            looking: Arc::default(),
             full_sync_count: 0,
             delta_reset_sync_count: 0,
             checkpoint_count: 0,
@@ -1074,6 +1281,26 @@ impl WalReplicator {
                 error = %e,
                 "failed to persist WAL position bookmark"
             );
+        }
+    }
+
+    /// Whether our first commit counts, asked right before it and right after it (`committed`). This is the only place that decides that.
+    ///
+    /// Since we looked for the last time, somebody can have created a database here, and cleaned its first commit up. Then its name was
+    /// free for ours again. A cleanup leaves a manifest. So without one, ours is the first. With one, nobody can tell: they may also have
+    /// gone on from ours. Then it says so and deletes nothing. A DELETE has no condition, so one that arrives late could hit the first
+    /// commit of the next database with this name.
+    fn check_that_we_are_the_first(&self, pfx: &str, committed: bool) -> Result<(), VfsError> {
+        if !self.config.only_a_new_name {
+            return Ok(());
+        }
+        match self.store.get_object(&format!("{pfx}manifest.json")) {
+            Err(S3Error::NotFound(_)) => Ok(()),
+            Err(e) => Err(VfsError::S3(e)),
+            Ok(_) if !committed => Err(VfsError::Fenced),
+            Ok(_) => Err(VfsError::S3(S3Error::Config(
+                "somebody else uses this name by now, so it can't be told whether this copy counts. Nothing of theirs was changed".into(),
+            ))),
         }
     }
 
@@ -1633,7 +1860,78 @@ impl WalReplicator {
     ///   [`VfsError::Fenced`] on 412 split-brain!).
     /// - Uncontrolled WAL salt rotation / non-WAL file change: safely uploads full committed state
     ///   at `current_txid + 1` so the LTX chain & PITR history remain 100% lossless.
+    ///
+    /// Looks now and then whether the backup can still be restored, see [`Self::is_broken`]. That never changes what is uploaded.
     pub fn sync_once(&mut self) -> Result<WalSyncReport, VfsError> {
+        let result = self.sync_until_settled();
+        if result.is_ok() {
+            self.look_if_due();
+        }
+        result
+    }
+
+    /// Two looks in a row have found that nobody can restore this backup any more: a part of it is missing in the bucket. It has
+    /// been said on stderr, and is said again every few minutes.
+    pub fn is_broken(&self) -> bool {
+        self.broken.looks >= 2
+    }
+
+    /// At most once a minute, and only if we have uploaded something since. In a thread of its own, also for writing the lines:
+    /// neither the bucket nor a full stderr may hold up the next pass, the start of the app or its end.
+    fn look_if_due(&mut self) {
+        match self.look.as_ref().map(Receiver::try_recv) {
+            Some(Err(TryRecvError::Empty)) => return,
+            Some(Ok(broken)) => self.broken = broken,
+            // It got no answer. That says nothing, neither good nor bad.
+            Some(Err(TryRecvError::Disconnected)) | None => {}
+        }
+        self.look = None;
+        let every = self.config.look_every.unwrap_or(std::time::Duration::from_secs(60));
+        let nothing_new = |txid| txid == self.current_txid && self.broken.looks == 0;
+        if self.current_txid == 0
+            || self.config.only_a_new_name
+            || self.looked.is_some_and(|(at, txid)| at.elapsed() < every || nothing_new(txid))
+            || self.looking.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let looking = Looking(Arc::clone(&self.looking));
+        self.looked = Some((Instant::now(), self.current_txid));
+        let (store, ps, up_to, mut broken) = (Arc::clone(&self.store), prefix_slash(&self.prefix), self.current_txid, self.broken);
+        let about = AboutBroken {
+            prefix: self.prefix.clone(),
+            db_path: self.db_path.clone(),
+            program: self.config.program.clone(),
+            encrypted: self.encryption_key.is_some(),
+            tenant_key_id: self.tenant_key_id.clone(),
+        };
+        let (answer, look) = channel();
+        self.look = Some(look);
+        let look = move || {
+            let _looking = looking;
+            match missing_for_a_restore(store.as_ref(), &ps, up_to) {
+                Err(e) => tracing::debug!(prefix = %ps, error = %e, "can't tell whether this backup can be restored"),
+                Ok(None) => drop(answer.send(Broken::default())),
+                Ok(Some(missing)) => {
+                    broken.looks += 1;
+                    let due = broken.lines_due(Instant::now());
+                    let _ = answer.send(broken);
+                    let until = Instant::now() + std::time::Duration::from_secs(1);
+                    for line in &about.lines(&missing, &Utc::now().format("%Y%m%d-%H%M").to_string())[..due] {
+                        say_on_stderr(line, until);
+                    }
+                }
+            }
+        };
+        if self.store.supports_parallel_io() {
+            // Without a thread, there is no answer, and the next look is due in a minute.
+            let _ = std::thread::Builder::new().name("litebucket-wal-look".into()).spawn(look);
+        } else {
+            look();
+        }
+    }
+
+    fn sync_until_settled(&mut self) -> Result<WalSyncReport, VfsError> {
         loop {
             let result = self.sync_once_inner();
             // Somebody else got there first, or an earlier upload of ours did, which had not
@@ -1667,6 +1965,7 @@ impl WalReplicator {
         // swallow S3 errors here or a transient network blip could attempt to bootstrap at txid=1!)
         if self.current_txid == 0 {
             match discover_remote_head_with_store(&self.store, &self.prefix) {
+                Ok(Some(_)) if self.config.only_a_new_name => return Err(VfsError::Fenced),
                 Ok(Some((txid, commit_pages))) => {
                     // Cold-start anti-clobber guard: refuse to silently overwrite a populated
                     // remote production DB with a brand-new tiny/empty local SQLite file (e.g.
@@ -2347,6 +2646,7 @@ impl WalReplicator {
                 }
                 return Err(map_put_err(e));
             }
+            self.check_that_we_are_the_first(&pfx, true)?;
             len
         } else {
             // Stream 16 MB chunks (up to 4 parallel HTTP/2 workers when supported, bounded RAM
@@ -2588,6 +2888,8 @@ impl WalReplicator {
             let expected_crc = LtxHeader::decode(&ltx_bytes)?.payload_crc64;
             total_uploaded += ltx_bytes.len();
             let ltx_key = format!("{pfx}ltx/{target_txid:016x}.ltx");
+            // The pieces may have taken minutes.
+            self.check_that_we_are_the_first(&pfx, false)?;
             if let Err(e) = self.store.put_if_none_match(&ltx_key, ltx_bytes) {
                 if !matches!(e, S3Error::PreconditionFailed(_)) {
                     let hash_update = built_hashes.map(|hashes| {
@@ -2614,6 +2916,7 @@ impl WalReplicator {
                 }
                 return Err(map_put_err(e));
             }
+            self.check_that_we_are_the_first(&pfx, true)?;
             // Monotonic CAS update on `manifest.json` so a delayed upload can never regress
             // a newer manifest written by a peer or compactor.
             let mkey = format!("{pfx}manifest.json");
@@ -3063,6 +3366,8 @@ pub struct WalReplicatorPool {
     last_good_pass: Option<Instant>,
     /// The databases whose last sync failed.
     failing: HashSet<String>,
+    /// One of them is looking whether its backup can still be restored.
+    looking: Arc<AtomicBool>,
 }
 
 impl WalReplicatorPool {
@@ -3112,6 +3417,7 @@ impl WalReplicatorPool {
             last_success_unix_secs: 0,
             last_good_pass: None,
             failing: HashSet::new(),
+            looking: Arc::default(),
         })
     }
 
@@ -3217,16 +3523,16 @@ impl WalReplicatorPool {
                     (Some(k), None) => Some(k.clone()),
                     (None, _) => None,
                 };
-                self.replicators.insert(
+                let mut rep = WalReplicator::with_config(
+                    Arc::clone(&self.store),
+                    target.path.clone(),
                     prefix.clone(),
-                    WalReplicator::with_config(
-                        Arc::clone(&self.store),
-                        target.path.clone(),
-                        prefix,
-                        key,
-                        self.config.replicator.clone(),
-                    ),
+                    key,
+                    self.config.replicator.clone(),
                 );
+                rep.tenant_key_id = target.tenant_key_id.clone();
+                rep.looking = Arc::clone(&self.looking);
+                self.replicators.insert(prefix, rep);
             }
         }
 
@@ -3252,16 +3558,16 @@ impl WalReplicatorPool {
                         (Some(k), false) => Some(k.clone()),
                         (None, _) => None,
                     };
-                    self.replicators.insert(
+                    let mut rep = WalReplicator::with_config(
+                        Arc::clone(&self.store),
+                        db_path,
                         prefix.clone(),
-                        WalReplicator::with_config(
-                            Arc::clone(&self.store),
-                            db_path,
-                            prefix,
-                            key,
-                            self.config.replicator.clone(),
-                        ),
+                        key,
+                        self.config.replicator.clone(),
                     );
+                    rep.tenant_key_id = self.config.per_tenant_key.then_some(tid);
+                    rep.looking = Arc::clone(&self.looking);
+                    self.replicators.insert(prefix, rep);
                 }
             }
         }
@@ -3394,6 +3700,7 @@ impl WalReplicatorPool {
             last_good_pass: self.last_good_pass,
             txids: self.replicators.iter().map(|(prefix, rep)| (prefix.clone(), rep.current_txid())).collect(),
             failing: self.failing.clone(),
+            broken: self.replicators.iter().filter(|(_, rep)| rep.is_broken()).map(|(prefix, _)| prefix.clone()).collect(),
         }
     }
 
@@ -3426,6 +3733,7 @@ pub struct ReplicatePoolStatus {
     last_good_pass: Option<Instant>,
     txids: Vec<(String, u64)>,
     failing: HashSet<String>,
+    broken: HashSet<String>,
 }
 
 impl ReplicatePoolStatus {
@@ -3535,6 +3843,13 @@ impl ReplicatePoolStatus {
             let failing = u8::from(self.failing.contains(pfx));
             out.push_str(&format!("litebucket_wal_prefix_failing{{prefix=\"{esc}\"}} {failing}\n"));
         }
+        out.push_str("# HELP litebucket_wal_prefix_broken 1 if nobody can restore this backup any more: a part of it is missing in the bucket\n");
+        out.push_str("# TYPE litebucket_wal_prefix_broken gauge\n");
+        for (pfx, _) in &self.txids {
+            let esc = pfx.replace('\\', "\\\\").replace('"', "\\\"");
+            let broken = u8::from(self.broken.contains(pfx));
+            out.push_str(&format!("litebucket_wal_prefix_broken{{prefix=\"{esc}\"}} {broken}\n"));
+        }
         out
     }
 }
@@ -3542,6 +3857,32 @@ impl ReplicatePoolStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_line_comes_every_five_minutes_and_all_three_every_hour() {
+        let (start, minute) = (Instant::now(), std::time::Duration::from_secs(60));
+        let mut broken = Broken { looks: 1, ..Default::default() };
+        assert_eq!(broken.lines_due(start), 0, "one look alone can be wrong");
+        broken.looks = 2;
+        let lines: Vec<(u32, usize)> = (0..=130).map(|m| (m, broken.lines_due(start + minute * m))).filter(|(_, n)| *n > 0).collect();
+        let expected: Vec<(u32, usize)> = (0..=130).step_by(5).map(|m| (m, if m % 60 == 0 { 3 } else { 1 })).collect();
+        assert_eq!(lines, expected);
+    }
+
+    /// A copy from beside a link would miss everything that is still in the WAL.
+    #[cfg(unix)]
+    #[test]
+    fn the_command_for_a_copy_has_the_real_path() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("lb-link-{}", uuid::Uuid::new_v4()));
+        let (file, link) = (dir.join("real.db"), dir.join("link.db"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, "").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let about = AboutBroken { prefix: "app/db".into(), db_path: link, program: Some("/lb".into()), encrypted: false, tenant_key_id: None };
+        let command = format!("'/lb' safe-copy --db '{}=app/db-copy-now'", file.display());
+        assert!(about.lines("a piece", "now")[1].ends_with(&command));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     use crate::vfs::pull_sqlite_file_with_store_opts;
     use bytes::Bytes;
     use litebucket_cas::{ListedObject, ObjectData, S3MetricsSnapshot};
