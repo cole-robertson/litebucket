@@ -121,6 +121,23 @@ fn generation(path: &Path, key: Option<&EncryptionKey>) -> Result<String, VfsErr
     Ok(hex::encode(stamp.finalize()))
 }
 
+/// A killed capture leaves its unfinished file behind, as large as the database at worst. Whoever writes an
+/// image holds its lock, so an unfinished file whose lock is free has no owner.
+fn sweep_unfinished(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some((id, rest)) = name.to_str().and_then(|n| n.split_once('.')) else {
+            continue;
+        };
+        if rest.ends_with(".tmp")
+            && let Ok(lock) = open_private_file(&dir.join(format!("{id}.lock")), false, false)
+            && lock.try_lock().is_ok()
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn capture(
     src: &Connection,
     dst: &Path,
@@ -216,6 +233,7 @@ pub(super) fn local_base(
         }
         let dst = dir.join(format!("{id}.lbi"));
         if !dst.try_exists().map_err(invalid)? {
+            sweep_unfinished(&dir);
             // Serialize the first backup across processes. Waiters retain
             // their own read transaction and recheck the published generation.
             let lock =
@@ -248,4 +266,32 @@ pub(super) fn local_base(
     b.commit_pages = pages;
     b.local = Some(LocalLayer::Image(image));
     Ok((b, id, sum))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sweep_removes_only_unfinished_files_nobody_is_writing() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            let path = dir.join(name);
+            open_private_file(&path, false, true).unwrap();
+            path
+        };
+        let dead = [file("aa.1.tmp"), file("aa.2.tmp")];
+        let live = file("bb.1.tmp");
+        let images = [file("aa.lbi"), file("bb.lbi"), file("cc.lbi")];
+        let writer = open_private_file(&dir.join("bb.lock"), false, false).unwrap();
+        writer.lock().unwrap();
+        sweep_unfinished(&dir);
+        assert!(dead.iter().all(|p| !p.exists()) && live.exists());
+        drop(writer);
+        sweep_unfinished(&dir);
+        assert!(!live.exists() && images.iter().all(|p| p.exists()));
+        sweep_unfinished(&dir.join("missing"));
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
