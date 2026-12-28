@@ -358,6 +358,55 @@ fn a_copy_of_the_name() {
     }
 }
 
+/// Two databases under one name, one of them with a mark in its name. SQLite calls their journals after it, and the file that ties their
+/// commit together. Another process is faster than the commit, in one of them.
+fn a_commit_over_two_of_them() {
+    let address = |db: &str| format!("file:{}?vfs=litebucket&cache=shared&sync=strict&write_lease=0&prefix=shop/{db}", &db[..1]);
+    let sum = |db: &Connection, schema: &str| {
+        let check: String = db.query_row(&format!("PRAGMA {schema}.integrity_check"), [], |row| row.get(0)).unwrap();
+        let sum = format!("SELECT count(*), total(length(name)) FROM {schema}.t WHERE name <> 'faster'");
+        (check, db.query_row(&sum, [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))).unwrap())
+    };
+    for (n, (turned, refused, locking)) in [false, true].into_iter().flat_map(|t| [0, 1].map(|r| (t, r))).flat_map(|(t, r)| ["NORMAL", "EXCLUSIVE"].map(|l| (t, r, l))).enumerate() {
+        let what = format!("turned {turned}, {refused} refused, {locking}");
+        let mut names = [format!("{n}a"), format!("{n}b")];
+        let mut both = names.clone().map(|name| open(&address(&name)));
+        for db in &both {
+            let many = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200) INSERT INTO t SELECT printf('%0500d', x) FROM c";
+            db.execute_batch(&format!("CREATE TABLE t (name); {many}")).unwrap();
+        }
+        if turned {
+            names.reverse();
+            both.reverse();
+        }
+        let db = &both[0];
+        db.execute_batch(&format!("ATTACH '{}' AS o; PRAGMA locking_mode = {locking}; PRAGMA main.cache_size = 8; PRAGMA o.cache_size = 8", address(&names[1]))).unwrap();
+        let marked = |schema: i64| db.query_row("SELECT file LIKE '%;open=%' FROM pragma_database_list WHERE seq = ?1", [schema], |row| row.get::<_, bool>(0)).unwrap();
+        assert_eq!((marked(0), marked(2)), (turned, !turned), "{what}");
+        let before = sum(db, "main");
+        let grows = "SET name = name || printf('%0300d', rowid)";
+        db.execute_batch(&format!("BEGIN IMMEDIATE; UPDATE main.t {grows}; UPDATE o.t {grows}")).unwrap();
+        let mut faster = Command::new(std::env::current_exe().unwrap());
+        faster.args(["--exact", "app"]).env("SHARED_CACHE_APP", format!("faster {}", names[refused]));
+        assert!(faster.output().unwrap().status.success(), "{what}");
+        assert!(db.execute_batch("COMMIT").is_err(), "{what}");
+        assert_eq!(db.is_autocommit(), refused == 1, "{what}: only if a part is saved, the transaction is over");
+        if refused == 0 {
+            db.execute_batch("ROLLBACK").unwrap();
+        }
+        let saved = ("ok".to_string(), (200, 200.0 * 800.0));
+        let want = [if refused == 1 { saved } else { before.clone() }, before];
+        assert_eq!([sum(db, "main"), sum(db, "o")], want, "{what}: what the connection sees");
+        // The database that wasn't refused goes on.
+        let other = ["o", "main"][refused];
+        db.execute_batch(&format!("INSERT INTO {other}.t VALUES ('later')")).unwrap_or_else(|e| panic!("{what}: {e}"));
+        db.execute_batch(&format!("DELETE FROM {other}.t WHERE name = 'later'")).unwrap();
+        drop(both);
+        let there = names.map(|name| sum(&open(&address(&name).replace("cache=shared", "cache=private")), "main"));
+        assert_eq!(there, want, "{what}: what is in the bucket");
+    }
+}
+
 /// Each case is a process of its own.
 #[test]
 fn app() {
@@ -372,6 +421,11 @@ fn app() {
         "forked" => forked_while_the_lock_is_held(),
         killed if killed.starts_with("killed") => killed_after_a_strict_commit(&killed["killed".len()..]),
         "a copy" => a_copy_of_the_name(),
+        "a commit over two" => a_commit_over_two_of_them(),
+        faster if faster.starts_with("faster ") => {
+            let db = &faster["faster ".len()..];
+            open(&format!("file:x?vfs=litebucket&sync=strict&write_lease=0&prefix=shop/{db}")).execute_batch("INSERT INTO t VALUES ('faster')").unwrap();
+        }
         "make four" => (0..4).for_each(|n| {
             let db = open(&format!("file:shop/{n}?vfs=litebucket&sync=strict"));
             db.execute_batch(&format!("CREATE TABLE t (name); INSERT INTO t VALUES ('shop/{n}')")).unwrap();
@@ -417,6 +471,11 @@ fn a_name_stays_with_the_first_database_after_it_is_closed() {
 #[test]
 fn a_vfs_on_top_of_ours_can_hand_us_a_copy_of_the_name() {
     succeeds(&["a copy"]);
+}
+
+#[test]
+fn a_commit_over_two_databases_under_one_name_that_fails_halfway() {
+    succeeds(&["a commit over two"]);
 }
 
 #[test]

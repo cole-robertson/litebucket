@@ -128,6 +128,7 @@ jobs:
           --test tables_after_a_replacement
           --test takeover
           --test ttl_while_open
+          --test two_databases
           --test verify_deep
           --test writer_without_lease
       - name: Rustdoc (-D warnings)
