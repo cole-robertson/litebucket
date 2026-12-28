@@ -1283,6 +1283,38 @@ async fn cli_replicate_does_not_hand_its_port_to_the_app() {
     free.unwrap();
 }
 
+/// `--at` takes the last state until then that is still there. That can be an older one than somebody expects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_says_which_state_at_has_found() {
+    let (s3, tmp) = (MockS3::default(), TempDirGuard::new("at-says-which"));
+    let (addr, _srv) = s3.clone().start().await;
+    let (db, out) = (tmp.path().join("app"), tmp.path().join("out"));
+    let run = |args: &[&str]| {
+        let got = cli_cmd(&format!("http://{addr}")).args(args).output().unwrap();
+        assert!(got.status.success(), "{args:?}: {got:?}");
+        (serde_json::from_slice::<serde_json::Value>(&got.stdout).ok(), String::from_utf8(got.stderr).unwrap())
+    };
+    let app = rusqlite::Connection::open(&db).unwrap();
+    app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x)").unwrap();
+    for _ in 0..3 {
+        app.execute_batch("INSERT INTO t VALUES (1)").unwrap();
+        run(&["replicate", "--once", "--db", &format!("{}=app/db", db.display())]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let history = run(&["history", "--prefix", "app/db"]).0.unwrap();
+    let time = |i: usize| history[i]["timestamp_iso"].as_str().unwrap().to_string();
+    let line = |at: &str, i: usize| {
+        format!("--at {at}: taking the state of {} (txid {}), the last one until then that can still be restored.\n", time(i), history[i]["txid"])
+    };
+    let out = out.to_str().unwrap();
+    for (at, i) in [(time(1), 1), ("-0s".into(), 2)] {
+        let (report, said) = run(&["pull", "--prefix", "app/db", &format!("--at={at}"), "-o", out]);
+        assert_eq!((&report.unwrap()["txid"], said), (&history[i]["txid"], line(&at, i)));
+    }
+    assert_eq!(run(&["clone", "--from", "app/db", "--to", "app/copy", &format!("--at={}", time(0))]).1, line(&time(0), 0));
+    assert_eq!(run(&["pull", "--prefix", "app/db", "--txid", "2", "-o", out]).1, "", "it is that one, or none");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_branch_ttl_gc_and_envelope_1put_rekey() {
     let s3 = MockS3::default();
