@@ -287,7 +287,7 @@ pub(crate) fn real_prefix(typed: &str) -> String {
 
 /// What to say about it, once per name and process.
 fn another_name(typed: &str, real: &str) -> Option<String> {
-    static SAID: PerProcess<parking_lot::Mutex<BTreeSet<String>>> = PerProcess::new();
+    static SAID: PerProcess<crate::sync::Mutex<BTreeSet<String>>> = PerProcess::new();
     SAID.get_or_init(Default::default).lock().insert(typed.to_string()).then(|| {
         format!("the database '{typed}' is '{real}' in the bucket. Please use that name everywhere: v0.8.3 and older can delete parts of a backup called '{typed}'")
     })

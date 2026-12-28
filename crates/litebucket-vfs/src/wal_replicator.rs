@@ -30,7 +30,6 @@ use std::time::Instant;
 
 use chrono::Utc;
 use litebucket_cas::{BlockingObjectStore, S3Config, S3Error};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{EncryptionKey, sanitize_tenant_id};
@@ -43,6 +42,7 @@ use crate::ltx::{
 };
 use crate::ops::{discover_remote_head_with_store, list_own_files_after};
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
+use crate::sync::Mutex;
 use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, GrowingBucket, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, encode_hot_page_ranges, hotlist_enabled_from_env,

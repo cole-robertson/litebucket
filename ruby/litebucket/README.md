@@ -206,6 +206,10 @@ end
 
 **This job also ends quietly if the name is wrong,** and then the customer's data is still there. So it logs the error, and you should look at it.
 
+### Servers that fork
+
+Puma with several workers loads the app first and then forks, also without `preload_app!`. **Don't use the database in threads of the main process before that.** If one of them is waiting for a locked database at that moment, the new worker can hang for good: the `sqlite3` gem closes the inherited connections there, and SQLite still has one locked. That's the same without LiteBucket. With `preload_app! false`, each worker loads the app itself, and such threads start there.
+
 ### Solid Queue with its database in the bucket
 
 Run it inside the web server, in a single Puma process. That needs Solid Queue 1.3.1 or newer (a new Rails app has it) and one change: in `config/puma.rb`, replace the line `plugin :solid_queue if ENV["SOLID_QUEUE_IN_PUMA"]` with
