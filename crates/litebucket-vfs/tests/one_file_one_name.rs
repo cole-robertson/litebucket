@@ -66,6 +66,21 @@ impl Bucket {
     fn has(&self, txid: u64) -> bool {
         self.objects.lock().unwrap().contains_key(&commit(txid))
     }
+    /// What the snapshots say about their commits, as another version would have written them.
+    fn names(&self, which: &str) {
+        for (_, (body, _)) in self.objects.lock().unwrap().iter_mut().filter(|(key, _)| key.contains("manifest")) {
+            let mut manifest: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let fields = manifest.as_object_mut().unwrap();
+            assert!(fields.contains_key("last_ltx") && fields.contains_key("ltx_before"));
+            match which {
+                "all" => continue,
+                "only the last" => drop(fields.remove("ltx_before")), // v0.8.1
+                "none" => fields.retain(|key, _| key != "last_ltx" && key != "ltx_before"), // v0.8.0
+                other => panic!("{other}"),
+            }
+            *body = serde_json::to_vec(&manifest).unwrap().into();
+        }
+    }
     /// The bucket is copied to another provider while the apps have it open.
     fn moves(&self) {
         for (_, etag) in self.objects.lock().unwrap().values_mut() {
@@ -110,11 +125,13 @@ struct Node {
     asked: Mutex<Vec<String>>,
     /// The next upload with this name arrives, but not its answer.
     no_answer: Mutex<Option<String>>,
+    /// The bucket can't delete this one. In a request for several, the others go all the same.
+    stays: Mutex<Option<String>>,
 }
 
 impl Node {
     fn new(bucket: &Arc<Bucket>) -> Arc<Self> {
-        Arc::new(Node { bucket: Arc::clone(bucket), holds: Mutex::default(), asked: Mutex::default(), no_answer: Mutex::default() })
+        Arc::new(Node { bucket: Arc::clone(bucket), holds: Mutex::default(), asked: Mutex::default(), no_answer: Mutex::default(), stays: Mutex::default() })
     }
     fn hold(&self, op: &'static str, key: impl Into<String>, served: bool) -> Gate {
         let ((there, is_there), (open, go_on)) = (channel(), channel());
@@ -154,6 +171,17 @@ impl BlockingObjectStore for Node {
             Ok(ObjectData { body: body.clone(), etag: self.bucket.shown(key, etag, false) })
         })
     }
+    fn get_object_if_none_match(&self, key: &str, etag: &str) -> Result<Option<ObjectData>, S3Error> {
+        let found = self.perform("look", key, || {
+            let objects = self.bucket.objects.lock().unwrap();
+            let (body, now) = objects.get(key).ok_or_else(|| S3Error::NotFound(key.into()))?;
+            Ok((now != etag).then(|| ObjectData { body: body.clone(), etag: now.clone() }))
+        })?;
+        if found.is_some() {
+            self.asked.lock().unwrap().push(format!("news {key}"));
+        }
+        Ok(found)
+    }
     fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
         self.get_range_with_etag(key, start, end_inclusive).map(|(bytes, _)| bytes)
     }
@@ -181,9 +209,15 @@ impl BlockingObjectStore for Node {
     }
     fn delete_object(&self, key: &str) -> Result<(), S3Error> {
         self.perform("delete", key, || {
+            if self.stays.lock().unwrap().as_deref() == Some(key) {
+                return Err(S3Error::Status { status: 503, key: key.into(), body: "InternalError".into() });
+            }
             self.bucket.objects.lock().unwrap().remove(key);
             Ok(())
         })
+    }
+    fn delete_objects(&self, keys: &[String]) -> Result<(), S3Error> {
+        keys.iter().map(|key| self.delete_object(key)).fold(Ok(()), |all, one| all.and(one))
     }
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
         self.list_prefix_after(prefix, None)
@@ -515,6 +549,139 @@ fn a_refresh_whose_own_commit_was_cleaned_up() {
     }
 }
 
+/// A cleanup deletes everything up to N, but the bucket can't delete N - 1. S's upload lands on N. R is at N - 1, so its own commit is
+/// still there, and N comes right after it.
+#[test]
+fn a_refresh_beside_a_commit_that_could_not_be_deleted() {
+    for etags in ALL {
+        for background in [false, true] {
+            let (mut scene, r) = scene(etags, 0, |bucket| {
+                let mut o = options();
+                o.refresh_interval_ms = if background { 20 } else { 0 };
+                let r = open(&Node::new(bucket), o);
+                for table in ["t", "o", "p", "s"] {
+                    rows(&r, table).unwrap();
+                }
+                r
+            });
+            // The second cleanup deletes up to the first one's snapshot, and that is N.
+            scene.w.compact_and_gc().unwrap();
+            scene.commits(33);
+            let node = Node::new(&scene.bucket);
+            *node.stays.lock().unwrap() = Some(commit(scene.n - 1));
+            let cleanup = open(&node, options()).compact_and_gc().unwrap();
+            assert!(cleanup.cannot_delete.is_some(), "it could delete all of them");
+            scene.lands();
+            assert!(scene.bucket.has(scene.n - 1));
+            let started = Instant::now();
+            while later(&r) < scene.commits {
+                assert!(started.elapsed() < LONG, "{etags:?}: it never catches up");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let name = format!("N - 1 could not be deleted, background {background}, {etags:?}");
+            assert_eq!(rows(&r, "s").unwrap(), [""; 0], "{name}: R sees the commit that was refused");
+            insert(&r, "t", "R");
+            scene.verdict(&name, &r, &["R"]);
+        }
+    }
+}
+
+/// How far R may be behind a snapshot before it loads all of it anew, and with a snapshot of an older version: that one names only its
+/// own last commit, or none. In each case, R sees every row.
+#[test]
+fn whoever_is_too_far_behind_loads_it_anew() {
+    for (behind, names, anew) in [
+        (1, "all", false),
+        (64, "all", false),
+        (65, "all", false),
+        (66, "all", true),
+        (200, "all", true),
+        (1, "only the last", false),
+        (2, "only the last", true),
+        (1, "none", true),
+    ] {
+        let bucket = Bucket::new(Normal);
+        let w = open(&Node::new(&bucket), ordinary());
+        w.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v)").unwrap();
+        for _ in 0..70 {
+            insert(&w, "t", "before");
+        }
+        let node = Node::new(&bucket);
+        let mut r = open(&node, S3VfsOptions { auto_refresh_on_lock: false, ..ordinary() });
+        for _ in 0..behind {
+            insert(&w, "t", "after");
+        }
+        w.compact().unwrap();
+        bucket.names(names);
+        node.asked.lock().unwrap().clear();
+        r.catch_up().unwrap();
+        let listed = node.asked("list app/ltx/");
+        assert_eq!(rows(&r, "t").unwrap().len(), 70 + behind, "{behind} behind, {names} named");
+        assert_eq!(listed, if anew { 2 } else { 1 }, "{behind} behind, {names} named: {:?}", node.asked.lock().unwrap());
+        // It goes on from there as usual.
+        insert(&w, "t", "later");
+        node.asked.lock().unwrap().clear();
+        r.catch_up().unwrap();
+        assert_eq!(rows(&r, "t").unwrap().len(), 71 + behind);
+        assert_eq!(node.asked("list app/ltx/"), 1, "{behind} behind, {names} named: again");
+    }
+}
+
+/// A's upload for N has landed, and the answer comes late. Meanwhile there's a snapshot right before it, the others go on, and compact.
+/// When the answer comes, A's commit is saved: COMMIT says so, and its file stays. Whoever restores needs it. That goes for a
+/// commit that was cleaned up, too, as long as a snapshot names it. Without one, nobody can tell any more.
+#[test]
+fn an_answer_that_comes_late_takes_no_restore_point_away() {
+    for days in [0, 7] {
+        // How many commits come before each of the compactions.
+        for goes_on in [&[1][..], &[33], &[64], &[20, 20, 20, 20], &[60, 60, 60]] {
+            let bucket = Bucket::new(Normal);
+            let mut o = options();
+            o.retain_duration_secs = days * 86_400;
+            let w = open(&Node::new(&bucket), o.clone());
+            w.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v); CREATE TABLE o(id INTEGER PRIMARY KEY, v)").unwrap();
+            insert(&w, "t", "one");
+            let node = Node::new(&bucket);
+            let a = open(&node, o);
+            w.compact_and_gc().unwrap();
+            let n = a.current_txid() + 1;
+            let answer = node.hold("put", commit(n), true);
+            let a = std::thread::spawn(move || {
+                let said = a.conn().execute("INSERT INTO t VALUES(NULL, 'A')", []).map_err(|e| e.to_string());
+                (a, said)
+            });
+            answer.arrived();
+            for commits in goes_on {
+                for _ in 0..*commits {
+                    insert(&w, "o", "later");
+                }
+                w.compact_and_gc().unwrap();
+            }
+            let points = || -> Vec<u64> {
+                let can_be_restored = |txid: &u64| {
+                    let mut o = options();
+                    o.pin_txid = Some(*txid);
+                    let db = S3SqliteDb::open_with_store(Node::new(&bucket), o);
+                    db.is_ok_and(|db| rows(&db, "o").is_ok_and(|rows| rows.len() as u64 == txid - n) && rows(&db, "t").unwrap() == ["one", "A"])
+                };
+                (n..=w.current_txid()).filter(can_be_restored).collect()
+            };
+            let name = format!("{days} days, {goes_on:?} commits and compactions");
+            let before = points();
+            assert!(before.len() > 1, "{name}: {before:?}");
+            answer.open();
+            let (a, said) = a.join().unwrap();
+            assert_eq!(bucket.has(n), days == 7 || goes_on.len() == 1, "{name}");
+            assert_eq!(said.is_ok(), days == 7 || goes_on.len() != 3, "{name}: {said:?}");
+            assert_eq!(points(), before, "{name}: the answer took some away");
+            assert_eq!(rows(&a, "t").unwrap(), ["one", "A"], "{name}");
+            insert(&a, "t", "again");
+            assert_eq!(rows(&w, "t").unwrap(), ["one", "A", "again"], "{name}");
+            assert_eq!(rows(&a, "o").unwrap().len(), goes_on.iter().sum::<usize>(), "{name}");
+        }
+    }
+}
+
 /// A's upload for N is in the bucket, and its answer is late. W writes N + 1 on it and compacts meanwhile. So A can't tell
 /// whether its own N still counts. If it deleted it, S's upload would land there, right after A's own N - 1.
 #[test]
@@ -652,18 +819,17 @@ fn with_normal_etags_no_read_costs_a_second_request() {
         }
         assert!(node.asked("range app/ltx/") > commits + 100, "{etags:?}: hardly anything was read from the commits' files");
         assert_eq!(node.asked("header "), before, "{etags:?}");
-        // Nor does a refresh, once R knows the file of its last commit. It learns that with the first new one.
-        let mut asked = 0;
+        // A refresh asks once whether the snapshot is still the same.
+        w.compact().unwrap();
+        w.conn().execute("INSERT INTO t VALUES(NULL, zeroblob(3500))", []).unwrap();
+        assert_eq!(rows_of_t(&r), 31);
+        node.asked.lock().unwrap().clear();
         for i in 0..20 {
             w.conn().execute("INSERT INTO t VALUES(NULL, zeroblob(3500))", []).unwrap();
-            assert_eq!(rows_of_t(&r), 31 + i);
-            if i == 0 {
-                asked = node.asked("get app/manifest.json");
-            }
+            assert_eq!(rows_of_t(&r), 32 + i);
         }
-        if etags != Rewritten {
-            assert_eq!(node.asked("get app/manifest.json"), asked, "{etags:?}");
-        }
+        let asked = ["look app/manifest.json", "news app/manifest.json", "get app/manifest.json"].map(|what| node.asked(what));
+        assert_eq!(asked, if etags == Rewritten { [40, 0, 0] } else { [20, 0, 0] }, "{etags:?}");
     }
 }
 

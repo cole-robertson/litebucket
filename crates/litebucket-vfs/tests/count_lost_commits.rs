@@ -355,22 +355,32 @@ fn a_commit_that_landed_without_an_answer_is_not_lost() {
     }
 }
 
-/// Once a snapshot has passed the first commit, nobody can tell whether it landed: it is reported as lost, and so it
-/// has to be in the number too.
+/// Somebody has made a snapshot since. It names the commits that are in it, so the first one isn't reported. A snapshot of v0.8.0
+/// names none. Then nobody can tell whether it landed: it is reported as lost, and so it has to be in the number too.
 #[test]
-fn the_number_covers_all_that_is_reported_as_lost() {
-    let cases: [Case; 2] = [
-        ("under a lease", true, NEVER_UPLOADS_BY_ITSELF, |s| {
-            first_one_lands(s);
-            s.another_takes_over(true);
-        }),
-        ("no lease", false, NEVER_UPLOADS_BY_ITSELF, |s| {
-            first_one_lands(s);
-            s.another_takes_over(true);
-        }),
+fn a_snapshot_says_whether_the_commit_landed() {
+    fn taken_over(s: &mut Server) {
+        first_one_lands(s);
+        s.another_takes_over(true);
+    }
+    fn taken_over_by_an_old_version(s: &mut Server) {
+        taken_over(s);
+        for (key, (body, _)) in s.link.bucket.objects.lock().unwrap().iter_mut().filter(|(key, _)| key.contains("manifest")) {
+            let mut manifest: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let fields = manifest.as_object_mut().unwrap();
+            assert!(fields.remove("last_ltx").is_some() | fields.remove("ltx_before").is_some(), "{key} names nothing");
+            *body = serde_json::to_vec(&manifest).unwrap().into();
+        }
+    }
+    let cases: [Case; 4] = [
+        ("under a lease", true, NEVER_UPLOADS_BY_ITSELF, taken_over),
+        ("no lease", false, NEVER_UPLOADS_BY_ITSELF, taken_over),
+        ("under a lease, by v0.8.0", true, NEVER_UPLOADS_BY_ITSELF, taken_over_by_an_old_version),
+        ("no lease, by v0.8.0", false, NEVER_UPLOADS_BY_ITSELF, taken_over_by_an_old_version),
     ];
     for (name, numbers, missing) in run(&cases) {
-        assert_eq!((numbers, missing), ((1, Some(7)), 6), "{name}");
+        let reported = if name.contains("v0.8.0") { 7 } else { 6 };
+        assert_eq!((numbers, missing), ((1, Some(reported)), 6), "{name}");
     }
 }
 

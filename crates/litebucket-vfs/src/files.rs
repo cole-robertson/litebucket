@@ -52,10 +52,6 @@ impl FileId {
     pub(crate) fn tag(self) -> u64 {
         self.tag
     }
-
-    pub(crate) fn etag(self) -> ETag {
-        self.etag
-    }
 }
 
 /// A part of `key`, if that is still the file. Another one under the name counts as gone, because the one we want is.

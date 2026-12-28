@@ -3336,6 +3336,7 @@ fn promote_branch_at(
         fork_parent_prefix: target_fork_parent_prefix,
         fork_txid: target_fork_txid,
         last_ltx: None,
+        ltx_before: Vec::new(),
         life: None,
     };
 

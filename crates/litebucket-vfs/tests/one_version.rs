@@ -146,6 +146,21 @@ impl BlockingObjectStore for Node {
         self.bucket.objects.lock().unwrap().remove(key);
         Ok(())
     }
+    /// Each file of a request has an answer of its own, they go in any order, and some can stay.
+    fn delete_objects(&self, keys: &[String]) -> Result<(), S3Error> {
+        let (mut left, mut all) = (keys.to_vec(), Ok(()));
+        while !left.is_empty() {
+            let key = left.swap_remove(self.dice(left.len() as u64) as usize);
+            match self.fails(6, &key) {
+                Ok(()) => self.delete_object(&key)?,
+                stays => all = stays,
+            }
+            if self.dice(3) == 0 {
+                self.wait();
+            }
+        }
+        all
+    }
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
         self.wait();
         self.fails(60, prefix)?;

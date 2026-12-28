@@ -164,10 +164,6 @@ impl PageIndex {
         }
     }
 
-    pub fn file(&self, key: &str) -> Option<FileId> {
-        self.files[*self.key_to_id.get(key)? as usize]
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn insert_overlay(
         &mut self,

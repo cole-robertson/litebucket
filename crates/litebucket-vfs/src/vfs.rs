@@ -185,7 +185,7 @@ pub const MAX_HOT_PAGES_TOTAL: u32 = 32_768;
 /// Default cap on hotlist pages persisted during compaction (16,384 × 4 KB = 64 MiB).
 pub const DEFAULT_HOTLIST_MAX_PAGES: usize = 16_384;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SnapshotManifest {
     pub snapshot_txid: u64,
     #[serde(default)]
@@ -248,6 +248,10 @@ pub struct SnapshotManifest {
     /// txid whether its commit is in it, or somebody else's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ltx: Option<u64>,
+    /// The tags of the commits before that one, the newest first. So whoever finds a file at one of these numbers knows whether it is
+    /// the commit that this snapshot contains, or an upload that was refused. Versions up to v0.8.3 don't write it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ltx_before: Vec<u64>,
     /// A random number for one life of the database: from the `branch`, `clone` or `push` that created it
     /// to the next one with `--force`, or to `shred`. Compactions keep it. Whoever reads for a while finds
     /// out by it that the database was replaced. Databases without it have none on both sides.
@@ -255,7 +259,41 @@ pub struct SnapshotManifest {
     pub life: Option<u64>,
 }
 
+/// What a look at the manifest has seen of its snapshot. The next look then costs only a `304` if it's still the same.
+#[derive(Clone, Default)]
+struct SeenManifest {
+    etag: String,
+    /// Without everything that makes it large.
+    names: SnapshotManifest,
+}
+
+impl SeenManifest {
+    /// Looks again. Returns the whole manifest if it's a new one. `seen` is `None` after that if there is none.
+    fn look(seen: &mut Option<Arc<Self>>, s3: &dyn BlockingObjectStore, manifest_key: &str) -> Result<Option<SnapshotManifest>, VfsError> {
+        let found = match seen.as_ref().filter(|seen| !seen.etag.is_empty()) {
+            Some(seen) => s3.get_object_if_none_match(manifest_key, &seen.etag),
+            None => s3.get_object(manifest_key).map(Some),
+        };
+        let obj = match found {
+            Ok(Some(obj)) => obj,
+            Ok(None) => return Ok(None),
+            Err(S3Error::NotFound(_)) => {
+                *seen = None;
+                return Ok(None);
+            }
+            Err(e) => return Err(VfsError::S3(e)),
+        };
+        let manifest: SnapshotManifest = serde_json::from_slice(&obj.body).map_err(S3Error::Json)?;
+        *seen = Some(Arc::new(Self { etag: obj.etag, names: manifest.only_names() }));
+        Ok(Some(manifest))
+    }
+}
+
 impl SnapshotManifest {
+    fn only_names(&self) -> Self {
+        Self { snapshot_txid: self.snapshot_txid, last_ltx: self.last_ltx, ltx_before: self.ltx_before.clone(), ..Self::default() }
+    }
+
     /// Take over what belongs to the database and not to one snapshot of it from the manifest that this one
     /// replaces, also where that has nothing. No connection remembers any of it: it could bring back a TTL that
     /// was cleared, or the one of a database that had this name before.
@@ -264,6 +302,32 @@ impl SnapshotManifest {
         self.fork_parent_prefix = prev.fork_parent_prefix.clone();
         self.fork_txid = prev.fork_txid;
         self.life = prev.life;
+    }
+
+    /// So many commits before its own can a snapshot name. Whoever is further behind reloads.
+    const NAMES: usize = 64;
+
+    /// Takes the tags of the commits in this snapshot from what a process has loaded and written.
+    fn name_commits(&mut self, prefix_slash: &str, tags: &HashMap<Arc<str>, u64>) {
+        let tag = |txid: u64| tags.get(format!("{prefix_slash}ltx/{txid:016x}.ltx").as_str()).copied();
+        self.last_ltx = tag(self.snapshot_txid);
+        self.ltx_before = (1..self.snapshot_txid).rev().take(Self::NAMES).map_while(tag).collect();
+    }
+
+    /// The other way round: for the next snapshot, and for whoever asks what we have.
+    fn names_into(&self, prefix_slash: &str, tags: &mut HashMap<Arc<str>, u64>) {
+        let oldest = self.snapshot_txid.saturating_sub(self.ltx_before.len() as u64);
+        for (txid, tag) in (oldest..=self.snapshot_txid).filter_map(|txid| Some((txid, self.tag_of(txid)?))) {
+            tags.insert(Arc::from(format!("{prefix_slash}ltx/{txid:016x}.ltx")), tag);
+        }
+    }
+
+    /// The [`LtxHeader::tag`] of this commit, if the snapshot names it.
+    pub(crate) fn tag_of(&self, txid: u64) -> Option<u64> {
+        match self.snapshot_txid.checked_sub(txid)? {
+            0 => self.last_ltx,
+            back => self.ltx_before.get(back as usize - 1).copied(),
+        }
     }
 
     /// Whether `commit` is in here, which went up in pieces. `new`: the ones that were uploaded for it. Only somebody who
@@ -1828,7 +1892,7 @@ struct DbInner {
     /// The last look at the bucket failed, and that has been logged.
     may_be_behind: bool,
     /// The manifest of the last [`Self::check_not_behind_compacted_snapshot`]: ETag and snapshot txid.
-    checked_manifest: Option<(String, u64)>,
+    seen_manifest: Option<Arc<SeenManifest>>,
     fenced_events: u64,
     stale_pcache_blocks: u64,
     lease_handoffs: u64,
@@ -1932,18 +1996,19 @@ impl AmbiguousFlush {
     /// Whether it is part of the history, after others may have written on top of it. `key` is its own.
     /// No if nobody can tell any more: once a snapshot has passed its txid, a file there proves nothing.
     fn landed(&self, s3: &dyn BlockingObjectStore, manifest_key: &str, key: &str) -> bool {
-        let Ok((hdr, _)) = fetch_ltx_header_and_index_store(s3, key) else {
+        // The file first: it only counts with a manifest from after that.
+        let file = fetch_ltx_header_and_index_store(s3, key).is_ok_and(|(hdr, _)| hdr.tag() == self.tag);
+        let mut seen = None;
+        if SeenManifest::look(&mut seen, s3, manifest_key).is_err() {
             return false;
-        };
-        let snapshot = match s3.get_object(manifest_key) {
-            Ok(obj) => serde_json::from_slice::<SnapshotManifest>(&obj.body).ok(),
-            Err(S3Error::NotFound(_)) => return hdr.tag() == self.tag,
-            Err(_) => None,
-        };
-        hdr.tag() == self.tag
-            && snapshot.is_some_and(|m| {
-                m.snapshot_txid < self.txid || (m.snapshot_txid == self.txid && m.last_ltx == Some(hdr.tag()))
-            })
+        }
+        match seen {
+            Some(seen) if seen.names.snapshot_txid >= self.txid => {
+                let kept = || crate::restore_base::tag_of(s3, manifest_key, self.txid).ok().flatten();
+                seen.names.tag_of(self.txid).or_else(kept) == Some(self.tag)
+            }
+            _ => file,
+        }
     }
 }
 
@@ -2466,6 +2531,7 @@ impl DbInner {
             };
 
         let used_manifest = manifest_res.as_ref().ok().cloned();
+        self.object_tags.clear(); // the next snapshot must only name what is loaded now
         let require_encrypted = self.require_encrypted();
         let (mut live_txid, mut next_snapshot) = (0, None);
         let mut usable_manifest: Option<SnapshotManifest> = match manifest_res {
@@ -2500,6 +2566,8 @@ impl DbInner {
                     self.last_manifest_etag = Some((obj.etag.clone(), parsed.snapshot_txid));
                 }
                 live_txid = parsed.snapshot_txid;
+                parsed.names_into(&prefix_slash, &mut self.object_tags);
+                self.seen_manifest = Some(Arc::new(SeenManifest { etag: obj.etag.clone(), names: parsed.only_names() }));
                 Some(parsed)
                     .filter(|m| self.pin_txid.map(|pin| m.snapshot_txid <= pin).unwrap_or(true))
             }
@@ -3012,9 +3080,7 @@ impl DbInner {
 
         let mut items: Vec<(String, Option<u64>)> = Vec::new();
         let mut listed = Vec::new();
-        let (manifest_key, ours) = (self.manifest_key(), self.last_etag());
-        let after = |objects| frames_after(self.s3.as_ref(), &manifest_key, objects, self.current_txid, ours, self.pin_txid);
-        let newer = after(objects)?;
+        let newer = frames_after(objects, self.current_txid, self.pin_txid);
         // Frames under another key don't fit onto ours either: a reload loads both.
         let mut has_gap = newer.as_ref().is_none_or(|n| !n.is_empty() && self.has_unsaved_key());
         let mut inline_budget_used: u64 = 0;
@@ -3066,10 +3132,11 @@ impl DbInner {
 
         let mut fetched = Vec::new();
         if !has_gap && !items.is_empty() {
-            fetched = fetch_ltx_entries_batch(&self.s3, &items)?;
-            // Was one of them freed and used again since the listing? Not if our own last commit is still there.
-            has_gap = !as_listed(&listed, &fetched)
-                && after(self.s3.list_prefix_after(&ltx_prefix, start_after.as_deref())?)?.is_none();
+            let (s3, manifest_key) = (Arc::clone(&self.s3), self.manifest_key());
+            match fetch_the_real_ones(&s3, &manifest_key, &items, &listed, &mut self.seen_manifest)? {
+                Some(real) => fetched = real,
+                None => has_gap = true,
+            }
         }
 
         if has_gap {
@@ -3928,15 +3995,6 @@ impl DbInner {
         }
     }
 
-    /// The file with our last commit. Unknown after a compaction, and for a commit in pieces.
-    fn last_file(&self) -> Option<FileId> {
-        self.page_index.file(&self.ltx_key(self.current_txid))
-    }
-
-    fn last_etag(&self) -> ETag {
-        self.last_file().map(FileId::etag).unwrap_or_default()
-    }
-
     /// Whether an upload of this process, or of the one before it, can still land.
     fn upload_in_doubt(&self) -> bool {
         self.unclean_takeover
@@ -3976,64 +4034,38 @@ impl DbInner {
     /// compacted and cleaned up without us, even while we hold the write lease. Then S3 took our upload
     /// under a txid that is in the past, and nobody would ever read it: remove it and fence.
     ///
-    /// `before`: the file of the commit that ours was made on, if we know it.
-    ///
     /// `pieces`: for a commit in pieces, its own manifest, and the chunks that were uploaded for it.
     ///
-    /// `seen`: the manifest of the last check, so that an unchanged one costs no download.
+    /// `seen`: the manifest of the last look, so that an unchanged one costs no download. `None` with `pieces`.
     fn check_not_behind_compacted_snapshot(
         s3: &dyn BlockingObjectStore,
         manifest_key: &str,
         key: &str,
         tag: u64,
-        before: Option<FileId>,
         pieces: Option<(&SnapshotManifest, &[String])>,
-        seen: &mut Option<(String, u64)>,
+        seen: &mut Option<Arc<SeenManifest>>,
     ) -> Result<(), VfsError> {
         let next_txid = parse_txid_from_key(key).unwrap_or(0);
-        let found = match seen {
-            Some((etag, snapshot_txid)) if *snapshot_txid < next_txid => {
-                s3.get_object_if_none_match(manifest_key, etag)
-            }
-            _ => s3.get_object(manifest_key).map(Some),
+        let whole = match SeenManifest::look(seen, s3, manifest_key) {
+            Err(VfsError::S3(S3Error::Json(_))) => return Ok(()),
+            whole => whole?,
         };
-        let obj = match found {
-            Ok(Some(obj)) => obj,
-            Ok(None) | Err(S3Error::NotFound(_)) => return Ok(()),
-            Err(e) => return Err(VfsError::S3(e)),
-        };
-        let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body) else {
+        let Some(snapshot) = seen.as_ref().map(|seen| &seen.names).filter(|names| names.snapshot_txid >= next_txid) else {
             return Ok(());
         };
-        *seen = Some((obj.etag, m.snapshot_txid));
-        if m.snapshot_txid < next_txid {
-            return Ok(());
-        }
-        // Somebody compacted right after our upload, and it is in there.
-        if m.snapshot_txid == next_txid && m.last_ltx == Some(tag)
-            || pieces.is_some_and(|(commit, new)| m.has_pieces_of(commit, new))
-        {
+        // Somebody compacted after our upload, and it is in there. One that is far beyond doesn't say so any more, but the first
+        // of the kept ones does.
+        let named = match snapshot.tag_of(next_txid) {
+            None => crate::restore_base::tag_of(s3, manifest_key, next_txid).map_err(VfsError::S3)?,
+            named => named,
+        };
+        if named == Some(tag) || pieces.zip(whole.as_ref()).is_some_and(|((commit, new), m)| m.has_pieces_of(commit, new)) {
             return Ok(());
         }
         // Without proof it has to go, also at the snapshot's own txid, where no cleanup ever frees the key: v0.8.0 takes
         // its own commit for a stray one if somebody compacts right after it, and deletes the file. Ours fits in there.
         // Left there, whoever is at the version before takes it for the real one, and mixes both.
-        //
-        // But not if others have gone on since, and the commit before it is there. Cleanup removes the oldest first, so nobody
-        // has freed our number, and ours counts. It would be free then for an upload that was refused, and `frames_after` relies
-        // on that it isn't. If the snapshot ends with our number, a newer version has written down whose commit that is.
-        let is_there = |txid: u64| {
-            let (ltx, _) = key.rsplit_once('/')?;
-            Some(match s3.get_range(&format!("{ltx}/{txid:016x}.ltx"), 0, LTX_HEADER_SIZE as u64 - 1) {
-                Ok(header) => before.is_none_or(|file| LtxHeader::decode(&header).is_ok_and(|header| header.tag() == file.tag())),
-                Err(S3Error::NotFound(_)) => false,
-                Err(_) => true, // nobody knows
-            })
-        };
-        let counts = m.snapshot_txid > next_txid && next_txid.checked_sub(1).and_then(is_there).unwrap_or(false);
-        if !counts {
-            let _ = s3.delete_object(key);
-        }
+        let _ = s3.delete_object(key);
         Err(VfsError::Fenced)
     }
 
@@ -6843,6 +6875,7 @@ fn build_chunked_manifest_and_upload(
                 fork_parent_prefix: None,
                 fork_txid: None,
                 last_ltx: None,
+                ltx_before: Vec::new(),
                 life: None,
             },
             BTreeSet::new(),
@@ -7308,29 +7341,29 @@ fn build_chunked_manifest_and_upload(
         record_parent(bp);
     }
 
-    Ok((
-        SnapshotManifest {
-            snapshot_txid: txid,
-            snapshot_key,
-            page_size: page_size as u32,
-            commit_pages,
-            updated_at_ms: now_ms,
-            chunk_pages,
-            chunks: final_chunks,
-            inline_chunk_b64,
-            hot_page_ranges,
-            db_checksum,
-            boot_pack_key,
-            parent_prefixes,
-            expires_at_ms: None,
-            wrapped_dek: None,
-            fork_parent_prefix: None,
-            fork_txid: None,
-            last_ltx: object_tags.get(format!("{prefix_slash}ltx/{txid:016x}.ltx").as_str()).copied(),
-            life: None,
-        },
-        structural_set,
-    ))
+    let mut manifest = SnapshotManifest {
+        snapshot_txid: txid,
+        snapshot_key,
+        page_size: page_size as u32,
+        commit_pages,
+        updated_at_ms: now_ms,
+        chunk_pages,
+        chunks: final_chunks,
+        inline_chunk_b64,
+        hot_page_ranges,
+        db_checksum,
+        boot_pack_key,
+        parent_prefixes,
+        expires_at_ms: None,
+        wrapped_dek: None,
+        fork_parent_prefix: None,
+        fork_txid: None,
+        last_ltx: None,
+        ltx_before: Vec::new(),
+        life: None,
+    };
+    manifest.name_commits(prefix_slash, object_tags);
+    Ok((manifest, structural_set))
 }
 
 /// Spawn a non-blocking background thread that streams contiguous 256 KB runs of a newly opened
@@ -8629,6 +8662,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             fork_parent_prefix,
             fork_txid,
             last_ltx: None,
+            ltx_before: Vec::new(),
             life: new_life(),
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
@@ -8683,8 +8717,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
 /// Others can have created the database while it was on its way, and a cleanup of theirs frees the number again. But first they
 /// publish a snapshot.
 ///
-/// `false`: nobody can tell, because a snapshot is past it, and only names its own last commit. So the file has to stay: restore
-/// points can need it. And a DELETE has no condition, so one that arrives late could hit the next database with this name.
+/// `false`: nobody can tell for sure, because a snapshot is past it. So the file has to stay: restore points can need it. And a DELETE has no condition, so one that arrives late could hit the next database with this name.
 fn first_commit_counts(s3: &dyn BlockingObjectStore, ps: &str, tag: u64) -> Result<bool, VfsError> {
     match s3.get_object(&format!("{ps}manifest.json")) {
         Ok(obj) => Ok(serde_json::from_slice::<SnapshotManifest>(&obj.body)
@@ -8748,6 +8781,7 @@ fn manifest_without_commits(page_size: u32, chunk_pages: u32, wrapped_dek: Optio
         fork_parent_prefix: None,
         fork_txid: None,
         last_ltx: None,
+        ltx_before: Vec::new(),
         // Only `branch`, `clone` and `push` set one, together with their data: they can put a database in the place
         // of another.
         life: None,
@@ -10279,7 +10313,6 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let object_tags_snap = g.object_tags.clone();
         let mkey = g.manifest_key();
         let ltx_key = g.ltx_key(next_txid);
-        let before = g.last_file();
         let corrupt_chunk_crc = g.mutant_hooks.corrupt_chunk_commit_manifest_crc;
         let prefix = g.prefix.clone();
         let hotlist_enabled = g.hotlist_enabled;
@@ -10368,7 +10401,6 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                     &mkey,
                     &ltx_key,
                     tag,
-                    before,
                     Some((&manifest, &crate::ops::written_for(&manifest))),
                     &mut seen,
                 ),
@@ -10482,7 +10514,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.writer_base_reset_gen = Some(g.pager_reset_gen);
                 g.flushes += 1;
                 // If others are further already, the next write has to load that first.
-                g.fenced = seen.is_some_and(|(_, snapshot_txid)| snapshot_txid > next_txid);
+                g.fenced = seen.is_some_and(|seen| seen.names.snapshot_txid > next_txid);
                 g.last_write_at = Some(Instant::now());
                 Ok(())
             }
@@ -10757,8 +10789,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         let mkey = g.manifest_key();
         let s3 = Arc::clone(&g.s3);
         let prefix = g.prefix.clone();
-        let mut seen = g.checked_manifest.clone();
-        let before = g.last_file();
+        let mut seen = g.seen_manifest.clone();
         let unsaved_key = g.unsaved_key();
         drop(g);
 
@@ -10780,7 +10811,6 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                         &mkey,
                         &key,
                         hdr.tag(),
-                        before,
                         None,
                         &mut seen,
                     )
@@ -10834,7 +10864,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 g.writer_base_commits = Some(g.commits);
                 g.flushes += 1;
                 g.fenced = false;
-                g.checked_manifest = seen;
+                g.seen_manifest = seen;
                 g.last_write_at = Some(Instant::now());
                 g.standby_unchanged_polls = 0;
                 g.maybe_auto_compact();
@@ -11037,7 +11067,7 @@ pub(crate) fn commit_version(
     }
     let pieces = commit.map(|commit| (commit, uploaded));
     put.map_err(VfsError::S3)
-        .and_then(|_| DbInner::check_not_behind_compacted_snapshot(s3, &mkey, &key, tag, None, pieces, &mut None))
+        .and_then(|_| DbInner::check_not_behind_compacted_snapshot(s3, &mkey, &key, tag, pieces, &mut None))
         .map_err(|e| {
             VfsError::S3(S3Error::Config(format!(
                 "it is not clear whether '{prefix}' has changed ({e}). Stop the app's writes and look before you run it again{if_unclear}"
@@ -11215,12 +11245,11 @@ fn flush_staged_unlocked_impl(
                     g.ltx_key(f.txid),
                     g.manifest_key(),
                     f,
-                    g.last_file(),
                     g.mutant_hooks.forget_ambiguous_flush,
                 )
             })
     };
-    if let Some((s3_p, key_p, mkey_p, flush_p, before_p, forget)) = ambig_probe {
+    if let Some((s3_p, key_p, mkey_p, flush_p, forget)) = ambig_probe {
         let txid_p = flush_p.txid;
         let mut found = fetch_ltx_entry_store(s3_p.as_ref(), &key_p, None);
         if matches!(found, Err(VfsError::S3(S3Error::NotFound(_)))) && !forget {
@@ -11247,7 +11276,6 @@ fn flush_staged_unlocked_impl(
                         &mkey_p,
                         &key_p,
                         hdr_p.tag(),
-                        before_p,
                         None,
                         &mut None,
                     ) {
@@ -11367,7 +11395,7 @@ fn flush_staged_unlocked_impl(
         }
     }
 
-    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, mut seen, before, unclean_takeover) = {
+    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, mut seen, unclean_takeover) = {
         let mut g = inner.lock();
         if !g.has_staged() {
             return Ok(false);
@@ -11412,8 +11440,7 @@ fn flush_staged_unlocked_impl(
             next_txid,
             new_commit_pages,
             g.prefix.clone(),
-            g.checked_manifest.clone(),
-            g.last_file(),
+            g.seen_manifest.clone(),
             g.unclean_takeover,
         )
     };
@@ -11428,7 +11455,6 @@ fn flush_staged_unlocked_impl(
                 &mkey,
                 &key,
                 hdr.tag(),
-                before,
                 None,
                 &mut seen,
             )
@@ -11488,7 +11514,7 @@ fn flush_staged_unlocked_impl(
                 g.unclean_takeover = false;
             }
             g.own_upload_landed();
-            g.checked_manifest = seen;
+            g.seen_manifest = seen;
             g.pending_ambiguous_flush = None;
             if g.staged_pages.is_empty() && g.flushing_pages.is_empty() {
                 g.staged_since = None;
@@ -11576,25 +11602,15 @@ fn enqueue_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
     enqueue_global_bg_task(GlobalBgTask::Refresh(inner, flag));
 }
 
-/// The frames after `base` in a listing that starts with `base`'s own. `None`: load the manifest instead.
-///
-/// Once cleanup has removed a frame, its txid is free, and a commit that was refused can land there. Cleanup removes the
-/// oldest first, so while `base`'s own frame is there, everything after it is real. The exception is a merged frame (L1,
-/// L2): the ones before it that it was made of are gone too.
-///
-/// `ours`: the ETag of the frame that we have for `base`. Another one can be under its name by now, too. If the listing
-/// doesn't prove that it is ours, the manifest from after the listing tells: whoever deletes commits has published one
-/// with them first.
+/// The frames after `base` in a listing that starts with `base`'s own. `None`: load the manifest instead. That's also the way across a
+/// merged frame (L1, L2): the ones before it that it was made of are gone. Whether they are the real ones, [`fetch_the_real_ones`] tells.
 fn frames_after(
-    s3: &dyn BlockingObjectStore,
-    manifest_key: &str,
     mut objects: Vec<litebucket_cas::ListedObject>,
     base: u64,
-    ours: ETag,
     pin: Option<u64>,
-) -> Result<Option<Vec<litebucket_cas::ListedObject>>, VfsError> {
+) -> Option<Vec<litebucket_cas::ListedObject>> {
     objects.sort_by(|a, b| a.key.cmp(&b.key));
-    let (mut base_is_there, mut base_is_ours) = (false, false);
+    let mut base_is_there = false;
     let mut newer = Vec::new();
     for obj in objects {
         let Some(txid) = parse_txid_from_key(&obj.key) else {
@@ -11602,7 +11618,6 @@ fn frames_after(
         };
         if txid <= base {
             base_is_there |= txid == base;
-            base_is_ours |= txid == base && ours.proves(ETag::new(&obj.etag));
             continue;
         }
         if pin.is_some_and(|pin| txid > pin) {
@@ -11610,16 +11625,56 @@ fn frames_after(
         }
         let next = base + 1 + newer.len() as u64;
         if !base_is_there || txid != next || ltx_level_from_key(&obj.key) != LtxLevel::L0 {
-            return Ok(None);
+            return None;
         }
         newer.push(obj);
     }
-    // More than 1,000 come in several answers, and the first one is older than the last.
-    let sure = newer.is_empty() || base_is_ours && newer.len() < 1_000;
-    if !sure && DbInner::snapshot_contains(s3, manifest_key, base + 1)? {
+    Some(newer)
+}
+
+/// Fetches the commits that a refresh has listed. `None`: not all of them are the ones of the history, so load it all again.
+///
+/// Once a cleanup has deleted a commit, its number is free, and an upload that was refused can land there. In which order the files of a
+/// delete request go is up to the server, and some can stay. So which others are there proves nothing. But whoever deletes commits has
+/// published a manifest with a snapshot of them first, whichever version they have. So with a manifest from after the listing: a
+/// commit beyond its snapshot was never free. And of the last ones before it, the snapshot has the tags.
+///
+/// The manifest is asked for at the same time as the files. It costs a request, mostly a `304`, but no time.
+fn fetch_the_real_ones(
+    s3: &Arc<dyn BlockingObjectStore>,
+    manifest_key: &str,
+    items: &[(String, Option<u64>)],
+    listed: &[ETag],
+    seen: &mut Option<Arc<SeenManifest>>,
+) -> Result<Option<Vec<FetchedLtxEntry>>, VfsError> {
+    let (fetched, looked) = if s3.supports_parallel_io() {
+        std::thread::scope(|scope| {
+            let look = scope.spawn(|| SeenManifest::look(seen, s3.as_ref(), manifest_key));
+            (fetch_ltx_entries_batch(s3, items), look.join().expect("the look at the manifest panicked"))
+        })
+    } else {
+        let looked = SeenManifest::look(seen, s3.as_ref(), manifest_key);
+        (fetch_ltx_entries_batch(s3, items), looked)
+    };
+    looked?;
+    let fetched = fetched?;
+    let real = |seen: &Option<Arc<SeenManifest>>| {
+        fetched.iter().all(|(hdr, ..)| match seen {
+            Some(seen) if hdr.max_txid <= seen.names.snapshot_txid => seen.names.tag_of(hdr.max_txid) == Some(hdr.tag()),
+            _ => true,
+        })
+    };
+    if !real(seen) {
         return Ok(None);
     }
-    Ok(Some(newer))
+    // One could have been freed and used again after the look, before we read it. Not if it is still the file from the listing.
+    if !as_listed(listed, &fetched) {
+        SeenManifest::look(seen, s3.as_ref(), manifest_key)?;
+        if !real(seen) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(fetched))
 }
 
 /// Fail when commits between `current_txid` and the frame at `key` are missing. The manifest and the
@@ -11729,6 +11784,7 @@ fn fetch_full_index_off_lock(
             page_index.set_base_chunks_at(cp, m.chunks.clone(), m.snapshot_txid);
             page_index.prune_overlay_up_to_txid(m.snapshot_txid);
             page_index.retain_up_to(commit_pages);
+            m.names_into(prefix_slash, &mut object_tags);
 
             let mut warmed_from_manifest = false;
             if m.chunks.len() == 1
@@ -11929,7 +11985,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 ltx_prefix,
                 start_after,
                 base_txid,
-                ours,
+                mut seen,
                 pin_txid,
                 snapshot_chunk_pages,
                 encryption_key,
@@ -11950,7 +12006,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     g.ltx_prefix(),
                     sa,
                     g.current_txid,
-                    g.last_etag(),
+                    g.seen_manifest.clone(),
                     g.pin_txid,
                     g.snapshot_chunk_pages,
                     g.encryption_key.clone(),
@@ -11967,11 +12023,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 let Ok(objects) = s3.list_prefix_after(&ltx_prefix, start_after.as_deref()) else {
                     return;
                 };
-                let after = |objects| frames_after(s3.as_ref(), &manifest_key, objects, base_txid, ours, pin_txid);
-                let Ok(newer) = after(objects) else {
-                    return;
-                };
-                match newer {
+                match frames_after(objects, base_txid, pin_txid) {
                     Some(newer) => {
                         listed.extend(newer.iter().map(|obj| ETag::new(&obj.etag)));
                         items.extend(newer.into_iter().map(|obj| (obj.key, None)));
@@ -11979,19 +12031,12 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     None => has_gap = true,
                 }
                 if !items.is_empty() {
-                    let Ok(frames) = fetch_ltx_entries_batch(&s3, &items) else {
-                        return;
-                    };
-                    fetched = frames;
-                    // Was one of them freed and used again since the listing? Not if our own last commit is still there.
-                    if !as_listed(&listed, &fetched) {
-                        let Ok(objects) = s3.list_prefix_after(&ltx_prefix, start_after.as_deref()) else {
-                            return;
-                        };
-                        let Ok(newer) = after(objects) else {
-                            return;
-                        };
-                        has_gap = newer.is_none();
+                    let found = fetch_the_real_ones(&s3, &manifest_key, &items, &listed, &mut seen);
+                    inner.lock().seen_manifest = seen;
+                    match found {
+                        Ok(Some(real)) => fetched = real,
+                        Ok(None) => has_gap = true,
+                        Err(_) => return,
                     }
                 }
             }
@@ -14166,7 +14211,7 @@ impl DbInner {
             gc_deleted_files: 0,
             fenced: false,
             may_be_behind: false,
-            checked_manifest: None,
+            seen_manifest: None,
             fenced_events: 0,
             stale_pcache_blocks: 0,
             lease_handoffs: 0,
@@ -14604,6 +14649,7 @@ impl S3SqliteDb {
                 fork_parent_prefix: None,
                 fork_txid: None,
                 last_ltx: None,
+                ltx_before: Vec::new(),
                 life: None,
             });
         }
@@ -14687,6 +14733,7 @@ impl S3SqliteDb {
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: None,
+            ltx_before: Vec::new(),
             life: None,
         })
     }
@@ -17423,7 +17470,7 @@ fn open_dynamic_uri_state(
         gc_deleted_files: 0,
         fenced: false,
         may_be_behind: false,
-        checked_manifest: None,
+        seen_manifest: None,
         fenced_events: 0,
         stale_pcache_blocks: 0,
         lease_handoffs: 0,
@@ -20365,6 +20412,7 @@ mod tests {
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: None,
+            ltx_before: Vec::new(),
             life: None,
         };
         let gc_res = gc_and_rollup_ltx_history_with_config(
@@ -21692,6 +21740,7 @@ mod tests {
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: None,
+            ltx_before: Vec::new(),
             life: None,
         };
         assert!(validate_snapshot_manifest(&base, "app/", false).is_ok());
@@ -22017,6 +22066,7 @@ mod tests {
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: None,
+            ltx_before: Vec::new(),
             life: None,
         };
         validate_snapshot_manifest(&manifest, "big/", false).unwrap();
@@ -22758,6 +22808,7 @@ mod tests {
             fork_parent_prefix: None,
             fork_txid: None,
             last_ltx: None,
+            ltx_before: Vec::new(),
             life: None,
         };
         store

@@ -52,6 +52,19 @@ pub(crate) fn keep(s3: &dyn BlockingObjectStore, manifest_key: &str, live: &Obje
     }
 }
 
+/// The [`LtxHeader::tag`] of a commit that the current snapshot is too far ahead to name. The first kept one that has it still does.
+/// `None`: nobody can tell. A version that doesn't name them has made that snapshot, or no snapshot from back then was kept.
+pub(crate) fn tag_of(s3: &dyn BlockingObjectStore, manifest_key: &str, txid: u64) -> Result<Option<u64>, S3Error> {
+    let Some(prefix_slash) = manifest_key.strip_suffix("manifest.json") else { return Ok(None) };
+    let kept = txids(&s3.list_prefix(&format!("{prefix_slash}snapshots/"))?);
+    let Some(&first) = kept.range(txid..).next() else { return Ok(None) };
+    match s3.get_object(&key(prefix_slash, first)) {
+        Ok(obj) => Ok(serde_json::from_slice::<SnapshotManifest>(&obj.body)?.tag_of(txid)),
+        Err(S3Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The kept snapshots of a database.
 pub(crate) struct Bases {
     txids: BTreeSet<u64>,
