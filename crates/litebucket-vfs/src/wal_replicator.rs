@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use litebucket_cas::{BlockingObjectStore, S3Config, S3Error};
@@ -91,6 +91,16 @@ struct PersistedWalPosition {
     /// Older releases went on with SQLite's page numbers after a restore, also where the bucket counts in other pages.
     #[serde(default)]
     counts_our_pages: bool,
+    /// The database with its folder. In a `position_dir`, two files that differ only in capitals or in their ending have the same position.
+    #[serde(default)]
+    file: Option<String>,
+}
+
+/// It stays the same if the folders above it are mounted elsewhere.
+fn file_and_folder(path: &Path) -> Option<String> {
+    let real = real_path(path);
+    let name = |part: Option<&std::ffi::OsStr>| part.unwrap_or_default().to_string_lossy().into_owned();
+    Some(format!("{}/{}", name(real.parent().and_then(Path::file_name)), name(real.file_name())))
 }
 
 /// Optional mutation-testing hooks for [`WalReplicator`] (always all-false in production).
@@ -736,6 +746,7 @@ pub(crate) fn prepare_unnamed_db(
         stamp_is_settled: true,
         follows_links: true,
         counts_our_pages: true,
+        file: file_and_folder(db_path),
     };
     if let Err(e) = write_persisted_position_atomic(&wal_pos_path_for(db_path), &pos) {
         tracing::warn!(
@@ -1318,6 +1329,7 @@ impl WalReplicator {
             stamp_is_settled: true,
             follows_links: true,
             counts_our_pages: true,
+            file: file_and_folder(&self.db_path),
         };
         if let Err(e) = write_persisted_position_atomic(&pos_path, &pos) {
             tracing::warn!(
@@ -3355,6 +3367,9 @@ impl Default for ReplicatePoolConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplicatePoolSnapshot {
     pub active_databases: usize,
+    /// Files in `tenants_dir` without a backup, because they have no place in the bucket.
+    #[serde(default)]
+    pub databases_left_out: usize,
     pub fenced_prefixes: Vec<String>,
     pub total_syncs: u64,
     pub total_checkpoints: u64,
@@ -3382,54 +3397,73 @@ fn name_tenants_left_in_bucket(store: &dyn BlockingObjectStore, config: &Replica
 /// Supports both flat files (`tenants/<slug>.sqlite3`, e.g. Rails `activerecord-tenanted`)
 /// and nested dirs (`tenants/<slug>/main.sqlite3`, e.g. `laravel-tenanted`).
 pub fn discover_tenant_dbs(tenants_dir: &Path) -> Vec<(String, PathBuf)> {
-    let mut found = Vec::new();
-    let Ok(entries) = std::fs::read_dir(tenants_dir) else {
-        return found;
+    look_for_tenants(tenants_dir).found
+}
+
+/// What [`look_for_tenants`] has found in `tenants_dir`.
+#[derive(Default)]
+struct Tenants {
+    /// Each database with the name of its place in the bucket.
+    found: Vec<(String, PathBuf)>,
+    /// Those that can't have one, with the reason.
+    left_out: Vec<(PathBuf, String)>,
+    /// Other databases in the folder of a tenant, next to the one that is backed up. An app may want it like that.
+    beside: Vec<PathBuf>,
+}
+
+fn look_for_tenants(tenants_dir: &Path) -> Tenants {
+    const A_LINK: &str = "it is a link, and in this folder links aren't followed";
+    const A_NAME: &str = "a name in the bucket can only have small letters, digits, `-` and `_`, 63 at most, and begins with a letter or a digit";
+    const IN_A_FOLDER: &str = "in the folder of a tenant, the database has to be called main.sqlite3, main.sqlite, production.sqlite3 or like the folder";
+    let Tenants { mut found, mut left_out, mut beside } = Tenants::default();
+    let is_link = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    // An empty one is just being created.
+    let has_data = |path: &Path| std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0);
+    let files = |dir: &Path| -> Vec<PathBuf> {
+        let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+        files.sort();
+        files
     };
-    let is_regular_non_symlink_file = |p: &Path| -> bool {
-        std::fs::symlink_metadata(p)
-            .map(|m| !m.file_type().is_symlink() && m.is_file())
-            .unwrap_or(false)
+    let stem = |path: &Path| {
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        let without = |end: &str| name.split_at_checked(name.len().checked_sub(end.len())?).filter(|(_, last)| last.eq_ignore_ascii_case(end));
+        let (stem, _) = [".sqlite3", ".sqlite", ".db"].into_iter().find_map(without)?;
+        Some(stem.to_string())
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            // Never follow symlinks inside `--tenants-dir` (prevents arbitrary host file exfiltration).
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
-            continue;
-        };
-        if meta.is_dir() {
-            let Ok(tid) = sanitize_tenant_id(&name) else {
-                continue;
-            };
-            let candidates = [
-                path.join("main.sqlite3"),
-                path.join("main.sqlite"),
-                path.join("production.sqlite3"),
-                path.join(format!("{tid}.sqlite3")),
-            ];
-            if let Some(db) = candidates.into_iter().find(|p| is_regular_non_symlink_file(p)) {
-                found.push((tid, db));
+    for path in files(tenants_dir) {
+        if path.is_dir() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let tid = sanitize_tenant_id(&name);
+            let own = format!("{}.sqlite3", tid.as_ref().unwrap_or(&name));
+            let as_written = format!("{name}.sqlite3");
+            let candidates = ["main.sqlite3", "main.sqlite", "production.sqlite3", &own, &as_written].map(|file| path.join(file));
+            let db = candidates.iter().find(|file| !is_link(file) && file.is_file());
+            match (tid, db) {
+                // Never follow symlinks inside `--tenants-dir` (prevents arbitrary host file exfiltration).
+                (_, Some(db)) if is_link(&path) => left_out.push((db.clone(), A_LINK.to_string())),
+                (Ok(tid), Some(db)) => {
+                    beside.extend(files(&path).into_iter().filter(|file| file != db && stem(file).is_some() && has_data(file)));
+                    found.push((tid, db.clone()));
+                }
+                (Err(_), Some(db)) => left_out.push((db.clone(), A_NAME.to_string())),
+                (_, None) => {
+                    if let Some(db) = files(&path).into_iter().find(|file| stem(file).is_some() && has_data(file)) {
+                        let why = if is_link(&path) || is_link(&db) { A_LINK } else { IN_A_FOLDER };
+                        left_out.push((db, why.to_string()));
+                    }
+                }
             }
-        } else if meta.is_file() {
-            let stem = name
-                .strip_suffix(".sqlite3")
-                .or_else(|| name.strip_suffix(".sqlite"))
-                .or_else(|| name.strip_suffix(".db"));
-            if let Some(raw_tid) = stem
-                && let Ok(tid) = sanitize_tenant_id(raw_tid)
-            {
-                found.push((tid, path));
+        } else if let Some(name) = stem(&path) {
+            match sanitize_tenant_id(&name) {
+                _ if is_link(&path) => left_out.push((path, A_LINK.to_string())),
+                Ok(tid) if path.is_file() => found.push((tid, path)),
+                _ => left_out.push((path, A_NAME.to_string())),
             }
         }
     }
+    left_out.retain(|(path, _)| has_data(path));
     found.sort_by(|a, b| a.0.cmp(&b.0));
-    found
+    Tenants { found, left_out, beside }
 }
 
 /// Multi-target parallel Gear 1 WAL replicator pool managing explicit DB targets (such as a shared
@@ -3458,6 +3492,11 @@ pub struct WalReplicatorPool {
     connections: usize,
     /// It has been said that there are too few files for all.
     said_too_few: bool,
+    /// How many files in `tenants_dir` have no backup because they have no place in the bucket, and those that were named.
+    left_out: usize,
+    said_left_out: HashSet<PathBuf>,
+    /// Files whose place is another one's, with that place. Each has a note of it, for the next start.
+    lost: BTreeMap<PathBuf, String>,
 }
 
 impl WalReplicatorPool {
@@ -3512,6 +3551,9 @@ impl WalReplicatorPool {
             looking: Arc::default(),
             connections: crate::open_files::connections(),
             said_too_few: false,
+            left_out: 0,
+            said_left_out: HashSet::new(),
+            lost: BTreeMap::new(),
         })
     }
 
@@ -3594,6 +3636,147 @@ impl WalReplicatorPool {
         Ok(restored)
     }
 
+    /// Where the database of a tenant is in the bucket.
+    fn place_of(&self, tenant: &str) -> String {
+        match self.config.prefix_root.trim_matches('/') {
+            "" => tenant.to_string(),
+            root => format!("{root}/{tenant}"),
+        }
+    }
+
+    /// Beside a file that has the same place as another one, or in the `position_dir`: it never gets that place by itself, also if the
+    /// other one is gone.
+    fn note_of(&self, path: &Path) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        match &self.config.replicator.position_dir {
+            Some(dir) => dir.join(format!("left-out-{}", hex::encode(&Sha256::digest(real_path(path).as_os_str().as_encoded_bytes())[..16]))),
+            None => beside_real_file(path, "-litebucket-left-out"),
+        }
+    }
+
+    fn has_lost(&self, path: &Path, prefix: &str) -> bool {
+        // raw open: our own file.
+        self.lost.get(path).is_some_and(|lost| lost == prefix) || std::fs::read_to_string(self.note_of(path)).is_ok_and(|lost| lost == prefix)
+    }
+
+    fn loses(&mut self, path: &Path, prefix: &str) {
+        if self.lost.get(path).is_some_and(|lost| lost == prefix) {
+            return;
+        }
+        let note = self.note_of(path);
+        // raw open: our own file.
+        if let Err(e) = std::fs::read_to_string(&note).and_then(|was| if was == prefix { Ok(()) } else { Err(std::io::ErrorKind::NotFound.into()) })
+            .or_else(|_: std::io::Error| std::fs::create_dir_all(note.with_file_name("")).and_then(|()| std::fs::write(&note, prefix)))
+        {
+            tracing::warn!(note = %note.display(), error = %e, "couldn't note that this database has no backup; it counts until the replicator ends");
+        }
+        self.lost.insert(path.to_path_buf(), prefix.to_string());
+    }
+
+    /// Which of the files with the same place has it: the one that is backed up there now, or else the one that was, as the position file
+    /// says, or else the one with exactly that name. Never one that has lost it before. `None` if there is no other.
+    fn who_keeps(&self, prefix: &str, files: &[(String, PathBuf)], explicit: &HashSet<&Path>) -> Option<PathBuf> {
+        if let Some(rep) = self.replicators.get(prefix) && files.iter().any(|(_, path)| rep.given_path == *path) {
+            return Some(rep.given_path.clone());
+        }
+        let claim = |path: &Path| {
+            let rep = WalReplicator::with_config(Arc::clone(&self.store), path, prefix, None, self.config.replicator.clone());
+            let pos = read_persisted_position(&rep.position_file_path()).filter(|pos| pos.prefix == prefix);
+            // Older releases didn't note the file.
+            let is_its = pos.as_ref().is_some_and(|pos| match &pos.file {
+                Some(_) => pos.file == file_and_folder(path),
+                None => file_stamp(path).is_some_and(|stamp| pos.main_mtime_nanos.zip(pos.main_len) == Some(stamp)),
+            });
+            let is_called_so = [path.file_stem(), path.parent().and_then(Path::file_name)].contains(&Some(std::ffi::OsStr::new(&files[0].0)));
+            (!explicit.contains(path), is_its, pos.map(|pos| pos.txid), is_called_so)
+        };
+        let mut may = files.iter().map(|(_, path)| path).filter(|path| !self.has_lost(path, prefix));
+        let first = may.next()?;
+        let mut rest = may.peekable();
+        if rest.peek().is_none() {
+            return Some(first.clone());
+        }
+        let mut best = (claim(first), first);
+        for path in rest {
+            let claim = claim(path);
+            if claim > best.0 {
+                best = (claim, path);
+            }
+        }
+        Some(best.1.clone())
+    }
+
+    /// A line for each file that has had none yet. `places` are those that are taken.
+    fn what_is_left_out(&self, left_out: &[(PathBuf, String)], mut places: HashSet<String>) -> Vec<(PathBuf, String)> {
+        let mut lines = Vec::new();
+        for (path, why) in left_out.iter().filter(|(path, _)| !self.said_left_out.contains(path)) {
+            // Only an example, but one that works.
+            let in_a_folder = path.parent().map(Path::to_path_buf) != self.config.tenants_dir;
+            let name = if in_a_folder { path.parent().and_then(Path::file_name) } else { path.file_stem() };
+            let name = name.unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '-' }).take(50).collect();
+            let name = Some(name.trim_start_matches(['-', '_'])).filter(|name| !name.is_empty()).unwrap_or("tenant");
+            let numbered = (2..).map(|n| self.place_of(&format!("{name}-{n}")));
+            let place = std::iter::once(self.place_of(name)).chain(numbered).find(|place| !places.contains(place)).unwrap_or_default();
+            let shown = path.display().to_string();
+            // `--db` ends the path at the first `=`, and the variable the entry at a comma.
+            let how = if shown.contains(|c: char| c == '=' || c == ',' || c.is_control()) {
+                format!("give it a place of its own in `dbs` in your code, for example {place}, or another name.")
+            } else {
+                format!(
+                    "give it a place of its own, for example {shown}={place}: with --db, in LITEBUCKET_REPLICATE_DBS, or in `dbs` in your code. \
+                     With the first two, the folder and all other databases have to be named as well, or they lose their backup: see \
+                     \"Customers without a backup\" in the README."
+                )
+            };
+            let shown: String = shown.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            lines.push((path.clone(), format!("NO BACKUP of {shown}: {why}. To back it up, {how}")));
+            places.insert(place);
+        }
+        lines
+    }
+
+    /// One line for all of them, and once for each folder: temporary files come and go there.
+    fn what_is_beside(&self, beside: &[PathBuf]) -> Option<String> {
+        let some = beside.iter().take(100).map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ");
+        let more = beside.len().checked_sub(100).filter(|n| *n > 0).map(|n| format!(" and {n} more")).unwrap_or_default();
+        (!beside.is_empty()).then(|| {
+            format!(
+                "In the folder of a tenant, only one database is backed up. These are not: {some}{more}. If that's meant to be so, there is \
+                 nothing to do."
+            )
+        })
+    }
+
+    /// Says what has no backup. What stderr doesn't take right now comes with the next pass.
+    fn say_what_has_no_backup(&mut self, mut left_out: Vec<(PathBuf, String)>, mut beside: Vec<PathBuf>, places: HashSet<String>) {
+        let given: HashSet<PathBuf> = self.config.dbs.iter().map(|db| db.path.clone()).collect();
+        left_out.retain(|(path, _)| !given.contains(path));
+        beside.retain(|path| !given.contains(path) && path.parent().is_some_and(|folder| !self.said_left_out.contains(folder)));
+        if !left_out.is_empty() || !beside.is_empty() {
+            let given: HashSet<PathBuf> = given.iter().map(|path| real_path(path)).collect();
+            let folder = self.config.tenants_dir.as_deref().map(real_path).unwrap_or_default();
+            left_out.retain(|(path, _)| {
+                let real = real_path(path);
+                // A link to a file in this folder: that one is backed up or named itself.
+                let is_a_second_name = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) && real.starts_with(&folder);
+                !given.contains(&real) && !is_a_second_name && (self.said_left_out.contains(path) || read_db_header(path).is_some())
+            });
+            beside.retain(|path| !given.contains(&real_path(path)));
+        }
+        self.left_out = left_out.len();
+        let until = Instant::now() + Duration::from_secs(1);
+        for (path, line) in self.what_is_left_out(&left_out, places) {
+            if !say_on_stderr(&line, until) {
+                return;
+            }
+            self.said_left_out.insert(path);
+        }
+        if let Some(line) = self.what_is_beside(&beside) && say_on_stderr(&line, until) {
+            self.said_left_out.extend(beside.iter().filter_map(|path| path.parent().map(Path::to_path_buf)));
+        }
+    }
+
     /// Discover new explicit/tenant DBs, prune deleted dynamic tenant DBs, and execute one parallel
     /// replication pass (up to `config.max_workers` concurrent HTTP/2 workers).
     pub fn sync_pass(&mut self) -> Vec<Result<WalSyncReport, (String, VfsError)>> {
@@ -3632,13 +3815,26 @@ impl WalReplicatorPool {
 
         // 2. Dynamically discover new per-tenant DBs under `tenants_dir` (zero restart!)
         if let Some(ref tdir) = self.config.tenants_dir {
-            let root = self.config.prefix_root.trim_matches('/');
-            for (tid, db_path) in discover_tenant_dbs(tdir) {
-                let prefix = if root.is_empty() {
-                    tid.clone()
-                } else {
-                    format!("{root}/{tid}")
-                };
+            let Tenants { found, mut left_out, beside } = look_for_tenants(tdir);
+            let mut places = self.explicit_prefixes.clone();
+            for same_place in found.chunk_by(|a, b| a.0 == b.0) {
+                let tid = same_place[0].0.clone();
+                let prefix = self.place_of(&tid);
+                places.insert(prefix.clone());
+                let explicit = self.config.dbs.iter().map(|db| db.path.as_path());
+                let explicit: HashSet<&Path> = if same_place.len() > 1 { explicit.collect() } else { HashSet::new() };
+                let keeps = self.who_keeps(&prefix, same_place, &explicit);
+                let losers: Vec<_> = same_place.iter().map(|(_, path)| path).filter(|path| keeps.as_ref() != Some(path) && !explicit.contains(path.as_path())).cloned().collect();
+                for path in losers {
+                    let whose = keeps.as_ref().map(|path| path.display().to_string()).unwrap_or_else(|| "another file, which is gone".into());
+                    let why = format!(
+                        "in the bucket, it has the same place as {whose}: {prefix}. Up to v0.8.1, either of them can have been backed up there, so \
+                         check that backup with a restore before you rely on it"
+                    );
+                    self.loses(&path, &prefix);
+                    left_out.push((path, why));
+                }
+                let Some(db_path) = keeps else { continue };
                 if !self.replicators.contains_key(&prefix) {
                     let key = match (&self.base_key, self.config.per_tenant_key) {
                         (Some(k), true) => match k.derive_for_tenant(&tid) {
@@ -3664,6 +3860,7 @@ impl WalReplicatorPool {
                     self.replicators.insert(prefix, rep);
                 }
             }
+            self.say_what_has_no_backup(left_out, beside, places);
         }
 
         // 3. Prune deleted dynamic tenant DBs cleanly (prevents leaks & log spam after offboarding)
@@ -3792,6 +3989,7 @@ impl WalReplicatorPool {
         fenced.sort();
         ReplicatePoolSnapshot {
             active_databases: self.replicators.len(),
+            databases_left_out: self.left_out,
             fenced_prefixes: fenced,
             total_syncs: self.total_syncs,
             total_checkpoints: self.total_checkpoints,
@@ -3883,6 +4081,9 @@ impl ReplicatePoolStatus {
             "litebucket_wal_active_databases {}\n",
             self.pool.active_databases
         ));
+        out.push_str("# HELP litebucket_wal_databases_left_out Number of files in the tenants folder without a backup, named on stderr\n");
+        out.push_str("# TYPE litebucket_wal_databases_left_out gauge\n");
+        out.push_str(&format!("litebucket_wal_databases_left_out {}\n", self.pool.databases_left_out));
         out.push_str("# HELP litebucket_wal_fenced_databases Number of split-brain fenced (412) databases\n");
         out.push_str("# TYPE litebucket_wal_fenced_databases gauge\n");
         out.push_str(&format!(
@@ -4987,6 +5188,298 @@ mod tests {
         assert_eq!(val, "gamma");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tenants_with(files: &[&str]) -> (PathBuf, Arc<MemStore>) {
+        let dir = std::env::temp_dir().join(format!("lb-tenants-{}", uuid::Uuid::new_v4()));
+        files.iter().for_each(|file| add_tenant(&dir, file));
+        (dir, Arc::default())
+    }
+
+    /// Each database says which file it is.
+    fn add_tenant(dir: &Path, file: &str) {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let make = format!("PRAGMA journal_mode = WAL; CREATE TABLE who (file TEXT); INSERT INTO who VALUES ('{file}')");
+        Connection::open(&path).unwrap().execute_batch(&make).unwrap();
+    }
+
+    fn pool_for(dir: &Path, store: &Arc<MemStore>, dbs: Vec<ReplicateDbTarget>) -> WalReplicatorPool {
+        let config = ReplicatePoolConfig { dbs, tenants_dir: Some(dir.to_path_buf()), prefix_root: "app/t".into(), ..Default::default() };
+        WalReplicatorPool::new(Arc::clone(store) as Arc<dyn BlockingObjectStore>, None, config)
+    }
+
+    /// Which file is backed up in each place.
+    fn backed_up(dir: &Path, store: &Arc<MemStore>) -> Vec<(String, String)> {
+        let keys = store.list_prefix("").unwrap();
+        let places: BTreeSet<String> = keys.iter().filter_map(|o| Some(o.key.split_once("/ltx/")?.0.to_string())).collect();
+        let restored = dir.with_extension("restored");
+        let file = |place: &str| -> String {
+            let _ = std::fs::remove_file(&restored);
+            restore_sqlite_file(Arc::clone(store) as Arc<dyn BlockingObjectStore>, place, &restored, None, false).unwrap();
+            Connection::open(&restored).unwrap().query_row("SELECT file FROM who", [], |row| row.get(0)).unwrap()
+        };
+        places.into_iter().map(|place| (place.clone(), file(&place))).collect()
+    }
+
+    fn lines(pool: &WalReplicatorPool, dir: &Path) -> Vec<String> {
+        pool.what_is_left_out(&look_for_tenants(dir).left_out, HashSet::new()).into_iter().map(|(_, line)| line).collect()
+    }
+
+    /// They had no backup, and nobody heard about it.
+    #[test]
+    fn a_file_without_a_place_in_the_bucket_is_named_and_the_advice_works() {
+        let long = format!("{}.sqlite3", "a".repeat(64));
+        let left_out = ["_internal.sqlite3", &long, "delta/database.sqlite3", "müller.sqlite3", "shop.example.com.sqlite3", "two words/main.sqlite3"];
+        let (dir, store) = tenants_with(&[&left_out[..], &["beta.sqlite3", "Gamma/main.sqlite3"]].concat());
+        std::fs::create_dir(dir.join("uploads of nobody")).unwrap();
+        std::fs::write(dir.join("just being created.sqlite3"), "").unwrap();
+        let mut pool = pool_for(&dir, &store, vec![]);
+        assert!(pool.sync_pass().iter().all(Result::is_ok));
+        assert_eq!((pool.snapshot().active_databases, pool.snapshot().databases_left_out), (2, left_out.len()));
+        assert!(pool.prometheus_metrics().contains(&format!("\nlitebucket_wal_databases_left_out {}\n", left_out.len())));
+        assert!(lines(&pool, &dir).is_empty(), "each of them was named already");
+
+        // What each line says, typed in.
+        let said = lines(&pool_for(&dir, &store, vec![]), &dir);
+        assert_eq!(said.len(), left_out.len(), "{said:#?}");
+        let dbs: Vec<_> = left_out.iter().map(|file| {
+            let path = dir.join(file);
+            let line = said.iter().find(|line| line.starts_with(&format!("NO BACKUP of {}: ", path.display()))).unwrap();
+            let example = line.split_once("for example ").unwrap().1.split_once(": with --db").unwrap().0;
+            let (example, prefix) = example.rsplit_once('=').unwrap();
+            assert_eq!(Path::new(example), path);
+            ReplicateDbTarget { path, prefix: prefix.into(), tenant_key_id: None }
+        }).collect();
+        let mut pool = pool_for(&dir, &store, dbs);
+        assert!(pool.sync_pass().iter().all(Result::is_ok));
+        assert_eq!(pool.snapshot().databases_left_out, 0);
+        let names = ["a".repeat(50), "beta".into(), "delta".into(), "gamma".into(), "internal".into(), "m-ller".into(), "shop-example-com".into(), "two-words".into()];
+        let files = [long.as_str(), "beta.sqlite3", "delta/database.sqlite3", "Gamma/main.sqlite3", "_internal.sqlite3", "müller.sqlite3", "shop.example.com.sqlite3", "two words/main.sqlite3"];
+        let expected: Vec<_> = names.iter().zip(files).map(|(name, file)| (format!("app/t/{name}"), file.to_string())).collect();
+        assert_eq!(backed_up(&dir, &store), expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Before, whichever was listed first had the place, and that could change with each start.
+    #[test]
+    fn of_two_files_with_one_place_the_one_that_has_it_keeps_it() {
+        for [first, second] in [["Acme.sqlite3", "acme.sqlite3"], ["acme.sqlite3", "Acme.sqlite3"], ["gamma.db", "gamma.sqlite3"], ["gamma/main.sqlite3", "gamma.db"]] {
+            let (dir, store) = tenants_with(&[first]);
+            let mut running = pool_for(&dir, &store, vec![]);
+            running.sync_pass();
+            add_tenant(&dir, second);
+            let place = format!("app/t/{}", first.to_ascii_lowercase().split(['.', '/']).next().unwrap());
+            for (pool, when) in [(&mut running, "goes on"), (&mut pool_for(&dir, &store, vec![]), "starts again")] {
+                assert!(pool.sync_pass().iter().all(Result::is_ok), "{first}, {when}");
+                assert_eq!(pool.snapshot().databases_left_out, 1, "{first}, {when}");
+                assert_eq!(backed_up(&dir, &store), [(place.clone(), first.to_string())], "{when}");
+                assert!(pool.said_left_out.contains(&dir.join(second)), "{first}, {when}");
+            }
+            // The second one gets a place of its own, and the first one keeps its own.
+            let own = ReplicateDbTarget { path: dir.join(second), prefix: "app/t/second".into(), tenant_key_id: None };
+            let mut pool = pool_for(&dir, &store, vec![own]);
+            pool.sync_pass();
+            assert_eq!(pool.snapshot().databases_left_out, 0);
+            assert_eq!(backed_up(&dir, &store), [(place, first.to_string()), ("app/t/second".into(), second.to_string())]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // Nobody knows on a new server. Then it is the one with exactly that name, or the one without a place of its own.
+        for own in [None, Some("acme.sqlite3")] {
+            let (dir, store) = tenants_with(&["Acme.sqlite3", "acme.sqlite3"]);
+            let own: Vec<_> = own.iter().map(|file| ReplicateDbTarget { path: dir.join(file), prefix: "app/t/second".into(), tenant_key_id: None }).collect();
+            let file = if own.is_empty() { "acme.sqlite3" } else { "Acme.sqlite3" };
+            pool_for(&dir, &store, own).sync_pass();
+            assert!(backed_up(&dir, &store).contains(&("app/t/acme".to_string(), file.to_string())), "{file}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // Nothing is noted, but it's running.
+        let (dir, store) = tenants_with(&["Acme.sqlite3"]);
+        let mut config = pool_for(&dir, &store, vec![]).config;
+        config.replicator.persist_position = false;
+        let mut running = WalReplicatorPool::new(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, None, config);
+        running.sync_pass();
+        add_tenant(&dir, "acme.sqlite3");
+        running.sync_pass();
+        assert_eq!((running.left_out, backed_up(&dir, &store)), (1, vec![("app/t/acme".to_string(), "Acme.sqlite3".to_string())]));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Older releases changed from one to the other. The one with the newer position was the last.
+        let (dir, store) = tenants_with(&["acme.sqlite3"]);
+        pool_for(&dir, &store, vec![]).sync_pass();
+        add_tenant(&dir, "Acme.sqlite");
+        let [first, second] = ["acme.sqlite3", "Acme.sqlite"].map(|file| dir.join(file));
+        let mut position: serde_json::Value = serde_json::from_slice(&std::fs::read(wal_pos_path_for(&first)).unwrap()).unwrap();
+        position["txid"] = (position["txid"].as_u64().unwrap() + 1).into();
+        position["file"] = file_and_folder(&second).into();
+        std::fs::write(wal_pos_path_for(&second), position.to_string()).unwrap();
+        let both = [("acme".to_string(), first), ("acme".to_string(), second.clone())];
+        assert_eq!(pool_for(&dir, &store, vec![]).who_keeps("app/t/acme", &both, &HashSet::new()), Some(second));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first customer's file is deleted, or the server starts again, or both. Two people's rows would be mixed up in one backup.
+    #[test]
+    fn a_second_file_never_gets_the_place_of_the_first_one_by_itself() {
+        let pairs = [["Acme.sqlite", "acme.sqlite3"], ["acme.db", "ACME.sqlite"], ["acme/main.sqlite3", "ACME.sqlite"]];
+        for ([first, second], in_a_state_dir) in pairs.into_iter().flat_map(|pair| [(pair, false), (pair, true)]) {
+            let (dir, store) = tenants_with(&[first]);
+            let pool = |dbs| {
+                let mut config = pool_for(&dir, &store, dbs).config;
+                config.replicator.position_dir = in_a_state_dir.then(|| dir.with_extension("state"));
+                WalReplicatorPool::new(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, None, config)
+            };
+            let what = format!("{first}, {second}, state dir: {in_a_state_dir}");
+            let firsts = [("app/t/acme".to_string(), first.to_string())];
+            let mut running = pool(vec![]);
+            running.sync_pass();
+            add_tenant(&dir, second);
+            running.sync_pass();
+            // Both write, so the times and sizes of the files say nothing any more. The next start only has its notes.
+            for file in [first, second] {
+                Connection::open(dir.join(file)).unwrap().execute_batch("CREATE TABLE more (v); PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            }
+            for mut pool in [pool(vec![]), pool(vec![])] {
+                assert!(pool.sync_pass().iter().all(Result::is_ok), "{what}");
+                assert_eq!((pool.left_out, backed_up(&dir, &store)), (1, firsts.to_vec()), "{what}");
+            }
+            std::fs::remove_file(dir.join(first)).unwrap();
+            for (mut pool, passes) in [(running, 3), (pool(vec![]), 2)] {
+                (0..passes).for_each(|_| drop(pool.sync_pass()));
+                assert_eq!((pool.left_out, pool.replicators.len(), backed_up(&dir, &store)), (1, 0, firsts.to_vec()), "{what}");
+            }
+            let why = pool(vec![]).who_keeps("app/t/acme", &[("acme".into(), dir.join(second))], &HashSet::new());
+            assert_eq!(why, None, "{what}");
+            assert_eq!(beside_real_file(&dir.join(second), "-litebucket-left-out").exists(), !in_a_state_dir, "{what}");
+            // The note is about this place, and not about any other.
+            let mut elsewhere = pool(vec![]);
+            elsewhere.config.prefix_root = "another".into();
+            elsewhere.sync_pass();
+            assert_eq!((elsewhere.left_out, elsewhere.replicators.len()), (0, 1), "{what}");
+            store.list_prefix("another/").unwrap().iter().for_each(|object| store.delete_object(&object.key).unwrap());
+            // A place of its own, as the line says. And the first one may come back.
+            let own = ReplicateDbTarget { path: dir.join(second), prefix: "app/t/second".into(), tenant_key_id: None };
+            add_tenant(&dir, first);
+            let mut both = pool(vec![own]);
+            assert!(both.sync_pass().iter().all(Result::is_ok), "{what}");
+            assert_eq!((both.left_out, backed_up(&dir, &store).len()), (0, 2), "{what}");
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(dir.with_extension("state"));
+        }
+    }
+
+    /// A folder that can't be written to. As long as the replicator runs, it knows by itself.
+    #[test]
+    fn a_second_file_never_gets_the_place_although_that_could_not_be_noted() {
+        let (dir, store) = tenants_with(&["Acme.sqlite"]);
+        let no_folder = dir.with_extension("file");
+        std::fs::write(&no_folder, "").unwrap();
+        let mut config = pool_for(&dir, &store, vec![]).config;
+        config.replicator.position_dir = Some(no_folder.clone());
+        let mut running = WalReplicatorPool::new(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, None, config);
+        running.sync_pass();
+        add_tenant(&dir, "acme.sqlite3");
+        running.sync_pass();
+        std::fs::remove_file(dir.join("Acme.sqlite")).unwrap();
+        (0..3).for_each(|_| drop(running.sync_pass()));
+        assert_eq!((running.left_out, backed_up(&dir, &store)), (1, vec![("app/t/acme".to_string(), "Acme.sqlite".to_string())]));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&no_folder);
+    }
+
+    /// In a state dir, both files have the same position. Older releases didn't note whose it is, but its size and time say so.
+    #[test]
+    fn a_position_in_a_state_dir_says_whose_it_is() {
+        for (first, second) in [("Acme.sqlite", "acme.sqlite3"), ("acme.sqlite3", "Acme.sqlite")] {
+            for noted_by_an_older_release in [false, true] {
+                let (dir, store) = tenants_with(&[first]);
+                let state = dir.with_extension("state");
+                let start = || {
+                    let mut config = pool_for(&dir, &store, vec![]).config;
+                    config.replicator.position_dir = Some(state.clone());
+                    WalReplicatorPool::new(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, None, config)
+                };
+                let mut before = start();
+                before.sync_pass();
+                let noted = before.replicators["app/t/acme"].position_file_path();
+                drop(before);
+                if noted_by_an_older_release {
+                    let mut position: serde_json::Value = serde_json::from_slice(&std::fs::read(&noted).unwrap()).unwrap();
+                    position.as_object_mut().unwrap().remove("file").unwrap();
+                    std::fs::write(&noted, position.to_string()).unwrap();
+                }
+                add_tenant(&dir, second);
+                start().sync_pass();
+                assert_eq!(backed_up(&dir, &store), [("app/t/acme".to_string(), first.to_string())], "older: {noted_by_an_older_release}");
+                let _ = std::fs::remove_dir_all(&dir);
+                let _ = std::fs::remove_dir_all(&state);
+            }
+        }
+    }
+
+    /// `--db` ends a path at the first `=`, so an example with one wouldn't work. A line break must not begin a new line.
+    #[test]
+    fn a_line_for_an_odd_name_gives_advice_that_works() {
+        let files = ["a=b c.sqlite3", "a,b.sqlite3", "a\nb.sqlite3", "Acme7/Acme7.sqlite3", "BETA.SQLITE3"];
+        let (dir, store) = tenants_with(&files);
+        let mut pool = pool_for(&dir, &store, vec![]);
+        pool.sync_pass();
+        assert_eq!((pool.left_out, pool.replicators.len()), (3, 2), "a folder may have a database of the same name");
+        assert!(["acme7", "beta"].iter().all(|name| pool.replicators.contains_key(&format!("app/t/{name}"))));
+        for line in lines(&pool_for(&dir, &store, vec![]), &dir) {
+            assert!(line.contains("place of its own in `dbs` in your code, for example app/t/a-b") && !line.contains(['\n']) && !line.contains("--db"), "{line}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whoever leaves out a cache on purpose reads one line, and `--once` still ends with 0.
+    #[test]
+    fn other_databases_in_the_folder_of_a_tenant_are_named_in_one_line() {
+        let (dir, store) = tenants_with(&["acme/main.sqlite3", "acme/queue.sqlite3", "acme/cache.db", "beta/main.sqlite3", "beta/x/deeper.sqlite3"]);
+        std::fs::write(dir.join("beta/empty.sqlite3"), "").unwrap();
+        let mut pool = pool_for(&dir, &store, vec![]);
+        pool.sync_pass();
+        assert_eq!((pool.snapshot().active_databases, pool.snapshot().databases_left_out), (2, 0));
+        assert_eq!(pool.said_left_out, HashSet::from([dir.join("acme")]));
+        let beside = look_for_tenants(&dir).beside;
+        let line = pool_for(&dir, &store, vec![]).what_is_beside(&beside).unwrap();
+        let both = format!("These are not: {}, {}. If", dir.join("acme/cache.db").display(), dir.join("acme/queue.sqlite3").display());
+        assert!(line.contains(&both), "{line}");
+        assert_eq!(pool.what_is_beside(&[]), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_folder_is_named() {
+        let (dir, store) = tenants_with(&["beta.sqlite3"]);
+        let elsewhere = dir.with_extension("elsewhere");
+        ["epsilon.sqlite3", "zeta/main.sqlite3"].iter().for_each(|file| add_tenant(&elsewhere, file));
+        for link in ["epsilon.sqlite3", "zeta"] {
+            std::os::unix::fs::symlink(elsewhere.join(link), dir.join(link)).unwrap();
+        }
+        std::os::unix::fs::symlink(elsewhere.join("nothing"), dir.join("nowhere.sqlite3")).unwrap();
+        // Whoever followed a line for this one would have two backups of the same file.
+        std::os::unix::fs::symlink("beta.sqlite3", dir.join("theta.sqlite3")).unwrap();
+        std::fs::write(dir.join("Not A Database.db"), "something else").unwrap();
+        let mut pool = pool_for(&dir, &store, vec![]);
+        pool.sync_pass();
+        assert_eq!((pool.snapshot().active_databases, pool.snapshot().databases_left_out), (1, 2));
+        assert_eq!(pool.said_left_out, HashSet::from(["epsilon.sqlite3", "zeta/main.sqlite3"].map(|file| dir.join(file))));
+        let said = lines(&pool_for(&dir, &store, vec![]), &dir);
+        let said: Vec<_> = said.iter().filter(|line| line.contains("epsilon") || line.contains("zeta")).collect();
+        // The same two with places of their own, named by a path that leads through another link.
+        let by_a_link = dir.with_extension("link");
+        std::os::unix::fs::symlink(&dir, &by_a_link).unwrap();
+        let dbs = ["epsilon.sqlite3", "zeta/main.sqlite3"].iter().enumerate().map(|(n, file)| {
+            ReplicateDbTarget { path: by_a_link.join(file), prefix: format!("app/t/own-{n}"), tenant_key_id: None }
+        });
+        let mut own = pool_for(&dir, &store, dbs.collect());
+        own.sync_pass();
+        assert_eq!((own.left_out, own.replicators.len()), (0, 3));
+        std::fs::remove_file(&by_a_link).unwrap();
+        assert!(said.len() == 2 && said.iter().all(|line| line.contains(": it is a link, and in this folder links aren't followed.")), "{said:#?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&elsewhere);
     }
 
     /// `/ready` may not say yes because there is nothing left to look at.

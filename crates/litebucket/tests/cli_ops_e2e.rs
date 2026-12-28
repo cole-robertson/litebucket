@@ -910,6 +910,44 @@ impl Drop for Replicate {
     }
 }
 
+/// A nightly `--once` said OK although a customer had no backup. With many customers that have an entry of their own, it took too long.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_replicate_names_the_customers_without_a_backup() {
+    let s3 = MockS3::default();
+    let (addr, _srv) = s3.clone().start().await;
+    let tmp = TempDirGuard::new("replicate-left-out");
+    let tenants = tmp.path().join("tenants");
+    std::fs::create_dir(&tenants).unwrap();
+    let make = |name: &str| {
+        let path = tenants.join(name);
+        rusqlite::Connection::open(&path).unwrap().execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (v); INSERT INTO t VALUES (1)").unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let run = |dbs: &[String]| {
+        let mut cmd = cli_cmd(&format!("http://{addr}"));
+        cmd.args(["replicate", "--once", "--prefix-root", "app", "--tenants-dir"]).arg(&tenants).args(dbs.iter().flat_map(|db| ["--db", db]));
+        let out = cmd.output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let is_there = |prefix: &str| s3.objects.lock().unwrap().keys().any(|key| key.contains(&format!("{prefix}/ltx/")));
+    make("acme.sqlite3");
+    std::fs::create_dir(tenants.join("beta")).unwrap();
+    let cache = ["beta/main.sqlite3", "beta/cache.sqlite3"].map(make)[1].clone();
+    let (code, said) = run(&[]);
+    assert!(code == Some(0) && is_there("app/acme") && is_there("app/beta") && !said.contains("NO BACKUP"), "{said}");
+    assert!(said.contains(&format!("These are not: {cache}.")), "{said}");
+
+    let [dotted, second] = ["shop.example.com.sqlite3", "ACME.sqlite"].map(make);
+    let (code, said) = run(&[]);
+    assert_eq!((code, said.matches("NO BACKUP of ").count()), (Some(1), 2), "{said}");
+    // What the lines say, typed in.
+    let example = |path: &str| said.split_once(&format!("for example {path}=")).unwrap().1.split_once(':').unwrap().0.to_string();
+    let own = [&dotted, &second].map(|path| format!("{path}={}", example(path)));
+    let (code, said) = run(&own);
+    assert!(code == Some(0) && !said.contains("NO BACKUP"), "{said}");
+    assert!(own.iter().all(|db| is_there(db.rsplit_once('=').unwrap().1)), "{own:?}");
+}
+
 /// Capistrano's `linked_files`: each release has a folder of its own, with a link to the one database.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

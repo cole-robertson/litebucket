@@ -558,6 +558,7 @@ struct ReplicateFfiStatus {
     waiting_for_lock: bool,
     finished: bool,
     active_databases: usize,
+    databases_left_out: usize,
     fenced_prefixes: Vec<String>,
     total_syncs: u64,
     total_checkpoints: u64,
@@ -757,6 +758,7 @@ unsafe fn replicate_start_here(
         waiting_for_lock: true,
         finished: false,
         active_databases: 0,
+        databases_left_out: 0,
         fenced_prefixes: Vec::new(),
         total_syncs: 0,
         total_checkpoints: 0,
@@ -983,6 +985,7 @@ unsafe fn replicate_start_here(
                 }
                 let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
                 st.active_databases = snap.active_databases;
+                st.databases_left_out = snap.databases_left_out;
                 st.fenced_prefixes = snap.fenced_prefixes;
                 st.total_syncs = snap.total_syncs;
                 st.total_checkpoints = snap.total_checkpoints;

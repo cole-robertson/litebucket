@@ -271,6 +271,15 @@ LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=$OLD_KEK LITEBUCKET_ENCRYPTION_KEY=$NEW_KEK \
   litebucket rekey --prefix prod/main --envelope --kek-id kms-v2
 ```
 
+**Customers without a backup:** in the bucket, the name of a customer can only have small letters, digits, `-` and `_`, 63 at most. So `storage/tenants/Acme.sqlite3` is in `litebucket/tenants/acme`, and `shop.example.com.sqlite3` has no place. Nor has a link, or the second one of two files with the same place, such as `Acme.sqlite3` next to `acme.sqlite3`. That one doesn't get the place by itself later either, also if the first file is deleted. For each such file, stderr says `NO BACKUP of …` with the reason, `--once` ends with 1, and `litebucket_wal_databases_left_out` in `/metrics` counts them. In a customer's folder, only one database is backed up. If there are more, stderr names them once, and `--once` still ends with 0, because that can be on purpose. Give each a place of its own, **and name everything else that's backed up now as well, with the place it has now.** Otherwise, the others lose their backup:
+
+```bash
+litebucket replicate --lock-file storage/litebucket.lock \
+  --tenants-dir storage/tenants --prefix-root litebucket/tenants \
+  --db storage/production.sqlite3=litebucket/production \
+  --db storage/tenants/shop.example.com.sqlite3=litebucket/tenants/shop-example-com
+```
+
 > **How far back a restore reaches:** through the whole retention period: `LITEBUCKET_RETAIN_HOURS` (7 days by default) with `replicate`, and the last 32 commits in the Cloud VFS unless you set more. Older commits are merged into one point per 5 minutes, and later into one per hour. `litebucket history` lists what is left. In batched mode, the time of a commit is the time of its upload, so `--at` with the moment right after a commit can give the state before it. A listed point can go away a moment later, when a cleanup merges it with its neighbours. Then the restore stops with an error that names the last point before it. After an upgrade from v0.8.1 or older, the period fills up from then on: what the older version has deleted doesn't come back. If an older version writes to the bucket again, it shortens the period again. For states older than that, keep copies made with `litebucket pull`.
 
 > **Before you run `gc-branches`:** Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and `gc-branches` deletes them when it runs out. Read `litebucket gc-branches --dry-run` before every real run, and run `litebucket ttl --prefix <clone> --clear` on each clone you want to keep. Stop the apps that have it open first, and start them again afterwards: up to v0.8.0, an app that is running writes the old TTL back.
