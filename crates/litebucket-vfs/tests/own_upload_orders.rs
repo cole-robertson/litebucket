@@ -502,13 +502,12 @@ fn the_last_upload_of_a_killed_owner_is_still_on_its_way() {
                     let to_b = Node::new(&bucket, "b");
                     let b = open(&to_b, None);
                     to_b.rule("put", ltx(n + 2 + landed), 1, Act::Late);
-                    let _ = insert(b.conn(), "b0");
-                    if landed == 1 {
-                        let _ = insert(b.conn(), "b0"); // the first try only loads
-                        insert(b.conn(), "b1").unwrap();
-                        b.flush().unwrap_err();
+                    // The first try only loads. Then each commit uploads itself, because A was there just now, until one gets no answer.
+                    for _ in 0..5 {
+                        if bucket.late.lock().unwrap().is_empty() {
+                            let _ = insert(b.conn(), "b");
+                        }
                     }
-                    let _ = insert(b.conn(), "b0");
                     assert_eq!(bucket.late.lock().unwrap().len(), 1, "B has one upload on its way");
                     std::mem::forget(b); // killed
                     lease_runs_out();

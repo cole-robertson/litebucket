@@ -850,6 +850,23 @@ fn only_commits_that_said_ok_keep_the_lease_from_others() {
     }
 }
 
+/// The owner before was killed, and its last upload can still land. That doesn't end with the ten seconds: only once a commit of ours has the
+/// number, nobody else's can get it any more.
+#[test]
+fn after_a_takeover_the_first_commit_is_uploaded_however_late_it_comes() {
+    let (store, db, inner) = owner_with_a_waiting_commit();
+    db.flush().unwrap();
+    store.change(|lease| (lease.owner, lease.epoch, lease.expires_at_ms) = ("other".into(), lease.epoch + 1, now() - 1));
+    inner.lock().lease_held_until = None;
+    db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+    db.conn().execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+    for (row, uploads_itself) in [(2, true), (3, false)] {
+        inner.lock().lease_shared_at = None;
+        assert!(insert(&db, row));
+        assert_eq!(stored(&store).contains(&row), uploads_itself, "row {row}");
+    }
+}
+
 /// How long an app hears OK from memory while nothing gets through. It doesn't matter whether an upload has failed or has no answer yet.
 #[test]
 fn how_long_commits_say_ok_without_uploads() {
