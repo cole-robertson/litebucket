@@ -127,6 +127,7 @@ fn seed() -> Arc<Bucket> {
     sql(&b, BR, "INSERT INTO t VALUES (3, 'branch')");
     let r = clone_sqlite_prefix_with_store(b.clone(), BR, CLONE, None, None, false, None).unwrap();
     assert!(r.zero_copy, "the slow way never copied a TTL");
+    assert_eq!(manifest(&b, CLONE).parent_prefixes, [""; 0], "it has copies of all pieces, and needs nothing of the branch's parent");
     b
 }
 

@@ -966,10 +966,6 @@ fn zero_download_copy_object_clone_and_inspect() {
             .unwrap();
     }
     db.compact_and_gc().expect("compact multi-chunk");
-    // One more uncompacted incremental commit after snapshot
-    db.conn()
-        .execute("INSERT INTO docs (body) VALUES ('tail-delta-row');", [])
-        .unwrap();
     drop(db);
 
     // Inspect prod/big before cloning
@@ -980,7 +976,7 @@ fn zero_download_copy_object_clone_and_inspect() {
     .expect("inspect prod/big");
     assert!(info.chunk_count >= 3, "expected >=3 chunks, got {}", info.chunk_count);
     assert!(info.encrypted);
-    assert_eq!(info.uncompacted_ltx_count, 1);
+    assert_eq!(info.uncompacted_ltx_count, 0);
 
     // Reset counters and run zero-download clone (no redaction, no pin_txid)
     let down_before = store.bytes_down.load(Ordering::Relaxed);
@@ -998,16 +994,16 @@ fn zero_download_copy_object_clone_and_inspect() {
     assert!(rep.zero_copy, "expected server-side CopyObject zero_copy=true");
     let copies_used = store.copies.load(Ordering::Relaxed) - copies_before;
     assert!(
-        copies_used > info.chunk_count as u64,
-        "expected CopyObject for all chunks + tail LTX, got {copies_used}"
+        copies_used == info.chunk_count as u64,
+        "expected CopyObject for all chunks, got {copies_used}"
     );
     let bytes_downloaded = store.bytes_down.load(Ordering::Relaxed) - down_before;
     assert!(
-        bytes_downloaded < 4096,
-        "zero-copy clone should only read tiny manifest.json, downloaded {bytes_downloaded} bytes"
+        bytes_downloaded < 16 * 1024,
+        "zero-copy clone should only read manifests and headers, downloaded {bytes_downloaded} bytes"
     );
 
-    // Open staging/big-clone cold and verify all 81 rows + integrity_check!
+    // Open staging/big-clone cold and verify all 80 rows + integrity_check!
     let mut dst_opts = S3VfsOptions::new("staging/big-clone");
     dst_opts.encryption_key = Some(key);
     let dst = S3SqliteDb::open_with_store(
@@ -1019,7 +1015,7 @@ fn zero_download_copy_object_clone_and_inspect() {
         .conn()
         .query_row("SELECT COUNT(*) FROM docs;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(cnt, 81);
+    assert_eq!(cnt, 80);
     let check: String = dst
         .conn()
         .query_row("PRAGMA integrity_check;", [], |r| r.get(0))

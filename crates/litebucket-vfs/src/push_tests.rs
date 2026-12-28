@@ -754,6 +754,8 @@ fn a_forced_redacted_clone_is_fine_over_every_kind_of_file() {
     for level in ["l1", "l2"] {
         b.store(&format!("staging/ltx/{txid}-{level}-{txid}.ltx"), frame.to_vec()).unwrap();
     }
+    let (pack, _) = b.objects.read()[&b.keys("prod/snapshots/boot-").pop().unwrap()].clone();
+    b.store("staging/snapshots/boot-0000000000000001-0123456789ab.lbp", pack.to_vec()).unwrap();
     // A cleanup that died has left its list. That holds names, no data, and nothing ever deletes it.
     let list = format!("staging/snapshots/.retiring/{}", uuid::Uuid::new_v4());
     b.store(&list, serde_json::to_vec(&b.keys("staging/snapshots/c")).unwrap()).unwrap();

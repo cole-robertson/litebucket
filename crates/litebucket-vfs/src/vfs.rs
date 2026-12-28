@@ -8957,7 +8957,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         let key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
         let empty_manifest = nothing_there(client.as_ref(), &prefix_slash)?;
         if encryption_key.is_some() && empty_manifest.is_none() {
-            put_empty_manifest(client.as_ref(), &prefix_slash, page_size as u32, chunk_pages)?;
+            put_empty_manifest(client.as_ref(), &prefix_slash, page_size as u32, chunk_pages, None)?;
         }
         match client.put_if_none_match(&key, ltx_bytes) {
             Ok(_) => {}
@@ -9210,7 +9210,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             // Only now: the upload may have taken minutes, and until then the name stays free.
             if encryption_key.is_some() && empty_manifest.is_none() {
                 empty_manifest =
-                    Some(put_empty_manifest(client.as_ref(), &prefix_slash, page_size as u32, chunk_pages)?);
+                    Some(put_empty_manifest(client.as_ref(), &prefix_slash, page_size as u32, chunk_pages, None)?);
             }
             match client.put_if_none_match(&ltx_key, ltx_bytes) {
                 Ok(_) => {}
@@ -9259,7 +9259,7 @@ fn first_commit_counts(s3: &dyn BlockingObjectStore, ps: &str, tag: u64) -> Resu
 
 /// Refuses if there is a database, also one whose first commits were cleaned up. Returns the ETag of a manifest
 /// from [`put_empty_manifest`] that has no commit yet: its `push` has failed, and this one goes on from there.
-fn nothing_there(s3: &dyn BlockingObjectStore, ps: &str) -> Result<Option<String>, VfsError> {
+pub(crate) fn nothing_there(s3: &dyn BlockingObjectStore, ps: &str) -> Result<Option<String>, VfsError> {
     let empty_manifest = match s3.get_object(&format!("{ps}manifest.json")) {
         Ok(obj) => match serde_json::from_slice::<SnapshotManifest>(&obj.body) {
             Ok(m) if m.snapshot_txid == 0 && m.wrapped_dek.is_none() => Some(obj.etag),
@@ -9278,13 +9278,15 @@ fn nothing_there(s3: &dyn BlockingObjectStore, ps: &str) -> Result<Option<String
 /// saves the key of a new database, before it uploads its commit: whoever comes second finds out while nothing is
 /// lost. In the other order, that app could save its key after our look, and nobody could read the pushed commit.
 /// Apps take the same two steps in the same order, see [`settle_first_key`]. Returns the ETag.
-fn put_empty_manifest(
+/// `clone` copies the pages as they are, so it brings their key.
+pub(crate) fn put_empty_manifest(
     s3: &dyn BlockingObjectStore,
     ps: &str,
     page_size: u32,
     chunk_pages: u32,
+    wrapped_dek: Option<WrappedDek>,
 ) -> Result<String, VfsError> {
-    let empty = manifest_without_commits(page_size, chunk_pages, None);
+    let empty = manifest_without_commits(page_size, chunk_pages, wrapped_dek);
     match s3.put_if_none_match(&format!("{ps}manifest.json"), serde_json::to_vec(&empty).unwrap()) {
         Ok(etag) => Ok(etag),
         Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
@@ -13654,12 +13656,15 @@ fn release_write_lease(mut g: MutexGuard<'_, DbInner>) {
         )
     };
     drop(g);
-    if !held {
-        return;
+    if held {
+        give_lease_back(s3.as_ref(), &lock_key, &node_id, epoch, in_doubt);
     }
+}
+
+fn give_lease_back(s3: &dyn BlockingObjectStore, lock_key: &str, node_id: &str, epoch: u64, in_doubt: bool) {
     let started = Instant::now();
     for _ in 0..RENEWAL_TRIES {
-        let Ok(obj) = s3.get_object(&lock_key) else { return };
+        let Ok(obj) = s3.get_object(lock_key) else { return };
         let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body) else { return };
         // With another epoch, a transaction has claimed the lease again since, and needs it.
         if rec.owner != node_id || rec.epoch != epoch {
@@ -13667,7 +13672,7 @@ fn release_write_lease(mut g: MutexGuard<'_, DbInner>) {
         }
         // In doubt: let it expire under our name, so the next owner sees an unclean takeover.
         let has_yield = rec.yield_to.is_some() && !in_doubt;
-        let next_owner = if in_doubt { node_id.clone() } else { rec.yield_to.unwrap_or_default() };
+        let next_owner = if in_doubt { node_id.to_string() } else { rec.yield_to.unwrap_or_default() };
         let now = Utc::now().timestamp_millis();
         let released = WriteLockRecord {
             owner: next_owner,
@@ -13679,13 +13684,43 @@ fn release_write_lease(mut g: MutexGuard<'_, DbInner>) {
             given: has_yield,
             takes_turn: rec.takes_turn && has_yield,
         };
-        match s3.put_if_match(&lock_key, serde_json::to_vec(&released).unwrap(), &obj.etag) {
+        match s3.put_if_match(lock_key, serde_json::to_vec(&released).unwrap(), &obj.etag) {
             // Somebody has written their wish into it meanwhile. Without another try, all of them would wait until it runs out.
             Err(S3Error::PreconditionFailed(_)) => {}
             Err(_) if started.elapsed() < Duration::from_secs(1) => {}
             _ => return,
         }
     }
+}
+
+/// Runs `write` with the write lease of `ps`, for a command that has no database open there. Apps with the lease wait for it as for any
+/// other writer. It lasts `ttl_ms` and isn't renewed. `Fenced`: somebody else has it.
+pub(crate) fn with_write_lease<T>(
+    s3: &Arc<dyn BlockingObjectStore>,
+    ps: &str,
+    ttl_ms: i64,
+    write: impl FnOnce() -> Result<T, VfsError>,
+) -> Result<T, VfsError> {
+    let (lock_key, node_id) = (format!("{ps}write_lock.json"), format!("command-{}", uuid::Uuid::new_v4().simple()));
+    // A claim would ask the owner to hand it over, and we don't wait for that.
+    let taken = match s3.get_object(&lock_key) {
+        Ok(obj) => serde_json::from_slice::<WriteLockRecord>(&obj.body)
+            .is_ok_and(|rec| !rec.owner.is_empty() && rec.expires_at_ms > Utc::now().timestamp_millis()),
+        Err(S3Error::NotFound(_)) => false,
+        Err(e) => return Err(VfsError::S3(e)),
+    };
+    let claimant = Claimant { node_id: &node_id, advertise_addr: None, ttl_ms, last_epoch: 0, insist: false, stuck: false };
+    if taken {
+        return Err(VfsError::Fenced);
+    }
+    let epoch = match try_claim_or_request_yield(s3, &lock_key, claimant, |_| {}) {
+        LeaseClaim::Claimed { epoch, .. } => epoch,
+        LeaseClaim::Busy { .. } => return Err(VfsError::Fenced),
+        LeaseClaim::Error => return Err(VfsError::S3(S3Error::Config(format!("no answer about {lock_key}. Try again")))),
+    };
+    let done = write();
+    give_lease_back(s3.as_ref(), &lock_key, &node_id, epoch, done.is_err());
+    done
 }
 
 /// Acquire (or verify in-RAM ownership of) the distributed `{prefix}/write_lock.json` inside
@@ -15782,9 +15817,25 @@ impl S3SqliteDb {
         self.state.inner.lock().encryption_key.clone()
     }
 
+    /// The pages that have changed since `snapshot`, all of them in memory. `None` if that is more than four chunks (64 MB), or if the
+    /// database isn't built on this snapshot any more.
+    pub(crate) fn changes_since(&self, snapshot: &SnapshotManifest) -> Result<Option<BTreeMap<u32, Vec<u8>>>, VfsError> {
+        let g = self.state.inner.lock();
+        let changed = g.page_index.overlay_pgnos();
+        if changed.len() > 4 * g.snapshot_chunk_pages as usize
+            || !g.page_index.chunks().iter().map(|c| &c.key).eq(snapshot.chunks.iter().map(|c| &c.key))
+        {
+            return Ok(None);
+        }
+        let pages = fetch_pages(g.s3.as_ref(), &g.page_index, g.page_size, g.encryption_key.as_ref(), false, changed, 8)?;
+        Ok(Some(pages.into_iter().collect()))
+    }
+
     /// Stream this database's state into immutable 16 MB snapshot chunks at `next_txid`
     /// without buffering the entire DB in RAM (used for large-DB in-place PITR restore).
-    pub(crate) fn stream_snapshot_to_txid(&self, next_txid: u64) -> Result<SnapshotManifest, VfsError> {
+    /// They go into the database `ps`: `clone` gives another one. Chunks that haven't changed since the last
+    /// snapshot are not written, and still have their old names.
+    pub(crate) fn stream_snapshot_to(&self, ps: &str, next_txid: u64) -> Result<SnapshotManifest, VfsError> {
         let mut g = self.state.inner.lock();
         // Every app that starts later downloads these at once. The check has read all pages, so its large cache says nothing about
         // the app: no more of them than the usual cache holds.
@@ -15797,7 +15848,7 @@ impl S3SqliteDb {
         let (manifest, _) = build_chunked_manifest_and_upload(
             g.s3.as_ref(),
             &g.s3_bucket,
-            &g.prefix_slash(),
+            ps,
             g.page_size,
             g.commit_pages,
             next_txid,

@@ -32,9 +32,9 @@ use crate::restore_base::{self, Bases, Runs};
 use crate::vfs::{FrameState, frame_states};
 use crate::vfs::{
     BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, PushOptions, S3SqliteDb, S3VfsOptions, SnapshotManifest,
-    VfsError, VfsStats, branch_pin_object_key, check_follows, commit_version, fetch_ltx_headers_batch_pub, new_life,
+    VfsError, VfsStats, branch_pin_object_key, commit_version, fetch_ltx_headers_batch_pub, new_life, nothing_there,
     open_existing_local_sqlite, parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_fork,
-    release_retired_branch_pins, txid_in_name, validate_snapshot_manifest,
+    put_empty_manifest, release_retired_branch_pins, txid_in_name, validate_snapshot_manifest, with_write_lease,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +56,7 @@ pub struct CloneReport {
     pub source_txid: u64,
     pub source_timestamp_iso: Option<String>,
     pub redacted: bool,
+    /// The bucket has copied the pieces itself, or those without changes since the last snapshot if there are many.
     pub zero_copy: bool,
     #[serde(default)]
     pub virtual_branch: bool,
@@ -750,6 +751,124 @@ pub fn clone_sqlite_prefix_with_store(
     )
 }
 
+/// Copies a database to a name where nothing is, inside the bucket. The pieces go first, under names that nobody else has, and count for
+/// nobody. Commit 1 has them, as of the source's last snapshot. S3 creates it only once: if an app creates a database there meanwhile, one
+/// of them finds out. Commit 2 follows at once, with everything that has changed since. If that is too much for one commit, the pieces with
+/// changes are written anew, and commit 1 has it all.
+fn clone_in_bucket(
+    store: &Arc<dyn BlockingObjectStore>,
+    (from_prefix, src_ps): (&str, &str),
+    (to_prefix, dst_ps): (&str, &str),
+    snapshot: &SnapshotManifest,
+    (key, wrapped_dek): (Option<EncryptionKey>, Option<crate::crypto::WrappedDek>),
+    mut empty: Option<String>,
+) -> Result<CloneReport, VfsError> {
+    let mut opts = S3VfsOptions::new(from_prefix);
+    opts.sync_mode = crate::vfs::SyncMode::Strict;
+    opts.encryption_key = key;
+    opts.disk_cache_bytes = 0;
+    opts.warmup_mode = crate::vfs::WarmupMode::Off;
+    opts.snapshot_chunk_pages = snapshot.chunk_pages;
+    let src = S3SqliteDb::open_with_store(Arc::clone(store), opts)?;
+    let (source_txid, commit_pages, data_key) = (src.current_txid(), src.commit_pages_count(), src.data_key());
+    let (mut manifest, changes) = match src.changes_since(snapshot)? {
+        Some(changes) => (snapshot.clone(), changes),
+        None => (src.stream_snapshot_to(dst_ps, 1)?, BTreeMap::new()),
+    };
+    drop(src);
+    for c in &mut manifest.chunks {
+        if database_of(&c.key) != Some(dst_ps) {
+            let key = format!("{dst_ps}snapshots/c{:08x}-{:016x}-{}.ltx", c.chunk_idx, 1, &uuid::Uuid::new_v4().simple().to_string()[..12]);
+            store.copy_object(&c.key, &key)?;
+            c.key = key;
+        }
+    }
+    manifest.snapshot_txid = 1;
+    // Without any, the source has been deleted meanwhile, and that is noticed below.
+    manifest.snapshot_key = manifest.chunks.first().map(|c| c.key.clone()).unwrap_or_default();
+    manifest.boot_pack_key.take_if(|key| database_of(key) != Some(dst_ps)); // the source's only opens with its txid
+    manifest.wrapped_dek = wrapped_dek;
+    manifest.parent_prefixes.clear();
+    // A clone lives on when the branch it was made from expires. It keeps the fork fields:
+    // without them it could not be merged into the branch's parent.
+    manifest.expires_at_ms = None;
+    manifest.fork_parent_prefix = snapshot.fork_parent_prefix.clone();
+    manifest.fork_txid = snapshot.fork_txid;
+    manifest.life = new_life();
+    manifest.last_ltx = None;
+
+    let (json, pieces) = (serde_json::to_vec(&manifest).unwrap(), written_for(&manifest));
+    let first = encode_chunk_commit_ltx(manifest.page_size, manifest.commit_pages, 1, manifest.updated_at_ms, &json);
+    let now = Utc::now().timestamp_millis();
+    let second = encode_ltx_with_key(LTX_FLAG_INCREMENTAL, manifest.page_size, commit_pages, 2, 2, now, &changes, data_key.as_ref())?;
+    let bytes_uploaded = first.len() + second.len() + json.len();
+    if !same_life(Some(snapshot), read_manifest(store.as_ref(), src_ps)?.as_ref()) {
+        let _ = store.delete_objects(&pieces);
+        return Err(deleted_meanwhile(src_ps));
+    }
+    let begin = || {
+        match (&empty, &manifest.wrapped_dek) {
+            (None, dek) if data_key.is_some() => {
+                empty = Some(put_empty_manifest(store.as_ref(), dst_ps, manifest.page_size, manifest.chunk_pages, dek.clone())?);
+            }
+            (Some(_), Some(_)) => return Err(VfsError::Fenced), // somebody has settled on another key
+            _ => {}
+        }
+        commit_version(store.as_ref(), dst_ps, 1, first, Some(&manifest), &pieces, "")
+    };
+    let go_on = |second| {
+        commit_version(store.as_ref(), dst_ps, 2, second, None, &[], "").map_err(|e| {
+            let as_of = format_ts_iso(manifest.updated_at_ms);
+            VfsError::S3(S3Error::Config(match e {
+                VfsError::S3(S3Error::PreconditionFailed(_)) => format!(
+                    "somebody else has written to '{to_prefix}' while it was cloned. It now has the state of '{from_prefix}' of {as_of}, and what they have written since. Nothing was lost. Clone to another name"
+                ),
+                e => format!(
+                    "'{to_prefix}' may only have the state of '{from_prefix}' of {as_of}, without the changes since then ({e}). Clone to another name"
+                ),
+            }))
+        })
+    };
+    // Between the two commits, an app in batched mode could say OK for a row that then finds no place any more. It needs the lease for that.
+    let done = if changes.is_empty() {
+        begin()
+    } else {
+        with_write_lease(store, dst_ps, 4_000 + second.len() as i64 / 1_000, || begin().and_then(|_| go_on(second)))
+    };
+    done.map_err(|e| match e {
+        VfsError::Fenced | VfsError::S3(S3Error::PreconditionFailed(_)) => {
+            let _ = store.delete_objects(&pieces);
+            somebody_was_faster(to_prefix)
+        }
+        e => e,
+    })?;
+    // Everything is in the commits already, and an app may have written on and compacted.
+    let mkey = format!("{dst_ps}manifest.json");
+    let _ = match empty {
+        Some(etag) => store.put_if_match(&mkey, json, &etag),
+        None => store.put_if_none_match(&mkey, json),
+    };
+    Ok(CloneReport {
+        source_prefix: from_prefix.to_string(),
+        dest_prefix: to_prefix.to_string(),
+        source_txid,
+        source_timestamp_iso: Some(format_ts_iso(snapshot.updated_at_ms)),
+        redacted: false,
+        zero_copy: true,
+        virtual_branch: false,
+        commit_pages,
+        bytes_uploaded,
+        dest_txid: 1 + u64::from(!changes.is_empty()),
+        integrity_check: "ok".into(),
+    })
+}
+
+fn somebody_was_faster(to_prefix: &str) -> VfsError {
+    VfsError::S3(S3Error::Config(format!(
+        "somebody has created a database at '{to_prefix}' while the copy was made, or is about to. It was not changed. Try again, or clone to another name"
+    )))
+}
+
 /// Clone `from_prefix` to `to_prefix` using distinct source and destination [`EncryptionKey`]s
 /// (for example when cloning across tenants with per-tenant HKDF keys).
 ///
@@ -778,162 +897,38 @@ pub fn clone_sqlite_prefix_with_store_keys(
     }
     let has_redact = redact_sql.map(|s| !s.trim().is_empty()).unwrap_or(false);
 
+    // A manifest without commits is what an encrypted copy leaves if it dies right before its commit.
+    let empty = match nothing_there(store.as_ref(), &dst_ps) {
+        Ok(empty) => Some(empty),
+        Err(VfsError::Fenced) if force => None,
+        Err(VfsError::Fenced) => {
+            return Err(VfsError::S3(S3Error::Config(format!(
+                "destination prefix '{to_prefix}' already exists. If a clone to this name has broken off, it can be older than its source. --force replaces it, with all its rows"
+            ))));
+        }
+        Err(e) => return Err(e),
+    };
+
     // The source's manifest, if the clone gets all that is in there now.
     let mut whole = None;
-    // Zero-download server-side S3 `CopyObject` fast path:
-    // When cloning live head without SQL redaction, with identical source & destination keys,
-    // and the source has a chunked `manifest.json`, copy immutable chunks + any tail LTX objects
-    // directly inside S3/R2 (0 bytes downloaded!).
     if !has_redact && pin_txid.is_none() && same_key
         && let Ok(m_obj) = store.get_object(&format!("{src_ps}manifest.json"))
         && let Ok(src_manifest) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body)
         && validate_snapshot_manifest(&src_manifest, &src_ps, src_encryption_key.is_some()).is_ok()
     {
-        let all_chunks_encrypted = !src_manifest.chunks.is_empty()
-            && src_manifest.chunks.iter().all(|c| c.encrypted);
-        let any_chunk_encrypted = src_manifest.chunks.iter().any(|c| c.encrypted);
-        let uniform_encryption = if src_encryption_key.is_some() {
-            all_chunks_encrypted
-        } else {
-            !any_chunk_encrypted
-        };
-        // Inspect all tail LTX frames BEFORE touching the destination: if ANY tail frame is
-        // `LTX_FLAG_CHUNK_COMMIT` (which embeds `{src_ps}snapshots/...` paths inside its payload)
-        // or has mismatched encryption flags, fall back cleanly to the streaming clone path!
-        let mut tail_objs: Vec<(u64, String)> = Vec::new();
-        let mut tail_compatible = !src_manifest.chunks.is_empty() && uniform_encryption;
-        if tail_compatible {
-            let folder = format!("{src_ps}ltx/");
-            let (src_ltx, others) = own_files_and_others(&folder, store.list_prefix(&folder)?)?;
-            if !others.is_empty() {
-                refuse_a_mix(&store, from_prefix, &src_encryption_key)?;
+        let encrypted = src_encryption_key.is_some();
+        if let Some(empty) = empty
+            && !src_manifest.chunks.is_empty()
+            && src_manifest.chunks.iter().all(|c| c.encrypted == encrypted)
+        {
+            // A wrong key says so here, before anything is copied.
+            let dek = rewrap_dek(&src_manifest, from_prefix, to_prefix, &src_encryption_key, &dst_encryption_key)?;
+            let keys = (src_encryption_key.clone(), dek);
+            match clone_in_bucket(&store, (from_prefix, &src_ps), (to_prefix, &dst_ps), &src_manifest, keys, empty) {
+                // A cleanup of the source was faster. The streaming clone reads it anew.
+                Err(VfsError::S3(S3Error::NotFound(_))) => {}
+                done => return done,
             }
-            for obj in src_ltx {
-                if let Some(t) = parse_txid_from_key_pub(&obj.key)
-                    && t >= src_manifest.snapshot_txid
-                {
-                    tail_objs.push((t, obj.key));
-                }
-            }
-            if !tail_objs.is_empty() {
-                let mut last = src_manifest.snapshot_txid;
-                for (_, key) in &tail_objs {
-                    match store
-                        .get_range(key, 0, (LTX_HEADER_SIZE - 1) as u64)
-                        .ok()
-                        .and_then(|b| LtxHeader::decode(&b).ok())
-                    {
-                        Some(hdr) => {
-                            // A cleanup between our two reads can have deleted commits that this manifest still
-                            // needs. The streaming clone reads both anew, and refuses a source that lacks some.
-                            if hdr.is_chunk_commit()
-                                || hdr.is_encrypted() != src_encryption_key.is_some()
-                                || check_follows(key, &hdr, last).is_err()
-                            {
-                                tail_compatible = false;
-                                break;
-                            }
-                            last = last.max(hdr.max_txid);
-                        }
-                        None => {
-                            tail_compatible = false;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let dst_exists = tail_compatible
-            && (!list_own_files(store.as_ref(), &format!("{dst_ps}ltx/"))?.is_empty()
-                || !list_own_files(store.as_ref(), &format!("{dst_ps}snapshots/"))?.is_empty()
-                || store.get_object(&format!("{dst_ps}manifest.json")).is_ok());
-        if dst_exists && !force {
-            return Err(VfsError::S3(S3Error::Config(format!(
-                "destination prefix '{to_prefix}' already exists (pass --force to overwrite)"
-            ))));
-        }
-        // The commits after the snapshot come first. Once a cleanup has deleted one, a commit that was refused can have its name. Not
-        // while the snapshot is still the same one, and that is asked now: the pieces can take long, and their names are never used twice.
-        let mut copied = Vec::new();
-        let mut head_txid = src_manifest.snapshot_txid;
-        let mut wrapped_dek = None;
-        if tail_compatible && !dst_exists {
-            // A wrong key says so here. What had been copied by then would be in the way of the next try.
-            wrapped_dek = rewrap_dek(&src_manifest, from_prefix, to_prefix, &src_encryption_key, &dst_encryption_key)?;
-            for (t, key) in &tail_objs {
-                let dst_ltx_key = format!("{dst_ps}ltx/{}", key.rsplit('/').next().unwrap_or("frame.ltx"));
-                store.copy_object(key, &dst_ltx_key)?;
-                copied.push(dst_ltx_key);
-                head_txid = head_txid.max(*t);
-            }
-            let now = read_manifest(store.as_ref(), &src_ps)?;
-            if !copied.is_empty() && now.is_none_or(|now| now.snapshot_txid != src_manifest.snapshot_txid) {
-                store.delete_objects(&copied)?;
-                tail_compatible = false; // the streaming clone reads both anew
-            }
-        }
-        // Only use server-side CopyObject when source and destination use the same
-        // uniform encryption state (same key), no tail frame is a CHUNK_COMMIT, and every
-        // chunk is strictly validated inside `{src_ps}snapshots/`. A database that is there is
-        // replaced below, as `push --force` does it: it stays until the new one is complete.
-        if tail_compatible && !dst_exists {
-            // Copy all immutable snapshot chunks server-side inside S3/R2!
-            let mut new_chunks = Vec::with_capacity(src_manifest.chunks.len());
-            for c in &src_manifest.chunks {
-                let fname = c.key.rsplit('/').next().unwrap_or("chunk.ltx");
-                let dst_chunk_key = format!("{dst_ps}snapshots/{fname}");
-                store.copy_object(&c.key, &dst_chunk_key)?;
-                let mut nc = c.clone();
-                nc.key = dst_chunk_key;
-                new_chunks.push(nc);
-            }
-            if !same_life(Some(&src_manifest), read_manifest(store.as_ref(), &src_ps)?.as_ref()) {
-                return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-                    "'{from_prefix}' was deleted or replaced while it was cloned. '{to_prefix}' now holds an unfinished copy. If '{from_prefix}' exists again, run the clone again with --force"
-                ))));
-            }
-            let mut dst_manifest = src_manifest.clone();
-            dst_manifest.wrapped_dek = wrapped_dek;
-            dst_manifest.parent_prefixes.clear();
-            // A clone lives on when the branch it was made from expires. It keeps the fork fields:
-            // without them it could not be merged into the branch's parent.
-            dst_manifest.expires_at_ms = None;
-            dst_manifest.life = new_life();
-            dst_manifest.snapshot_key = new_chunks
-                .first()
-                .map(|c| c.key.clone())
-                .unwrap_or_default();
-            dst_manifest.chunks = new_chunks;
-            // Copy 1-RTT `.lbp` boot pack server-side as well if present (keeping destination
-            // strictly self-contained under `{dst_ps}snapshots/`!).
-            dst_manifest.boot_pack_key = if let Some(ref src_bp) = src_manifest.boot_pack_key {
-                let fname = src_bp.rsplit('/').next().unwrap_or("boot.lbp");
-                let dst_bp = format!("{dst_ps}snapshots/{fname}");
-                if store.copy_object(src_bp, &dst_bp).is_ok() {
-                    Some(dst_bp)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let manifest_bytes = serde_json::to_vec(&dst_manifest).unwrap();
-            let uploaded = manifest_bytes.len();
-            store.put_object(&format!("{dst_ps}manifest.json"), manifest_bytes)?;
-
-            return Ok(CloneReport {
-                source_prefix: from_prefix.to_string(),
-                dest_prefix: to_prefix.to_string(),
-                source_txid: head_txid,
-                source_timestamp_iso: Some(format_ts_iso(src_manifest.updated_at_ms)),
-                redacted: false,
-                zero_copy: true,
-                virtual_branch: false,
-                commit_pages: src_manifest.commit_pages,
-                bytes_uploaded: uploaded,
-                dest_txid: head_txid,
-                integrity_check: "ok".into(),
-            });
         }
         whole = Some(src_manifest);
     }
@@ -976,7 +971,10 @@ pub fn clone_sqlite_prefix_with_store_keys(
     }
 
     let opts = PushOptions { force, encryption_key: dst_encryption_key, ..Default::default() };
-    let push = push_sqlite_file_with_fork(Arc::clone(&store), to_prefix, &tmp_path, opts, fork)?;
+    let push = push_sqlite_file_with_fork(Arc::clone(&store), to_prefix, &tmp_path, opts, fork).map_err(|e| match e {
+        VfsError::Fenced if !force => somebody_was_faster(to_prefix),
+        e => e,
+    })?;
     // Cleanup keeps what it is not sure about. Here that may be the unredacted copy, and so may a file whose name has no
     // txid. Only the list that a cleanup leaves if it dies holds no data, and nothing ever deletes it.
     if force {
@@ -1080,7 +1078,7 @@ pub fn restore_in_place_with_store(
     } else {
         // Large DB (> 16 MB): stream 16 MB chunks directly into immutable snapshot chunks
         // and commit atomically via `LTX_FLAG_CHUNK_COMMIT` + manifest CAS (O(16 MB) peak RAM!).
-        let manifest = old_db.stream_snapshot_to_txid(next_txid)?;
+        let manifest = old_db.stream_snapshot_to(&ps, next_txid)?;
         drop(old_db);
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let ltx_bytes = encode_chunk_commit_ltx(
@@ -4333,7 +4331,7 @@ mod tests {
             ("release_retired_branch_pins", marker),
             ("gc_expired_branches_with_store", marker),
             ("check_not_behind_compacted_snapshot", mine),
-            ("clone_sqlite_prefix_with_store_keys", mine),
+            ("clone_in_bucket", mine),
             ("commit_version", mine),
             ("promote_branch_at", mine),
             ("drop", mine),
@@ -4548,8 +4546,8 @@ mod tests {
         assert_eq!(empty_rep.action, "empty_prefix");
 
         // HIGH-5: `prod/src` now has an `LTX_FLAG_CHUNK_COMMIT` frame at head (written by rekey)!
-        // Cloning it MUST fall back from zero-copy to streaming clone so dst manifest paths belong to `prod/dst`!
-        let cloned = clone_sqlite_prefix_with_store(
+        // The paths in the clone's own one MUST belong to `prod/dst`!
+        clone_sqlite_prefix_with_store(
             Arc::clone(&store),
             "prod/src",
             "prod/dst",
@@ -4559,7 +4557,8 @@ mod tests {
             Some(new_key.clone()),
         )
         .unwrap();
-        assert!(!cloned.zero_copy, "CHUNK_COMMIT tail must fall back from zero-copy");
+        let frame = store.get_object("prod/dst/ltx/0000000000000001.ltx").unwrap().body;
+        assert!(!frame.windows(9).any(|w| w == b"prod/src/"));
         let mut dst_opts = S3VfsOptions::new("prod/dst");
         dst_opts.encryption_key = Some(new_key);
         let dst_db = S3SqliteDb::open_with_store(Arc::clone(&store), dst_opts).unwrap();
