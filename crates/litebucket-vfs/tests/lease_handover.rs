@@ -175,8 +175,8 @@ fn a_claim_that_is_always_too_late() {
     std::thread::scope(|s| {
         let stop = &stop;
         s.spawn(move || {
-            // A lease of a second may be used for 0.4 s, and claiming it takes at least four of these.
-            DELAY.set(Duration::from_millis(150));
+            // A lease of a second may be used for 0.4 s, so even a single request is too slow to renew the claim.
+            DELAY.set(Duration::from_millis(450));
             while !stop.load(SeqCst) {
                 assert!(slow.conn().execute("INSERT INTO t VALUES('s')", []).is_err(), "not slow enough");
             }
@@ -192,6 +192,66 @@ fn a_claim_that_is_always_too_late() {
     });
     drop(a);
     assert_eq!(rows(&bucket), ["a1", "a2"]);
+}
+
+/// One process has a slow way to the bucket, another one a fast one. The slow one may only just keep its lease, so its next renewal can come too
+/// late, and the other one rightly takes it. What has said OK by then has to be in the bucket: there is no place for it any more.
+fn slow_next_to_a_fast_one(slow: impl Fn(&S3SqliteDb)) {
+    let ttl = Duration::from_secs(2); // it may be used for 1.2 s
+    let bucket = new_app(SyncMode::Batched);
+    let [a, b] = [(); 2].map(|()| {
+        let db = start_with(&bucket, SyncMode::Batched, ttl);
+        db.set_simulated_sigstop(true);
+        db.conn().busy_timeout(Duration::ZERO).unwrap();
+        db
+    });
+    let in_bucket = || bucket.objects.lock().unwrap().keys().filter(|key| key.contains("/ltx/")).count();
+    slow(&a);
+    let before = in_bucket();
+    insert(&a, "a, slow").unwrap();
+    assert_eq!(in_bucket(), before + 1, "it said OK before it was uploaded");
+
+    // Fast again: as ever, it says OK first.
+    std::thread::sleep(ttl / 2);
+    assert!(!a.poll_write_lease_once());
+    insert(&a, "a, fast").unwrap();
+    assert_eq!(in_bucket(), before + 1);
+    a.flush().unwrap();
+
+    slow(&a);
+    insert(&a, "a, slow again").unwrap();
+    std::thread::sleep(ttl);
+    insert(&b, "b").unwrap();
+    let _ = a.flush();
+    drop((a, b));
+    assert_eq!(rows(&bucket), ["a, fast", "a, slow", "a, slow again", "b"]);
+}
+
+fn gets_the_lease(db: &S3SqliteDb) {
+    assert!((0..5).any(|_| db.conn().execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok()));
+}
+
+/// Its claim was over before it could be used, and had to be renewed.
+#[test]
+fn after_a_slow_claim_ok_means_uploaded() {
+    slow_next_to_a_fast_one(|a| {
+        a.release_write_lease();
+        DELAY.set(Duration::from_millis(350));
+        gets_the_lease(a);
+        DELAY.set(Duration::ZERO);
+    });
+}
+
+/// The bucket was fast when it got the lease, and slow only when it renewed it.
+#[test]
+fn after_a_slow_renewal_ok_means_uploaded() {
+    slow_next_to_a_fast_one(|a| {
+        gets_the_lease(a);
+        std::thread::sleep(Duration::from_secs(1));
+        DELAY.set(Duration::from_millis(400));
+        assert!(!a.poll_write_lease_once());
+        DELAY.set(Duration::ZERO);
+    });
 }
 
 /// Both write without a pause. Both must get their turn, over and over again.
