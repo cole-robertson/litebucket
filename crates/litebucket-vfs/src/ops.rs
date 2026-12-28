@@ -2284,8 +2284,9 @@ fn rewrap_dek(
     dst_kek.wrap_dek(&dek, to_prefix, wrapped.kek_id.clone()).map(Some).map_err(crypto)
 }
 
-/// Permanently delete every object under `{prefix}/` (snapshots, LTX history, manifest, write lease)
-/// for GDPR/SOC2 tenant offboarding and cryptographic shredding, verifying zero objects remain.
+/// Delete every object under `{prefix}/` (snapshots, LTX history, manifest, write lease), and count what is there afterwards.
+/// Close the database in every process first: an app that still has it open can write all of
+/// the old rows into the bucket again, without a message. Old versions that the bucket keeps, and copies, stay.
 pub fn shred_prefix_with_store(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,

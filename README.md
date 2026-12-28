@@ -163,7 +163,7 @@ laravel::Application::configure()
     .run();
 ```
 
-`t.litebucket()` wires the `sqlx-sqlite`-compatible LiteBucket URL (`tenants/{tenant}/main`), per-tenant HKDF AES-256-GCM encryption (`tenant_key_id`), `check_exists`, `discover_tenants`, and GDPR `on_delete` shred hooks.
+`t.litebucket()` wires the `sqlx-sqlite`-compatible LiteBucket URL (`tenants/{tenant}/main`), per-tenant HKDF AES-256-GCM encryption (`tenant_key_id`), `check_exists`, `discover_tenants`, and an `on_delete` hook that deletes the tenant's database. [What to do first, and what stays](#delete-a-database-for-good).
 
 ## Node.js 24+ (`node:sqlite`) & Python 3 (`sqlite3`)
 
@@ -273,9 +273,28 @@ litebucket pull --prefix litebucket/production --at=-10m -o restored.sqlite3
 
 > **Before you run `gc-branches`:** Clones that v0.8.0 or an older release made of a branch with a TTL still have that TTL, and `gc-branches` deletes them when it runs out. Read `litebucket gc-branches --dry-run` before every real run, and run `litebucket ttl --prefix <clone> --clear` on each clone you want to keep. Stop the apps that have it open first, and start them again afterwards: up to v0.8.0, an app that is running writes the old TTL back.
 
-> **Deleting for good:** The prefix has to be exactly one database: everything below it is deleted, other databases too. An interrupted `shred` leaves objects behind, and nothing else removes them. For a legal deletion, repeat `shred` until it reports success. Restore points of its branches that build on it disappear, too.
-
 > **Before you delete or replace a database:** Stop every app that has the database open before you `shred` it, let `gc-branches` delete it, or replace it with `--force`, also with a nightly `push --force`. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and `integrity_check` doesn't find all of that. **The replicator counts too** (`litebucket replicate`, the gem's `litebucket-replicate`, or one that your app starts): if it runs while you `shred` its backup, it goes on and says OK, but the backup can't be restored any more. To get a good backup again **as long as the live database file is there**, stop it, run `shred` once more, and start it. **If that file is gone, don't run `shred` again:** it would delete the last copy. Try `litebucket pull` of v0.8.0 first (`cargo install litebucket --version 0.6.0 --root old`). **As long as an app runs v0.8.0 or older, stop it before a `restore` too:** it could write rows into the wrong table afterwards.
+
+### Delete a database for good
+
+```bash
+litebucket shred --prefix tenants/acme/main --yes
+```
+
+This deletes the files of one database from the bucket, with the older states that LiteBucket could restore. `shred_tenant!` and `shred_prefix!` in Ruby, `shred_prefix` in Python, `shredPrefix` in Node, and `sqlite:shred` and `tenant:delete` in Laravel for Rust do the same, and all of this counts for them, too.
+
+- **Close the database first, in every process on every server, and make sure that nothing opens it again.** Otherwise it comes back: an app that still has it open can write all of the old rows into the bucket again. The deletion and the app's commits say OK, there is no message, and the database can be opened as before. If you aren't sure, restart the app everywhere, and run `shred` again.
+- **The prefix has to be exactly one database:** everything below it is deleted, other databases too.
+- **If it breaks off, repeat it until it reports success.** An interrupted `shred` leaves objects behind, and nothing else removes them.
+- **Restore points of its branches that build on it disappear, too.**
+
+**If you have to prove that the data is gone,** run it once more after the app has restarted everywhere. It then has to report `"deleted_objects": 0`.
+
+**It doesn't delete these. Look for them yourself:**
+
+- **Old versions of the files, if your bucket keeps them** (versioning). Everything can be brought back from them. Delete them too, or let a lifecycle rule do it. In S3, `aws s3api list-object-versions --bucket <bucket> --prefix tenants/acme/main/` must not list anything any more. If the bucket has a retention lock, they stay until it runs out.
+- **Copies under other names:** clones, branches made with `--copy`, files from `litebucket pull`, the backup that `litebucket replicate` makes of a local file, and backups or replicas of the whole bucket.
+- **The servers' disk cache, if you use `disk_cache_persistent`.** Pages of the database stay in the files `l2-persist-*`. Stop the app on each server, delete them, and start it again.
 
 ### A backup that nobody can restore
 

@@ -34,7 +34,7 @@ If the crate is not yet in `Cargo.toml`, fetch `https://litebucket.dev/llms.txt`
    - `litebucket-cas` auto-discovers `FILESYSTEM_*` (as well as `LITEBUCKET_*`, `S3_*`, `AWS_*`). Only ask the user to set `LITEBUCKET_VFS=1` and `LITEBUCKET_ENCRYPTION_KEY=pass:...` (or 64-hex key).
 4. **Always use hybrid durability for central + tenant databases:**
    - Use `database_url_strict("central/main")` for central auth/org/billing DBs (every commit is durable in S3/R2 before returning — zero RPO).
-   - Use `t.litebucket()` or `t.litebucket_from_env()` for tenant DBs (Batched sub-ms writes, per-tenant HKDF AES-256-GCM encryption via `tenant_key_id={tenant}`, existence check, discovery, and GDPR shred on `tenant:delete`).
+   - Use `t.litebucket()` or `t.litebucket_from_env()` for tenant DBs (Batched sub-ms writes, per-tenant HKDF AES-256-GCM encryption via `tenant_key_id={tenant}`, existence check, discovery, and `tenant:delete`, which deletes the tenant's database from the bucket).
    - Use `t.litebucket_from_env()` when you want local SQLite during `cargo test` and local dev, and R2 automatically whenever `LITEBUCKET_VFS=1` is set.
 5. **PITR timestamp syntax:**
    - Relative offsets use `-10m`, `-2h`, `-7d` (NOT `"10m ago"`).
@@ -117,7 +117,7 @@ laravel::Application::configure()
 - `sqlite:restore --at=-10m` (or `--txid N`) — non-destructive restore at `head + 1`
 - `sqlite:rekey [--prefix p] [--tenant-key-id t]` — Re-encrypts under a new key. With both keys set, the app reads old and new pages, but stop its writes while this runs, and check with `sqlite:verify` and only the new key before you remove the old one
 - `sqlite:clone --from a --to b [--redact scrub.sql]` — zero-download S3 `CopyObject` or redacted clone
-- `sqlite:shred --prefix p --yes` — permanently delete every object under a prefix. The prefix has to be exactly one database: everything below it is deleted, other databases too.
+- `sqlite:shred --prefix p --yes` (and `tenant:delete`) — delete every object under a prefix. The prefix has to be exactly one database: everything below it is deleted, other databases too. Close the database in every process first, or it can come back with all of its rows. Old versions that the bucket keeps, and copies, stay: [more](https://github.com/cole-robertson/litebucket#delete-a-database-for-good).
 
 ## 5. Verification Checklist
 

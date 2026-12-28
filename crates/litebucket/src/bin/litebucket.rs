@@ -128,10 +128,11 @@ CLOUD OBJECT STORAGE & OPTIONAL S3/R2 DURABILITY:
   too.
 
   Before shred, gc-branches, or branch, clone and push with --force: stop every app that has that database open,
-  and start it again afterwards. A running app can write its old database back over the new one, or show rows of
-  both databases, and integrity_check doesn't find all of that. If the app runs v0.8.0 or older, stop it before a
-  restore, too: it could write rows into the wrong table afterwards.
-  After shred, restore points of its branches that build on it are gone, too.
+  and start it again afterwards. A running app can bring a deleted database back with all of its rows, write its
+  old one back over the new one, or show rows of both databases, and integrity_check doesn't find all of that. If
+  the app runs v0.8.0 or older, stop it before a restore, too: it could write rows into the wrong table afterwards.
+  After shred, restore points of its branches that build on it are gone, too. Old versions that the bucket keeps,
+  and copies under other names, stay.
 
   Stop litebucket replicate, too, before you shred its backup. Otherwise it goes on and says OK, but the backup
   can't be restored any more. To get a good backup again as long as the live database file is there, stop it, run
@@ -3885,8 +3886,9 @@ async fn cmd_import_litestream(
     Ok(0)
 }
 
-/// Permanently delete every S3/R2 object under `--prefix` (snapshots, LTX history, manifest, lease)
-/// for GDPR/SOC2 tenant offboarding and cryptographic shredding. Requires `--yes`.
+/// Delete every S3/R2 object under `--prefix` (snapshots, LTX history, manifest, lease). Requires `--yes`.
+/// Close the database in every process first: an app that still has it open can write all of
+/// the old rows into the bucket again, without a message. Old versions that the bucket keeps, and copies, stay.
 async fn cmd_shred(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     if !args.iter().any(|a| a == "--yes") {
         return Err("refusing to shred without --yes (usage: litebucket shred [<app.sqlite3> --branch <name> | --prefix <p>] --yes)".into());

@@ -856,8 +856,10 @@ module LiteBucket
       prefix_exists?(render_tenant_prefix(template, clean))
     end
 
-    # Permanently shred every LTX, snapshot, manifest, and write-lock object under `prefix` in
-    # S3/R2 (GDPR tenant offboarding). Returns the number of deleted objects.
+    # Delete every LTX, snapshot, manifest, and write-lock object under `prefix` in S3/R2. Returns the
+    # number of deleted objects. Close the database in every process first: one that still has it open can
+    # write all of the old rows into the bucket again, without a message. Old versions that the bucket
+    # keeps, and copies, stay.
     def shred_prefix!(prefix)
       register!(required: true)
       fn = fiddle_shred_prefix_fn

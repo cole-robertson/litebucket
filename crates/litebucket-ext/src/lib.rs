@@ -353,8 +353,9 @@ pub unsafe extern "C" fn litebucket_prefix_exists(prefix: *const c_char) -> c_in
     })
 }
 
-/// C-ABI export permanently shredding every LTX, snapshot, manifest, and lease object under
-/// `prefix` in S3/R2 (GDPR tenant offboarding).
+/// C-ABI export that deletes every LTX, snapshot, manifest, and lease object under `prefix` in S3/R2.
+/// Close the database in every process first: an app that still has it open can write all of
+/// the old rows into the bucket again, without a message. Old versions that the bucket keeps, and copies, stay.
 ///
 /// Returns the number of deleted objects (`>= 0`) when all objects are removed, or `-1` on
 /// invalid input / S3 error / incomplete deletion.
