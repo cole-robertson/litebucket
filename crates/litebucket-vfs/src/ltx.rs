@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use aes_gcm::aead::OsRng;
+use aes_gcm::aead::rand_core::RngCore;
 use crc::{CRC_64_XZ, Crc};
 use thiserror::Error;
 
@@ -50,10 +52,15 @@ pub struct LtxHeader {
     pub timestamp_ms: i64,
     pub page_count: u32,
     pub payload_crc64: u64,
+    /// Random, new for each file that is made, and the same whenever that one is sent again. So equal headers are the same file, even
+    /// if two servers make the same change to the same version in the same millisecond. The header's checksum covers it. Up to
+    /// v0.8.2, everybody writes 0 here, and nobody looks at it.
+    pub mark: u32,
 }
 
 impl LtxHeader {
-    /// Tells this LTX from any other that was ever uploaded under the same key.
+    /// Tells this LTX from any other that was ever uploaded under the same key, unless two servers made the same change in the same
+    /// millisecond: [`LtxHeader::mark`] tells those apart. The manifest has only this one.
     pub fn tag(&self) -> u64 {
         self.payload_crc64 ^ (self.timestamp_ms as u64)
     }
@@ -131,7 +138,7 @@ impl LtxHeader {
         buf[24..32].copy_from_slice(&self.max_txid.to_be_bytes());
         buf[32..40].copy_from_slice(&self.timestamp_ms.to_be_bytes());
         buf[40..44].copy_from_slice(&self.page_count.to_be_bytes());
-        // 44..48 reserved zero
+        buf[44..48].copy_from_slice(&self.mark.to_be_bytes());
         buf[48..56].copy_from_slice(&self.payload_crc64.to_be_bytes());
         let hdr_crc = CRC64.checksum(&buf[0..56]);
         buf[56..64].copy_from_slice(&hdr_crc.to_be_bytes());
@@ -165,6 +172,7 @@ impl LtxHeader {
             timestamp_ms: i64::from_be_bytes(buf[32..40].try_into().unwrap()),
             page_count: u32::from_be_bytes(buf[40..44].try_into().unwrap()),
             payload_crc64: u64::from_be_bytes(buf[48..56].try_into().unwrap()),
+            mark: u32::from_be_bytes(buf[44..48].try_into().unwrap()),
         };
         if !Self::is_valid_page_size(hdr.page_size) {
             return Err(LtxError::BadPageSize {
@@ -263,6 +271,7 @@ pub fn encode_ltx_with_key(
         timestamp_ms,
         page_count,
         payload_crc64,
+        mark: OsRng.next_u32(),
     };
     out[0..LTX_HEADER_SIZE].copy_from_slice(&hdr.encode());
     Ok(out)
@@ -327,6 +336,7 @@ pub fn encode_ltx_entries_with_key(
         timestamp_ms,
         page_count,
         payload_crc64,
+        mark: OsRng.next_u32(),
     };
     out[0..LTX_HEADER_SIZE].copy_from_slice(&hdr.encode());
     Ok(out)
@@ -351,6 +361,7 @@ pub fn encode_chunk_commit_ltx(
         timestamp_ms,
         page_count: manifest_json.len() as u32,
         payload_crc64,
+        mark: OsRng.next_u32(),
     };
     let mut out = Vec::with_capacity(LTX_HEADER_SIZE + manifest_json.len());
     out.extend_from_slice(&hdr.encode());
@@ -669,6 +680,32 @@ mod tests {
         assert_eq!(&encoded[s1 as usize..=e1 as usize], &[0xBB; 4096]);
     }
 
+    /// Two servers make the same change in the same millisecond, and only the mark tells whose file is there. Up to v0.8.2, it is 0.
+    #[test]
+    fn every_file_has_its_own_mark() {
+        let pages = BTreeMap::from([(1, vec![0xAA; 4096])]);
+        let list = [(1, vec![0xAA; 4096])];
+        let make = || {
+            [
+                encode_ltx(LTX_FLAG_INCREMENTAL, 4096, 1, 5, 5, 123456, &pages).unwrap(),
+                encode_ltx_entries_with_key(LTX_FLAG_INCREMENTAL, 4096, 1, 5, 5, 123456, &list, None).unwrap(),
+                encode_chunk_commit_ltx(4096, 1, 5, 123456, b"{}"),
+            ]
+        };
+        for (ours, theirs) in make().into_iter().zip(make()) {
+            let [ours_hdr, theirs_hdr] = [&ours, &theirs].map(|file| LtxHeader::decode(file).unwrap());
+            assert_ne!(ours_hdr.mark, theirs_hdr.mark);
+            assert_eq!(LtxHeader { mark: 0, ..ours_hdr }, LtxHeader { mark: 0, ..theirs_hdr });
+            assert_eq!(ours[LTX_HEADER_SIZE..], theirs[LTX_HEADER_SIZE..]);
+            // The header's checksum covers it, and what older versions wrote is as good.
+            let mut other = ours.clone();
+            other[44] ^= 1;
+            assert!(LtxHeader::decode(&other).is_err());
+            other[..LTX_HEADER_SIZE].copy_from_slice(&LtxHeader { mark: 0, ..ours_hdr }.encode());
+            assert!(LtxHeader::decode(&other).unwrap().mark == 0 && other[44..48] == [0; 4]);
+        }
+    }
+
     #[test]
     fn security_ltx_rejects_bad_page_size_and_encryption_downgrade() {
         // 1. Forged header with page_size=0 must be rejected cleanly (never divide-by-zero!)
@@ -681,6 +718,7 @@ mod tests {
             timestamp_ms: 1,
             page_count: 0,
             payload_crc64: 0,
+            mark: 0,
         };
         assert!(LtxHeader::decode(&zero_ps.encode()).is_err());
 
