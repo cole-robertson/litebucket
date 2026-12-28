@@ -275,3 +275,68 @@ fn a_stale_commit_is_still_refused() {
         }
     }
 }
+
+/// In WAL mode, page 1 keeps its counter from commit to commit. A checkpoint that was taken for a rollback said OK, and its pages
+/// were neither in the bucket nor in the WAL any more.
+#[test]
+fn a_checkpoint_is_not_a_rollback() {
+    let db = open(&Arc::new(MemStore::default()), Setup { mode: SyncMode::Batched, lease: false, auto_refresh: false });
+    db.conn().execute_batch("PRAGMA locking_mode = EXCLUSIVE; PRAGMA journal_mode = WAL; CREATE TABLE w (v)").unwrap();
+    for n in 1..=5 {
+        db.flush().unwrap();
+        let before = db.current_txid();
+        // Each one needs new pages, so page 1 changes, too.
+        db.conn().execute_batch("INSERT INTO w VALUES (zeroblob(9000))").unwrap();
+        let busy: i64 = db.conn().query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0)).unwrap();
+        if busy != 0 {
+            return; // refused, and SQLite keeps its WAL
+        }
+        db.flush().unwrap();
+        assert!(db.current_txid() > before, "checkpoint {n} said OK and was not uploaded");
+    }
+}
+
+/// `BEGIN IMMEDIATE` around something that only reads, as many apps do it.
+#[test]
+fn an_empty_transaction_after_a_big_rollback_says_ok() {
+    for setup in SETUPS {
+        for (locking, (undone, _)) in LOCKING.into_iter().flat_map(|locking| UNDONE.map(|undone| (locking, undone))) {
+            let db = open(&Arc::new(MemStore::default()), setup);
+            db.conn().execute_batch(locking).unwrap();
+            db.conn().execute_batch(SEED).unwrap();
+            let _ = db.conn().execute_batch(undone);
+            let empty = db.conn().execute_batch("BEGIN IMMEDIATE; SELECT count(*) FROM t; COMMIT");
+            assert!(empty.is_ok(), "{setup:?}, {locking:?}, {undone:?}: {empty:?}");
+        }
+    }
+}
+
+/// The same with a second database. There, the first one was saved, the app got an error, and would run its change again.
+#[test]
+fn a_change_to_one_of_two_databases_after_a_big_rollback_says_ok() {
+    let mut wrong = Vec::new();
+    for setup in SETUPS {
+        for journal in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"] {
+            let (a, b) = (Arc::new(MemStore::default()), Arc::new(MemStore::default()));
+            let (db, other) = (open(&a, setup), open(&b, setup));
+            let c = db.conn();
+            c.execute_batch(SEED).unwrap();
+            other.conn().execute_batch(SEED).unwrap();
+            c.execute("ATTACH ?1 AS o", [other.conn().path().unwrap()]).unwrap();
+            c.execute_batch(&format!(
+                "PRAGMA o.cache_size = 20; PRAGMA locking_mode = EXCLUSIVE;
+                 PRAGMA main.journal_mode = {journal}; PRAGMA o.journal_mode = {journal};
+                 BEGIN; CREATE TABLE main.u AS SELECT * FROM main.t; CREATE TABLE o.u AS SELECT * FROM o.t; ROLLBACK;"
+            ))
+            .unwrap();
+            for changed in ["main", "o", "main"] {
+                let done = c.execute_batch(&format!("BEGIN IMMEDIATE; UPDATE {changed}.t SET n = n + 1000 WHERE id = 7; COMMIT"));
+                if let Err(e) = done {
+                    let n: i64 = c.query_row(&format!("SELECT n FROM {changed}.t WHERE id = 7"), [], |r| r.get(0)).unwrap();
+                    wrong.push(format!("{setup:?}, {journal}: a change to {changed} says {e}, and n is {n}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} problems:\n{}", wrong.len(), wrong.join("\n"));
+}
