@@ -2594,7 +2594,7 @@ async fn cmd_rekey(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
                 let _ = writeln!(
                     std::io::stderr(),
                     "If `litebucket replicate` or another replicator writes '{prefix}', stop it now, and start it under a new \
-                     name. Once it goes on here, a backup of up to about 16 MB can't be restored any more."
+                     name. Once it goes on here, a new server may not be able to restore this backup any more."
                 );
             }
             litebucket_vfs::rekey_envelope_with_store(client, &prefix, current_kek, new_key, kek_id)
