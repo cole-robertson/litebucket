@@ -311,6 +311,42 @@ fn a_stale_commit_is_still_refused() {
     }
 }
 
+/// An application goes through a result and commits a change of its own meanwhile. Then it rolls a big transaction back.
+#[test]
+fn a_big_rollback_while_a_query_is_open_locks_nobody_out() {
+    let mut wrong = Vec::new();
+    for setup in SETUPS {
+        for (undone, _) in UNDONE {
+            let store = Arc::new(MemStore::default());
+            let db = open(&store, setup);
+            db.conn().execute_batch(SEED).unwrap();
+            let mut query = db.conn().prepare("SELECT id FROM t ORDER BY id").unwrap();
+            let mut open_query = query.query([]).unwrap();
+            assert_eq!(open_query.next().unwrap().unwrap().get::<_, i64>(0).unwrap(), 1);
+            let other = db.open_pooled_conn().unwrap();
+            let mut write = |who: &str, conn: &Connection, id: i64| {
+                if let Err(e) = conn.execute("INSERT INTO t VALUES (?1, 0, 'new')", [id]) {
+                    wrong.push(format!("{who}, {setup:?}, {undone:?}: {e}"));
+                }
+            };
+            write("while the query is open", db.conn(), 5001);
+            let _ = db.conn().execute_batch(undone);
+            write("after the rollback", db.conn(), 5002);
+            drop(open_query);
+            write("after the query", db.conn(), 5003);
+            write("another connection", &other, 5004);
+            drop((query, other));
+            db.flush().unwrap();
+            drop(db);
+            let new: Vec<i64> = rows(open(&store, setup).conn()).iter().map(|r| r.0).filter(|id| *id > 5000).collect();
+            if new != [5001, 5002, 5003, 5004] {
+                wrong.push(format!("in the bucket, {setup:?}, {undone:?}: {new:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} problems:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// In WAL mode, page 1 keeps its counter from commit to commit. A checkpoint that was taken for a rollback said OK, and its pages
 /// were neither in the bucket nor in the WAL any more.
 #[test]
