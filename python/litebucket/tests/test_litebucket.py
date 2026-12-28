@@ -71,6 +71,40 @@ class TestLiteBucketPython(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.mock_s3.close()
 
+    def test_a_shared_cache_never_mixes_up_databases(self) -> None:
+        run = uuid.uuid4()
+
+        def connect(name: str, **options: object) -> sqlite3.Connection:
+            options = {"vfs": "litebucket", "cache": "shared", "sync": "strict", **options}
+            uri = f"file:{name}?" + "&".join(f"{key}={value}" for key, value in options.items())
+            return sqlite3.connect(uri, uri=True, isolation_level=None)
+
+        def names(conn: sqlite3.Connection) -> list[str]:
+            return [name for (name,) in conn.execute("SELECT name FROM t ORDER BY 1")]
+
+        a, b = (connect("main", prefix=f"py-shared/{run}/{tenant}") for tenant in "ab")
+        for conn, tenant in ((a, "a"), (b, "b")):
+            conn.execute("CREATE TABLE t (name)")
+            conn.execute("INSERT INTO t VALUES (?)", (tenant,))
+        self.assertEqual([names(a), names(b)], [["a"], ["b"]])
+        a.execute(f"ATTACH 'file:main?vfs=litebucket&cache=shared&prefix=py-shared/{run}/b' AS other")
+        self.assertEqual(a.execute("SELECT name FROM other.t").fetchall(), [("b",)])
+
+        old = connect("main", prefix=f"py-shared/{run}/a", pin_txid=1)
+        with self.assertRaises(sqlite3.OperationalError):
+            old.execute("INSERT INTO t VALUES ('into an old state')")
+        self.assertEqual(names(a), ["a"])
+
+        # With the same address, the cache is shared: this one sees a row that isn't committed.
+        same = connect("main", prefix=f"py-shared/{run}/b")
+        same.execute("PRAGMA read_uncommitted = 1")
+        b.execute("BEGIN")
+        b.execute("INSERT INTO t VALUES ('open')")
+        self.assertEqual(names(same), ["b", "open"])
+        b.execute("ROLLBACK")
+        for conn in (a, b, old, same):
+            conn.close()
+
     def test_a_flush_reports_a_lost_commit_as_its_own_error(self) -> None:
         prefix = f"py-lost/{uuid.uuid4()}"
         options = {"sync": "batched", "batch_interval_ms": 60000, "disk_cache_mb": 0}
