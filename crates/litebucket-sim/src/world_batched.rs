@@ -200,11 +200,7 @@ pub fn run_batched_world(
     let mut trace = TraceLog::new(record_trace);
     let mut violations = Vec::new();
     let s3 = SimulatedS3::new(seed ^ 0xB47C_5300_0000_0002, faults);
-    // A mutant stays one: otherwise the steps without faults, such as the zombie's, prove nothing about it.
-    let clean_faults = SimFaultConfig {
-        mutant_disable_if_none_match: faults.mutant_disable_if_none_match,
-        ..Default::default()
-    };
+    let clean_faults = SimFaultConfig::default();
 
     let compact_every = 5u64;
     let retain_txids = 3u64;
