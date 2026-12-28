@@ -914,31 +914,34 @@ fn env_non_empty(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn resolve_explicit_prefix_from<F>(args: &[String], get: F) -> Option<String>
+/// `None`: nothing names the database.
+fn resolve_explicit_prefix_from<F>(args: &[String], get: F) -> Result<Option<String>, String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let lookup = |name: &str| {
-        get(name)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
-    flag_val(args, "--prefix")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            lookup("DATABASE_URL")
-                .and_then(|u| parse_litebucket_url(&u).map(|(p, _)| p))
-        })
-        .or_else(|| lookup("LITEBUCKET_PREFIX"))
-        .or_else(|| lookup("S3_PREFIX"))
+    let given = |name: Option<String>| name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some(prefix) = given(flag_val(args, "--prefix")) {
+        return Ok(Some(prefix));
+    }
+    if let Some(url) = given(get("DATABASE_URL"))
+        && let Some(prefix) = litebucket_vfs::prefix_in_database_url(&url, given(get("LITEBUCKET_PREFIX")).as_deref())?
+    {
+        return Ok(Some(prefix));
+    }
+    Ok(given(get("LITEBUCKET_PREFIX")).or_else(|| given(get("S3_PREFIX"))))
 }
 
-fn resolve_prefix_from<F>(args: &[String], get: F) -> String
+fn resolve_prefix_from<F>(args: &[String], get: F) -> Result<String, String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    resolve_explicit_prefix_from(args, get).unwrap_or_else(|| "app/db".into())
+    if let Some(prefix) = resolve_explicit_prefix_from(args, get)? {
+        return Ok(prefix);
+    }
+    if args.iter().any(|a| a == "--prefix" || a.starts_with("--prefix=")) {
+        return Err("--prefix is empty, and nothing else names the database".into());
+    }
+    Ok("app/db".into())
 }
 
 fn resolve_tenant_key_id(args: &[String]) -> Option<String> {
@@ -967,7 +970,7 @@ async fn cmd_verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error + S
         return Ok(if rep.ok { 0 } else { 1 });
     }
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = default_prefix(args)?;
     let eff_key = resolve_encryption_key(args)?;
     let sample_pages = flag_val(args, "--sample-pages").and_then(|s| s.trim().parse::<u32>().ok());
     let deep = args.iter().any(|a| a == "--deep") || sample_pages.is_some();
@@ -1045,7 +1048,7 @@ async fn cmd_verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error + S
 
 async fn cmd_repair(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = default_prefix(args)?;
     let eff_key = resolve_encryption_key(args)?;
 
     let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
@@ -1074,7 +1077,7 @@ async fn cmd_repair(args: &[String]) -> Result<u8, Box<dyn std::error::Error + S
 
 async fn cmd_compact(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = default_prefix(args)?;
     let retain: u64 = flag_val(args, "--retain")
         .or_else(|| env_non_empty("LITEBUCKET_RETAIN_TXIDS"))
         .and_then(|s| s.trim().parse().ok())
@@ -1137,7 +1140,7 @@ fn resolve_cli_target_txid(
 
 async fn cmd_history(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = default_prefix(args)?;
     let limit = flag_val(args, "--limit").and_then(|s| s.trim().parse::<usize>().ok());
 
     let frames = tokio::task::spawn_blocking(move || {
@@ -1154,7 +1157,7 @@ async fn cmd_history(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
 
 async fn cmd_pitr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = default_prefix(args)?;
     let txid_flag = flag_val(args, "--txid");
     let at_flag = flag_val(args, "--at");
     if txid_flag.is_none() && at_flag.is_none() {
@@ -1224,7 +1227,7 @@ async fn cmd_restore(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
         return Ok(0);
     }
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = default_prefix(args)?;
     let txid_flag = flag_val(args, "--txid");
     let at_flag = flag_val(args, "--at");
     if txid_flag.is_none() && at_flag.is_none() {
@@ -1277,10 +1280,11 @@ async fn cmd_clone(
         return Ok(0);
     }
     let s3_cfg = S3Config::from_env()?;
-    let from_prefix = flag_val(args, "--from")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| resolve_explicit_prefix_from(args, |k| std::env::var(k).ok()))
+    let from_prefix = match flag_val(args, "--from").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(from) => Some(from),
+        None => resolve_explicit_prefix_from(args, |k| std::env::var(k).ok()).map_err(litebucket_vfs::nothing_was_done)?,
+    };
+    let from_prefix = from_prefix
         .ok_or("usage: litebucket clone|branch --from <src_prefix> --to <dst_prefix> [--txid N | --at ts] [--redact file.sql] [--copy] [--force]")?;
     let to_prefix = flag_val(args, "--to")
         .map(|s| s.trim().to_string())
@@ -1364,7 +1368,7 @@ async fn cmd_clone(
 
 async fn cmd_tail(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = default_prefix(args)?;
     let mut cursor: u64 = flag_val(args, "--since-txid")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
@@ -1513,7 +1517,7 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
     }
 
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = prefix_for_an_app(args);
     let listen = flag_val(args, "--listen").unwrap_or_else(|| "0.0.0.0:8080".into());
     let upstream = flag_val(args, "--upstream")
         .ok_or("usage: litebucket forward --listen 0.0.0.0:8080 --upstream http://127.0.0.1:3000 [--prefix P] [--advertise http://pod-ip:8080]")?;
@@ -1782,7 +1786,7 @@ async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
 
 async fn cmd_push(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = default_prefix(args)?;
     let (local_path, force, quick_check) = parse_push_args(args)?;
     let eff_key = resolve_encryption_key(args)?;
     let integrity_check = if quick_check {
@@ -1854,7 +1858,7 @@ fn parse_push_args(args: &[String]) -> Result<(PathBuf, bool, bool), &'static st
 
 async fn cmd_pull(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = default_prefix(args)?;
     let txid_flag = flag_val(args, "--txid");
     let at_flag = flag_val(args, "--at");
     let out_path = PathBuf::from(
@@ -1911,7 +1915,8 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     let s3 = S3Client::new(s3_cfg.clone())?;
     s3.ensure_bucket().await?;
 
-    let prefix = default_prefix(&[]);
+    // As the bucket calls it. No app takes an address with a double slash.
+    let prefix = S3Config::validate_and_normalize_prefix(&prefix_for_an_app(&[]))?.trim_matches('/').to_string();
     let lease_key = format!("{prefix}/lease.json");
     let lease_ttl_ms: i64 = 2500;
     let acquire_timeout_ms: u64 = 25_000;
@@ -1992,10 +1997,16 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         ("LITEBUCKET_SYNC_MODE".into(), sync_mode.clone()),
     ];
     if env_non_empty("DATABASE_URL").is_none() {
-        child_envs.push((
-            "DATABASE_URL".into(),
-            format!("litebucket://{prefix}?sync={sync_mode}"),
-        ));
+        let url = format!("litebucket://{prefix}?sync={sync_mode}");
+        if let Some((name, _)) = parse_litebucket_url(&url)
+            && name != prefix
+        {
+            warn!(
+                "the app gets '{prefix}' in an address, and there the name ends at the `?`. So it opens '{name}', as up to now, and the \
+                 lease lies at '{prefix}'. Take a name without a `?`. From v0.9.0 on, this is an error"
+            );
+        }
+        child_envs.push(("DATABASE_URL".into(), url));
     }
 
     // 3. Run migrations once safely under lease BEFORE spawning web traffic, renewing the
@@ -2315,13 +2326,35 @@ async fn run_command_with_lease_renewal(
     }
 }
 
-fn default_prefix(args: &[String]) -> String {
-    resolve_prefix_from(args, |k| std::env::var(k).ok())
+fn default_prefix(args: &[String]) -> Result<String, String> {
+    resolve_prefix_from(args, |k| std::env::var(k).ok()).map_err(litebucket_vfs::nothing_was_done)
+}
+
+/// For `run` and `replicate`, which start an app, and for `forward` and `serve-metrics`, which stand in front of one. Up to v0.8.2, they
+/// took the next name if `DATABASE_URL` couldn't be used. They still start, with exactly the same name: under another one there is no
+/// backup and no lease.
+fn prefix_for_an_app(args: &[String]) -> String {
+    let url = env_non_empty("DATABASE_URL").unwrap_or_default();
+    let given = flag_val(args, "--prefix").map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
+    let before = given
+        .or_else(|| parse_litebucket_url(&url).map(|(name, _)| name))
+        .or_else(|| env_non_empty("LITEBUCKET_PREFIX"))
+        .or_else(|| env_non_empty("S3_PREFIX"))
+        .unwrap_or_else(|| "app/db".into());
+    match resolve_prefix_from(args, |k| std::env::var(k).ok()) {
+        Ok(name) if name == before => {}
+        Ok(name) => warn!("DATABASE_URL names '{name}'. This goes on with '{before}', as up to now. From v0.9.0 on, '{name}' counts. Write litebucket:// in small letters"),
+        Err(_) if litebucket_vfs::is_for_many_databases(&url) => {
+            warn!("DATABASE_URL is for many databases. For itself, this command takes '{before}'. LITEBUCKET_PREFIX names another one")
+        }
+        Err(why) => warn!("{why}. This goes on with '{before}', as up to now. From v0.9.0 on, it's an error"),
+    }
+    before
 }
 
 async fn cmd_inspect(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = default_prefix(args)?;
     let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let client = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
         inspect_prefix_with_store(client, &prefix).map_err(|e| e.to_string())
@@ -2548,7 +2581,7 @@ async fn cmd_ttl(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         return Ok(0);
     }
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = default_prefix(args)?;
     let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
             Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
@@ -2562,7 +2595,7 @@ async fn cmd_ttl(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
 
 async fn cmd_rekey(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = default_prefix(args)?;
     let envelope = args.iter().any(|a| a == "--envelope");
     let kek_id = flag_val(args, "--kek-id")
         .map(|s| s.trim().to_string())
@@ -2891,7 +2924,7 @@ async fn cmd_cloud_sql(
     rw: bool,
 ) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = default_prefix(args)?;
     let txid_flag = flag_val(args, "--txid");
     let at_flag = flag_val(args, "--at");
     let mut sql_arg = flag_val(args, "--sql");
@@ -3096,7 +3129,7 @@ fn cmd_compare(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send +
 /// Datasette, TablePlus, `sqlite3`). Atomically refreshes `<out>` whenever `head_txid` advances!
 async fn cmd_sync_local(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = default_prefix(args)?;
     let out_path = PathBuf::from(
         flag_val(args, "-o")
             .or_else(|| flag_val(args, "--out"))
@@ -3464,7 +3497,6 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     // or default `/rails/storage` / `./storage`).
     let raw_dbs = flag_vals(flag_args, "--db");
     let mut dbs: Vec<ReplicateDbTarget> = Vec::new();
-    let default_pfx = default_prefix(flag_args);
     let positional_dir: Option<PathBuf> = find_replicate_positional_dir(flag_args);
 
     if raw_dbs.is_empty() && tenants_dir.is_none() {
@@ -3515,7 +3547,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         for spec in raw_dbs {
             let (path_str, pfx) = match spec.split_once('=') {
                 Some((p, pf)) if !pf.trim().is_empty() => (p, pf.trim().to_string()),
-                _ => (spec.as_str(), default_pfx.clone()),
+                _ => (spec.as_str(), prefix_for_an_app(flag_args)),
             };
             dbs.push(ReplicateDbTarget {
                 path: PathBuf::from(path_str),
@@ -3840,7 +3872,10 @@ async fn cmd_import_litestream(
     }
     let from = flag_val(args, "--from")
         .ok_or("import-litestream requires --from <local-dir|s3://prefix>")?;
-    let to = flag_val(args, "--to").unwrap_or_else(|| default_prefix(args));
+    let to = match flag_val(args, "--to") {
+        Some(to) => to,
+        None => default_prefix(args)?,
+    };
     let target_txid = flag_val(args, "--txid").and_then(|s| s.trim().parse::<u64>().ok());
     let force = args.iter().any(|a| a == "--force");
     let s3_cfg = S3Config::from_env()?;
@@ -3933,7 +3968,7 @@ async fn cmd_serve_metrics(args: &[String]) -> Result<u8, Box<dyn std::error::Er
     let s3_cfg = S3Config::from_env()?;
     let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
         Arc::new(tokio::task::spawn_blocking(move || BlockingS3Client::new(s3_cfg)).await??);
-    let prefix = Arc::new(default_prefix(args));
+    let prefix = Arc::new(prefix_for_an_app(args));
     let listen = flag_val(args, "--listen").unwrap_or_else(|| "127.0.0.1:9090".into());
     let expected_token: Arc<Option<String>> = Arc::new(env_non_empty("LITEBUCKET_METRICS_TOKEN"));
     let cache: Arc<tokio::sync::Mutex<Option<(Instant, String)>>> =
@@ -4084,7 +4119,7 @@ fn find_replicate_positional_dir(flag_args: &[String]) -> Option<PathBuf> {
 /// never spend CPU compacting chunks).
 async fn cmd_watch_compact(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args);
+    let prefix = default_prefix(args)?;
     let interval_s: u64 = flag_val(args, "--interval-s")
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(300);
@@ -4200,7 +4235,7 @@ mod tests {
                     ("S3_PREFIX", "s3/pfx"),
                 ])
             ),
-            "cli/pfx"
+            Ok("cli/pfx".into())
         );
         // DATABASE_URL=litebucket://... wins over LITEBUCKET_PREFIX / S3_PREFIX
         assert_eq!(
@@ -4212,7 +4247,7 @@ mod tests {
                     ("S3_PREFIX", "s3/pfx"),
                 ])
             ),
-            "url/pfx"
+            Ok("url/pfx".into())
         );
         // Empty DATABASE_URL="" and LITEBUCKET_PREFIX="" fall through cleanly to S3_PREFIX
         assert_eq!(
@@ -4224,13 +4259,23 @@ mod tests {
                     ("S3_PREFIX", "s3/pfx"),
                 ])
             ),
-            "s3/pfx"
+            Ok("s3/pfx".into())
         );
         // Default fallback when all unset/empty
         assert_eq!(
             resolve_prefix_from(&[], env(&[("DATABASE_URL", ""), ("S3_PREFIX", "")])),
-            "app/db"
+            Ok("app/db".into())
         );
+        // The default is only for whoever has named nothing at all.
+        for (args, url) in [(&["--prefix", " "][..], ""), (&["--prefix="], ""), (&["--prefix"], ""), (&[], "litebucket://x//y"), (&[], "LITEBUCKET://")] {
+            let named = env(&[("DATABASE_URL", url)]);
+            assert!(resolve_prefix_from(&s(args), named).is_err(), "{args:?} {url}");
+        }
+        // Also not a name that comes later. But one on the command line always counts.
+        let both = || env(&[("DATABASE_URL", "litebucket://x//y"), ("LITEBUCKET_PREFIX", "lb/pfx")]);
+        assert!(resolve_prefix_from(&[], both()).is_err());
+        assert_eq!(resolve_prefix_from(&s(&["--prefix", "cli/pfx"]), both()), Ok("cli/pfx".into()));
+        assert_eq!(resolve_prefix_from(&s(&["--prefix", ""]), env(&[("S3_PREFIX", "s3/pfx")])), Ok("s3/pfx".into()));
     }
 
     #[test]

@@ -511,17 +511,16 @@ pub fn translate_litebucket_url(url: &str) -> Option<String> {
     try_translate_litebucket_url(url).ok().flatten()
 }
 
-fn default_prefix(cli_prefix: Option<String>) -> String {
-    cli_prefix
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            std_env_non_empty("DATABASE_URL")
-                .and_then(|u| parse_litebucket_url(&u).map(|(p, _)| p))
-        })
-        .or_else(|| std_env_non_empty("LITEBUCKET_PREFIX"))
-        .or_else(|| std_env_non_empty("S3_PREFIX"))
-        .unwrap_or_else(|| "app/db".to_string())
+fn default_prefix(cli_prefix: Option<String>) -> Result<String, String> {
+    if let Some(prefix) = cli_prefix.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return Ok(prefix);
+    }
+    if let Some(url) = std_env_non_empty("DATABASE_URL")
+        && let Some(prefix) = litebucket_vfs::prefix_in_database_url(&url, std_env_non_empty("LITEBUCKET_PREFIX").as_deref()).map_err(litebucket_vfs::nothing_was_done)?
+    {
+        return Ok(prefix);
+    }
+    Ok(std_env_non_empty("LITEBUCKET_PREFIX").or_else(|| std_env_non_empty("S3_PREFIX")).unwrap_or_else(|| "app/db".to_string()))
 }
 
 fn default_prefix_from_env(env: &Env, cli_prefix: Option<String>) -> String {
@@ -1641,7 +1640,7 @@ async fn maybe_catch_up_from_txid_cookies<'a>(
             // Cold standby: DB is not open locally yet — wait briefly for Primary's batched flush
             // to land in S3 so the handler's cold open observes at least `target_txid`.
             let cold_prefix = lookup_prefix
-                .or_else(|| is_cloud_mode().then(|| default_prefix(None)))
+                .or_else(|| default_prefix(None).ok().filter(|_| is_cloud_mode()))
                 .filter(|p| is_safe_cookie_prefix(p.trim_matches('/')));
             if let Some(p) = cold_prefix {
                 let sem = COLD_STANDBY_SEMAPHORE
@@ -3644,7 +3643,7 @@ fn resolve_prefix_and_tenant(
         let tid = clean_tid.or(Some(slug));
         Ok((prefix, tid))
     } else {
-        Ok((default_prefix(clean_prefix), resolve_tenant_key_id(clean_tid)))
+        Ok((default_prefix(clean_prefix)?, resolve_tenant_key_id(clean_tid)))
     }
 }
 
