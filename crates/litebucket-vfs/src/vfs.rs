@@ -16554,6 +16554,9 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
             let trigger_bg = {
                 let mut g = state.inner.lock();
                 if g.writer_owner == Some(file_id) {
+                    // Its own commits don't make its pages stale, and nobody else could commit since it became the writer. With its
+                    // query still open, it may write again.
+                    f.shared_commits = g.commits;
                     g.writer_owner = None;
                     g.writer_lock_level = ffi::SQLITE_LOCK_NONE;
                     g.writer_base_commits = None;
