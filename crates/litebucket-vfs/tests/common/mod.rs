@@ -34,6 +34,8 @@ pub struct Bucket {
     etags: AtomicU64,
     /// Runs before every request, and can fail it.
     pub hook: Mutex<Option<Hook>>,
+    /// An overlay needs a bucket with a name.
+    pub scope: Mutex<Option<String>>,
 }
 
 pub fn unavailable(key: &str) -> S3Error {
@@ -186,6 +188,9 @@ impl BlockingObjectStore for Bucket {
         }
     }
     fn reset_metrics(&self) {}
+    fn bucket_scope(&self) -> Option<String> {
+        self.scope.lock().clone()
+    }
 }
 
 /// Schema and every value of every row.
