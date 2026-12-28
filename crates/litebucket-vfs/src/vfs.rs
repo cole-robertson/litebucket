@@ -19424,7 +19424,7 @@ mod tests {
             "first SELECT + L2 mirror must incur 0 post-boot S3 Range GETs"
         );
 
-        // Whoever opens it after such a look takes the manifest from there, and doesn't ask for it again.
+        // Whoever opens it after such a look takes the manifest from there. It is only asked for once, next to the commits: is there a newer one?
         assert!(s3_prefix_exists_and_prefetch(store.as_ref(), "test-bucket", "inline-warm").unwrap());
         store.reset_metrics();
         {
@@ -19433,7 +19433,7 @@ mod tests {
             g.load_initial_index().unwrap();
             assert!(g.manifest_dek_persisted && g.manifest_wrapped_dek.is_none(), "it says that the database uses the main key");
         }
-        assert_eq!(store.metrics_snapshot().get_requests, 0);
+        assert_eq!(store.metrics_snapshot().get_requests, 1);
         assert!(take_prefetched_list("test-bucket", "inline-warm/").is_none(), "the open has used it");
         drop(reader);
         let _ = std::fs::remove_dir_all(&tmp_cache);

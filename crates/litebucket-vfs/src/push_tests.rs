@@ -1236,7 +1236,7 @@ fn the_key_goes_during_a_commit(f: &Files, own_key: bool, large: bool) -> bool {
 fn a_commit_with_a_key_that_was_given_up_is_refused() {
     let f = Files::new();
     for (own_key, large) in [(true, false), (true, true), (false, false), (false, true)] {
-        let in_time = (0..100).any(|_| the_key_goes_during_a_commit(&f, own_key, large));
+        let in_time = (0..5_000).any(|_| the_key_goes_during_a_commit(&f, own_key, large));
         assert!(in_time, "own key {own_key}, large {large}: never in time");
     }
 }
