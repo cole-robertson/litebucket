@@ -1190,6 +1190,8 @@ pub struct VfsMutantHooks {
     pub accept_repeated_commit: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
+    /// Take the `xSync` at the end of a rollback for a commit.
+    pub take_rollback_for_commit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -14971,6 +14973,12 @@ struct S3MainFile {
     /// SQLite synced again after a failed commit: to roll back, or because COMMIT was run again.
     /// Only a commit goes on to `SQLITE_FCNTL_COMMIT_PHASETWO`, which refuses it.
     synced_after_failure: bool,
+    /// Change counter of the page 1 that SQLite works from: the last one it read or committed here.
+    /// A commit writes page 1 with a higher one, and a rollback puts this one back.
+    page1_counter: Option<u32>,
+    /// This connection has committed since it last unlocked: `locking_mode = EXCLUSIVE`. Only then
+    /// does SQLite commit without writing page 1.
+    committed_since_unlock: bool,
 }
 
 impl S3MainFile {
@@ -15340,6 +15348,9 @@ unsafe extern "C" fn main_read(
             ]);
             let prev_cc_missing = g.last_committed_change_counter.is_none();
             g.last_committed_change_counter = Some(real_cc);
+            if i_ofst == 0 {
+                f.page1_counter = Some(real_cc);
+            }
             if prev_cc_missing {
                 g.sync_fast_read();
             }
@@ -15559,11 +15570,36 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_FSYNC;
         }
-        let (pages, look) = {
+        let (counter, pages, look) = {
             let mut g = state.inner.lock();
             f.synced_after_failure = g.failed_sync_in_txn;
+            let mut bytes = [0; 4];
+            let counter = match g.dirty_pages.copy_slice_into(1, 24, &mut bytes) {
+                Ok(true) => Some(u32::from_be_bytes(bytes)),
+                Ok(false) => None,
+                Err(e) => {
+                    set_last_vfs_error(format!("dirty spill read failed for pgno 1: {e}"));
+                    return ffi::SQLITE_IOERR_FSYNC;
+                }
+            };
+            // (After a failed commit nothing is buffered, so nothing can be told from it.)
+            let rollback = !g.failed_sync_in_txn
+                && match counter {
+                    Some(_) => counter == f.page1_counter,
+                    None => !f.committed_since_unlock,
+                };
+            if rollback && !g.mutant_hooks.take_rollback_for_commit {
+                // The end of a rollback: SQLite had written pages out and has put the old ones back.
+                // Nothing to commit. (A stale commit does not get here, its counter is higher.) If it was
+                // a commit after all, SQLite goes on to phase two, and it fails there.
+                g.lost_pages = g.dirty_pages.dirty_pgnos().into_iter().collect();
+                f.synced_after_failure = !g.lost_pages.is_empty();
+                g.dirty_pages.clear();
+                g.pending_truncate_pages = None;
+                return ffi::SQLITE_OK;
+            }
             let look = std::mem::take(&mut g.look_for_lease).then(|| (Arc::clone(&g.s3), g.write_lock_key()));
-            (g.dirty_pages.dirty_pgnos(), look)
+            (counter, g.dirty_pages.dirty_pgnos(), look)
         };
         if let Some((s3, lock_key)) = look {
             warn_if_others_use_the_lease(s3.as_ref(), &lock_key);
@@ -15575,7 +15611,13 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
             g.lost_pages = pages.into_iter().filter(|p| *p <= old_size).collect();
         }
         match res {
-            Ok(()) => ffi::SQLITE_OK,
+            Ok(()) => {
+                if !f.synced_after_failure {
+                    f.page1_counter = counter.or(f.page1_counter);
+                    f.committed_since_unlock = true;
+                }
+                ffi::SQLITE_OK
+            }
             Err(VfsError::Fenced | VfsError::Backpressure) => ffi::SQLITE_BUSY,
             Err(_) => ffi::SQLITE_IOERR_FSYNC,
         }
@@ -15797,6 +15839,9 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
         f.lock_level = e_lock;
         if e_lock == ffi::SQLITE_LOCK_NONE {
             f.recorded_data_read = false;
+        }
+        if e_lock <= ffi::SQLITE_LOCK_SHARED {
+            f.committed_since_unlock = false;
         }
         if e_lock <= ffi::SQLITE_LOCK_SHARED && !f.state.is_null() {
             f.synced_after_failure = false;
@@ -17322,6 +17367,8 @@ unsafe extern "C" fn vfs_open(
                 f.tables = None;
                 f.sqlite_text = sqlite_text_for(vfs);
                 f.synced_after_failure = false;
+                f.page1_counter = None;
+                f.committed_since_unlock = false;
                 return ffi::SQLITE_OK;
             }
             // Dynamic URI open (used by sqlx / Laravel Rust / Rails / Python / Ruby / sqlite3 CLI!)
@@ -17368,6 +17415,8 @@ unsafe extern "C" fn vfs_open(
                     f.tables = None;
                     f.sqlite_text = sqlite_text_for(vfs);
                     f.synced_after_failure = false;
+                    f.page1_counter = None;
+                    f.committed_since_unlock = false;
                     return ffi::SQLITE_OK;
                 }
                 Err(e) => {

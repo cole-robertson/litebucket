@@ -53,6 +53,7 @@ jobs:
         # One test per line, sorted: two pull requests that each add a test then rarely conflict.
         run: >-
           cargo test -p litebucket-vfs
+          --test big_rollback
           --test branch_during_compaction
           --test branch_markers
           --test broken_backup
@@ -156,7 +157,7 @@ jobs:
         run: scripts/test-overlay-rustfs.sh
 
   test-dst-mutants:
-    name: 11-World DST (550 seeds) & 28 Mutants
+    name: 11-World DST (550 seeds) & 29 Mutants
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -171,7 +172,7 @@ jobs:
         run: seq 1000 125 2375 | xargs -P 4 -I{} sh -c './target/release/litebucket-sim run --world batched --seeds {}..$(({}+124))'
       - name: Replay the seeds that once found a bug
         run: ./target/release/litebucket-sim regressions
-      - name: Verify 28/28 fault-injection mutants killed
+      - name: Verify 29/29 fault-injection mutants killed
         run: ./target/release/litebucket-sim mutate --seeds 10
 
   test-node-sqlite:
