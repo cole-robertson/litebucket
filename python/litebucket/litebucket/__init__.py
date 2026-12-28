@@ -141,8 +141,8 @@ def _configure_abi(lib: ctypes.CDLL) -> None:
     lib.litebucket_prefix_exists.argtypes = [c_char_p]
     lib.litebucket_prefix_exists.restype = c_int
 
-    lib.litebucket_shred_prefix.argtypes = [c_char_p]
-    lib.litebucket_shred_prefix.restype = c_ssize_t
+    lib.litebucket_shred.argtypes = [c_char_p, c_int, ctypes.c_void_p, c_size_t]
+    lib.litebucket_shred.restype = c_ssize_t
 
     lib.litebucket_branch.argtypes = [c_char_p, c_char_p, c_int, c_int, ctypes.c_void_p, c_size_t]
     lib.litebucket_branch.restype = c_ssize_t
@@ -669,22 +669,29 @@ def prefix_exists(prefix: str) -> bool:
     return found
 
 
-def shred_prefix(prefix: str) -> dict[str, int]:
-    """Delete the database at ``prefix`` from the bucket, and every other one below it.
+def shred_prefix(prefix: str, *, with_databases_below: bool = False) -> dict[str, Any]:
+    """Delete the database at ``prefix`` from the bucket, and its branches below that name.
+
+    If other databases lie below it, nothing is deleted, and the error names them. With
+    ``with_databases_below``, they go as well.
 
     Close it in every process first: an app that still has it open can write all of the old rows into the
     bucket again, without a message. Old versions that the bucket keeps, and copies, stay.
     """
     prefix = _there(_name(prefix, deletes=True))
-    n = int(_lib().litebucket_shred_prefix(prefix.encode("utf-8")))
-    if n < 0:
-        raise RuntimeError(last_error() or "shred_prefix failed")
-    if n == 0 and prefix != prefix.strip():
+    raw = _run_json_op(
+        lambda ptr, cap: _lib().litebucket_shred(prefix.encode("utf-8"), 1 if with_databases_below else 0, ptr, cap)
+    )
+    report = json.loads(raw)
+    if not report.pop("ok"):
+        more = f". To delete them as well: litebucket.shred_prefix({prefix!r}, with_databases_below=True)"
+        raise RuntimeError(report["error"] + (more if "databases_below" in report else ""))
+    if report["deleted_objects"] == 0 and prefix != prefix.strip():
         raise ValueError(f"Nothing was deleted: there is nothing under {_shown(prefix)}. The name begins or ends with a space")
     older = _older_place(prefix)
     if older and _exists(older):
-        raise CheckpointMovedError(prefix, older, n)
-    return {"deleted_objects": n}
+        raise CheckpointMovedError(prefix, older, report["deleted_objects"])
+    return report
 
 
 def branch(

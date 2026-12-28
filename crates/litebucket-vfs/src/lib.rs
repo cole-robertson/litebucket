@@ -55,7 +55,7 @@ pub use logical::{
 pub use ops::{
     BranchGcReport, BranchTtlReport, CdcCommitEvent, CloneReport, DiffReport, EnvelopeRekeyReport,
     InspectReport, LtxFrameInfo, MergeReport, PromoteReport, RekeyReport, RepairReport,
-    ShredReport, branch_sqlite_prefix_with_store_keys, branch_sqlite_prefix_with_store_ttl,
+    ShredReport, in_quotes, branch_sqlite_prefix_with_store_keys, branch_sqlite_prefix_with_store_ttl,
     clone_sqlite_prefix, clone_sqlite_prefix_with_store, clone_sqlite_prefix_with_store_keys,
     diff_prefixes_with_store, diff_prefixes_with_store_opts, format_prometheus_metrics,
     format_ts_iso, gc_expired_branches_with_store, inspect_prefix_with_store, list_ltx_history,
@@ -64,7 +64,7 @@ pub use ops::{
     promote_branch_with_store, read_redact_sql, rekey_envelope_with_store, rekey_prefix_with_store,
     rekey_prefix_with_store_hooks, repair_prefix_with_store, repair_prefix_with_store_opts,
     resolve_txid_at_timestamp, resolve_txid_at_timestamp_with_store, restore_in_place_with_store,
-    set_branch_ttl_with_store, shred_prefix_with_store,
+    set_branch_ttl_with_store, shred_prefix_with_databases_below, shred_prefix_with_store,
 };
 pub use litestream::{
     DecodedSuperflyLtx, LitestreamFileRef, LitestreamImportReport, SuperflyHeader,

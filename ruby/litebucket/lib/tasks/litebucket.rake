@@ -40,13 +40,18 @@ namespace :litebucket do
     puts "Flushed #{count} LiteBucket database(s)."
   end
 
-  desc "Delete the database at PREFIX in S3/R2, and every other one below it (close it everywhere first, requires CONFIRM=1)"
+  desc "Delete the database at PREFIX and its branches below that name (close it everywhere first, requires CONFIRM=1). With WITH_DATABASES_BELOW=1, every other database below it as well"
   task :shred, [:prefix] => :environment do |_t, args|
     prefix = args[:prefix].to_s.strip
     abort("Usage: bin/rails 'litebucket:shred[tenants/acme/main]' CONFIRM=1") if prefix.empty?
     abort("Refusing to shred #{prefix.inspect} without CONFIRM=1") unless ENV["CONFIRM"] == "1"
 
-    deleted = LiteBucket.shred_prefix!(prefix)
+    begin
+      deleted = LiteBucket.shred_prefix!(prefix, with_databases_below: LiteBucket.truthy_env?("WITH_DATABASES_BELOW"))
+    rescue StandardError => e
+      in_ruby = "LiteBucket.shred_prefix!(#{prefix.inspect}, with_databases_below: true)"
+      abort(e.message.sub(in_ruby) { "bin/rails 'litebucket:shred[#{prefix}]' CONFIRM=1 WITH_DATABASES_BELOW=1" })
+    end
     puts "Shredded #{deleted} object(s) under #{prefix.inspect}."
   end
 

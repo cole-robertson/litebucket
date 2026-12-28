@@ -46,7 +46,7 @@ SELECT * FROM old.orders;
 litebucket clone --from litebucket:/acme --to acme
 ```
 
-From then on, write `ATTACH 'file:acme?vfs=litebucket&prefix=acme' AS x`. The old one stays until you delete it: `litebucket shred --prefix litebucket:/acme --yes`. That also deletes databases below this name, such as `litebucket:/acme/jobs`, so copy those first, too.
+From then on, write `ATTACH 'file:acme?vfs=litebucket&prefix=acme' AS x`. The old one stays until you delete it: `litebucket shred --prefix litebucket:/acme --yes`. If other databases lie below this name, such as `litebucket:/acme/jobs`, it deletes nothing and names them. Copy those first, too, then add `--with-databases-below`.
 
 **It is the database of your app,** because `LITEBUCKET_PREFIX` or `S3_PREFIX` was set. Then the tables that you made as `x.jobs` are in your app's database, as `jobs`. The simplest way is to leave them there, and to take the `ATTACH` and the `x.` out. If they should have a database of their own, make a copy of everything, and delete there what doesn't belong:
 

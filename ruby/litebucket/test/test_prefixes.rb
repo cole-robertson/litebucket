@@ -100,6 +100,15 @@ class PrefixesTest < Minitest::Test
     @loaded.each { |name, value| LiteBucket.instance_variable_set(name, value) }
   end
 
+  # A stand-in for `litebucket_shred` that gives this answer.
+  def shreds(answer)
+    raw = JSON.generate(answer)
+    lambda do |_name, _others, out, _size|
+      out.arg.respond_to?(:put_bytes) ? out.arg.put_bytes(0, raw) : out.arg[0, raw.bytesize] = raw
+      raw.bytesize
+    end
+  end
+
   def with_env(given)
     given = { "LITEBUCKET_BUCKET" => "bucket" }.merge(OURS.to_h { |name| [name, nil] }, given)
     before = given.to_h { |name, _| [name, ENV[name]] }
@@ -239,7 +248,7 @@ class PrefixesTest < Minitest::Test
     older = "base/checkpoints/a-b"
     name = "#{older}.id-#{"a1" * 16}"
     asked, there, deleted = [], [], 5
-    before = %i[exists! fiddle_shred_prefix_fn].to_h { |function| [function, LiteBucket.method(function)] }
+    before = %i[exists! fiddle_shred_fn].to_h { |function| [function, LiteBucket.method(function)] }
     LiteBucket.define_singleton_method(:exists!) { |place| asked << place and there.include?(place) }
     needs = ["shred_prefix!", "branch", "branch, a copy of", "OverlaySession.create"]
     all = EXACT.merge(IN_AN_ADDRESS).except("prefix_exists?")
@@ -259,7 +268,8 @@ class PrefixesTest < Minitest::Test
     goes_on(all, ["a/b", older, "base/checkpoints/-1", name.sub("checkpoints", "saved"), name.chop, "#{name}a1", name.sub("id-", ""), "#{name}/x"])
     assert_empty asked
     # Deleting takes what is at the new place, and says if something is still at the older one.
-    LiteBucket.define_singleton_method(:fiddle_shred_prefix_fn) { ->(_) { deleted } }
+    library = shreds(ok: true, deleted_objects: deleted)
+    LiteBucket.define_singleton_method(:fiddle_shred_fn) { library }
     there.replace([name, older])
     error = assert_raises(LiteBucket::CheckpointMovedError) { LiteBucket.shred_prefix!(name) }
     assert_equal [older, 5], [error.older, error.deleted]
@@ -564,7 +574,7 @@ class PrefixesTest < Minitest::Test
 
   # A second one can come from a name that was put into the template.
   def test_a_template_has_its_placeholder_once
-    reached = ->(name) { raise Reached, name }
+    reached = ->(name, **) { raise Reached, name }
     before = %i[prefix_exists? shred_prefix!].to_h { |name| [name, LiteBucket.method(name)] }
     before.each_key { |name| LiteBucket.define_singleton_method(name, &reached) }
     [LiteBucket.method(:shred_tenant!), LiteBucket.method(:tenant_exists?)].each do |take|
@@ -652,7 +662,8 @@ class PrefixesTest < Minitest::Test
 
   def test_a_name_with_a_space_at_its_end_that_is_deleted
     [[1, "a/b ", true], [0, "a/b", true], [0, "a/b ", false]].each do |deleted, name, fine|
-      LiteBucket.define_singleton_method(:bind_native) { |*, **| ->(*) { deleted } }
+      library = shreds(ok: true, deleted_objects: deleted)
+      LiteBucket.define_singleton_method(:bind_native) { |*, **| library }
       next assert_equal(deleted, LiteBucket.shred_prefix!(name)) if fine
 
       assert_match(/\Anothing was deleted/, assert_raises(ArgumentError) { LiteBucket.shred_prefix!(name) }.message)

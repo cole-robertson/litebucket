@@ -35,7 +35,7 @@ use litebucket_vfs::{
     parse_litebucket_url, parse_pitr_timestamp, poll_cdc_events_with_store,
     pull_sqlite_file_with_store_opts, push_sqlite_file_with_options, read_redact_sql,
     rekey_prefix_with_store, repair_prefix_with_store_opts, resolve_txid_at_timestamp,
-    restore_in_place_with_store, shred_prefix_with_store, verify_prefix_streaming_with_store,
+    restore_in_place_with_store, shred_prefix_with_databases_below, shred_prefix_with_store, verify_prefix_streaming_with_store,
 };
 use litebucket_vfs::vfs::Refusals;
 use std::sync::Arc;
@@ -117,7 +117,7 @@ CLOUD OBJECT STORAGE & OPTIONAL S3/R2 DURABILITY:
   litebucket compact   [--prefix <prefix>] [--retain <txids>] [--retain-hours <H>]
   litebucket sql       [--prefix <prefix>] [--txid <N> | --at <ts>] [--rw] "<SQL>"
   litebucket rekey     [--prefix <prefix>] [--envelope] [--kek-id <id>]
-  litebucket shred     --prefix <prefix> --yes
+  litebucket shred     --prefix <prefix> --yes [--with-databases-below]
   litebucket sync-local [--prefix <prefix>] -o <replica.sqlite3> [--interval-ms <ms>] [--once]
   litebucket tail      [--prefix <prefix>] [--since-txid <N>] [--poll-ms <ms>] [--once] [--webhook <url>]
   litebucket forward   --listen <addr> --upstream <local_url> [--prefix <prefix>] [--advertise <peer_url>]
@@ -125,8 +125,8 @@ CLOUD OBJECT STORAGE & OPTIONAL S3/R2 DURABILITY:
   litebucket serve-metrics [--listen <addr>] [--prefix <prefix>]
   litebucket watch-compact [--prefix <prefix>] [--interval-s <sec>] [--min-lag <N>] [--retain <N>] [--retain-hours <H>] [--once]
 
-  shred --prefix: the prefix has to be exactly one database: everything below it is deleted, other databases
-  too.
+  shred --prefix deletes this database and its branches below that name. If other databases lie below it, it
+  deletes nothing and names them. With --with-databases-below, they go as well.
 
   Before shred, gc-branches, or branch, clone and push with --force: stop every app that has that database open,
   and start it again afterwards. A running app can bring a deleted database back with all of its rows, write its
@@ -3970,11 +3970,12 @@ async fn cmd_import_litestream(
     Ok(0)
 }
 
-/// Delete every S3/R2 object under `--prefix` (snapshots, LTX history, manifest, lease). Requires `--yes`.
+/// Delete the database at `--prefix` and its branches below that name (snapshots, LTX history, manifest, lease). Requires `--yes`.
 /// Close the database in every process first: an app that still has it open can write all of
 /// the old rows into the bucket again, without a message. Old versions that the bucket keeps, and copies, stay.
 async fn cmd_shred(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
-    if !args.iter().any(|a| a == "--yes") {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    if !has("--yes") {
         return Err("refusing to shred without --yes (usage: litebucket shred [<app.sqlite3> --branch <name> | --prefix <p>] --yes)".into());
     }
     if let Some(db_path) = extract_local_db_path(args, &["--db", "--branch"]) {
@@ -3995,10 +3996,17 @@ async fn cmd_shred(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
     let s3_cfg = S3Config::from_env()?;
     let prefix = flag_val(args, "--prefix")
         .ok_or("explicit --prefix <p> is required for `litebucket shred`")?;
+    let shred = if has("--with-databases-below") { shred_prefix_with_databases_below } else { shred_prefix_with_store };
     let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let store: Arc<dyn litebucket_cas::BlockingObjectStore> =
             Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
-        shred_prefix_with_store(store, &prefix).map_err(|e| e.to_string())
+        shred(store, &prefix).map_err(|e| match e {
+            VfsError::DatabasesBelow { .. } => {
+                let prefix = litebucket_vfs::in_quotes(&prefix);
+                format!("{e}. To delete them as well: litebucket shred --prefix {prefix} --yes --with-databases-below")
+            }
+            e => e.to_string(),
+        })
     })
     .await??;
     println!("{}", serde_json::to_string_pretty(&report)?);

@@ -360,7 +360,8 @@ pub unsafe extern "C" fn litebucket_prefix_exists(prefix: *const c_char) -> c_in
     })
 }
 
-/// C-ABI export that deletes every LTX, snapshot, manifest, and lease object under `prefix` in S3/R2.
+/// C-ABI export that deletes the database at `prefix`, and its branches below that name. If there are other databases below it,
+/// it deletes nothing: see [`litebucket_shred`].
 /// Close the database in every process first: an app that still has it open can write all of
 /// the old rows into the bucket again, without a message. Old versions that the bucket keeps, and copies, stay.
 ///
@@ -371,25 +372,47 @@ pub unsafe extern "C" fn litebucket_prefix_exists(prefix: *const c_char) -> c_in
 /// `prefix` must be a valid NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn litebucket_shred_prefix(prefix: *const c_char) -> isize {
+    ffi_catch(-1, || unsafe { shred(prefix, false) }.map_or(-1, |rep| rep.deleted_objects as isize))
+}
+
+unsafe fn shred(prefix: *const c_char, with_databases_below: bool) -> Result<litebucket_vfs::ShredReport, litebucket_vfs::VfsError> {
+    let refused = |why: &str| litebucket_vfs::VfsError::S3(litebucket_cas::S3Error::Config(why.into()));
+    if prefix.is_null() {
+        return Err(refused("the name of a database is required"));
+    }
+    let prefix = unsafe { CStr::from_ptr(prefix) }.to_str().map_err(|_| refused("the name isn't UTF-8"))?;
+    let client = litebucket_cas::BlockingS3Client::new(litebucket_cas::S3Config::from_env()?)?;
+    let shred = if with_databases_below { litebucket_vfs::shred_prefix_with_databases_below } else { litebucket_vfs::shred_prefix_with_store };
+    let rep = shred(std::sync::Arc::new(client), prefix)?;
+    if rep.remaining_objects > 0 {
+        return Err(refused(&format!("'{prefix}' is NOT fully deleted: something is still writing there. Stop it and run shred again until it reports success")));
+    }
+    Ok(rep)
+}
+
+/// Like [`litebucket_shred_prefix`], and with `with_databases_below != 0` it also deletes databases below the name that aren't
+/// its branches. Answers in JSON: the report, or `error`, and `databases_below` if those have stopped it.
+///
+/// # Safety
+/// `prefix` must be a valid NUL-terminated UTF-8 C string; `out_buf` must be writable for `out_cap` bytes if non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_shred(
+    prefix: *const c_char,
+    with_databases_below: c_int,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> isize {
     ffi_catch(-1, || {
-        if prefix.is_null() {
-            return -1;
-        }
-        let Ok(prefix_str) = unsafe { CStr::from_ptr(prefix) }.to_str() else {
-            return -1;
+        let answer = match unsafe { shred(prefix, with_databases_below != 0) } {
+            Ok(rep) => serde_json::json!({ "ok": true, "deleted_objects": rep.deleted_objects }),
+            Err(e) => match &e {
+                litebucket_vfs::VfsError::DatabasesBelow { others, .. } => {
+                    serde_json::json!({ "ok": false, "error": e.to_string(), "databases_below": others })
+                }
+                e => serde_json::json!({ "ok": false, "error": e.to_string() }),
+            },
         };
-        let Ok(cfg) = litebucket_cas::S3Config::from_env() else {
-            return -1;
-        };
-        let Ok(client) = litebucket_cas::BlockingS3Client::new(cfg) else {
-            return -1;
-        };
-        let store: std::sync::Arc<dyn litebucket_cas::BlockingObjectStore> =
-            std::sync::Arc::new(client);
-        match litebucket_vfs::shred_prefix_with_store(store, prefix_str) {
-            Ok(rep) if rep.remaining_objects == 0 => rep.deleted_objects as isize,
-            _ => -1,
-        }
+        write_c_string_to_buf(&answer.to_string(), out_buf, out_cap)
     })
 }
 

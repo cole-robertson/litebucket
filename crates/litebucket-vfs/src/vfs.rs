@@ -174,6 +174,13 @@ pub enum VfsError {
     Fenced,
     #[error("batched write backpressure: unflushed staged pages exceeded max_unflushed_pages during S3 lag")]
     Backpressure,
+    /// `shred` has deleted nothing. Whoever asked adds how to say in their language that these go as well.
+    #[error(
+        "nothing was deleted. Below '{prefix}' there are databases that aren't its branches ({}): {}",
+        .others.len(),
+        crate::ops::first_names(.others)
+    )]
+    DatabasesBelow { prefix: String, others: Vec<String> },
 }
 
 fn busy(why: &str) -> VfsError {
@@ -22459,11 +22466,12 @@ mod tests {
             }
             let write = unsafe { (*(*file).base.pMethods).xWrite.unwrap() };
             assert_eq!(unsafe { write(file.cast(), [0u8; 4096].as_ptr().cast(), 4096, 0) }, ffi::SQLITE_CANTOPEN, "ATTACH writes");
-            use_as(main, ptr::null_mut());
-            assert_eq!(rows(), Ok(0), "the app can't use its own database any more");
+            // Then the app opens it as its own. SQLite hands it over with the connection before, which can be closed by now. Already the
+            // app's first statement has to work.
             let gone = ptr::dangling_mut::<ffi::sqlite3>();
             assert_eq!(hand_over(nobody_may_ask, &gone), ffi::SQLITE_OK);
-            assert_eq!(rows(), Ok(0));
+            use_as(main, ptr::null_mut());
+            assert_eq!(rows(), Ok(0), "the app can't use its own database");
         }
     }
 

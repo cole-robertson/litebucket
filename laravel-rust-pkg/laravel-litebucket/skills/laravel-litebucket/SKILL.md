@@ -126,7 +126,7 @@ laravel::Application::configure()
 - `sqlite:rekey [--prefix p] [--tenant-key-id t]` — Re-encrypts under a new key. With both keys set, the app reads old and new pages, but stop its writes while this runs, and check with `sqlite:verify` and only the new key before you remove the old one
 - `sqlite:clone --from a --to b [--redact scrub.sql]` — zero-download S3 `CopyObject` or redacted clone
 - `sqlite:branch --from a --to b [--copy] [--at=-10m | --txid N]` — instant 1-PUT virtual CoW branch (0 chunk copies) or `--copy`/PITR branch
-- `sqlite:shred --prefix p --yes` (and `tenant:delete`) — delete every object under a prefix. The prefix has to be exactly one database: everything below it is deleted, other databases too. Close the database in every process first, or it can come back with all of its rows. Old versions that the bucket keeps, and copies, stay: [more](https://github.com/cole-robertson/litebucket#delete-a-database-for-good).
+- `sqlite:shred --prefix p --yes` (and `tenant:delete`) — delete a database from the bucket. Its branches below that name go as well. If other databases lie below it, nothing is deleted, and the error names them: with `--with-databases-below`, they go as well. Close the database in every process first, or it can come back with all of its rows. Old versions that the bucket keeps, and copies, stay: [more](https://github.com/cole-robertson/litebucket#delete-a-database-for-good).
 
 ## 5. Verification Checklist
 

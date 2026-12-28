@@ -1095,18 +1095,24 @@ module LiteBucket
       prefix_exists?(render_tenant_prefix(template, tenant))
     end
 
-    # Delete every LTX, snapshot, manifest, and write-lock object under `prefix` in S3/R2. Returns the
-    # number of deleted objects. Close the database in every process first: one that still has it open can
-    # write all of the old rows into the bucket again, without a message. Old versions that the bucket
-    # keeps, and copies, stay.
-    def shred_prefix!(prefix)
+    # Delete the database at `prefix` from the bucket, and its branches below that name. Returns the number of
+    # deleted objects. If other databases lie below it, nothing is deleted, and the error names them: with
+    # `with_databases_below: true`, they go as well. Close the database in every process first: one that still
+    # has it open can write all of the old rows into the bucket again, without a message. Old versions that the
+    # bucket keeps, and copies, stay.
+    def shred_prefix!(prefix, with_databases_below: false)
       prefix = there!(check_name!(prefix, deletes: true))
       register!(required: true)
-      fn = fiddle_shred_prefix_fn
-      raise "liblitebucket does not export litebucket_shred_prefix (upgrade liblitebucket.so)" unless fn
+      fn = fiddle_shred_fn
+      raise "liblitebucket does not export litebucket_shred (upgrade liblitebucket.so)" unless fn
 
-      deleted = fn.call(prefix.to_s)
-      raise "LiteBucket.shred_prefix!(#{prefix.inspect}) failed. #{last_error}" if deleted < 0
+      report = JSON.parse(run_json_op { |buf, cap| fn.call(prefix, with_databases_below ? 1 : 0, buf, cap) })
+      unless report["ok"]
+        more = ". To delete them as well: LiteBucket.shred_prefix!(#{prefix.inspect}, with_databases_below: true)"
+        raise "LiteBucket.shred_prefix!(#{prefix.inspect}) failed. #{report['error']}#{more if report['databases_below']}"
+      end
+
+      deleted = report["deleted_objects"]
       if deleted.zero? && prefix != prefix.strip
         raise ArgumentError, "nothing was deleted: there is nothing under #{prefix.inspect}. The name begins or ends with a space"
       end
@@ -1116,8 +1122,9 @@ module LiteBucket
       deleted
     end
 
-    # Delete a tenant database under `template` (default `"tenants/%{tenant}/main"`) from the bucket, and everything
-    # below that place. The name counts exactly as `tenanted_database_uri` opens it: `Acme` and `acme` are
+    # Delete a tenant database under `template` (default `"tenants/%{tenant}/main"`) from the bucket, and its
+    # branches below that place. Other databases below it stop the deletion, unless you say
+    # `with_databases_below: true`. The name counts exactly as `tenanted_database_uri` opens it: `Acme` and `acme` are
     # two customers. Returns the number of deleted S3/R2 objects. If a run breaks off, the next one deletes
     # the rest.
     #
@@ -1134,9 +1141,9 @@ module LiteBucket
     #   def perform(name) = LiteBucket.shred_tenant!(name)
     #
     # Then it also ends quietly for a wrong name, so it has to log it.
-    def shred_tenant!(tenant, template: "tenants/%{tenant}/main")
+    def shred_tenant!(tenant, template: "tenants/%{tenant}/main", with_databases_below: false)
       prefix = render_tenant_prefix(template, tenant)
-      deleted = shred_prefix!(prefix)
+      deleted = shred_prefix!(prefix, with_databases_below: with_databases_below)
       return deleted if deleted.positive?
 
       name = tenant.to_s
@@ -1515,8 +1522,8 @@ module LiteBucket
       bind_native(:@fiddle_prefix_exists_fn, "litebucket_prefix_exists", %i[string], :int, blocking: true)
     end
 
-    def fiddle_shred_prefix_fn
-      bind_native(:@fiddle_shred_prefix_fn, "litebucket_shred_prefix", %i[string], :ssize_t, blocking: true)
+    def fiddle_shred_fn
+      bind_native(:@fiddle_shred_fn, "litebucket_shred", %i[string int out_buf size_t], :ssize_t, blocking: true)
     end
 
     def fiddle_flush_staged_fn

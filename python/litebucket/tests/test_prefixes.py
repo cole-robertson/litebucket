@@ -139,6 +139,17 @@ MAY_BE_EMPTY = {
 }
 
 
+
+def shreds(answer):
+    """A library whose ``litebucket_shred`` gives this answer."""
+    raw = json.dumps(answer).encode()
+
+    def shred(_name, _others, buffer, _size):
+        buffer._obj[: len(raw)] = raw
+        return len(raw)
+
+    return mock.Mock(**{"litebucket_shred.side_effect": shred})
+
 class TestPrefixes(unittest.TestCase):
     def setUp(self) -> None:
         seen = mock.patch.object(litebucket, "_SEEN", set())
@@ -575,15 +586,15 @@ class TestPrefixes(unittest.TestCase):
 
     def test_a_name_with_a_space_at_its_end_that_is_deleted(self) -> None:
         for deleted, name, fine in [(1, "a/b ", True), (0, "a/b", True), (0, "a/b ", False)]:
-            lib = mock.Mock(**{"litebucket_shred_prefix.return_value": deleted})
+            lib = shreds({"ok": True, "deleted_objects": deleted})
             with self.subTest(name=name, deleted=deleted), mock.patch("litebucket._lib", return_value=lib):
                 if fine:
                     self.assertEqual(litebucket.shred_prefix(name), {"deleted_objects": deleted})
                 else:
                     with self.assertRaisesRegex(ValueError, "^Nothing was deleted"):
                         litebucket.shred_prefix(name)
-        lib = mock.Mock(**{"litebucket_shred_prefix.return_value": -1, "litebucket_last_error.return_value": 0})
-        with mock.patch("litebucket._lib", return_value=lib), self.assertRaisesRegex(RuntimeError, "shred_prefix failed"):
+        lib = shreds({"ok": False, "error": "shred failed"})
+        with mock.patch("litebucket._lib", return_value=lib), self.assertRaisesRegex(RuntimeError, "shred failed"):
             litebucket.shred_prefix("a/b")
 
     def test_a_very_long_name_makes_no_very_long_error(self) -> None:
@@ -848,7 +859,7 @@ class TestPrefixes(unittest.TestCase):
     def test_deleting_a_checkpoint_with_an_older_place(self) -> None:
         place, older = store().checkpoint_prefix("user@example.com"), "base/checkpoints/user-example-com"
         for there, deleted in (((place, older), 5), ((place,), 5), ((), 0)):
-            library = mock.Mock(**{"litebucket_shred_prefix.return_value": deleted})
+            library = shreds({"ok": True, "deleted_objects": deleted})
             with self.subTest(there=there), self.bucket(*there), mock.patch("litebucket._lib", return_value=library):
                 if older in there:
                     with self.assertRaisesRegex(litebucket.CheckpointMovedError, f"\\A5 objects were deleted under '{re.escape(place)}'.*had it at '{older}', and something is still there") as error:
@@ -856,10 +867,10 @@ class TestPrefixes(unittest.TestCase):
                     self.assertEqual((error.exception.older, error.exception.deleted), (older, 5))
                 else:
                     self.assertEqual(litebucket.shred_prefix(place), {"deleted_objects": deleted})
-                library.litebucket_shred_prefix.assert_called_once_with(place.encode())
+                self.assertEqual([call.args[:2] for call in library.litebucket_shred.call_args_list], [(place.encode(), 0)])
         # A deletion that has failed halfway says only that.
-        library = mock.Mock(**{"litebucket_shred_prefix.return_value": -1})
-        with self.bucket(place, older) as (asked, _), mock.patch("litebucket._lib", return_value=library), mock.patch("litebucket.last_error", return_value="halfway"), self.assertRaisesRegex(RuntimeError, "halfway"):
+        library = shreds({"ok": False, "error": "halfway"})
+        with self.bucket(place, older) as (asked, _), mock.patch("litebucket._lib", return_value=library), self.assertRaisesRegex(RuntimeError, "halfway"):
             litebucket.shred_prefix(place)
         self.assertNotIn(older, asked)
 

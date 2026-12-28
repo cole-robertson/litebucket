@@ -2472,7 +2472,7 @@ fn try_branch(
     };
     if let Err(e) = mark() {
         // Without it this would pass for a database of its own, and never expire.
-        let _ = shred(store, to_prefix, true);
+        let _ = shred(store, to_prefix, Shred::OnlyThisOne);
         return Err(e);
     }
     Ok(Some(rep))
@@ -2495,32 +2495,159 @@ fn rewrap_dek(
     dst_kek.wrap_dek(&dek, to_prefix, wrapped.kek_id.clone()).map(Some).map_err(crypto)
 }
 
-/// Delete every object under `{prefix}/` (snapshots, LTX history, manifest, write lease), and count what is there afterwards.
+/// `{prefix}/shredding.json`: the files of the branches that `shred` is deleting, each with its ETag. It comes before the first
+/// deletion and goes last. The manifests go first, and without them nothing else says that these are branches.
+const SHREDDING: &str = "shredding.json";
+
+/// First the databases below `ps` that aren't its branches, or branches of those. Only a database's own manifest says that, never
+/// its name. A small one has no manifest yet, so it counts as another one. Then those that came from somewhere and need nothing of
+/// it any more: a `clone` of a branch looks the same as such a branch.
+fn databases_below(
+    store: &dyn BlockingObjectStore,
+    ps: &str,
+    objs: &[ListedObject],
+    going: &BTreeMap<String, String>,
+) -> Result<(Vec<String>, Vec<String>), VfsError> {
+    let mut came_from: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let (mut has_new_files, mut on_their_own) = (BTreeSet::new(), BTreeSet::new());
+    for o in objs {
+        // A lock without any rows is no database. Neither is what other programs have put there.
+        let has_rows = ["/manifest.json", ".ltx", ".lbp", ".manifest"].iter().any(|end| o.key.ends_with(end));
+        let Some(db) = database_of(&o.key).filter(|db| has_rows && *db != ps && db.starts_with(ps)) else { continue };
+        let parents = came_from.entry(db).or_default();
+        if going.get(&o.key) != Some(&o.etag) {
+            has_new_files.insert(db);
+        }
+        if o.key.ends_with("/manifest.json") {
+            match store.get_object(&o.key).map(|m| serde_json::from_slice::<SnapshotManifest>(&m.body)) {
+                Ok(Ok(m)) => {
+                    let names = m.fork_parent_prefix.iter().chain(&m.parent_prefixes);
+                    parents.extend(names.map(|name| format!("{}/", name_in_bucket(name).trim_matches('/'))));
+                    if m.parent_prefixes.is_empty() {
+                        on_their_own.insert(db);
+                    }
+                }
+                Ok(Err(_)) | Err(S3Error::NotFound(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    let mut ours = BTreeSet::from([ps.to_string()]);
+    // What a deletion that broke off has left. Whoever has used the name since then has a file that isn't in the note.
+    came_from.retain(|db, _| has_new_files.contains(db) || !ours.insert(db.to_string()));
+    loop {
+        let before = ours.len();
+        came_from.retain(|db, parents| {
+            let is_branch = parents.iter().any(|parent| ours.contains(parent));
+            if is_branch {
+                ours.insert(db.to_string());
+            }
+            !is_branch
+        });
+        if ours.len() == before {
+            let names = |dbs: Vec<&str>| dbs.iter().map(|db| db.trim_end_matches('/').to_string()).collect();
+            return Ok((names(came_from.into_keys().collect()), names(on_their_own.into_iter().collect())));
+        }
+    }
+}
+
+/// The first ten names, and how many more there are.
+pub(crate) fn first_names(names: &[String]) -> String {
+    let some = names.iter().take(10).map(|name| in_quotes(name)).collect::<Vec<_>>().join(", ");
+    if names.len() > 10 { format!("{some}, and {} more", names.len() - 10) } else { some }
+}
+
+/// Delete the database at `prefix` with its branches below that name (snapshots, LTX history, manifest, write lease), and count
+/// what is there afterwards. If there are other databases below the name, it deletes nothing and names them. If there is nothing
+/// with that name, it says so on stderr.
 /// Close the database in every process first: an app that still has it open can write all of
 /// the old rows into the bucket again, without a message. Old versions that the bucket keeps, and copies, stay.
 pub fn shred_prefix_with_store(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
 ) -> Result<ShredReport, VfsError> {
-    shred(&store, prefix, false)
+    shred(&store, prefix, Shred::WithItsBranches)
 }
 
-/// `only_this_one`: not the databases that lie below its name, such as `preview/pr-1` below `preview`. The command deletes
-/// those too, but never a file of the database above.
-fn shred(store: &Arc<dyn BlockingObjectStore>, prefix: &str, only_this_one: bool) -> Result<ShredReport, VfsError> {
+/// [`shred_prefix_with_store`], and every other database below that name goes as well.
+pub fn shred_prefix_with_databases_below(store: Arc<dyn BlockingObjectStore>, prefix: &str) -> Result<ShredReport, VfsError> {
+    shred(&store, prefix, Shred::WithDatabasesBelow)
+}
+
+/// What goes. Never a file of the database above.
+#[derive(Clone, Copy, PartialEq)]
+enum Shred {
+    /// Nothing below its name, not even its branches.
+    OnlyThisOne,
+    WithItsBranches,
+    WithDatabasesBelow,
+}
+
+fn shred(store: &Arc<dyn BlockingObjectStore>, prefix: &str, what: Shred) -> Result<ShredReport, VfsError> {
+    let only_this_one = what == Shred::OnlyThisOne;
     let ps = canonical_prefix_slash(prefix, false)?;
     // The pins in `branches/` are none of its files: those of dead branches are gone by now, and one that comes later is
     // somebody's.
     let meant = |o: &ListedObject| {
         if only_this_one { database_of(&o.key) == Some(ps.as_str()) } else { of_the_one_above(&o.key, &ps).is_none() }
     };
-    let mut objs = keep_files(&ps, store.list_prefix(&ps)?, |_| true)?;
-    objs.retain(meant);
+    let note = format!("{ps}{SHREDDING}");
+    // The note first: if it isn't there any more, neither is what it names.
+    let look = || -> Result<_, VfsError> {
+        let going: BTreeMap<String, String> = match store.get_object(&note) {
+            Ok(note) => serde_json::from_slice(&note.body).unwrap_or_default(),
+            Err(S3Error::NotFound(_)) => BTreeMap::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut objs = keep_files(&ps, store.list_prefix(&ps)?, |_| true)?;
+        objs.retain(meant);
+        Ok((going, objs))
+    };
+    let (mut going, mut objs) = look()?;
     // Fail closed if live child virtual CoW branches still pin snapshot chunks under this prefix!
     if only_this_one {
         ensure_no_active_child_branch_pins(store, &ps, prefix)?;
     } else {
-        delete_markers(store.as_ref(), &ensure_no_branch_elsewhere_needs(store, &ps, prefix, &objs)?);
+        if objs.is_empty() {
+            // No error: whoever has to prove that it is gone runs it twice, and nothing tells the two apart.
+            let line = format!("There is nothing named '{prefix}' in this bucket, so nothing was deleted. If you expected a database, check the name");
+            crate::vfs::say_on_stderr(&line, std::time::Instant::now() + std::time::Duration::from_secs(1));
+        }
+        let mut copies = Vec::new();
+        if what == Shred::WithItsBranches {
+            let mut others;
+            (others, copies) = databases_below(store.as_ref(), &ps, &objs, &going)?;
+            if !others.is_empty() {
+                // Another `shred` can have begun between our requests. Now its note is there, or everything is gone.
+                (going, objs) = look()?;
+                (others, copies) = databases_below(store.as_ref(), &ps, &objs, &going)?;
+            }
+            if !others.is_empty() {
+                return Err(VfsError::DatabasesBelow { prefix: prefix.trim_matches('/').to_string(), others });
+            }
+        }
+        let retired = ensure_no_branch_elsewhere_needs(store, &ps, prefix, &objs)?;
+        let of_a_branch = |o: &&ListedObject| database_of(&o.key).is_some_and(|db| db != ps && db.starts_with(&ps));
+        let going: BTreeMap<_, _> = objs.iter().filter(of_a_branch).map(|o| (&o.key, &o.etag)).collect();
+        if what == Shred::WithItsBranches && !going.is_empty() {
+            let etag = store.put_object(&note, serde_json::to_vec(&going).unwrap()).map_err(|e| {
+                S3Error::Config(match e {
+                    S3Error::Status { status: 403, .. } => format!(
+                        "nothing was deleted. This key may not write '{note}' (s3:PutObject). That file says which branches are being \
+                         deleted, so that the next run can finish if this one breaks off"
+                    ),
+                    e => format!("nothing was deleted, because '{note}' can't be written: {e}"),
+                })
+            })?;
+            objs.retain(|o| o.key != note);
+            objs.push(ListedObject { key: note.clone(), size: 0, etag }); // so it goes last
+        }
+        if !copies.is_empty() {
+            let (count, some) = (copies.len(), first_names(&copies));
+            let line = format!("Below '{prefix}', this also deletes databases that came from it and stand on their own, such as a clone of a branch ({count}): {some}");
+            crate::vfs::say_on_stderr(&line, std::time::Instant::now() + std::time::Duration::from_secs(1));
+        }
+        delete_markers(store.as_ref(), &retired);
     }
     crate::vfs::invalidate_prefetched_prefix(prefix);
     // Release any parent virtual-branch GC pin markers BEFORE deleting our manifest.json.
@@ -2587,7 +2714,7 @@ fn of_the_one_above<'k>(key: &'k str, ps: &str) -> Option<(&'k str, bool)> {
 ///
 /// `lease.json` is what `litebucket run` writes.
 pub(crate) fn database_of(key: &str) -> Option<&str> {
-    for name in ["manifest.json", "write_lock.json", "lease.json"] {
+    for name in ["manifest.json", "write_lock.json", "lease.json", SHREDDING] {
         if let Some(ps) = key.strip_suffix(name).filter(|ps| ps.ends_with('/')) {
             return Some(ps);
         }
@@ -2805,7 +2932,7 @@ pub fn gc_expired_branches_with_store(
             continue;
         }
 
-        let shred_rep = shred(&store, &branch_pfx, true)?;
+        let shred_rep = shred(&store, &branch_pfx, Shred::OnlyThisOne)?;
         deleted_objects += shred_rep.deleted_objects;
         // Also ensure this pin key is deleted even if the branch manifest had already vanished
         match store.delete_object(&pin_key) {
@@ -2852,7 +2979,7 @@ pub fn gc_expired_branches_with_store(
             reaped_prefixes.push(branch_pfx);
             continue;
         }
-        let shred_rep = shred(&store, &branch_pfx, true)?;
+        let shred_rep = shred(&store, &branch_pfx, Shred::OnlyThisOne)?;
         deleted_objects += shred_rep.deleted_objects;
         reaped_set.insert(branch_pfx.clone());
         reaped_prefixes.push(branch_pfx);
@@ -4090,6 +4217,7 @@ mod tests {
             ("a/manifest.json", Some("a/")),
             ("a/write_lock.json", Some("a/")),
             ("a/lease.json", Some("a/")),
+            ("a/ltx/b/shredding.json", Some("a/ltx/b/")),
             ("a/ltx/0000000000000001.ltx", Some("a/")),
             ("a/snapshots/c00000000-0000000000000001-0123456789ab.ltx", Some("a/")),
             ("a/snapshots/boot-0000000000000001-0123456789ab.lbp", Some("a/")),
