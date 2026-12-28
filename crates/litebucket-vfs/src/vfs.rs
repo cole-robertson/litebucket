@@ -9980,7 +9980,8 @@ fn page1_change_counter(page1: &[u8]) -> Option<u32> {
     }
 }
 
-/// Extract SQLite's validated in-header database size in pages from Page 1 (bytes `28..32`).
+/// Extract SQLite's validated in-header database size from Page 1 (bytes `28..32`), in *our* pages. SQLite counts in its
+/// own, and an app can choose another size for those: with `PRAGMA page_size`, or by copying such a file into the bucket.
 /// Per SQLite file format spec §1.3.4, this field is valid iff it is non-zero AND the 4-byte
 /// File Change Counter (bytes `24..28`) equals the 4-byte version-valid-for number (bytes `92..96`).
 /// Allows `VACUUM` shrinks to commit their final `commit_pages` atomically inside `xSync`
@@ -9991,7 +9992,8 @@ fn page1_validated_db_size(page1: &[u8]) -> Option<u32> {
         return None;
     }
     let db_size = u32::from_be_bytes([page1[28], page1[29], page1[30], page1[31]]);
-    (db_size > 0).then_some(db_size)
+    let bytes = u64::from(db_size) * u64::from(crate::local_snapshot::page_size_of(page1));
+    u32::try_from(bytes.div_ceil(page1.len() as u64)).ok().filter(|&pages| pages > 0)
 }
 
 /// Lock-free `xSync` commit: holds `inner.lock()` only for sub-millisecond in-memory encoding
