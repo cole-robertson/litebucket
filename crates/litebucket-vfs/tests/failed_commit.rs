@@ -18,6 +18,8 @@ struct Bucket {
     tag: AtomicU64,
     /// Commit PUTs get a 503.
     down: AtomicBool,
+    /// Whoever asks for the list of commits waits a second for the answer.
+    silent: AtomicBool,
 }
 
 impl Bucket {
@@ -62,6 +64,12 @@ impl BlockingObjectStore for Bucket {
         Ok(())
     }
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+        for _ in 0..1_000 {
+            if !self.silent.load(SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let objects = self.objects.lock().unwrap();
         Ok(objects
             .iter()
@@ -609,5 +617,79 @@ fn others_can_write_while_nobody_rolls_back() {
         case.recover();
         assert_eq!(ids(&other), [1, 3], "{cause:?}");
         assert_eq!(case.in_bucket(), [1, 3], "{cause:?}");
+    }
+}
+
+/// Batched, without the lease: nobody else looks into the bucket for such an app before it writes again.
+fn without_the_lease(auto: bool, interval: Option<u64>) -> impl Fn(&mut S3VfsOptions) {
+    move |o| {
+        (o.sync_mode, o.write_lease, o.flush_interval_ms, o.flush_max_pages) = (SyncMode::Batched, false, 0, 1);
+        o.auto_refresh_on_lock = auto;
+        o.refresh_interval_ms = interval.unwrap_or(o.refresh_interval_ms);
+    }
+}
+
+/// After a refused commit, the app may only write on what is in the bucket. With one server, nobody else ever writes, so it has to
+/// find out by itself that nothing has changed. It didn't, and got "database is locked" until it was started again.
+#[test]
+fn a_batched_app_without_the_lease_writes_again() {
+    for (cause, auto) in [Cause::Outage, Cause::Rival].into_iter().flat_map(|cause| [(cause, true), (cause, false)]) {
+        for (interval, reads) in [(None, false), (None, true), (Some(0), false), (Some(60_000), true)] {
+            let what = format!("{cause:?}, automatic refresh {auto}, every {interval:?} ms, reads in between: {reads}");
+            let case = Case::with(cause, without_the_lease(auto, interval));
+            let c = case.db.open_pooled_conn().unwrap(); // and the one of `case.db` stays open
+            c.busy_timeout(Duration::ZERO).unwrap();
+            c.execute_batch("BEGIN; INSERT INTO t VALUES (2, 'refused')").unwrap();
+            case.spoil();
+            c.execute_batch("COMMIT").unwrap_err();
+            let _ = c.execute_batch("ROLLBACK");
+            case.bucket.down.store(false, SeqCst);
+            let since = std::time::Instant::now();
+            while let Err(e) = c.execute_batch("INSERT INTO t VALUES (3, 'next')") {
+                assert!(since.elapsed() < Duration::from_secs(5), "{what}: still {e}");
+                if reads {
+                    assert!([&[1][..], &[1, 2]].contains(&&ids(&c)[..]), "{what}");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            c.execute_batch("INSERT INTO t VALUES (4, 'and on')").unwrap_or_else(|e| panic!("{what}: {e}"));
+            case.db.flush().unwrap_or_else(|e| panic!("{what}: {e}"));
+            // An upload without an answer can still have arrived. Nothing else may be missing or too much.
+            let there = case.in_bucket();
+            assert!([&[1, 3, 4][..], &[1, 2, 3, 4]].contains(&&there[..]) && there == ids(&c), "{what}: {there:?}, here {:?}", ids(&c));
+            let cold = S3SqliteDb::open_with_store(case.bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+            let rival: i64 = cold.conn().query_row("SELECT count(*) FROM sqlite_schema WHERE name = 'rival'", [], |r| r.get(0)).unwrap();
+            assert_eq!(rival, i64::from(cause == Cause::Rival), "{what}: the rival's commit");
+        }
+    }
+}
+
+/// It looks in the background. While the bucket says nothing, the app can still read what it has.
+#[test]
+fn reads_go_on_while_it_looks() {
+    // (With an interval of 0, the automatic refresh asks before each read, and that has to wait.)
+    for (auto, interval) in [(true, Some(100)), (true, Some(60_000)), (false, None)] {
+        let case = Case::with(Cause::Outage, without_the_lease(auto, interval));
+        let c = case.db.open_pooled_conn().unwrap();
+        c.busy_timeout(Duration::ZERO).unwrap();
+        case.spoil();
+        c.execute_batch("INSERT INTO t VALUES (2, 'refused')").unwrap_err();
+        case.bucket.silent.store(true, SeqCst);
+        let mut longest = Duration::ZERO;
+        for _ in 0..60 {
+            let asked = std::time::Instant::now();
+            assert_eq!(ids(&c), [1]);
+            longest = longest.max(asked.elapsed());
+            assert!(c.execute_batch("INSERT INTO t VALUES (3, 'too early')").is_err(), "nobody can know yet if others have written");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        case.bucket.silent.store(false, SeqCst);
+        case.bucket.down.store(false, SeqCst);
+        assert!(longest < Duration::from_millis(500), "a read has waited {longest:?}");
+        let since = std::time::Instant::now();
+        while c.execute_batch("INSERT INTO t VALUES (4, 'now')").is_err() {
+            assert!(since.elapsed() < Duration::from_secs(5), "automatic refresh {auto}: locked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

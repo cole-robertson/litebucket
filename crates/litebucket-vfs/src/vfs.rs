@@ -2189,6 +2189,14 @@ impl DbInner {
         }
     }
 
+    /// A look into the bucket after a refused commit: we have the newest version. So the next one may be made on it. With the
+    /// lease, the next transaction looks itself.
+    fn nobody_has_written(&mut self) {
+        if !self.write_lease_enabled && self.pending_refresh.is_none() && !self.has_staged() && self.flushing_pages.is_empty() {
+            self.fenced = false;
+        }
+    }
+
     fn apply_preloaded_snapshot(&mut self, snap: PreloadedRemoteSnapshot) -> bool {
         if snap.current_txid <= self.current_txid && self.current_txid > 0 {
             self.last_refresh = Some(Instant::now());
@@ -12048,6 +12056,9 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             if items.is_empty() {
                 let mut g = inner.lock();
                 g.standby_unchanged_polls = g.standby_unchanged_polls.saturating_add(1).min(3);
+                if g.current_txid == base_txid && g.failed_commits == failed_commits {
+                    g.nobody_has_written();
+                }
                 return;
             }
             // Pre-fetch any `LTX_FLAG_CHUNK_COMMIT` manifests OFF-LOCK so we never block readers
@@ -16029,29 +16040,30 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 let force_fence_catchup = g.fenced
                     && ((g.sync_mode == SyncMode::Strict && g.auto_refresh_on_lock)
                         || g.write_lease_enabled);
-                let bg = if (g.auto_refresh_on_lock || force_fence_catchup)
+                // Without the lease, batched mode looks in the background: during an outage, reads must not wait for an answer.
+                let look_after_a_refusal = g.fenced && !g.write_lease_enabled && g.sync_mode == SyncMode::Batched;
+                let bg = if (g.auto_refresh_on_lock || force_fence_catchup || look_after_a_refusal)
                     && g.pin_txid.is_none()
                     && !g.has_staged()
                     && g.flushing_pages.is_empty()
                 {
-                    if (force_fence_catchup || g.refresh_interval_ms == 0) && idle_for_swap {
+                    let at_once = force_fence_catchup || (g.auto_refresh_on_lock && g.refresh_interval_ms == 0);
+                    if at_once && idle_for_swap {
                         if !needs_reload_sync
-                            && let Err(e) = g.catch_up_inner_opts(force_fence_catchup)
+                            && let Err(e) = g.catch_up_inner_opts(force_fence_catchup || look_after_a_refusal)
                             && g.pending_refresh.is_some()
                         {
                             set_last_vfs_error(format!("refresh before read failed: {e}"));
                             return ffi::SQLITE_BUSY;
                         }
                         None
-                    } else if force_fence_catchup || g.refresh_interval_ms == 0 {
+                    } else if at_once {
                         // Another reader currently holds SHARED: fetch off-lock and defer swap
                         // until all readers unlock!
                         Some(Arc::clone(&state.inner))
                     } else {
-                        let due = g
-                            .last_refresh
-                            .map(|t| t.elapsed() >= Duration::from_millis(g.refresh_interval_ms))
-                            .unwrap_or(true);
+                        let every = if look_after_a_refusal { 100.min(g.refresh_interval_ms.max(1)) } else { g.refresh_interval_ms };
+                        let due = g.last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_millis(every));
                         if due {
                             g.last_refresh = Some(Instant::now());
                             Some(Arc::clone(&state.inner))
