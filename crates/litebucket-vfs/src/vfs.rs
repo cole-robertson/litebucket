@@ -30,6 +30,7 @@ use crate::ltx::{
 };
 use crate::local_snapshot::main_file;
 use crate::restore_base::{self, Runs};
+use crate::wal_replicator::normalize_page1_for_vfs;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
@@ -3724,7 +3725,8 @@ impl DbInner {
     fn has_page(&self, pgno: u32, page: &[u8]) -> bool {
         let same = |old: &[u8]| {
             if pgno == 1 && page.len() > 100 && old.len() == page.len() {
-                old[..24] == page[..24] && old[28..92] == page[28..92] && old[100..] == page[100..]
+                // 18 and 19: see `normalize_page1_for_vfs`
+                old[..18] == page[..18] && old[20..24] == page[20..24] && old[28..92] == page[28..92] && old[100..] == page[100..]
             } else {
                 old == page
             }
@@ -14984,6 +14986,8 @@ struct S3MainFile {
     /// The list of tables in it, see [`tables_on_page_1`]. `None`: SQLite has no page 1 yet.
     tables: Option<Option<u64>>,
     sqlite_text: SqliteText,
+    /// `PRAGMA locking_mode = EXCLUSIVE`
+    exclusive: bool,
     /// SQLite synced again after a failed commit: to roll back, or because COMMIT was run again.
     /// Only a commit goes on to `SQLITE_FCNTL_COMMIT_PHASETWO`, which refuses it.
     synced_after_failure: bool,
@@ -15354,6 +15358,12 @@ unsafe extern "C" fn main_read(
         // Capture the real committed SQLite Page 1 File Change Counter (bytes 24..28) BEFORE
         // substituting any synthetic `pager_reset_gen` token, so our defense-in-depth commit
         // barrier always knows the true committed counter at `current_txid`.
+        // With older versions, a database could get into WAL mode. An app that sets the exclusive locking itself gets out of it here,
+        // with its next commit. For any other, see `explain_wal_mode`.
+        if i_ofst == 0 && f.exclusive {
+            normalize_page1_for_vfs(1, &mut out[..avail]);
+        }
+
         if (!is_writer || !g.dirty_pages.contains_key(1))
             && req_start <= 24
             && req_start + (avail as u64) >= 28
@@ -15427,6 +15437,12 @@ unsafe extern "C" fn main_read(
             f.schema_given = schema_version_of(&out[..avail]).unwrap_or(0);
         }
 
+        // When it opens the file, SQLite reads 100 bytes, before anybody can have set the locking mode.
+        if i_ofst == 0 && avail > 100 && out[18..20].contains(&2) {
+            drop(g);
+            explain_wal_mode(state);
+        }
+
         if avail < req_len {
             out[avail..].fill(0);
             ffi::SQLITE_IOERR_SHORT_READ
@@ -15467,6 +15483,10 @@ unsafe extern "C" fn main_write(
         if i_ofst == 0 && f.tables != Some(tables_on_page_1(&src)) {
             f.tables = Some(None); // SQLite has made or changed its list itself, and we haven't seen it
         }
+        let wal_mode = i_ofst == 0 && src.get(18..20).is_some_and(|mode| mode.contains(&2));
+        if wal_mode {
+            normalize_page1_for_vfs(1, src.to_mut());
+        }
         let mut g = state.inner.lock();
         if g.pin_txid.is_some() {
             return ffi::SQLITE_READONLY;
@@ -15483,6 +15503,17 @@ unsafe extern "C" fn main_write(
                 g.lost_pages.insert(pgno);
             }
             return ffi::SQLITE_OK;
+        }
+        if wal_mode && g.has_page(1, &src) {
+            // Nothing else is new, so it is `PRAGMA journal_mode = WAL`, and `main_file_control` hasn't seen the locking mode:
+            // the database is attached, or SQLite had prepared the statement before. It now puts page 1 back, as in any rollback.
+            drop(g);
+            refuse_wal(state);
+            return ffi::SQLITE_IOERR_WRITE;
+        }
+        if wal_mode {
+            // A copy of a database in WAL mode, made with SQLite's backup. This connection has to read page 1 again.
+            f.last_seen_reset_gen = g.pager_reset_gen.wrapping_sub(1);
         }
 
         let page_size = g.page_size;
@@ -15986,6 +16017,21 @@ unsafe extern "C" fn main_file_control(
                 return ffi::SQLITE_IOERR;
             }
             let state = unsafe { &*f.state };
+            let arg = unsafe { *az.add(2) };
+            let value = if arg.is_null() { &[][..] } else { unsafe { CStr::from_ptr(arg) }.to_bytes() };
+            if name.eq_ignore_ascii_case("locking_mode") {
+                f.exclusive = value.eq_ignore_ascii_case(b"exclusive") || (f.exclusive && !value.eq_ignore_ascii_case(b"normal"));
+                if f.exclusive && f.page1_wal {
+                    // The app has read before, and that failed. SQLite has to read page 1 again: from now on, it gets one without WAL.
+                    f.last_seen_reset_gen = state.inner.lock().pager_reset_gen.wrapping_sub(1);
+                }
+            }
+            if name.eq_ignore_ascii_case("journal_mode") && f.exclusive && is_wal(value) {
+                refuse_wal(state);
+                // SQLite answers with the mode it has if it doesn't know the new one.
+                unsafe { *arg = b'?' as c_char };
+                return ffi::SQLITE_NOTFOUND;
+            }
             if state.inner.lock().local.is_some() {
                 // The local journal is published by xSync. Never accept a setting that
                 // suppresses it, or route maintenance pragmas to the cloud backend.
@@ -16064,6 +16110,54 @@ unsafe extern "C" fn main_file_control(
         ffi::SQLITE_NOTFOUND
     }))
     .unwrap_or(ffi::SQLITE_IOERR)
+}
+
+/// Whether SQLite takes this value of `PRAGMA journal_mode` for `WAL`: the start of the name is enough.
+fn is_wal(value: &[u8]) -> bool {
+    !value.is_empty() && b"wal".get(..value.len()).is_some_and(|wal| wal.eq_ignore_ascii_case(value))
+}
+
+/// With normal locking, SQLite refuses WAL itself: it needs shared memory for that, and our VFS has none. With
+/// `locking_mode = EXCLUSIVE` it doesn't need any, and every COMMIT would say OK and only be in this process's memory.
+#[cold]
+fn refuse_wal(state: &S3DbState) {
+    static SAID: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
+    say_once(
+        &SAID,
+        state,
+        "PRAGMA journal_mode = WAL is refused, because commits would only be in this process's memory. The old journal mode stays. \
+         Better take PRAGMA locking_mode = EXCLUSIVE out: it brings nothing for a database in a bucket, because other processes \
+         don't see that lock.",
+    );
+}
+
+/// With older versions, an app with exclusive locking could get its database into WAL mode. SQLite doesn't open that with normal
+/// locking, and that is right: if the app is still running, it has commits that said OK and are only in its memory. It uploads
+/// them when it closes the database, and that is refused if somebody else has written meanwhile.
+#[cold]
+fn explain_wal_mode(state: &S3DbState) {
+    static SAID: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
+    say_once(
+        &SAID,
+        state,
+        "the database can't be opened, because it says that it is in WAL mode. That comes from an app with PRAGMA \
+         locking_mode = EXCLUSIVE and an older version of LiteBucket. If it is still running, it can have commits that aren't \
+         uploaded yet: stop it first. Then start this version with the same settings. Once that app has written something, \
+         everybody can open the database again, and the locking mode can go.",
+    );
+}
+
+/// On stderr, once per database and process. And as the reason, because SQLite has a fixed text for each error code.
+fn say_once(said: &'static PerProcess<Mutex<HashSet<String>>>, state: &S3DbState, what: &str) {
+    let (place, db) = {
+        let g = state.inner.lock();
+        (place(&g), g.prefix.trim_matches('/').to_string())
+    };
+    let line = format!("{db}: {what}");
+    set_last_vfs_error(line.as_str());
+    if said.get_or_init(Mutex::default).lock().insert(place) {
+        say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+    }
 }
 
 /// Whether SQLite takes this value of `PRAGMA synchronous` for `OFF`. As its `getSafetyLevel` does: a
@@ -17436,6 +17530,7 @@ unsafe extern "C" fn vfs_open(
                 f.schema_given = 0;
                 f.tables = None;
                 f.sqlite_text = sqlite_text_for(vfs);
+                f.exclusive = false;
                 f.synced_after_failure = false;
                 f.taken_for_rollback = false;
                 f.page1_counter = None;
@@ -17486,6 +17581,7 @@ unsafe extern "C" fn vfs_open(
                     f.schema_given = 0;
                     f.tables = None;
                     f.sqlite_text = sqlite_text_for(vfs);
+                    f.exclusive = false;
                     f.synced_after_failure = false;
                     f.taken_for_rollback = false;
                     f.page1_counter = None;
@@ -17504,6 +17600,10 @@ unsafe extern "C" fn vfs_open(
             }
         }
 
+        if flags & ffi::SQLITE_OPEN_WAL != 0 {
+            set_last_vfs_error("LiteBucket has no WAL: commits would only be in this process's memory. Open the database again");
+            return ffi::SQLITE_CANTOPEN;
+        }
         // Journals / temp DBs live purely in RAM (zero ephemeral disk footprint!)
         let f = unsafe { &mut *(file as *mut MemFile) };
         f.base.pMethods = &MEM_IO_METHODS;
@@ -25243,5 +25343,326 @@ mod tests {
         drop(held);
         assert!(!libc::WIFSIGNALED(status), "the child waited for the parent's lock");
         assert_eq!(libc::WEXITSTATUS(status), 0, "the child was not refused");
+    }
+
+    const WAL: &str = "PRAGMA journal_mode = WAL";
+    const EXCLUSIVE: &str = "PRAGMA locking_mode = EXCLUSIVE";
+
+    fn open_no_wal(bucket: &Arc<MemStore>, sync_mode: SyncMode) -> S3SqliteDb {
+        let mut opts = S3VfsOptions::new("no-wal");
+        (opts.sync_mode, opts.flush_interval_ms) = (sync_mode, 0);
+        S3SqliteDb::open_with_store(Arc::clone(bucket) as Arc<dyn BlockingObjectStore>, opts).unwrap()
+    }
+
+    /// The rows that somebody else finds, and the two bytes in the header that say WAL. That one also has to be able to write.
+    fn others_find(bucket: &Arc<MemStore>) -> (Vec<i64>, [u8; 2]) {
+        let db = open_no_wal(bucket, SyncMode::Strict);
+        let mode = db.state.inner.lock().read_page(1).unwrap()[18..20].try_into().unwrap();
+        let mut rows = db.conn().prepare("SELECT id FROM t ORDER BY id").expect("nobody can open it any more");
+        let rows = rows.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(db.conn().query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+        (rows, mode)
+    }
+
+    /// Each COMMIT that says OK has to be in the bucket, in strict mode at once.
+    fn saves_what_it_writes(bucket: &Arc<MemStore>, conn: &Connection, table: &str, what: &str) {
+        let first = others_find(bucket).0.len() as i64 + 1;
+        for id in first..first + 3 {
+            conn.execute_batch(&format!("INSERT INTO {table} VALUES({id}); PRAGMA litebucket_flush")).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(others_find(bucket), ((1..=id).collect(), [1, 1]), "{what}");
+        }
+    }
+
+    fn journal_mode(conn: &Connection, sql: &str) -> String {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// As the packages open it: with the write lease, and compactions in the background.
+    fn open_as_ruby_does(bucket: &Arc<MemStore>) -> S3SqliteDb {
+        let mut opts = S3VfsOptions::new("no-wal");
+        (opts.sync_mode, opts.write_lease, opts.flush_interval_ms, opts.refresh_interval_ms) = (SyncMode::Batched, true, 100, 500);
+        (opts.compact_every_txids, opts.async_compact, opts.retain_txids, opts.auto_refresh_on_lock) = (16, true, 32, true);
+        S3SqliteDb::open_with_store(Arc::clone(bucket) as Arc<dyn BlockingObjectStore>, opts).unwrap()
+    }
+
+    /// With exclusive locking, SQLite needs no shared memory for a WAL. In our VFS, it would only be in memory.
+    #[test]
+    fn there_is_no_wal_in_whatever_order_it_is_asked_for() {
+        let orders: [&[&str]; 8] = [
+            &[EXCLUSIVE, WAL],
+            &[WAL, EXCLUSIVE],
+            &[WAL, EXCLUSIVE, WAL, WAL],
+            &[EXCLUSIVE, "SELECT 'delete' FROM t", WAL],
+            &[EXCLUSIVE, "INSERT INTO t VALUES(2) RETURNING 'delete'", WAL],
+            &["PRAGMA main.locking_mode = 'exclusive'", "PRAGMA main.journal_mode('wal')"],
+            &[EXCLUSIVE, "PRAGMA locking_mode", "PRAGMA locking_mode = nonsense", "PRAGMA journal_mode = w"],
+            &["PRAGMA locking_mode = NORMAL", WAL, EXCLUSIVE, WAL],
+        ];
+        type Open = fn(&Arc<MemStore>) -> S3SqliteDb;
+        let ways: [(&str, Open); 3] = [
+            ("strict", |bucket| open_no_wal(bucket, SyncMode::Strict)),
+            ("batched", |bucket| open_no_wal(bucket, SyncMode::Batched)),
+            ("as Ruby does", open_as_ruby_does),
+        ];
+        for (way, open) in ways {
+            for order in orders {
+                let bucket = Arc::new(MemStore::default());
+                let db = open(&bucket);
+                db.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); PRAGMA litebucket_flush").unwrap();
+                for sql in order {
+                    let said = journal_mode(db.conn(), sql);
+                    assert!(sql.contains("locking_mode") || said == "delete", "{order:?}: {sql} says {said}");
+                }
+                db.flush().unwrap();
+                saves_what_it_writes(&bucket, db.conn(), "t", &format!("{way}, {order:?}"));
+                // Enough for a compaction, where there are any.
+                for id in 1_000..1_020 {
+                    db.conn().execute_batch(&format!("INSERT INTO t VALUES({id})")).unwrap();
+                }
+                db.flush().unwrap();
+                assert_eq!(others_find(&bucket).0.iter().filter(|id| **id >= 1_000).count(), 20, "{way}, {order:?}");
+                assert_eq!(journal_mode(db.conn(), "PRAGMA journal_mode"), "delete");
+            }
+        }
+    }
+
+    #[test]
+    fn asking_for_a_wal_keeps_the_journal_mode_that_was_set() {
+        let bucket = Arc::new(MemStore::default());
+        let db = open_no_wal(&bucket, SyncMode::Strict);
+        db.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
+        for mode in ["truncate", "persist", "memory", "delete"] {
+            db.conn().execute_batch(&format!("{EXCLUSIVE}; PRAGMA journal_mode = {mode}")).unwrap();
+            assert_eq!(journal_mode(db.conn(), WAL), mode);
+            saves_what_it_writes(&bucket, db.conn(), "t", mode);
+        }
+    }
+
+    /// SQLite tells our VFS about a PRAGMA when it prepares it, and drivers keep prepared statements.
+    #[test]
+    fn a_statement_from_before_the_exclusive_locking_gets_no_wal() {
+        let bucket = Arc::new(MemStore::default());
+        let db = open_no_wal(&bucket, SyncMode::Strict);
+        db.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1)").unwrap();
+        let mut kept = [(); 3].map(|_| db.conn().prepare(WAL).unwrap());
+        assert_eq!(kept[0].query_row([], |r| r.get::<_, String>(0)).unwrap(), "delete");
+        db.conn().execute_batch(EXCLUSIVE).unwrap();
+        for (n, kept) in kept.iter_mut().enumerate() {
+            let before = db.current_txid();
+            // The first one was run before, so SQLite prepares it again. The next one fails, but the connection goes on.
+            let failed = kept.query([]).unwrap().mapped(|_| Ok(())).any(|row| row.is_err());
+            assert_eq!((failed, db.current_txid()), (n == 1, before), "statement {n}");
+            saves_what_it_writes(&bucket, db.conn(), "t", "a kept statement");
+        }
+    }
+
+    /// The same with other connections of the process, and with one database for several of them.
+    #[test]
+    fn another_connection_gets_no_wal_either() {
+        for shared in [false, true] {
+            for ask in [[EXCLUSIVE, WAL], [WAL, EXCLUSIVE]] {
+                let bucket = Arc::new(MemStore::default());
+                let db = open_no_wal(&bucket, SyncMode::Strict);
+                db.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1)").unwrap();
+                let cache = if shared { "shared" } else { "private" };
+                let [a, b] = [0, 1].map(|_| {
+                    let name = format!("file:{}?vfs={VFS_NAME}&cache={cache}", db.reg_key);
+                    Connection::open(name).unwrap()
+                });
+                a.execute_batch(ask[0]).unwrap();
+                let _ = b.execute_batch(&format!("{}; SELECT * FROM t", ask[1]));
+                let _ = a.execute_batch(&format!("SELECT * FROM t; {WAL}"));
+                let what = format!("cache={cache}, {ask:?}");
+                let mut wrote = 0;
+                for conn in [&a, &b] {
+                    let id = others_find(&bucket).0.len() as i64 + 1;
+                    let said = conn.execute_batch(&format!("INSERT INTO t VALUES({id})"));
+                    assert_eq!(others_find(&bucket), ((1..id + i64::from(said.is_ok())).collect(), [1, 1]), "{what}: {said:?}");
+                    wrote += usize::from(said.is_ok());
+                }
+                assert!(wrote > 0, "{what}: nobody can write");
+            }
+        }
+    }
+
+    /// SQLite only asks the VFS of the main database about a PRAGMA that names none.
+    #[test]
+    fn an_attached_database_gets_no_wal() {
+        for exclusive_first in [false, true] {
+            let bucket = Arc::new(MemStore::default());
+            let db = open_no_wal(&bucket, SyncMode::Strict);
+            db.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1)").unwrap();
+            let app = Connection::open_in_memory().unwrap();
+            let attach = format!("ATTACH 'file:{}?vfs={VFS_NAME}' AS b", db.reg_key);
+            let order = if exclusive_first { [EXCLUSIVE, &attach] } else { [&attach, EXCLUSIVE] };
+            order.iter().for_each(|sql| app.execute_batch(sql).unwrap());
+            let before = db.current_txid();
+            app.execute_batch(WAL).unwrap(); // It gives up after the first row, and the error comes behind that.
+            assert_eq!(db.current_txid(), before, "the PRAGMA has made a commit");
+            saves_what_it_writes(&bucket, &app, "b.t", "attached");
+            app.execute_batch("PRAGMA b.journal_mode = DELETE").unwrap();
+            let mut ask = app.prepare(WAL).unwrap();
+            assert!(ask.query([]).unwrap().mapped(|_| Ok(())).any(|row| row.is_err()), "it only said OK");
+            saves_what_it_writes(&bucket, &app, "b.t", "attached, and asked to the end");
+            app.execute_batch("PRAGMA b.locking_mode = EXCLUSIVE; PRAGMA b.journal_mode = WAL").unwrap();
+            saves_what_it_writes(&bucket, &app, "b.t", "attached, and named");
+        }
+    }
+
+    /// A file beside it still gets its WAL, also if the locking was exclusive for a while.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_file_that_is_attached_can_have_a_wal() {
+        let bucket = Arc::new(MemStore::default());
+        let db = open_no_wal(&bucket, SyncMode::Strict);
+        db.conn().execute_batch(&format!("{EXCLUSIVE}; CREATE TABLE t(id INTEGER PRIMARY KEY); PRAGMA locking_mode = NORMAL")).unwrap();
+        let file = std::env::temp_dir().join(format!("litebucket-attached-{}.db", uuid::Uuid::new_v4()));
+        db.conn().execute_batch(&format!("ATTACH 'file:{}?vfs=unix' AS f; {WAL}", file.display())).unwrap();
+        assert_eq!(journal_mode(db.conn(), "PRAGMA f.journal_mode"), "wal");
+        db.conn().execute_batch("DETACH f").unwrap();
+        std::fs::remove_file(file).unwrap();
+        saves_what_it_writes(&bucket, db.conn(), "t", "with a local file beside it");
+    }
+
+    /// An older version has left it in WAL mode, with the rows 1 and 2. This process had opened it before: in Rust, opening it later
+    /// fails already.
+    fn opened_before_it_said_wal(bucket: &Arc<MemStore>, store: Arc<dyn BlockingObjectStore>, opts: S3VfsOptions) -> S3SqliteDb {
+        let old = open_no_wal(bucket, SyncMode::Batched);
+        old.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); PRAGMA litebucket_flush").unwrap();
+        let db = S3SqliteDb::open_with_store(store, opts).unwrap();
+        old.conn().execute_batch("INSERT INTO t VALUES(2)").unwrap();
+        old.state.inner.lock().staged_pages.get_mut(&1).unwrap()[18..20].fill(2);
+        old.flush().unwrap();
+        drop(old);
+        db.state.inner.lock().catch_up_inner().unwrap(); // `db.catch_up` opens its connection again, and can't
+        db
+    }
+
+    /// With older versions, the two bytes in the header got into the bucket. The app that did that may still be running, with commits
+    /// that are only in its memory. So nobody else opens the database, let alone writes to it. An app with the same settings does,
+    /// and after its first commit everybody can again. That is what the line on stderr advises.
+    #[test]
+    fn a_database_that_says_wal_opens_again_after_a_commit_with_exclusive_locking() {
+        let bucket = Arc::new(MemStore::default());
+        let faulty = Arc::new(CommitPutFaultStore::new(Arc::clone(&bucket)));
+        let db = opened_before_it_said_wal(&bucket, Arc::clone(&faulty) as Arc<dyn BlockingObjectStore>, S3VfsOptions::new("no-wal"));
+
+        let commits = || bucket.objects.read().keys().filter(|key| key.contains("/ltx/")).count();
+        let before = commits();
+        let normal = db.open_pooled_conn().unwrap();
+        for sql in ["SELECT * FROM t", "INSERT INTO t VALUES(3)", "CREATE TABLE another(a)", "BEGIN IMMEDIATE"] {
+            let said = normal.execute_batch(sql).unwrap_err().to_string();
+            assert!(said.contains("unable to open database file"), "{sql}: {said}");
+            let why = last_vfs_error().unwrap();
+            assert!(why.starts_with("no-wal: ") && why.contains("WAL mode") && why.contains("stop it first"), "{sql}: {why}");
+        }
+        let mut opts = S3VfsOptions::new("no-wal");
+        opts.sync_mode = SyncMode::Strict;
+        let said = S3SqliteDb::open_with_store(Arc::clone(&bucket) as Arc<dyn BlockingObjectStore>, opts).err().unwrap().to_string();
+        assert!(said.contains("unable to open database file"), "{said}");
+        assert_eq!(commits(), before, "somebody has written");
+
+        // What the line advises. This app must not hear that it can't be opened.
+        set_last_vfs_error("no reason");
+        let same = db.open_pooled_conn().unwrap();
+        same.execute_batch(EXCLUSIVE).unwrap();
+        assert_eq!(last_vfs_error().unwrap(), "no reason");
+        assert_eq!(journal_mode(&same, WAL), "delete");
+        // A large rollback is no commit here, either.
+        let many = "WITH i(n) AS (SELECT 10 UNION ALL SELECT n + 1 FROM i WHERE n < 5000) INSERT INTO t SELECT n FROM i";
+        same.execute_batch(&format!("PRAGMA cache_size = 2; BEGIN; {many}; ROLLBACK")).unwrap();
+        assert_eq!(commits(), before, "it uploads a rollback");
+        // After a failed COMMIT, SQLite puts page 1 back as it was given it. That is no change that got lost.
+        faulty.arm(1, usize::MAX);
+        same.execute_batch("BEGIN; INSERT INTO t VALUES(3)").unwrap();
+        same.execute_batch("COMMIT").unwrap_err();
+        let _ = same.execute_batch("ROLLBACK");
+        assert!(db.state.inner.lock().lost_pages.is_empty(), "page 1 counts as lost");
+        faulty.arm(0, 0);
+        same.execute_batch("INSERT INTO t VALUES(3)").unwrap();
+        assert_eq!(others_find(&bucket), (vec![1, 2, 3], [1, 1]));
+        saves_what_it_writes(&bucket, &same, "t", "a database that said WAL");
+        // And now the locking mode can go.
+        drop(same);
+        normal.execute_batch("INSERT INTO t VALUES(7)").unwrap();
+        assert_eq!(others_find(&bucket).0, (1..=7).collect::<Vec<_>>());
+    }
+
+    /// The app reads before it sets the locking, and goes on after the error, as scripts do. SQLite has page 1 in its cache then.
+    #[test]
+    fn an_app_that_reads_before_it_sets_the_locking_gets_out_of_wal_too() {
+        let orders: [&[&str]; 3] = [&[WAL, EXCLUSIVE], &["SELECT * FROM t", EXCLUSIVE, WAL], &["BEGIN", "SELECT * FROM t", EXCLUSIVE]];
+        for (sync_mode, write_lease) in [(SyncMode::Strict, true), (SyncMode::Batched, true), (SyncMode::Strict, false)] {
+            for order in orders {
+                let what = format!("{sync_mode:?}, lease: {write_lease}, {order:?}");
+                let bucket = Arc::new(MemStore::default());
+                let mut opts = S3VfsOptions::new("no-wal");
+                (opts.sync_mode, opts.write_lease, opts.flush_interval_ms) = (sync_mode, write_lease, 0);
+                let db = opened_before_it_said_wal(&bucket, Arc::clone(&bucket) as Arc<dyn BlockingObjectStore>, opts);
+                let (app, late) = (db.open_pooled_conn().unwrap(), db.open_pooled_conn().unwrap());
+                late.execute_batch("SELECT * FROM t").unwrap_err();
+                let said: Vec<_> = order.iter().map(|sql| app.execute_batch(sql).is_ok()).collect();
+                assert_eq!(said.iter().filter(|ok| !**ok).count(), 1, "{what}: {said:?}");
+                app.execute_batch("INSERT INTO t VALUES(3)").unwrap_or_else(|e| panic!("{what}: {e}"));
+                if !app.is_autocommit() {
+                    app.execute_batch("COMMIT").unwrap();
+                }
+                app.execute_batch("PRAGMA litebucket_flush").unwrap();
+                assert_eq!(others_find(&bucket), (vec![1, 2, 3], [1, 1]), "{what}");
+                saves_what_it_writes(&bucket, &app, "t", &what);
+                drop(app);
+                // This one has only seen the page from before. By now it's healthy, and it sets the locking in the middle of a query
+                // and a transaction. Nothing has to be read again then.
+                late.execute_batch("BEGIN").unwrap();
+                let mut query = late.prepare("SELECT id FROM t").unwrap();
+                let mut rows = query.query([]).unwrap();
+                rows.next().unwrap().unwrap();
+                late.execute_batch(EXCLUSIVE).unwrap();
+                late.execute_batch("INSERT INTO t VALUES(7)").unwrap_or_else(|e| panic!("{what}, in a transaction: {e}"));
+                while rows.next().unwrap().is_some() {}
+                late.execute_batch("COMMIT; PRAGMA litebucket_flush").unwrap();
+                assert_eq!(others_find(&bucket), ((1..=7).collect(), [1, 1]), "{what}");
+            }
+        }
+    }
+
+    /// SQLite's backup also copies the two bytes.
+    #[test]
+    fn a_copy_of_a_database_with_a_wal_can_be_opened() {
+        let file = std::env::temp_dir().join(format!("litebucket-copied-{}.db", uuid::Uuid::new_v4()));
+        let source = open_local_sqlite(&file).unwrap();
+        source.execute_batch(&format!("PRAGMA page_size = 4096; {WAL}; CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1)")).unwrap();
+        for sync_mode in [SyncMode::Strict, SyncMode::Batched] {
+            let bucket = Arc::new(MemStore::default());
+            let mut db = open_no_wal(&bucket, sync_mode);
+            db.conn().execute_batch("CREATE TABLE another(a)").unwrap();
+            let copy = rusqlite::backup::Backup::new(&source, db.conn_mut()).unwrap();
+            copy.run_to_completion(100, Duration::ZERO, None).unwrap();
+            drop(copy);
+            db.flush().unwrap();
+            assert_eq!(others_find(&bucket), (vec![1], [1, 1]));
+            saves_what_it_writes(&bucket, db.conn(), "t", "a copy");
+        }
+        drop(source);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", file.display()));
+        }
+    }
+
+    /// If there is still a way for SQLite to a WAL, it must fail, and not only say OK.
+    #[test]
+    fn a_wal_file_cannot_be_opened() {
+        let bucket = Arc::new(MemStore::default());
+        let _db = open_no_wal(&bucket, SyncMode::Strict);
+        let vfs = unsafe { ffi::sqlite3_vfs_find(c"litebucket".as_ptr()) };
+        for (kind, code) in [(ffi::SQLITE_OPEN_WAL, ffi::SQLITE_CANTOPEN), (ffi::SQLITE_OPEN_MAIN_JOURNAL, ffi::SQLITE_OK)] {
+            let mut file = vec![0u64; unsafe { (*vfs).szOsFile } as usize / 8 + 1];
+            let file = file.as_mut_ptr().cast::<ffi::sqlite3_file>();
+            let flags = kind | ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE;
+            assert_eq!(unsafe { vfs_open(vfs, c"no-wal-wal".as_ptr(), file, flags, ptr::null_mut()) }, code);
+            if code == ffi::SQLITE_OK {
+                unsafe { mem_close(file) };
+            }
+        }
     }
 }
