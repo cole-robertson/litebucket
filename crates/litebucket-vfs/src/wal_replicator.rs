@@ -2090,6 +2090,11 @@ impl WalReplicator {
 
             // Fast path A: Continuing on the exact same WAL salt!
             if same_salt {
+                if self.synced_wal_frames == 0 {
+                    // If the first transaction in this WAL is taken back, the next connection writes the header again, with the same salts.
+                    self.last_wal_header = Some(hdr.clone());
+                    self.running_wal_cksum = (hdr.cksum1, hdr.cksum2);
+                }
                 let frame_size = (WAL_FRAME_HEADER_SIZE + hdr.page_size) as u64;
                 let synced_bytes = (WAL_HEADER_SIZE as u64)
                     + (self.synced_wal_frames as u64).saturating_mul(frame_size);
@@ -7206,6 +7211,46 @@ mod tests {
             assert_eq!(std::fs::read(wal_path_for(&db_path)).unwrap(), wal, "the WAL must survive");
             drop(rep);
             drop(writer);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The first transaction in a new WAL is so large that it's written before its commit, and then it's taken back. The next connection of
+    /// the app writes the header again: with the same salts, but with its own counter, and so with another checksum. The backup stood still
+    /// from then on, without a word, until the replicator started again.
+    #[test]
+    fn the_backup_goes_on_if_somebody_else_writes_the_header_again() {
+        for passive_shadow in [false, true] {
+            let dir = std::env::temp_dir().join(format!("lb-wal-header-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (path, store) = (dir.join("app.sqlite3"), Arc::new(MemStore::default()));
+            let app = Connection::open(&path).unwrap();
+            app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x)").unwrap();
+            let other = Connection::open(&path).unwrap();
+            let row = || app.execute("INSERT INTO t VALUES (hex(randomblob(1500)))", []).unwrap();
+            // Each connection counts how often it has started a WAL over.
+            for conn in [&other, &app, &app] {
+                row();
+                assert_eq!(conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            }
+            let config = WalReplicatorConfig { passive_shadow, ..Default::default() };
+            let mut replicator = WalReplicator::with_config(store.clone(), &path, "t", None, config.clone());
+            replicator.sync_once().unwrap();
+            other.execute_batch("PRAGMA cache_size = 1; BEGIN; INSERT INTO t SELECT hex(randomblob(1500)) FROM t, t, t").unwrap();
+            let header = || read_wal_header_and_len(&wal_path_for(&path)).unwrap().0;
+            let before = header();
+            assert_eq!(replicator.sync_once().unwrap().mode, "noop");
+            other.execute_batch("ROLLBACK").unwrap();
+            row();
+            let after = header();
+            assert!((before.salt1, before.salt2) == (after.salt1, after.salt2) && before != after);
+            assert_eq!(replicator.sync_once().unwrap().mode, "incremental_wal");
+            // The new header is in the position file, too, or the next start uploads the whole database.
+            let mut next = WalReplicator::with_config(store.clone(), &path, "t", None, config);
+            assert_eq!(next.sync_once().unwrap().mode, "noop");
+            let out = dir.join("back");
+            crate::pull_sqlite_file_with_store(store, "t", &out, None).unwrap();
+            assert_eq!(count_rows(&out), 4);
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
