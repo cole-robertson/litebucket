@@ -2026,6 +2026,10 @@ pub struct LogicalMergePlan {
     pub(crate) ops: Vec<MergeRowOp>,
     /// What the branch has changed beside tables and rows: see [`plan_schema_parts`].
     pub(crate) schema_parts: Vec<SchemaPart>,
+    /// From [`higher_sequences`].
+    pub(crate) sequences: Vec<(String, i64)>,
+    /// The other way round: the branch has dropped a table and made it again, and begins at 1 there.
+    pub(crate) higher_on_target: Vec<(String, i64)>,
     pub conflicts: Vec<MergeConflict>,
     pub has_schema_conflict: bool,
     pub has_unresolved_conflict: bool,
@@ -2042,6 +2046,7 @@ impl LogicalMergePlan {
             && self.tables_to_drop.is_empty()
             && self.ops.is_empty()
             && self.schema_parts.is_empty()
+            && self.sequences.is_empty()
     }
 
     /// The statements that the merge runs on the target, for everything beside tables and rows.
@@ -2363,6 +2368,33 @@ pub fn plan_three_way_merge(
     opts: &LogicalMergeOptions,
 ) -> Result<LogicalMergePlan, VfsError> {
     plan_three_way_merge_inner(base_conn, target_conn, branch_conn, opts, true)
+}
+
+/// The numbers in `sqlite_sequence` that are higher on `from` than on `on`, for the tables that `keeps` one there.
+/// `AUTOINCREMENT` never gives a number twice, and the row that had it may be gone.
+fn higher_sequences(
+    on: &Connection,
+    from: &Connection,
+    keeps: &dyn Fn(&str) -> bool,
+) -> Result<Vec<(String, i64)>, VfsError> {
+    let read = |conn: &Connection| -> Result<BTreeMap<String, i64>, VfsError> {
+        let there: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'sqlite_sequence')", [], |r| r.get(0))?;
+        if !there {
+            return Ok(BTreeMap::new());
+        }
+        // An ordinary table: anybody can write anything into it.
+        let mut stmt = conn.prepare(
+            "SELECT name, max(seq) FROM sqlite_sequence WHERE typeof(name) = 'text' AND typeof(seq) = 'integer' GROUP BY name",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    };
+    let mut higher = read(from)?;
+    if !higher.is_empty() {
+        let there = read(on)?;
+        higher.retain(|name, seq| *seq > there.get(name).copied().unwrap_or(0) && keeps(name));
+    }
+    Ok(higher.into_iter().collect())
 }
 
 pub(crate) fn plan_three_way_merge_inner(
@@ -2883,6 +2915,13 @@ pub(crate) fn plan_three_way_merge_inner(
     has_schema_conflict |= !schema_conflicts.is_empty();
     has_unresolved_conflict |= !schema_conflicts.is_empty();
     conflicts.extend(schema_conflicts);
+    let keeps = |name: &str| {
+        let created = tables_to_create.iter().find(|(created, _)| created == name).map(|(_, ddl)| ddl);
+        let stays = || target_meta.get(name).filter(|_| !tables_to_drop.iter().any(|t| t == name)).map(|(ddl, _)| ddl);
+        created.or_else(stays).is_some_and(|ddl| ddl.to_ascii_uppercase().contains("AUTOINCREMENT"))
+    };
+    let sequences = higher_sequences(target_conn, branch_conn, &keeps)?;
+    let higher_on_target = higher_sequences(branch_conn, target_conn, &keeps)?;
 
     Ok(LogicalMergePlan {
         tables_to_create,
@@ -2890,6 +2929,8 @@ pub(crate) fn plan_three_way_merge_inner(
         tables_to_drop,
         ops,
         schema_parts,
+        sequences,
+        higher_on_target,
         conflicts,
         has_schema_conflict,
         has_unresolved_conflict,
@@ -3280,6 +3321,17 @@ pub fn apply_merge_plan_body_and_validate(
         conn.execute_batch(&format!("DROP TABLE {qtable};"))?;
     }
     plan.schema_parts.iter().flat_map(|part| &part.make).try_for_each(|sql| change_schema(conn, sql))?;
+    for (name, seq) in &plan.sequences {
+        // The rows may have raised it already.
+        conn.execute(
+            "UPDATE sqlite_sequence SET seq = ?2 WHERE name = ?1 AND (typeof(seq) <> 'integer' OR seq < ?2)",
+            rusqlite::params![name, seq],
+        )?;
+        conn.execute(
+            "INSERT INTO sqlite_sequence (name, seq) SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?1)",
+            rusqlite::params![name, seq],
+        )?;
+    }
     // Always verify foreign key integrity inside the transaction BEFORE COMMIT, scoped to
     // touched tables + referencing child tables (while PRAGMA foreign_keys = ON +
     // PRAGMA defer_foreign_keys = ON enforce all FKs natively at COMMIT).
@@ -4648,6 +4700,8 @@ pub fn plan_changeset_against_target(
         tables_to_drop,
         ops,
         schema_parts: Vec::new(),
+        sequences: Vec::new(),
+        higher_on_target: Vec::new(),
         conflicts,
         has_schema_conflict,
         has_unresolved_conflict,

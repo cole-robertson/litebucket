@@ -1,6 +1,7 @@
 //! A local `merge` works out which rows the branch changed, and then reads those rows. Both have to be
 //! about the same state of the branch, and the rows have to be looked up the way the target stores them.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use litebucket_vfs::rusqlite::types::{FromSql, Value};
@@ -521,6 +522,68 @@ fn a_merge_is_not_refused_for_a_schema_that_needs_nothing() {
     }
 }
 
+/// The numbers of `AUTOINCREMENT`.
+fn numbers(path: &Path) -> BTreeMap<String, i64> {
+    let c = Connection::open(path).unwrap();
+    let mut all = c.prepare("SELECT name, seq FROM sqlite_sequence WHERE typeof(seq) = 'integer'").unwrap();
+    all.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// `AUTOINCREMENT` never gives a number twice, also not after a merge: the higher one of both sides stays.
+#[test]
+fn a_merge_keeps_the_higher_number_of_autoincrement() {
+    const NEW: &str = "INSERT INTO posts (v) VALUES ('new');";
+    const LAST: &str = "DELETE FROM posts WHERE id = (SELECT max(id) FROM posts);";
+    // What the branch does, what the target does, then the numbers of the target, and how the merge ends.
+    type Case = (&'static str, String, String, &'static [(&'static str, i64)], &'static str);
+    let cases: &[Case] = &[
+        ("nothing", "".into(), "".into(), &[("posts", 5), ("users", 2)], "noop"),
+        ("inserted and deleted again", format!("{NEW}{LAST}"), "".into(), &[("posts", 6), ("users", 2)], "three_way"),
+        ("the same, and more on the target", format!("{NEW}{LAST}"), format!("{NEW}{NEW}{NEW}"), &[("posts", 8), ("users", 2)], "noop"),
+        ("the same, and less on the target", format!("{NEW}{NEW}{NEW}{LAST}{LAST}{LAST}"), NEW.into(), &[("posts", 8), ("users", 2)], "three_way"),
+        ("one of three stays", format!("{NEW}{NEW}{NEW}{LAST}{LAST}"), "".into(), &[("posts", 8), ("users", 2)], "three_way"),
+        ("both insert the same row, one of them another one", format!("{NEW}{NEW}{LAST}"), NEW.into(), &[("posts", 7), ("users", 2)], "three_way"),
+        ("a conflict", format!("INSERT INTO posts (v) VALUES ('other');{NEW}{LAST}"), NEW.into(), &[("posts", 6), ("users", 2)], "conflict"),
+        ("a new table", "CREATE TABLE tags (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO tags (v) VALUES ('a'), ('b'), ('c'); DELETE FROM tags WHERE id = 3".into(), "".into(), &[("posts", 5), ("tags", 3), ("users", 2)], "three_way"),
+        ("a new table that is empty again", "CREATE TABLE tags (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO tags (v) VALUES ('a'); DELETE FROM tags".into(), "".into(), &[("posts", 5), ("tags", 1), ("users", 2)], "three_way"),
+        ("dropped and made again on the branch", "DROP TABLE users; CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)".into(), "".into(), &[("posts", 5), ("users", 2)], "three_way"),
+        ("dropped on the branch", "DROP TABLE users".into(), "".into(), &[("posts", 5)], "three_way"),
+        ("dropped on the target", "".into(), "DROP TABLE users".into(), &[("posts", 5)], "noop"),
+        ("dropped on the target, inserted and deleted on the branch", "INSERT INTO users (v) VALUES ('new'); DELETE FROM users WHERE id = 3".into(), "DROP TABLE users".into(), &[("posts", 5)], "noop"),
+        ("raised by hand on the branch", "UPDATE sqlite_sequence SET seq = 100 WHERE name = 'posts'".into(), "".into(), &[("posts", 100), ("users", 2)], "three_way"),
+        ("raised by hand on the target", "".into(), "UPDATE sqlite_sequence SET seq = 100 WHERE name = 'posts'".into(), &[("posts", 100), ("users", 2)], "noop"),
+        ("lowered by hand on the branch", "UPDATE sqlite_sequence SET seq = 1 WHERE name = 'posts'".into(), "".into(), &[("posts", 5), ("users", 2)], "noop"),
+        ("lowered by hand on the branch, and a row", "UPDATE posts SET v = 'x' WHERE id = 5; UPDATE sqlite_sequence SET seq = 1".into(), "UPDATE sqlite_sequence SET seq = 0".into(), &[("posts", 1), ("users", 1)], "three_way"),
+        ("lowered by hand on the target", "".into(), "UPDATE sqlite_sequence SET seq = 1 WHERE name = 'posts'".into(), &[("posts", 5), ("users", 2)], "three_way"),
+        ("emptied on the branch", "DELETE FROM sqlite_sequence".into(), "".into(), &[("posts", 5), ("users", 2)], "noop"),
+        ("emptied on the target", "".into(), "DELETE FROM sqlite_sequence".into(), &[("posts", 5), ("users", 2)], "three_way"),
+        ("nonsense on the target", "".into(), "UPDATE sqlite_sequence SET seq = 'many' WHERE name = 'posts'".into(), &[("posts", 5), ("users", 2)], "three_way"),
+        ("nonsense on the branch", "UPDATE sqlite_sequence SET seq = 'many' WHERE name = 'posts'; INSERT INTO sqlite_sequence VALUES (NULL, 7), ('gone', 9)".into(), "".into(), &[("posts", 5), ("users", 2)], "noop"),
+    ];
+    for (what, on_branch, on_target, expected, mode) in cases {
+        let dir = Dir::new();
+        let db = dir.0.join("app.sqlite3");
+        exec(&db, "PRAGMA journal_mode = WAL;
+                   CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO posts (v) VALUES ('a'), ('b'), ('c'), ('d'), ('e');
+                   CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO users (v) VALUES ('a'), ('b');
+                   CREATE TABLE plain (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO plain VALUES (9, 'a');");
+        let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+        let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
+        exec(&work, on_branch);
+        exec(&db, on_target);
+        let merged = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
+        assert_eq!(merged.mode, *mode, "{what}: {merged:?}");
+        assert_eq!(merged.conflicts.is_empty(), *mode != "conflict", "{what}: {merged:?}");
+        assert!(numbers(&db).iter().map(|(name, seq)| (name.as_str(), *seq)).eq(expected.iter().copied()), "{what}: {:?}", numbers(&db));
+        if *mode != "conflict" {
+            let again = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
+            assert_eq!(again.mode, "noop", "{what}, once more: {again:?}");
+        }
+        exec(&db, NEW);
+        assert_eq!(one::<i64>(&db, "SELECT max(id) FROM posts"), expected[0].1.max(5) + 1, "{what}");
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -537,7 +600,7 @@ fn change(path: &Path, rng: &mut Rng, side: &str) {
     for _ in 0..1 + rng.below(12) {
         let auto = ["auto_a".to_string(), "auto_b".to_string(), format!("one_of_many_tables_with_ids_of_its_own_{}", rng.below(60))][rng.below(3)].clone();
         let (n, id) = (rng.below(1_000), 1 + rng.below(330));
-        exec(path, &match rng.below(16) {
+        exec(path, &match rng.below(17) {
             0..=3 => format!("INSERT INTO {auto} (a) VALUES ('{side}{n}')"),
             4 => format!("DELETE FROM {auto} WHERE id = (SELECT max(id) FROM {auto})"),
             5 => format!("INSERT OR IGNORE INTO {auto} (id, a) VALUES ({}, '{side}')", id * 7),
@@ -550,6 +613,7 @@ fn change(path: &Path, rng: &mut Rng, side: &str) {
             12 => format!("INSERT OR REPLACE INTO without_rowid VALUES ('{}', '{side}')", id * 2),
             13 => format!("DELETE FROM without_rowid WHERE k = '{id}'; UPDATE by_text SET a = '{side}{n}' WHERE k = '{id}'"),
             14 => format!("CREATE TABLE IF NOT EXISTS new_{} (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); INSERT INTO new_{0} (a) VALUES ('{side}')", if n % 2 == 0 { side } else { "both" }),
+            15 => format!("DROP TABLE IF EXISTS one_to_drop_{}", n % 9),
             _ => format!("UPDATE auto_a SET a = '{}' WHERE id = {id}", side.repeat(n * 5)),
         });
     }
@@ -585,6 +649,7 @@ fn a_merge_misses_nothing_next_to_sqlite_sequence() {
         // On small pages, `sqlite_sequence` has several of them.
         let page = [512, 1024, 4096, 16_384, 65_536][rng.below(5)];
         let many: String = (0..60).map(|i| format!("CREATE TABLE one_of_many_tables_with_ids_of_its_own_{i} (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); INSERT INTO one_of_many_tables_with_ids_of_its_own_{i} (a) VALUES ('a'), ('b');")).collect();
+        let many = many + &(0..9).map(|i| format!("CREATE TABLE one_to_drop_{i} (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); INSERT INTO one_to_drop_{i} (a) VALUES ('a');")).collect::<String>();
         exec(&db, &format!(
             "PRAGMA page_size = {page}; PRAGMA auto_vacuum = {}; PRAGMA journal_mode = WAL; BEGIN; {many}
              CREATE TABLE auto_a (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); CREATE INDEX auto_a_a ON auto_a (a);
@@ -617,6 +682,7 @@ fn a_merge_misses_nothing_next_to_sqlite_sequence() {
         let conflicts = plan.has_schema_conflict || plan.has_unresolved_conflict;
         let right = if conflicts { Ok(()) } else { apply_merge_plan_atomic(&open(&whole), &plan, &[]) };
 
+        let (before, on_branch) = (numbers(&db), numbers(&work));
         let merged = repo.merge("work", "main", None, &opts);
         let what = format!("seed {seed}, pages of {page}, {policy:?}: {merged:?}");
         assert_eq!(merged.is_ok(), right.is_ok(), "{what}, but reading everything: {right:?}");
@@ -627,6 +693,15 @@ fn a_merge_misses_nothing_next_to_sqlite_sequence() {
             narrow += u32::from(merged.tables_skipped > 0);
         }
         assert_eq!(rows(&db), rows(&whole), "{what}");
+        // The higher number stays, for every table that is there, and none goes down.
+        let after = numbers(&db);
+        let there = |name: &str| one::<bool>(&db, &format!("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = '{name}')"));
+        for name in before.keys().chain(on_branch.keys()) {
+            let both = before.get(name).max(on_branch.get(name));
+            let right = if conflicts || right.is_err() { before.get(name) } else { both.filter(|_| there(name)) };
+            let new_rows_may_raise_it = right.is_some() && !conflicts;
+            assert!(after.get(name) == right || new_rows_may_raise_it && after.get(name) > right, "{what}: {name} {before:?} {on_branch:?} {after:?}");
+        }
         // No id is given twice.
         for t in ["auto_a", "auto_b"] {
             let highest: i64 = one(&db, &format!("SELECT max(id) FROM {t}"));
