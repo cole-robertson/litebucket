@@ -8,11 +8,12 @@ use bytes::Bytes;
 use litebucket_cas::*;
 use litebucket_vfs::{
     S3SqliteDb, S3VfsOptions, branch_sqlite_prefix_with_store_ttl, clone_sqlite_prefix_with_store,
-    gc_expired_branches_with_store, push_sqlite_file_with_store, shred_prefix_with_store,
+    VfsError, gc_expired_branches_with_store, push_sqlite_file_with_store, shred_prefix_with_databases_below, shred_prefix_with_store,
 };
 use parking_lot::Mutex;
 
 type Objects = BTreeMap<String, (Bytes, String)>;
+type Happens = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 struct Bucket {
@@ -20,6 +21,8 @@ struct Bucket {
     writes: AtomicU64,
     /// So many more deletions work, then none.
     deletions: Mutex<Option<usize>>,
+    /// After so many more requests, this happens before the next one.
+    meanwhile: Mutex<Option<(usize, Happens)>>,
 }
 
 impl Bucket {
@@ -27,6 +30,17 @@ impl Bucket {
         let etag = format!("\"{}\"", self.writes.fetch_add(1, SeqCst));
         self.objects.lock().insert(key.into(), (body.into(), etag.clone()));
         etag
+    }
+    fn request(&self) {
+        let mut meanwhile = self.meanwhile.lock();
+        let now = meanwhile.take_if(|(left, _)| *left == 0);
+        if let Some((left, _)) = meanwhile.as_mut() {
+            *left -= 1;
+        }
+        drop(meanwhile);
+        if let Some((_, happens)) = now {
+            happens();
+        }
     }
     fn keys(&self, prefix: &str) -> Vec<String> {
         self.objects.lock().keys().filter(|k| k.starts_with(prefix)).cloned().collect()
@@ -38,6 +52,7 @@ impl BlockingObjectStore for Bucket {
         Ok(())
     }
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+        self.request();
         let found = self.objects.lock().get(key).cloned();
         let (body, etag) = found.ok_or_else(|| S3Error::NotFound(key.into()))?;
         Ok(ObjectData { body, etag })
@@ -47,6 +62,7 @@ impl BlockingObjectStore for Bucket {
         Ok(body.slice((start as usize).min(body.len())..(end as usize + 1).min(body.len())))
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
+        self.request();
         Ok(self.put(key, body))
     }
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
@@ -62,6 +78,7 @@ impl BlockingObjectStore for Bucket {
         Ok(self.put(key, body))
     }
     fn delete_object(&self, key: &str) -> Result<(), S3Error> {
+        self.request();
         if let Some(left) = self.deletions.lock().as_mut() {
             if *left == 0 {
                 return Err(S3Error::Status { status: 403, key: key.into(), body: String::new() });
@@ -72,6 +89,7 @@ impl BlockingObjectStore for Bucket {
         Ok(())
     }
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
+        self.request();
         let objects = self.objects.lock();
         let found = objects.iter().filter(|(k, _)| k.starts_with(prefix));
         Ok(found.map(|(k, (b, e))| ListedObject { key: k.clone(), size: b.len() as u64, etag: e.clone() }).collect())
@@ -296,6 +314,182 @@ fn a_copy_under_the_name_is_exactly_that_copy() {
             });
             println!("{how} over {shape:?}: refused {refused}, done {done}");
         }
+    }
+    std::fs::remove_file(&file).unwrap();
+}
+
+const NOTE: &str = "app/main/shredding.json";
+
+fn bucket_with(objects: &Objects) -> Arc<Bucket> {
+    let b = Arc::new(Bucket::default());
+    *b.objects.lock() = objects.clone();
+    b.writes.store(1 << 30, SeqCst);
+    b
+}
+
+fn branch(b: &Arc<Bucket>, from: &str, to: &str, txid: Option<u64>) -> S3SqliteDb {
+    let r = branch_sqlite_prefix_with_store_ttl(b.clone(), from, to, txid, false, None, None, true, None);
+    assert_eq!(r.unwrap().virtual_branch, txid.is_none());
+    try_open(b, to).unwrap()
+}
+
+/// `app/main` with branches of every kind below it. Everything in the bucket goes with it.
+fn with_branches() -> Objects {
+    let b = Arc::new(Bucket::default());
+    let db = try_open(&b, MAIN).unwrap();
+    db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)").unwrap();
+    commit(&db, 5);
+    db.compact_and_gc().unwrap();
+    drop(db);
+    // It has nothing but a manifest, and the last one here reads nothing of anybody: only its manifest says that it came from there.
+    drop(branch(&b, MAIN, "app/main/a", None));
+    assert_eq!(b.keys("app/main/a/"), ["app/main/a/manifest.json"]);
+    commit(&branch(&b, "app/main/a", "app/main/a/kid", None), 2);
+    let db = branch(&b, MAIN, "app/main/m", None);
+    commit(&db, 1);
+    db.compact_and_gc().unwrap();
+    commit(&db, 1);
+    drop(db);
+    drop(branch(&b, MAIN, "app/main/older", Some(3)));
+    assert!(b.keys("app/main/older/").contains(&"app/main/older/ltx/0000000000000001.ltx".to_string()), "{:?}", b.keys("app/main/older/"));
+    let db = branch(&b, "app/main/a", "app/main/z", None);
+    db.conn().execute("UPDATE t SET v = randomblob(60)", []).unwrap();
+    db.compact_and_gc().unwrap();
+    drop(db);
+    let manifest = String::from_utf8(b.get_object("app/main/z/manifest.json").unwrap().body.to_vec()).unwrap();
+    assert!(manifest.contains(r#""fork_parent_prefix":"app/main/a""#) && !manifest.contains("parent_prefixes"), "{manifest}");
+    b.objects.lock().clone()
+}
+
+/// `shred` of `app/main` with its branches, stopped at every deletion, also at the one of its own note.
+fn stopped_with_branches(mut then: impl FnMut(usize, Arc<Bucket>)) {
+    let objects = with_branches();
+    for n in 0..=objects.len() {
+        let b = bucket_with(&objects);
+        *b.deletions.lock() = Some(n);
+        let error = shred_prefix_with_store(b.clone(), MAIN).unwrap_err().to_string();
+        *b.deletions.lock() = None;
+        assert!(error.contains("Run shred again"), "{n}: {error}");
+        assert_eq!(b.keys("").len(), objects.len() + 1 - n);
+        then(n, b);
+    }
+}
+
+/// The manifests go first, and only they say that these are branches.
+#[test]
+fn the_next_shred_finishes_the_branches_too() {
+    stopped_with_branches(|n, b| {
+        let again = bucket_with(&b.objects.lock());
+        let r = shred_prefix_with_store(again.clone(), MAIN).unwrap();
+        assert_eq!((r.deleted_objects, r.remaining_objects), (b.keys("").len(), 0), "{n}");
+        assert_eq!(again.keys(""), Vec::<String>::new(), "{n}");
+        // It gets there however often it stops.
+        for left in (0..b.keys("").len()).rev() {
+            *b.deletions.lock() = Some(1);
+            let r = shred_prefix_with_store(b.clone(), MAIN);
+            assert_eq!((r.is_ok(), b.keys("").len()), (left == 0, left), "{n}: {r:?}");
+        }
+    });
+}
+
+/// Between two runs, somebody uses the name of a branch for something else. That isn't a branch any more, and nobody has said that it can go.
+#[test]
+fn a_branch_name_that_is_used_again_stops_the_next_shred() {
+    type Make = fn(&Arc<Bucket>, &str);
+    let new: [(&str, Make); 4] = [
+        ("a small database", |b, name| drop(new_database(b, name))),
+        ("a compacted one", |b, name| drop(new_database(b, name).compact_and_gc().unwrap())),
+        ("a clone", |b, name| drop(clone_sqlite_prefix_with_store(b.clone(), "other", name, None, None, false, None).unwrap())),
+        ("a branch of another one", |b, name| drop(branch(b, "other", name, None))),
+    ];
+    stopped_with_branches(|n, stopped| {
+        // The second one is a full copy, so it had a commit with the number 1, like every new database.
+        for (name, (what, make)) in ["app/main/m", "app/main/older"].into_iter().flat_map(|name| new.map(|new| (name, new))) {
+            let b = bucket_with(&stopped.objects.lock());
+            new_database(&b, "other").compact_and_gc().unwrap();
+            shred_prefix_with_store(b.clone(), name).unwrap();
+            make(&b, name);
+            let before = b.objects.lock().clone();
+            match shred_prefix_with_store(b.clone(), MAIN) {
+                Err(VfsError::DatabasesBelow { others, .. }) => assert_eq!(others, [name], "{n}, {what}"),
+                other => panic!("{n}, {what} at {name}: {other:?}"),
+            }
+            assert!(*b.objects.lock() == before, "{n}, {what} at {name}");
+            shred_prefix_with_databases_below(b.clone(), MAIN).unwrap();
+            assert_eq!(b.keys("app/"), Vec::<String>::new(), "{n}, {what}");
+        }
+    });
+}
+
+fn new_database(b: &Arc<Bucket>, name: &str) -> S3SqliteDb {
+    let db = try_open(b, name).unwrap();
+    db.conn().execute_batch("CREATE TABLE new (id INTEGER PRIMARY KEY, v BLOB); INSERT INTO new VALUES (1, 'abc')").unwrap();
+    db
+}
+
+/// A second `shred` begins between any two requests of the first one. It gets so far, and to its end so many requests later. Neither
+/// takes what the other one has left for another database.
+#[test]
+fn two_shreds_at_the_same_moment() {
+    let objects = with_branches();
+    for gets_to in [0, 1, 3, 5, 8, 12, objects.len()] {
+        for later in [0, 1, 2, 3, 5, 8, 13] {
+            for n in 0.. {
+                let b = bucket_with(&objects);
+                let (other, begun) = (b.clone(), Arc::new(AtomicU64::new(0)));
+                let now = begun.clone();
+                let ends = |b: Arc<Bucket>| assert!(shred_prefix_with_store(b, MAIN).is_ok());
+                let begins = move || {
+                    now.store(1, SeqCst);
+                    *other.deletions.lock() = Some(gets_to);
+                    assert_eq!(shred_prefix_with_store(other.clone(), MAIN).is_ok(), other.keys("").is_empty());
+                    *other.deletions.lock() = None;
+                    let b = other.clone();
+                    *other.meanwhile.lock() = Some((later, Box::new(move || ends(b))));
+                };
+                *b.meanwhile.lock() = Some((n, Box::new(begins)));
+                let r = shred_prefix_with_store(b.clone(), MAIN);
+                *b.meanwhile.lock() = None;
+                // It can find something gone that it has just listed, and says so.
+                assert!(!matches!(r, Err(VfsError::DatabasesBelow { .. })), "at request {n}, {gets_to} deletions, the end {later} requests later: {r:?}");
+                if let Err(e) = r {
+                    assert!(e.to_string().contains("can't be read"), "{e}");
+                    shred_prefix_with_store(b.clone(), MAIN).unwrap();
+                }
+                assert_eq!(b.keys(""), Vec::<String>::new(), "at request {n}, {gets_to} deletions, the end {later} requests later");
+                if begun.load(SeqCst) == 0 {
+                    assert!(n > objects.len(), "{n}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// If the very last deletion fails, only the note is left. It isn't a database, and it is in nobody's way.
+#[test]
+fn a_note_that_stays_behind_is_no_database() {
+    let file = std::env::temp_dir().join(format!("litebucket-note-{}.sqlite3", uuid::Uuid::new_v4()));
+    rusqlite::Connection::open(&file).unwrap().execute_batch("CREATE TABLE new (id INTEGER PRIMARY KEY, v BLOB); INSERT INTO new VALUES (1, 'abc')").unwrap();
+    let mut last = None;
+    stopped_with_branches(|_, b| last = Some(b.objects.lock().clone()));
+    let last = last.unwrap();
+    assert_eq!(last.keys().collect::<Vec<_>>(), [NOTE]);
+    assert_eq!(shred_prefix_with_store(bucket_with(&last), "app").unwrap().remaining_objects, 0);
+    type Make<'a> = &'a dyn Fn(&Arc<Bucket>);
+    let new: [(&str, Make); 4] = [
+        ("an app", &|b| drop(new_database(b, MAIN))),
+        ("clone", &|b| drop(clone_sqlite_prefix_with_store(b.clone(), "other", MAIN, None, None, false, None).unwrap())),
+        ("branch", &|b| drop(branch(b, "other", MAIN, None))),
+        ("push", &|b| drop(push_sqlite_file_with_store(b.clone(), MAIN, &file, false).unwrap())),
+    ];
+    for (what, make) in new {
+        let b = bucket_with(&last);
+        new_database(&b, "other").compact_and_gc().unwrap();
+        make(&b);
+        assert_eq!(read(&b, MAIN).unwrap(), ["new: 1=3"], "{what}");
+        shred_prefix_with_store(b.clone(), MAIN).unwrap();
+        assert_eq!(b.keys("app/"), Vec::<String>::new(), "{what}");
     }
     std::fs::remove_file(&file).unwrap();
 }

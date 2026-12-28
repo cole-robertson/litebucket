@@ -1195,6 +1195,19 @@ async fn cli_shred_deletes_other_databases_only_if_told_to() {
     let out = typed.args(["-c", &format!("'{}' {told}", known.get_program().to_str().unwrap())]).output().unwrap();
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(report["deleted_objects"].as_u64().unwrap() > 5 && files().is_empty(), "{report} {:?}", files());
+
+    // Nothing tells the clone of a branch from a branch, so it goes. But not without a word.
+    for args in [
+        ["push", "--prefix", "shop", db].as_slice(),
+        &["compact", "--prefix", "shop"],
+        &["branch", "--from", "shop", "--to", "shop/preview"],
+        &["clone", "--from", "shop/preview", "--to", "shop/kept"],
+    ] {
+        let (ok, _, why) = run(args);
+        assert!(ok, "{args:?}: {why}");
+    }
+    let (ok, _, said) = run(&["shred", "--prefix", "shop", "--yes"]);
+    assert!(ok && files().is_empty() && said.contains("this also deletes") && said.contains("(1): 'shop/kept'"), "{said} {:?}", files());
 }
 
 /// A `shred` that could not delete everything must not look finished, and the next one finishes it.
