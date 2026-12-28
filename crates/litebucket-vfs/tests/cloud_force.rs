@@ -10,6 +10,8 @@ use litebucket_cas::*;
 use litebucket_vfs::*;
 use parking_lot::Mutex;
 
+type Hook = Box<dyn FnOnce() + Send>;
+
 #[derive(Default)]
 struct Bucket {
     objects: Mutex<BTreeMap<String, (Bytes, String)>>,
@@ -19,6 +21,8 @@ struct Bucket {
     changes: Mutex<Vec<String>>,
     /// Deletes below this fail, everything else works.
     keeps: Mutex<Option<&'static str>>,
+    /// Runs before this write or delete below `app/dev/`.
+    before: Mutex<Option<(usize, Hook)>>,
 }
 
 impl Bucket {
@@ -28,6 +32,10 @@ impl Bucket {
         etag
     }
     fn refused(&self, op: &str, key: &str) -> Result<(), S3Error> {
+        let due = self.before.lock().take_if(|(n, _)| key.starts_with("app/dev/") && self.changes.lock().len() >= *n);
+        if let Some((_, run)) = due {
+            run();
+        }
         let mut changes = self.changes.lock();
         let dead = self.dies_at.lock().is_some_and(|n| changes.len() >= n);
         let kept = op == "delete" && self.keeps.lock().is_some_and(|k| key.starts_with(k));
@@ -308,5 +316,294 @@ fn a_wrong_key_is_noticed_before_anything_is_deleted() {
         let changed: Vec<String> = b.changes.lock().iter().filter(|c| c.contains(DEV)).cloned().collect();
         assert!(changed.is_empty(), "{what}: {changed:?}");
         assert_eq!(state(&b, DEV, key(2)), "ok 1main,2main", "{what}");
+    }
+}
+
+/// `app/main` has a snapshot and two commits after that. There is no `app/dev`.
+fn only_main(k: Option<EncryptionKey>) -> Arc<Bucket> {
+    let b = Arc::new(Bucket::default());
+    let main = open(&b, MAIN, k.clone()).unwrap();
+    main.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, pad BLOB); INSERT INTO t VALUES (1, 'main', randomblob(3000000));").unwrap();
+    main.compact_and_gc().unwrap();
+    main.conn().execute_batch("UPDATE t SET a = 'main2'").unwrap();
+    main.conn().execute_batch("INSERT INTO t VALUES (100, 'main2', randomblob(9000))").unwrap();
+    drop(main);
+    assert_eq!(state(&b, MAIN, k), NEW);
+    b.changes.lock().clear();
+    b
+}
+const APP: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT); INSERT INTO t VALUES (7, 'app')";
+
+fn files(b: &Arc<Bucket>, below: &str) -> Vec<String> {
+    b.objects.lock().keys().filter(|key| key.starts_with(below)).cloned().collect()
+}
+
+/// What `app/main` had at its last snapshot. A copy begins with that, and its second commit has the rest.
+const SNAPSHOT: &str = "ok 1main";
+
+/// An app creates its own database under the new name while the copy is made. Both were told OK, and the copy replaced what the app had
+/// written until then.
+#[test]
+fn a_clone_next_to_a_new_app() {
+    for (k, force) in [(None, false), (None, true), (key(1), false), (key(1), true)] {
+        next_to_a_new_app(|| only_main(k.clone()), k.clone(), force, false);
+    }
+    // The app gives its database a key of its own. With two keys, nobody could read it.
+    next_to_a_new_app(|| only_main(key(1)), key(1), false, true);
+}
+
+/// So much has changed since the source's snapshot, more than four pieces, that the copy has everything in its first commit.
+#[test]
+fn a_clone_with_many_changes_next_to_a_new_app() {
+    let source = || {
+        let b = Arc::new(Bucket::default());
+        let mut o = S3VfsOptions::new(MAIN);
+        (o.disk_cache_bytes, o.snapshot_chunk_pages) = (0, 16);
+        let main = S3SqliteDb::open_with_store(b.clone(), o).unwrap();
+        main.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, pad BLOB); INSERT INTO t VALUES (1, 'main', randomblob(30000));").unwrap();
+        main.compact_and_gc().unwrap();
+        // Small ones, because a commit with more than 16 pages makes a snapshot of its own.
+        for sql in ["INSERT INTO t VALUES (50, 'x', randomblob(30000))"; 9] {
+            main.conn().execute_batch(sql).unwrap();
+            main.conn().execute_batch("UPDATE t SET id = 50 + (SELECT max(id) FROM t) WHERE id = 50").unwrap();
+        }
+        main.conn().execute_batch("DELETE FROM t WHERE id > 1").unwrap();
+        main.conn().execute_batch("UPDATE t SET a = 'main2'; INSERT INTO t VALUES (100, 'main2', randomblob(9000))").unwrap();
+        b.changes.lock().clear();
+        b
+    };
+    let b = source();
+    // As if it were a branch: a clone of one can be merged into what the branch was made from.
+    let manifest = |name: &str| serde_json::from_slice::<SnapshotManifest>(&b.get_object(name).unwrap().body).unwrap();
+    let mut branch = manifest("app/main/manifest.json");
+    (branch.fork_parent_prefix, branch.fork_txid) = (Some("app/origin".into()), Some(1));
+    b.put("app/main/manifest.json", serde_json::to_vec(&branch).unwrap());
+    assert_eq!(clone(&b, false, None).unwrap().dest_txid, 1);
+    let copy = manifest("app/dev/manifest.json");
+    assert_eq!((copy.fork_parent_prefix, copy.fork_txid), (branch.fork_parent_prefix, branch.fork_txid));
+    next_to_a_new_app(source, None, false, false);
+}
+
+fn next_to_a_new_app(source: impl Fn() -> Arc<Bucket>, k: Option<EncryptionKey>, force: bool, envelope: bool) {
+    for at in 0.. {
+        let b = source();
+        let mut o = S3VfsOptions::new(DEV);
+        (o.disk_cache_bytes, o.encryption_key, o.envelope_encryption) = (0, k.clone(), envelope);
+        let app = S3SqliteDb::open_with_store(b.clone(), o).unwrap();
+        let (told, tell) = std::sync::mpsc::channel();
+        let write = move || told.send(app.conn().execute_batch(APP).is_ok()).unwrap();
+        *b.before.lock() = Some((at, Box::new(write)));
+        let copied = clone(&b, force, k.clone()).map_err(|e| e.to_string());
+        let Ok(told) = tell.try_recv() else {
+            copied.unwrap();
+            assert!(at > 2, "{at}");
+            break;
+        };
+        let now = state(&b, DEV, k.clone());
+        let what = format!("--force {force}, before change {at}: clone {copied:?}, the app was told OK: {told}, and there is now: {now}");
+        assert_eq!(now, if told { "ok 7app" } else { NEW }, "{what}");
+        assert_eq!(copied.is_ok(), !told, "{what}");
+        if let Err(e) = copied {
+            assert!(e.contains("somebody has created a database at 'app/dev'"), "{e}");
+            assert_eq!(files(&b, "app/dev/snapshots/"), [""; 0], "{what}");
+        }
+    }
+}
+
+/// The app finds the first commit of the copy and writes before the second one is there. Then its rows stay, and the clone says what is
+/// missing, without advice that would delete them. In batched mode, the app would say OK before it has uploaded anything. For that it needs
+/// the write lease, and waits until the copy is complete.
+#[test]
+fn an_app_writes_between_the_two_commits() {
+    for batched in [false, true] {
+        let (mut between, mut waited) = (0, 0);
+        for at in 0.. {
+            let b = only_main(None);
+            let mut o = S3VfsOptions::new(DEV);
+            o.disk_cache_bytes = 0;
+            if batched {
+                (o.sync_mode, o.write_lease, o.flush_interval_ms) = (SyncMode::Batched, true, 3_600_000);
+            }
+            let (store, (told, tell)) = (b.clone(), std::sync::mpsc::channel());
+            let done = Arc::new(AtomicU64::new(0));
+            let app_done = done.clone();
+            let write = move || {
+                std::thread::spawn(move || {
+                    let app = S3SqliteDb::open_with_store(store, o).unwrap();
+                    // Nothing uploads by itself, as if the bucket were slow.
+                    app.set_simulated_sigstop(batched);
+                    let ok = app.conn().execute_batch("PRAGMA busy_timeout = 20000; INSERT INTO t VALUES (7, 'app', NULL)").is_ok();
+                    app_done.store(1, SeqCst);
+                    told.send((app, ok)).unwrap();
+                });
+                for _ in 0..30 {
+                    if done.load(SeqCst) == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            };
+            *b.before.lock() = Some((at, Box::new(write)));
+            let copied = clone(&b, false, None).map_err(|e| e.to_string());
+            if b.before.lock().is_some() {
+                break;
+            }
+            let (app, ok) = tell.recv().unwrap();
+            app.set_simulated_sigstop(false);
+            let _ = app.flush();
+            drop(app);
+            let now = state(&b, DEV, None);
+            let what = format!("batched {batched}, before change {at}: clone {copied:?}, the app was told OK: {ok}, and there is now: {now}");
+            assert_eq!(now.contains("7app"), ok, "{what}");
+            match copied {
+                Ok(_) => {
+                    waited += u64::from(ok);
+                    assert_eq!(now.replace(",7app", ""), NEW, "{what}");
+                }
+                Err(e) => {
+                    between += 1;
+                    assert!(e.contains("Nothing was lost. Clone to another name") && !e.contains("--force"), "{e}");
+                    assert_eq!(now, format!("{SNAPSHOT},7app"), "{what}");
+                }
+            }
+        }
+        assert_eq!((between, waited > 0), if batched { (0, true) } else { (1, waited > 0) }, "batched {batched}");
+    }
+}
+
+/// The app has the write lease, and is about to create its database. The clone doesn't ask for the lease: it would be gone by the time it
+/// got it, and the app would have to wait until it runs out.
+#[test]
+fn a_clone_leaves_the_lease_to_an_app_that_has_it() {
+    let b = only_main(None);
+    let mut o = S3VfsOptions::new(DEV);
+    (o.disk_cache_bytes, o.sync_mode, o.write_lease) = (0, SyncMode::Batched, true);
+    let app = S3SqliteDb::open_with_store(b.clone(), o).unwrap();
+    app.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+    let error = clone(&b, false, None).unwrap_err().to_string();
+    assert!(error.contains("or is about to"), "{error}");
+    let lease: serde_json::Value = serde_json::from_slice(&b.get_object("app/dev/write_lock.json").unwrap().body).unwrap();
+    assert!(lease["yield_to"].is_null(), "{lease}");
+    app.conn().execute_batch(&format!("{APP}; COMMIT")).unwrap();
+    app.flush().unwrap();
+    assert_eq!(state(&b, DEV, None), "ok 7app");
+}
+
+/// With `--redact`, the original must not be there at any moment, nor stay if the clone dies.
+#[test]
+fn a_redacted_clone_never_uploads_the_original() {
+    let secret = |b: &Bucket| b.objects.lock().iter().any(|(k, (body, _))| k.starts_with("app/dev/") && body.windows(9).any(|w| w == b"SECRET-IN"));
+    let source = || {
+        let b = Arc::new(Bucket::default());
+        let main = open(&b, MAIN, None).unwrap();
+        let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, pad BLOB); INSERT INTO t VALUES (1, 'SECRET-IN-THE-SNAPSHOT', randomblob(3000000));";
+        main.conn().execute_batch(sql).unwrap();
+        main.compact_and_gc().unwrap();
+        main.conn().execute_batch("INSERT INTO t VALUES (2, 'SECRET-IN-A-COMMIT', randomblob(9000))").unwrap();
+        drop(main);
+        b.changes.lock().clear();
+        b
+    };
+    let redact = Some("UPDATE t SET a = 'x'");
+    let clone = |b: &Arc<Bucket>| clone_sqlite_prefix_with_store_keys(b.clone(), MAIN, DEV, None, redact, false, None, None, true);
+    for at in 0.. {
+        let b = source();
+        *b.dies_at.lock() = Some(at);
+        let done = clone(&b).is_ok();
+        assert!(!secret(&b), "after {at} changes");
+        if done {
+            assert_eq!(state(&b, DEV, None), "ok 1x,2x");
+            break;
+        }
+    }
+    // The check itself: without --redact, it is there.
+    let b = source();
+    clone_sqlite_prefix_with_store_keys(b.clone(), MAIN, DEV, None, None, false, None, None, true).unwrap();
+    assert!(secret(&b));
+}
+
+/// Until its first commit, a copy counts for nobody: the next one works without `--force`, and so does an app that creates its own database.
+/// The cleanup of whatever is there then takes the pieces away. If it dies after that, there is a sound older state, and the next one says so.
+#[test]
+fn a_clone_that_dies() {
+    let b = only_main(None);
+    clone(&b, false, None).unwrap();
+    let changes = b.changes.lock().clone();
+    let first = changes.iter().position(|c| c.ends_with("/ltx/0000000000000001.ltx")).unwrap();
+    assert!(changes[first + 1].ends_with("/ltx/0000000000000002.ltx"), "{changes:?}");
+    let lease: serde_json::Value = serde_json::from_slice(&b.get_object("app/dev/write_lock.json").unwrap().body).unwrap();
+    assert_eq!((&lease["owner"], &lease["expires_at_ms"]), (&"".into(), &0.into()), "an app would have to wait for it");
+    for at in 0..changes.len() {
+        let dead = || {
+            let b = only_main(None);
+            *b.dies_at.lock() = Some(at);
+            let copied = clone(&b, false, None).map_err(|e| e.to_string());
+            *b.dies_at.lock() = None;
+            (b, copied)
+        };
+        let (b, copied) = dead();
+        if at > first {
+            assert_eq!(copied.is_ok(), at > first + 1, "change {at}: {copied:?}");
+            assert_eq!(state(&b, DEV, None), if copied.is_ok() { NEW } else { SNAPSHOT }, "change {at}");
+            let again = clone(&b, false, None).unwrap_err().to_string();
+            assert!(again.contains("it can be older than its source"), "{again}");
+            clone(&b, true, None).unwrap();
+            assert_eq!(state(&b, DEV, None), NEW, "change {at}");
+            continue;
+        }
+        if at == first {
+            // It died with the write lease, and that has to run out: 4 s, and one more for each MB of the second commit.
+            assert!(clone(&b, false, None).unwrap_err().to_string().contains("or is about to"));
+            std::thread::sleep(std::time::Duration::from_millis(7_500));
+        }
+        clone(&b, false, None).unwrap();
+        assert_eq!(state(&b, DEV, None), NEW, "change {at}");
+        let (b, _) = dead();
+        let left = files(&b, "app/dev/snapshots/");
+        let mut o = S3VfsOptions::new(DEV);
+        (o.disk_cache_bytes, o.retain_txids, o.retain_duration_secs) = (0, 1, 0);
+        let app = S3SqliteDb::open_with_store(b.clone(), o).unwrap();
+        app.conn().execute_batch(APP).unwrap();
+        for a in ["one", "two", "three", "app"] {
+            app.conn().execute_batch(&format!("UPDATE t SET a = '{a}'")).unwrap();
+            app.compact_and_gc().unwrap();
+        }
+        assert_eq!(state(&b, DEV, None), "ok 7app", "change {at}");
+        let still = files(&b, "app/dev/");
+        assert!(!left.iter().any(|key| still.contains(key)), "change {at}: {left:?} {still:?}");
+    }
+}
+
+/// Both wrote the same files, and both said OK.
+#[test]
+fn two_clones_to_the_same_name() {
+    for at in 0..4 {
+        let b = only_main(None);
+        open(&b, "app/other", None).unwrap().conn().execute_batch(APP).unwrap();
+        open(&b, "app/other", None).unwrap().compact_and_gc().unwrap();
+        b.changes.lock().clear();
+        let (other, (told, tell)) = (b.clone(), std::sync::mpsc::channel());
+        let run = move || told.send(clone_sqlite_prefix_with_store(other, "app/other", DEV, None, None, false, None).is_ok()).unwrap();
+        *b.before.lock() = Some((at, Box::new(run)));
+        let first = clone(&b, false, None).is_ok();
+        let second = tell.try_recv().unwrap_or(false);
+        assert!(first != second, "before change {at}: {first} {second}");
+        assert_eq!(state(&b, DEV, None), if first { NEW } else { "ok 7app" });
+    }
+}
+
+/// The source has shrunk since its snapshot, and grown again.
+#[test]
+fn a_clone_of_a_database_that_has_shrunk() {
+    for grows in [false, true] {
+        let b = only_main(None);
+        let main = open(&b, MAIN, None).unwrap();
+        main.conn().execute_batch("UPDATE t SET pad = NULL; VACUUM").unwrap();
+        if grows {
+            main.conn().execute_batch("INSERT INTO t VALUES (200, 'main2', randomblob(2000000))").unwrap();
+        }
+        let size = |db: &S3SqliteDb| db.conn().query_row("SELECT page_count, freelist_count FROM pragma_page_count, pragma_freelist_count", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap();
+        clone(&b, false, None).unwrap();
+        assert_eq!(state(&b, DEV, None), state(&b, MAIN, None));
+        assert_eq!(size(&open(&b, DEV, None).unwrap()), size(&main));
     }
 }
