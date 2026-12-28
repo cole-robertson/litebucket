@@ -1666,7 +1666,7 @@ impl WalReplicator {
         // Discover existing remote head in O(1) S3 calls if we haven't bootstrapped yet (NEVER
         // swallow S3 errors here or a transient network blip could attempt to bootstrap at txid=1!)
         if self.current_txid == 0 {
-            match discover_remote_head_with_store(&self.store, &self.prefix) {
+            match discover_remote_head_with_store(&self.store, &self.prefix, self.encryption_key.as_ref()) {
                 Ok(Some((txid, commit_pages))) => {
                     // Cold-start anti-clobber guard: refuse to silently overwrite a populated
                     // remote production DB with a brand-new tiny/empty local SQLite file (e.g.
@@ -3551,10 +3551,14 @@ mod tests {
 
     use crate::vfs::{S3SqliteDb, S3VfsOptions};
 
+    type Objects = BTreeMap<String, (Vec<u8>, String)>;
+
     #[derive(Default)]
     struct MemStore {
         objs: RwLock<BTreeMap<String, (Vec<u8>, String)>>,
         seq: AtomicU64,
+        /// What somebody else makes of it, right before the next part of an object is read.
+        before_a_range: RwLock<Option<Objects>>,
     }
 
     impl BlockingObjectStore for MemStore {
@@ -3570,6 +3574,9 @@ mod tests {
             })
         }
         fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+            if let Some(objs) = self.before_a_range.write().take() {
+                *self.objs.write() = objs;
+            }
             let g = self.objs.read();
             let (b, _) = g.get(key).ok_or_else(|| S3Error::NotFound(key.into()))?;
             let s = (start as usize).min(b.len());
@@ -3628,6 +3635,270 @@ mod tests {
             }
         }
         fn reset_metrics(&self) {}
+    }
+
+    /// A server with one database. Each start is a new replicator, and the app has written something before.
+    struct Server {
+        dir: PathBuf,
+        app: Connection,
+    }
+
+    impl Server {
+        fn new(rows: i64) -> Self {
+            let dir = std::env::temp_dir().join(format!("lb-backup-key-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let app = Connection::open(dir.join("app.db")).unwrap();
+            app.execute_batch(&format!(
+                "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows})
+                 INSERT INTO t (v) SELECT 'a secret' || hex(randomblob(500)) FROM n;"
+            ))
+            .unwrap();
+            Self { dir, app }
+        }
+
+        fn starts(&self, store: &Arc<MemStore>, key: Option<EncryptionKey>, force: bool) -> Result<WalSyncReport, VfsError> {
+            self.app.execute("INSERT INTO t (v) VALUES ('a secret')", []).unwrap();
+            let config = WalReplicatorConfig {
+                persist_position: true,
+                position_dir: Some(self.dir.join(format!("{:p}", Arc::as_ptr(store)))),
+                snapshot_chunk_pages: 16,
+                allow_destructive_shrink: force,
+                ..WalReplicatorConfig::default()
+            };
+            std::fs::create_dir_all(config.position_dir.as_ref().unwrap()).unwrap();
+            WalReplicator::with_config(Arc::clone(store) as _, self.dir.join("app.db"), "app", key, config).sync_once()
+        }
+
+        /// Whether a restore with this key brings back what the app has now.
+        fn is_restored_with(&self, store: &Arc<MemStore>, key: Option<EncryptionKey>) -> bool {
+            let count = |db: &Connection| db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
+            let file = self.dir.join(format!("{}.db", uuid::Uuid::new_v4()));
+            pull_sqlite_file_with_store_opts(Arc::clone(store) as _, "app", &file, None, key).is_ok()
+                && count(&Connection::open(&file).unwrap()) == count(&self.app)
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn key_no(n: u8) -> EncryptionKey {
+        EncryptionKey::from_bytes([n; 32])
+    }
+
+    fn all(store: &MemStore) -> BTreeMap<String, Vec<u8>> {
+        store.objs.read().iter().map(|(key, (body, _))| (key.clone(), body.clone())).collect()
+    }
+
+    /// Says that it uploads nothing, and does so. Not as somebody else's database: that would end the program with the app.
+    fn refuses(server: &Server, store: &Arc<MemStore>, key: Option<EncryptionKey>, why: &str) {
+        for force in [false, true] {
+            let before = all(store);
+            let said = server.starts(store, key.clone(), force).unwrap_err();
+            assert!(!matches!(said, VfsError::Fenced), "{why}");
+            assert!(said.to_string().contains("NOTHING IS UPLOADED for 'app'") && said.to_string().contains(why), "{said}");
+            assert_eq!(all(store), before, "{why}, forced: {force}");
+        }
+    }
+
+    #[test]
+    fn an_encrypted_backup_takes_nothing_without_its_key() {
+        // One commit with everything, or a snapshot in pieces, and as many commits after it.
+        for (rows, commits) in [(5, 0), (5, 2), (100, 0), (100, 2)] {
+            let (server, store) = (Server::new(rows), Arc::new(MemStore::default()));
+            for _ in 0..=commits {
+                server.starts(&store, Some(key_no(1)), false).unwrap();
+            }
+            assert_eq!(all(&store).keys().any(|key| key.contains("/snapshots/")), rows == 100);
+            refuses(&server, &store, None, "no key is set here");
+            refuses(&server, &store, Some(key_no(2)), "the key that is set here doesn't open it");
+            server.starts(&store, Some(key_no(1)), false).unwrap();
+            assert!(server.is_restored_with(&store, Some(key_no(1))), "{rows} rows, {commits} commits");
+            // A new key, and the old one as the previous one.
+            server.starts(&store, Some(key_no(2).with_previous(key_no(1))), false).unwrap();
+            assert!(server.is_restored_with(&store, Some(key_no(2).with_previous(key_no(1)))), "{rows} rows, {commits} commits");
+        }
+    }
+
+    /// In passive mode, a database that only gets shorter makes a commit without a page. There is nothing to try the key on.
+    #[test]
+    fn a_commit_without_pages_says_nothing_about_the_key() {
+        for (rows, key) in [(5, None), (5, Some(key_no(1))), (100, None), (100, Some(key_no(1)))] {
+            for shorter in [1, 2] {
+                let (server, store) = (Server::new(rows), Arc::new(MemStore::default()));
+                let mut done = server.starts(&store, key.clone(), false).unwrap();
+                if shorter == 2 {
+                    done = server.starts(&store, key.clone(), false).unwrap();
+                }
+                for txid in done.txid + 1..=done.txid + shorter {
+                    let none = BTreeMap::new();
+                    let flags = LTX_FLAG_INCREMENTAL;
+                    let commit = crate::ltx::encode_ltx_with_key(flags, 4096, done.commit_pages, txid, txid, 0, &none, key.as_ref()).unwrap();
+                    store.objs.write().insert(format!("app/ltx/{txid:016x}.ltx"), (commit, format!("shorter-{txid}")));
+                }
+                let other = if key.is_some() { "doesn't open it" } else { "Start the replicator under a new name, with the key" };
+                refuses(&server, &store, Some(key_no(2)), other);
+                server.starts(&store, key.clone(), false).unwrap();
+                assert!(server.is_restored_with(&store, key.clone()), "{rows} rows, {shorter} of them");
+            }
+        }
+    }
+
+    /// The manifest of a large upload got lost. The commit has it as well.
+    #[test]
+    fn an_encrypted_snapshot_without_its_manifest_counts() {
+        let (server, store) = (Server::new(100), Arc::new(MemStore::default()));
+        server.starts(&store, Some(key_no(1)), false).unwrap();
+        store.objs.write().remove("app/manifest.json").expect("there is no snapshot");
+        refuses(&server, &store, None, "no key is set here");
+        refuses(&server, &store, Some(key_no(2)), "the key that is set here doesn't open it");
+    }
+
+    /// What an older version left behind: it went on without the key.
+    #[test]
+    fn a_backup_with_commits_that_are_not_encrypted_takes_nothing() {
+        for rows in [5, 100] {
+            let (server, plain, store) = (Server::new(rows), Arc::new(MemStore::default()), Arc::new(MemStore::default()));
+            for n in 0..4 {
+                server.starts(&plain, None, false).unwrap();
+                if n < 3 {
+                    server.starts(&store, Some(key_no(1)), false).unwrap();
+                }
+            }
+            let one_page = |commit: &Vec<u8>| LtxHeader::decode(commit).is_ok_and(|hdr| hdr.is_encrypted() && hdr.page_count == 1);
+            assert!(all(&store).values().any(one_page), "that's the shortest one that the list can show");
+            let commit = format!("app/ltx/{:016x}.ltx", 4);
+            let without_the_key = plain.objs.read()[&commit].clone();
+            assert!(store.objs.write().insert(commit, without_the_key).is_none());
+            refuses(&server, &store, None, "no key is set here");
+            refuses(&server, &store, Some(key_no(1)), "Start the replicator under a new name, with the key");
+            refuses(&server, &store, Some(key_no(2)), "the key that is set here doesn't open it");
+        }
+    }
+
+    #[test]
+    fn a_backup_with_a_key_of_its_own_takes_nothing() {
+        for rows in [5, 100] {
+            let (server, store) = (Server::new(rows), Arc::new(MemStore::default()));
+            server.starts(&store, Some(key_no(1)), false).unwrap();
+            crate::ops::rekey_envelope_with_store(Arc::clone(&store) as _, "app", key_no(1), key_no(1), None).unwrap();
+            refuses(&server, &store, Some(key_no(1)), "a key of its own");
+            refuses(&server, &store, None, "a key of its own");
+            // An older replicator has gone on with the main key.
+            let other = Arc::new(MemStore::default());
+            for _ in 0..3 {
+                server.starts(&other, Some(key_no(1)), false).unwrap();
+            }
+            let commit = format!("app/ltx/{:016x}.ltx", 3);
+            let under_the_main_key = other.objs.read()[&commit].clone();
+            assert!(store.objs.write().insert(commit, under_the_main_key).is_none());
+            refuses(&server, &store, Some(key_no(1)), "a key of its own");
+        }
+    }
+
+    /// The old number 1 is cleaned up after a while. A new backup must not begin there, least of all with a small new file.
+    #[test]
+    fn a_damaged_backup_is_not_taken_for_none() {
+        let (server, new, store) = (Server::new(100), Server::new(1), Arc::new(MemStore::default()));
+        server.starts(&store, Some(key_no(1)), false).unwrap();
+        store.objs.write().retain(|key, _| key == "app/manifest.json");
+        for server in [&server, &new] {
+            refuses(server, &store, Some(key_no(1)), "is missing in the bucket");
+            refuses(server, &store, None, "is missing in the bucket");
+        }
+    }
+
+    /// The old server is still running, and compacts between our list and our look at the newest commit.
+    #[test]
+    fn a_commit_that_is_cleaned_up_meanwhile_is_looked_for_again() {
+        for key in [None, Some(key_no(1))] {
+            let (server, store, after) = (Server::new(5), Arc::new(MemStore::default()), Arc::new(MemStore::default()));
+            for _ in 0..3 {
+                server.starts(&store, key.clone(), false).unwrap();
+            }
+            *after.objs.write() = store.objs.read().clone();
+            let mut opts = S3VfsOptions::new("app");
+            opts.encryption_key = key.clone();
+            S3SqliteDb::open_with_store(Arc::clone(&after) as _, opts).unwrap().compact_and_gc().unwrap();
+            after.objs.write().retain(|key, _| !key.contains("/ltx/")); // nobody needs them any more
+
+            *store.before_a_range.write() = Some(std::mem::take(&mut *after.objs.write()));
+            let config = WalReplicatorConfig::default();
+            let mut r = WalReplicator::with_config(Arc::clone(&store) as _, server.dir.join("app.db"), "app", key.clone(), config);
+            let said = r.sync_once().unwrap_err();
+            assert!(!matches!(said, VfsError::Fenced) && said.to_string().contains("is missing in the bucket"), "{said}");
+            assert_eq!(r.sync_once().unwrap().txid, 4, "the next pass goes on");
+            assert!(server.is_restored_with(&store, key));
+        }
+    }
+
+    /// Somebody switches encryption on. The key needs a new name, where everything is uploaded with it.
+    #[test]
+    fn a_backup_without_encryption_takes_nothing_with_a_key() {
+        for (rows, commits) in [(5, 0), (5, 2), (100, 0), (100, 2)] {
+            let (server, store) = (Server::new(rows), Arc::new(MemStore::default()));
+            for _ in 0..=commits {
+                server.starts(&store, None, false).unwrap();
+            }
+            refuses(&server, &store, Some(key_no(1)), "Start the replicator under a new name, with the key");
+            server.starts(&store, None, false).unwrap();
+            assert!(server.is_restored_with(&store, None), "{rows} rows, {commits} commits: without a key, it goes on");
+            let new_name = Arc::new(MemStore::default());
+            server.starts(&new_name, Some(key_no(1)), false).unwrap();
+            assert!(server.is_restored_with(&new_name, Some(key_no(1))), "{rows} rows, {commits} commits: the new name");
+        }
+    }
+
+    /// With an older version, the snapshot stayed as it was, and the commits after it were encrypted.
+    #[test]
+    fn encrypted_commits_after_a_snapshot_in_plain_text_take_no_more() {
+        let (server, plain, store) = (Server::new(100), Arc::new(MemStore::default()), Arc::new(MemStore::default()));
+        for _ in 0..2 {
+            server.starts(&plain, None, false).unwrap();
+            server.starts(&store, Some(key_no(1)), false).unwrap();
+        }
+        let of_the_snapshot = |key: &String, _: &mut (Vec<u8>, String)| key == "app/manifest.json" || key.contains("/snapshots/");
+        plain.objs.write().retain(of_the_snapshot);
+        store.objs.write().retain(|key, object| !of_the_snapshot(key, object));
+        store.objs.write().append(&mut plain.objs.write());
+        assert!(!server.is_restored_with(&store, Some(key_no(1))));
+        refuses(&server, &store, Some(key_no(1)), "Start the replicator under a new name, with the key");
+    }
+
+    /// One key for each customer. The others go on, and the one that is refused counts as failing.
+    #[test]
+    fn a_customer_without_the_right_key_does_not_stop_the_others() {
+        let (server, store) = (Server::new(5), Arc::new(MemStore::default()));
+        let tenants = server.dir.join("tenants");
+        std::fs::create_dir_all(&tenants).unwrap();
+        for name in ["acme", "globex"] {
+            server.app.execute("VACUUM INTO ?1", [tenants.join(format!("{name}.sqlite3")).to_str().unwrap()]).unwrap();
+        }
+        let pass = |key: Option<EncryptionKey>, per_tenant_key: bool| {
+            let config = ReplicatePoolConfig {
+                tenants_dir: Some(tenants.clone()),
+                prefix_root: "t".into(),
+                per_tenant_key,
+                ..ReplicatePoolConfig::default()
+            };
+            let mut pool = WalReplicatorPool::new(Arc::clone(&store) as _, key, config);
+            let results = pool.sync_pass();
+            (results.iter().filter(|r| r.is_ok()).count(), pool.status())
+        };
+        assert_eq!(pass(Some(key_no(1)), true).0, 2);
+        store.objs.write().retain(|key, _| !key.starts_with("t/globex/")); // a new customer
+        for (key, per_tenant_key) in [(None, true), (Some(key_no(2)), true), (Some(key_no(1)), false)] {
+            let before = all(&store);
+            let (ok, status) = pass(key, per_tenant_key);
+            assert_eq!((ok, status.failing.iter().cloned().collect::<Vec<_>>()), (1, vec!["t/acme".to_string()]));
+            assert!(status.prometheus_metrics().contains("litebucket_wal_prefix_failing{prefix=\"t/acme\"} 1\n"));
+            let acme = |all: BTreeMap<String, Vec<u8>>| all.into_iter().filter(|(key, _)| key.starts_with("t/acme/")).collect::<Vec<_>>();
+            assert_eq!(acme(all(&store)), acme(before));
+            store.objs.write().retain(|key, _| !key.starts_with("t/globex/"));
+        }
     }
 
     #[test]
