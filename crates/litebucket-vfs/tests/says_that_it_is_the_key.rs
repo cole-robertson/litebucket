@@ -14,6 +14,7 @@ use litebucket_vfs::{EncryptionKey, S3SqliteDb, S3VfsOptions, VfsError, last_vfs
 struct Bucket {
     objects: Mutex<BTreeMap<String, (Bytes, String)>>,
     writes: AtomicU64,
+    whole_files: AtomicU64,
 }
 
 impl Bucket {
@@ -29,11 +30,12 @@ impl BlockingObjectStore for Bucket {
         Ok(())
     }
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+        self.whole_files.fetch_add(u64::from(key.ends_with(".ltx")), SeqCst);
         let (body, etag) = self.objects.lock().unwrap().get(key).cloned().ok_or_else(|| S3Error::NotFound(key.into()))?;
         Ok(ObjectData { body, etag })
     }
     fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes, S3Error> {
-        let body = self.get_object(key)?.body;
+        let body = self.objects.lock().unwrap().get(key).ok_or_else(|| S3Error::NotFound(key.into()))?.0.clone();
         Ok(body.slice((start as usize).min(body.len())..(end as usize + 1).min(body.len())))
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
@@ -97,6 +99,42 @@ fn read(bucket: &Arc<Bucket>, opts: S3VfsOptions) -> Result<i64, VfsError> {
     length
 }
 
+/// Six tables, each in a file of its own under the old key, and then a commit with the new one. Whoever has only the new key can read page 1
+/// and fails on every table. With both keys, only damaged files fail. Asks for all of them again and again, and returns how many whole files
+/// were read for that.
+fn six_files_in_turn(damaged: bool) -> u64 {
+    let both = EncryptionKey::from_bytes(OTHER).with_previous(EncryptionKey::from_bytes(ONE));
+    let bucket = made_with(|_| {}, Some(ONE));
+    let write = |key: EncryptionKey, sql: &str| {
+        let mut opts = opts(None);
+        opts.encryption_key = Some(key);
+        S3SqliteDb::open_with_store(bucket.clone(), opts).unwrap().conn().execute_batch(sql).unwrap();
+    };
+    for i in 0..6 {
+        write(EncryptionKey::from_bytes(ONE), &format!("CREATE TABLE t{i} (v TEXT); INSERT INTO t{i} VALUES (hex(randomblob(9000)))"));
+    }
+    write(both.clone(), "CREATE TABLE last (v)");
+    if damaged {
+        let mut objects = bucket.objects.lock().unwrap();
+        // Not the newest one: page 1 is in there.
+        for (body, _) in objects.iter_mut().filter(|(key, _)| key.ends_with(".ltx")).rev().skip(1).map(|(_, object)| object) {
+            let mut bytes = body.to_vec();
+            (bytes.len() / 3..bytes.len()).step_by(500).for_each(|i| bytes[i] ^= 1);
+            *body = bytes.into();
+        }
+    }
+    let mut opts = opts(None);
+    opts.encryption_key = Some(if damaged { both } else { EncryptionKey::from_bytes(OTHER) });
+    let db = S3SqliteDb::open_with_store(bucket.clone(), opts).unwrap();
+    let before = bucket.whole_files.load(SeqCst);
+    for i in 0..30 {
+        let table = format!("SELECT sum(length(v)) FROM t{}", i % 6);
+        db.conn().query_row(&table, [], |r| r.get::<_, i64>(0)).unwrap_err();
+        println!("\nTOLD {}", last_vfs_error().unwrap());
+    }
+    bucket.whole_files.load(SeqCst) - before
+}
+
 fn scene(name: &str) {
     let usual = made_with(|_| {}, Some(ONE));
     match name {
@@ -131,6 +169,8 @@ fn scene(name: &str) {
             drop(objects);
             read(&usual, opts(Some(if name == "damaged" { ONE } else { OTHER }))).unwrap_err();
         }
+        "another key, six files in turn" => assert_eq!(six_files_in_turn(false), 1),
+        "six damaged files in turn" => assert_eq!(six_files_in_turn(true), 4),
         "the right key" => assert_eq!(read(&usual, opts(Some(ONE))).unwrap(), 18_000),
         "the right key as the previous one" => {
             let mut opts = opts(None);
@@ -155,6 +195,8 @@ fn stderr_says_that_it_is_the_key() {
         ("envelope, another key", Some("or its manifest.json is damaged")),
         ("a key and no encryption", Some("isn't encrypted")),
         ("a key and no encryption, compacted", Some("isn't encrypted")),
+        ("another key, six files in turn", Some("another key than the one that is set here")),
+        ("six damaged files in turn", None),
         ("damaged", None),
         ("damaged, another key", None),
         ("the right key", None),

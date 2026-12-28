@@ -4825,7 +4825,6 @@ enum PageLookup {
     Err(VfsError),
 }
 
-#[derive(Debug)]
 enum KeyTrouble<'a> {
     NoKey,
     /// A key is set, and this file isn't encrypted.
@@ -4841,47 +4840,66 @@ enum KeyTrouble<'a> {
 /// file is damaged, and it may be the right key. The own key in `manifest.json` has no checksum, so there the line leaves it open.
 #[cold]
 fn say_that_it_is_the_key(s3: &dyn BlockingObjectStore, db: &str, why: KeyTrouble<'_>, error: &mut String) {
-    /// What was wrong last, and the line about it. None if a file is damaged. Kept, because the check reads the whole file.
-    type Said = HashMap<String, (String, Option<String>)>;
+    /// For each database: the last trouble with the line about it, and the files that were checked and are damaged.
+    type Said = HashMap<String, (Option<(&'static str, String)>, Vec<String>)>;
     static SAID: PerProcess<Mutex<Said>> = PerProcess::new();
+    /// The check reads a whole file, and an app asks again and again.
+    const CHECKS: usize = 4;
     const RIGHT_KEY: &str = "Set LITEBUCKET_ENCRYPTION_KEY to the key that it was made with, and tenant_key_id, if each customer has a key";
-    let (db, what) = (db.trim_matches('/'), format!("{why:?}"));
-    let said = SAID.get_or_init(Mutex::default);
-    let mut known = said.lock();
-    let before = known.get(db).cloned();
+    let db = db.trim_matches('/');
+    let what = match why {
+        KeyTrouble::NoKey => "no key",
+        KeyTrouble::NotEncrypted(_) => "not encrypted",
+        KeyTrouble::Page(_) => "another key",
+        KeyTrouble::OwnKey => "own key",
+    };
+    let mut said = SAID.get_or_init(Mutex::default).lock();
+    let (before, damaged) = said.entry(db.to_string()).or_default();
+    // One file that is whole and has another key is enough for all others.
+    if let KeyTrouble::Page(file) = why
+        && before.as_ref().is_none_or(|(then, _)| *then != what)
+    {
+        if damaged.len() >= CHECKS || damaged.iter().any(|name| name == file) {
+            return;
+        }
+        damaged.push(file.to_string());
+        drop(said);
+        if !s3.get_object(file).is_ok_and(|file| verify_full_ltx(&file.body).is_ok()) {
+            return;
+        }
+        said = SAID.get_or_init(Mutex::default).lock();
+        said.entry(db.to_string()).or_default().1.retain(|name| name != file);
+    }
+    let before = &mut said.entry(db.to_string()).or_default().0;
     let first = before.is_none();
-    let line = if let Some((_, line)) = before.filter(|(then, _)| *then == what) {
-        line
-    } else {
-        known.insert(db.to_string(), (what.clone(), None));
-        drop(known);
-        let why = match why {
-            KeyTrouble::NoKey => Some(format!("it is encrypted, and no key is set here. {RIGHT_KEY}")),
-            KeyTrouble::NotEncrypted(file) => Some(format!(
-                "a key is set here, and {file} isn't encrypted. Either this database was made without LITEBUCKET_ENCRYPTION_KEY, or \
-                 somebody has written to it without that"
-            )),
-            KeyTrouble::Page(file) => s3.get_object(file).is_ok_and(|file| verify_full_ltx(&file.body).is_ok()).then(|| {
-                format!(
+    let line = match before {
+        Some((then, line)) if *then == what => line.clone(),
+        _ => {
+            let why = match why {
+                KeyTrouble::NoKey => format!("it is encrypted, and no key is set here. {RIGHT_KEY}"),
+                KeyTrouble::NotEncrypted(file) => format!(
+                    "a key is set here, and {file} isn't encrypted. Either this database was made without LITEBUCKET_ENCRYPTION_KEY, or \
+                     somebody has written to it without that"
+                ),
+                KeyTrouble::Page(file) => format!(
                     "{file} is encrypted with another key than the one that is set here, and it isn't damaged. {RIGHT_KEY}. While the key \
                      is being changed, every process needs both, the second one as LITEBUCKET_PREVIOUS_ENCRYPTION_KEY"
-                )
-            }),
-            KeyTrouble::OwnKey => Some(format!(
-                "the key that is set here doesn't open this database's own key, or its manifest.json is damaged. {RIGHT_KEY}"
-            )),
-        };
-        let line = why.map(|why| format!("'{db}' can't be read: {why}."));
-        said.lock().insert(db.to_string(), (what, line.clone()));
-        if first && let Some(line) = &line {
-            let line = format!("{line} SQLite only says \"disk I/O error\" or \"unable to open database file\" about this.");
-            say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+                ),
+                KeyTrouble::OwnKey => {
+                    format!("the key that is set here doesn't open this database's own key, or its manifest.json is damaged. {RIGHT_KEY}")
+                }
+            };
+            let line = format!("'{db}' can't be read: {why}.");
+            *before = Some((what, line.clone()));
+            line
         }
-        line
     };
-    if let Some(line) = line {
-        *error = format!("{line} ({error})");
+    drop(said);
+    if first {
+        let line = format!("{line} SQLite only says \"disk I/O error\" or \"unable to open database file\" about this.");
+        say_on_stderr(&line, Instant::now() + STDERR_WAIT);
     }
+    *error = format!("{line} ({error})");
 }
 
 fn decode_cold_page_batch(
