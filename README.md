@@ -305,6 +305,49 @@ litebucket replicate --lock-file storage/litebucket.lock \
 
 > **Before you delete or replace a database:** Stop every app that has the database open before you `shred` it, let `gc-branches` delete it, or replace it with `--force`, also with a nightly `push --force`. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and `integrity_check` doesn't find all of that. **The replicator counts too** (`litebucket replicate`, the gem's `litebucket-replicate`, or one that your app starts): if it runs while you `shred` its backup, it goes on and says OK, but the backup can't be restored any more. To get a good backup again **as long as the live database file is there**, stop it, run `shred` once more, and start it. **If that file is gone, don't run `shred` again:** it would delete the last copy. Try `litebucket pull` of v0.8.0 first (`cargo install litebucket --version 0.6.0 --root old`). **As long as an app runs v0.8.0 or older, stop it before a `restore` too:** it could write rows into the wrong table afterwards.
 
+### Putting the bucket back to an older state
+
+**Within the retention period, you don't need this.** Stop everything that writes to the database, and let LiteBucket do it: the older state becomes the newest commit.
+
+```bash
+litebucket restore --prefix app/db --at=-2h
+```
+
+If that doesn't reach back far enough, you can put the files themselves back: from a copy of the bucket, or with your provider's restore. This is about databases that apps open in the bucket. With `replicate`, the app's data is in the local file, and an older bucket doesn't change it.
+
+> **Stop every app first, put the bucket back, and only then start them again.** That includes workers, cron jobs, open consoles, and every `replicate`. An app that keeps running doesn't notice anything: its next `COMMIT` says OK, but lands behind a gap. As soon as the app restarts, nobody can open the database any more. That was so in 64 of 64 tries.
+
+**1. Look at the older state before you replace anything.** If this doesn't end with exit code 0, that copy is no good:
+
+```bash
+LITEBUCKET_BUCKET=my-bucket-copy litebucket verify --prefix app/db
+```
+
+**2. Stop all apps, and keep the newest state as a file.** You may still need it:
+
+```bash
+litebucket pull --prefix app/db -o newest.sqlite3
+```
+
+**3. Empty the folder, and copy the older state into it.** `rm` also deletes databases below this name, such as `app/db/eu`, so look with `--dryrun` first:
+
+```bash
+aws s3 rm s3://my-bucket/app/db/ --recursive
+aws s3 sync s3://my-bucket-copy/app/db/ s3://my-bucket/app/db/
+```
+
+With your provider's restore, or with old versions of the files, the same goes: the whole folder to one and the same moment, with `manifest.json`, `ltx/` and `snapshots/`, and nothing in it that's newer.
+
+**4. Check, and then start the apps:**
+
+```bash
+litebucket verify --prefix app/db
+```
+
+**If an app was still running,** what it wrote since then is only in that app. If you need it, save it from inside the app, before you stop it: `VACUUM INTO 'file:/data/newest.sqlite3?vfs=unix'`. Then stop the app and do step 3 again: that removes what lies behind the gap.
+
+**Make such copies while no app writes, and under the same name in another bucket.** Of 8 copies made with `aws s3 sync` while an app wrote all the time, not one could be restored: files are replaced and deleted while they are copied. And a copy under another name can't be opened there, because `manifest.json` names its files with the whole path. `litebucket pull` has neither problem: it can run next to an app at any time, and gives you one SQLite file.
+
 ### Delete a database for good
 
 ```bash
