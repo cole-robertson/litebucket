@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 
 use common::*;
-use litebucket_cas::BlockingObjectStore;
+use litebucket_cas::{BlockingObjectStore, S3Error};
 use litebucket_vfs::ltx::LtxHeader;
 use litebucket_vfs::{
     EncryptionKey, S3SqliteDb, S3VfsOptions, WalReplicator, WalReplicatorConfig,
@@ -429,6 +429,119 @@ fn a_fetched_database_goes_on_with_its_backup() {
     let mut r = WalReplicator::with_config(s.clone(), &path, "app", None, WalReplicatorConfig { async_compact: false, ..WalReplicatorConfig::production() });
     r.sync_once().unwrap();
     assert_eq!((r.full_sync_count(), whole_ones(&s)), (1, 0));
+}
+
+/// A database after 40 commits, then the app closes it, so that no position fits. What does the next start read of those commits, and is it still
+/// the same database? `commit` is what each commit does. `fails` is asked how far one is behind the last one, and whether it is there under its
+/// own name, and can say that reading it fails.
+fn what_a_start_reads(retain_txids: u64, whole_uploads: bool, commit: fn(u64) -> String, fails: fn(u64, bool) -> Option<S3Error>) -> (bool, Reads) {
+    let (s, file) = (Bucket::new(), tmp("app"));
+    let start = || {
+        let config = WalReplicatorConfig { async_compact: false, retain_txids, compact_every_txids: 4, ..WalReplicatorConfig::production() };
+        WalReplicator::with_config(s.clone(), &file, "app", None, config)
+    };
+    let opens_and_closes = |sql: &str| Connection::open(&file).unwrap().execute_batch(sql).unwrap();
+    opens_and_closes(
+        "PRAGMA journal_mode = WAL; CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) INSERT INTO big SELECT i, hex(randomblob(700)) FROM n",
+    );
+    let (mut app, mut r) = (Connection::open(&file).unwrap(), start());
+    for step in 1..=40 {
+        app.execute_batch(&commit(step)).unwrap();
+        if whole_uploads {
+            drop((app, r));
+            (app, r) = (Connection::open(&file).unwrap(), start());
+        }
+        r.sync_once().unwrap();
+        s.age(MINUTE);
+    }
+    let last = r.current_txid();
+    drop((app, r));
+    opens_and_closes("UPDATE big SET v = '' WHERE id = 1");
+    // Those of the last five minutes are never merged, so how many depends on the moment.
+    let names = s.keys("app/ltx/").into_iter().filter(|key| *key > format!("app/ltx/{:016x}.ltx", last - 16)).collect::<Vec<_>>();
+    assert_eq!(names.iter().any(|key| key.contains("-l1-")), retain_txids == 1, "merged: {names:?}");
+    let reads = Arc::new(parking_lot::Mutex::new(Reads::default()));
+    let (by, bucket) = (reads.clone(), s.clone());
+    s.is_parallel.store(true, Relaxed);
+    s.on_request(move |op, key| {
+        if op != common::Op::Read || !key.starts_with("app/ltx/") {
+            return Ok(());
+        }
+        let Some(name) = key.strip_prefix("app/ltx/").filter(|name| !name.is_empty()) else {
+            by.lock().listings += 1;
+            return Ok(());
+        };
+        let behind = last - u64::from_str_radix(&name[..16], 16).unwrap();
+        {
+            let mut now = by.lock();
+            now.under_way += 1;
+            now.at_once = now.at_once.max(now.under_way);
+            now.commits.push(behind);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        by.lock().under_way -= 1;
+        fails(behind, bucket.objects.lock().contains_key(key)).map_or(Ok(()), Err)
+    });
+    let (before, mut r) = (whole_ones(&s), start());
+    r.sync_once().unwrap();
+    assert_eq!(r.full_sync_count(), 1);
+    *s.hook.lock() = None;
+    let is_the_same = whole_ones(&s) == before;
+    (is_the_same, std::mem::take(&mut *reads.lock()))
+}
+
+#[derive(Default, Debug)]
+struct Reads {
+    listings: usize,
+    /// How far each one that was read is behind the last one. Each start reads that one once more anyway.
+    commits: Vec<u64>,
+    under_way: usize,
+    at_once: usize,
+}
+
+fn forbidden() -> S3Error {
+    S3Error::Status { status: 403, key: "one that isn't there".into(), body: "AccessDenied".into() }
+}
+
+/// With 300 databases, each round trip at the start counts. The names of the last commits follow from their numbers, unless they have been merged.
+#[test]
+fn a_start_reads_few_commits_side_by_side_and_lists_them_only_if_they_are_merged() {
+    let one_page = |step: u64| format!("UPDATE big SET v = hex(randomblob(700)) WHERE id = {}", step * 4);
+    let the_same_page = |step: u64| format!("UPDATE big SET v = '{step}' WHERE id = 9");
+    // Seven small commits after large ones, of more than 256 KB each.
+    let large_then_small = |step: u64| if step > 33 { format!("UPDATE big SET v = '{step}' WHERE id = 9") } else { "UPDATE big SET v = hex(randomblob(1400)) WHERE id > 9".into() };
+    let none = |_: u64, _: bool| None;
+    for (what, (is_the_same, mut read), listings, at_once, commits) in [
+        ("16 commits with a page each", what_a_start_reads(32, false, one_page, none), 1, 4, 16..=16),
+        ("each upload has everything", what_a_start_reads(32, true, one_page, none), 1, 1, 1..=1),
+        ("some are merged", what_a_start_reads(1, false, one_page, none), 2, 4, 1..=16),
+        ("some are merged, and the bucket says 403", what_a_start_reads(1, false, one_page, |_, is_there| (!is_there).then(forbidden)), 2, 4, 1..=16),
+        ("large ones before the small ones", what_a_start_reads(32, false, large_then_small, none), 1, 4, 11..=11),
+        ("all have the same page, so more would help", what_a_start_reads(32, false, the_same_page, none), 1, 4, 16..=16),
+    ] {
+        if what.starts_with("large") {
+            let times = |behind| read.commits.iter().filter(|read| **read == behind).count();
+            assert_eq!([7, 8, 9, 10].map(times), [2, 1, 1, 1], "only the beginning, except for the one that is needed: {read:?}");
+        }
+        read.commits.sort_unstable();
+        read.commits.dedup();
+        assert!(is_the_same || what.starts_with("all have"), "{what}: {read:?}");
+        assert_eq!((read.listings, read.at_once), (listings, at_once), "{what}, each round trip counts: {read:?}");
+        assert!(commits.contains(&read.commits.len()) && *read.commits.last().unwrap() < 16, "{what}: {read:?}");
+    }
+}
+
+/// Four commits have enough pages. The start has asked for older ones at the same time, but what they answer doesn't matter then.
+#[test]
+fn a_commit_that_no_start_needs_does_not_decide() {
+    let six_pages = |step: u64| format!("UPDATE big SET v = hex(randomblob(700)) WHERE id % 60 = {step}");
+    let (is_the_same, read) = what_a_start_reads(32, false, six_pages, |behind, _| (behind == 6).then(|| common::unavailable("the seventh last")));
+    assert!(read.commits.contains(&6), "it hasn't been asked for, so this shows nothing: {read:?}");
+    assert!(is_the_same && read.listings == 1, "{read:?}");
+    // If it is needed, nobody knows whether it is the same database.
+    let (is_the_same, read) = what_a_start_reads(32, false, six_pages, |behind, _| (behind == 1).then(|| common::unavailable("the second last")));
+    assert!(!is_the_same, "{read:?}");
 }
 
 /// In some databases, most of the pages change between two uploads. Beside an app that closes its database each time, every start would keep a

@@ -36,6 +36,8 @@ pub struct Bucket {
     pub hook: Mutex<Option<Hook>>,
     /// The next new object arrives, but its answer doesn't.
     pub loses_an_answer: AtomicBool,
+    /// Takes several requests at once, as a real one does.
+    pub is_parallel: AtomicBool,
     /// An overlay needs a bucket with a name.
     pub scope: Mutex<Option<String>>,
 }
@@ -131,6 +133,9 @@ fn shift_time(body: &mut [u8], ms: i64) {
 impl BlockingObjectStore for Bucket {
     fn ensure_bucket(&self) -> Result<(), S3Error> {
         Ok(())
+    }
+    fn supports_parallel_io(&self) -> bool {
+        self.is_parallel.load(Relaxed)
     }
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
         self.before(Op::Read, key)?;
