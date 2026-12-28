@@ -1199,24 +1199,31 @@ fn what_it_says_gives(s: &Arc<Bucket>, message: &str) -> u64 {
     digest(S3SqliteDb::open_with_store(s.clone(), new).unwrap().conn())
 }
 
-/// After a restart, a replicator goes on with the main key: it doesn't know the own key that `rekey --envelope` has made.
+/// After `rekey --envelope`, a replicator up to v0.8.1 went on with the main key: it didn't know the database's own key.
+/// Now it refuses, so its commits come from a copy of the bucket without that own key.
 #[test]
 fn rekey_envelope_says_how_to_read_what_a_replicator_has_mixed() {
     let (s, file) = (Bucket::new(), tmp("replicated"));
     let c = Connection::open(&file).unwrap();
     c.execute_batch(&format!("PRAGMA journal_mode = WAL; {SCHEMA}")).unwrap();
-    let replicate = |steps: std::ops::Range<u64>| {
+    let replicate = |to: &Arc<Bucket>, steps: std::ops::Range<u64>| {
         let mut cfg = WalReplicatorConfig::production();
         cfg.async_compact = false;
-        let mut r = WalReplicator::with_config(s.clone(), &file, "app", Some(key(1)), cfg);
+        let mut r = WalReplicator::with_config(to.clone(), &file, "app", Some(key(1)), cfg);
         for step in steps {
             write(&c, step);
             r.sync_once().unwrap();
         }
     };
-    replicate(0..5);
+    replicate(&s, 0..5);
+    let other = s.fork();
     rekey_envelope_with_store(s.clone(), "app", key(1), key(1), None).unwrap();
-    replicate(5..8);
+    // Both have used up one number, so the next commits get the same ones.
+    rekey_prefix_with_store(other.clone(), "app", key(1), Some(key(1))).unwrap();
+    assert_eq!(s.frames("app").last(), other.frames("app").last());
+    replicate(&other, 5..8);
+    let added: Vec<_> = other.objects.lock().iter().filter(|(k, _)| !s.objects.lock().contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    s.objects.lock().extend(added);
     let before = s.objects.lock().clone();
     let e = rekey_envelope_with_store(s.clone(), "app", key(1), key(2), None).unwrap_err().to_string();
     assert!(*s.objects.lock() == before);
