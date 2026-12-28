@@ -47,8 +47,8 @@ use crate::sync::Mutex;
 use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, GrowingBucket, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, encode_hot_page_ranges, hotlist_enabled_from_env,
-    is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite,
-    open_local_sqlite_ro, parse_txid_from_key_pub, push_sqlite_file_with_store_opts, restore_sqlite_file, say_on_stderr,
+    is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite_ro,
+    parse_txid_from_key_pub, push_sqlite_file_with_store_opts, restore_sqlite_file, say_on_stderr,
 };
 
 const WAL_MAGIC_LE: u32 = 0x377f_0682;
@@ -787,7 +787,7 @@ pub(crate) fn prepare_unnamed_db(
     commit_pages: u32,
 ) -> Result<(), VfsError> {
     {
-        let conn = open_local_sqlite(file)?;
+        let conn = open_existing_local_sqlite(file)?;
         let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
         let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |r| r.get(0))?;
     }
@@ -4769,7 +4769,7 @@ mod tests {
         assert!(about.lines("a piece", "now")[1].ends_with(&command));
         std::fs::remove_dir_all(&dir).unwrap();
     }
-    use crate::vfs::pull_sqlite_file_with_store_opts;
+    use crate::vfs::{open_local_sqlite, pull_sqlite_file_with_store_opts};
     use bytes::Bytes;
     use litebucket_cas::{ListedObject, ObjectData, S3MetricsSnapshot};
     use crate::sync::RwLock;
@@ -4793,6 +4793,8 @@ mod tests {
         takes_no_commits: AtomicBool,
         /// The same for one database only.
         takes_none_of: RwLock<Option<String>>,
+        /// Somebody deletes the unfinished copies in this folder whenever we ask for an object.
+        tidies_up: RwLock<Option<PathBuf>>,
     }
 
     impl MemStore {
@@ -4808,6 +4810,11 @@ mod tests {
             Ok(())
         }
         fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+            for file in self.tidies_up.read().iter().flat_map(|dir| std::fs::read_dir(dir).unwrap().flatten()) {
+                if file.file_name().to_string_lossy().contains(".tmp.") {
+                    std::fs::remove_file(file.path()).unwrap();
+                }
+            }
             let g = self.objs.read();
             let (b, e) = g.get(key).ok_or_else(|| S3Error::NotFound(key.into()))?;
             Ok(ObjectData {
@@ -7233,6 +7240,52 @@ mod tests {
         store.delete_object(&format!("shop/main/ltx/{:016x}.ltx", 1)).unwrap();
         let gone = pull_sqlite_file_with_store_opts(store, "shop/main", &path, Some(1), None).unwrap_err().to_string();
         assert!(gone.contains(&format!("The oldest point that can be restored is txid {live}")), "{gone}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An empty database under the name of the real one would look like a restored one.
+    #[test]
+    fn a_copy_that_somebody_deletes_does_not_become_an_empty_database() {
+        let dir = std::env::temp_dir().join(format!("lb-restore-deleted-{}", uuid::Uuid::new_v4()));
+        let new_server = dir.join("new-server");
+        std::fs::create_dir_all(&new_server).unwrap();
+        let mem = Arc::new(MemStore::default());
+        let store: Arc<dyn BlockingObjectStore> = mem.clone();
+        let live = dir.join("live.sqlite3");
+        let app = open_local_sqlite(&live).unwrap();
+        app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (v); INSERT INTO t VALUES (1), (2);").unwrap();
+        WalReplicator::new(Arc::clone(&store), &live, "shop/main", None).sync_once().unwrap();
+
+        let path = new_server.join("app.sqlite3");
+        let files = || std::fs::read_dir(&new_server).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>();
+        let rows = || -> i64 {
+            open_local_sqlite(&path).unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap()
+        };
+        let target = ReplicateDbTarget { path: path.clone(), prefix: "shop/main".into(), tenant_key_id: None };
+        let config = ReplicatePoolConfig { dbs: vec![target], ..ReplicatePoolConfig::default() };
+        let mut pool = WalReplicatorPool::new(Arc::clone(&store), None, config);
+        let pull = || pull_sqlite_file_with_store_opts(Arc::clone(&store), "shop/main", &path, None, None);
+
+        // After it was written and before it is checked.
+        *mem.tidies_up.write() = Some(new_server.clone());
+        for error in [pool.restore_missing_explicit_dbs().map(drop), pull().map(drop)] {
+            let error = error.expect_err("the copy is gone").to_string();
+            assert!(error.contains("was deleted") && !error.contains("damaged"), "{error}");
+            assert_eq!(files(), [""; 0]);
+        }
+        *mem.tidies_up.write() = None;
+        pool.restore_missing_explicit_dbs().unwrap();
+        assert_eq!(rows(), 2);
+
+        // A database that is there stays as it is.
+        *mem.tidies_up.write() = Some(new_server.clone());
+        pull().expect_err("the copy is gone");
+        assert_eq!(rows(), 2);
+
+        // After it was checked.
+        let copy = new_server.join("app.sqlite3.tmp.1");
+        prepare_unnamed_db(&copy, &path, "shop/main", 1, 2).expect_err("the copy is gone");
+        assert!(!copy.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

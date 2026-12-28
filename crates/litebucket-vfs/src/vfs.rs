@@ -9810,9 +9810,17 @@ fn pull_file(
     crate::ops::ensure_same_life(s3.as_ref(), &source_ps, source.as_ref())?;
 
     // All of this before the copy gets its name. From then on, the app may open it and write.
-    let found = open_local_sqlite(&tmp_path)
+    let found = open_existing_local_sqlite(&tmp_path)
         .and_then(|c| c.query_row("PRAGMA integrity_check;", [], |r| r.get::<_, String>(0)))
         .unwrap_or_else(|e| e.to_string());
+    // Then somebody has deleted it meanwhile. That says nothing about the backup.
+    if !tmp_path.exists() {
+        return Err(VfsError::S3(S3Error::Config(format!(
+            "{} was not restored, because its unfinished copy {} was deleted meanwhile. Try again",
+            out_path.display(),
+            tmp_path.display()
+        ))));
+    }
     let found = with_the_way_back(&s3, prefix, txid, found);
     if refuse_damaged && found != "ok" {
         let (path, before) = (out_path.display(), txid.saturating_sub(1));
