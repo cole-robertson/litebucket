@@ -383,6 +383,17 @@ fn put_aside(db: &S3SqliteDb, node: &Node, other: &S3SqliteDb) {
 /// lands when others have used its number and cleaned it up. A refresh from before the commit ends after that.
 #[test]
 fn an_upload_that_outlives_the_lease() {
+    outlives_the_lease(|_| "list app/ltx/".into());
+}
+
+/// Mostly, whoever has the lease only asks for the next commit. By the time it hears the answer, somebody else has made that one.
+#[test]
+fn an_upload_that_outlives_the_lease_and_a_question_for_the_next_commit() {
+    outlives_the_lease(|next| format!("get {next}"));
+}
+
+/// `first`: the request with which the refresh begins, by the key of the next commit.
+fn outlives_the_lease(first: impl Fn(&str) -> String) {
     let lease = |o: &mut S3VfsOptions| {
         o.write_lease = true;
         o.write_lease_ttl_ms = 1_000;
@@ -393,9 +404,13 @@ fn an_upload_that_outlives_the_lease() {
     });
     let txid = behind.current_txid();
     let freed = format!("app/ltx/{:016x}.ltx", txid + 1);
-    let (is_there, start) = node.hold("list app/ltx/".into());
-    view(behind.conn());
-    is_there.recv_timeout(Duration::from_secs(20)).unwrap();
+    let (is_there, start) = node.hold(first(&freed));
+    let asked = Instant::now();
+    while is_there.try_recv().is_err() {
+        assert!(asked.elapsed() < Duration::from_secs(20), "no refresh"); // there is a LIST every five seconds
+        view(behind.conn());
+        std::thread::sleep(Duration::from_millis(5));
+    }
     behind.conn().execute("UPDATE t SET v = printf('%-200s', 'LOST') WHERE id = 1", []).unwrap();
     *node.fails.lock().unwrap() = "late";
     behind.flush().expect_err("no answer");

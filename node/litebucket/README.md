@@ -24,6 +24,8 @@ console.log('txid:', effectiveTxid('myapp/primary'));
 branch('myapp/primary', 'myapp/pr-42');
 ```
 
+**`sync: 'strict'`, the default, asks the bucket before every query,** so each one shows the newest commit. That costs a LIST for each query: about 430,000 a day for an app with 5 queries a second, or roughly 65 dollars a month at 5 dollars a million. An app that nobody uses makes none. With `refresh_ms: 500`, it looks every 500 ms at most, about 145,000 times a day, and an answer can be that much older.
+
 **Does another process write to the same database?** Then all of them must use the write lease. Ruby and Laravel do by default, Node doesn't. This also goes for strict mode, if anything compacts the database (`compact_every`, `litebucket compact`). Otherwise commits can be lost without an error. [What exactly happens](https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease)
 
 ```js
