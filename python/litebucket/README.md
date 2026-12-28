@@ -120,9 +120,21 @@ The replicator runs in a small process of its own, `litebucket-worker`, and ends
 
 An option without effect, for example a misspelled one, is named on stderr. `retain_hours` says how far back a restore reaches (7 days by default). After an upgrade from v0.8.1 or older, that period fills up from then on.
 
-The replicator refuses to upload a very small database (up to 64 pages, usually 256 KB) if its backup has at least 8 pages (usually 32 KB) and is more than four times as large. If the backup is a single upload, it also refuses a database of up to 16 pages that is only a little smaller. It says so on stderr. **Then stop your app at once.** The replicator looks again at every pass. As soon as the database has grown past one of these limits, at 65 pages at the latest, it's uploaded and replaces the backup without another word. A file that is replaced while the replicator runs isn't refused at all.
+The replicator refuses to upload a very small database (up to 64 pages, usually 256 KB) if its backup has at least 8 pages (usually 32 KB) and is more than four times as large. If the backup is a single upload, it also refuses a database of up to 16 pages that is only a little smaller. It says so on stderr every five minutes. **Then stop your app at once.** The replicator looks again at every pass. As soon as the database has grown past one of these limits, at 65 pages at the latest, it's uploaded and replaces the backup. A file that is replaced while the replicator runs isn't refused at all.
 
-If yours is the right one, set `"replace_larger_backup": True` for one start and take it out again. **It counts for all databases and all tenants until the app ends, also for tenants that appear later: each new, empty one replaces its backup too.**
+**If a smaller database takes the place of a backup, or one that was refused before, stderr says `THIS BACKUP IS BEING REPLACED`,** with the whole command that fetches the old state, and until when that works. That is 7 days by default, as `retain_hours` says. With 0, the next cleanup deletes it, so be quick. The line also comes if that is what you want, for example after a migration that makes the database less than half as large while the replicator is stopped. It doesn't come for a new database that is as large as the backup at the first look.
+
+**It also comes if this server has an older state than the backup,** for example because the machine was put back to a snapshot, or an old server was started again. Then the command fetches the newer one. If you did that on purpose, that's fine. There is no line if somebody copies an older state that is at least half as large into the same file while the replicator is stopped. The old state still stays in the bucket for as long as `retain_hours` says.
+
+**Do you copy databases here yourself, for example with `tar` or `cp`? Then start the replicator only once all files are there.** Otherwise the line can come for each of them, although nothing is wrong: as long as its `-wal` is missing, a young database looks like a new one.
+
+If yours is the right one, upload only that one with the [`litebucket` program](https://github.com/cole-robertson/litebucket) (v0.8.3 or newer). Everything can keep running. The name in the bucket is the one in the message. If the backup is encrypted, that shell needs `LITEBUCKET_ENCRYPTION_KEY`, too. For a tenant with a key of its own, add `--tenant-key-id <id>`. If you have set `retain_hours`, add `--retain-hours` with the same number. If the database isn't refused any more, the command says so and uploads nothing:
+
+```bash
+litebucket replicate --once --force-overwrite --only-if-refused --db <file>=<name in the bucket>
+```
+
+**`"replace_larger_backup": True` counts for all databases and all tenants until the app ends, also for tenants that appear later: each new, empty one replaces its backup too.** After a lost disk, several are often refused at once.
 
 ```python
 import sqlite3

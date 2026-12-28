@@ -9957,6 +9957,27 @@ pub fn say_on_stderr(line: &str, until: Instant) -> bool {
     stderr_takes_a_line(until) && std::io::stderr().write_all(format!("[litebucket] {line}\n").as_bytes()).is_ok()
 }
 
+/// Why a replicator refuses to upload. Nothing changes by itself then, and every pass fails with the same words, about once a second.
+/// So they are said at once, and then every five minutes.
+#[derive(Default)]
+pub struct Refusals(HashMap<(String, String), Instant>);
+
+impl Refusals {
+    pub fn is_one(error: &str) -> bool {
+        ["refusing to overwrite populated remote DB", "NOTHING IS UPLOADED"].iter().any(|why| error.contains(why))
+    }
+
+    /// Without the numbers: a refused database can grow at every pass, and that is no other reason.
+    pub fn is_due(&mut self, prefix: &str, error: &str, now: Instant) -> bool {
+        let said = (prefix.to_string(), error.replace(|c: char| c.is_ascii_digit(), ""));
+        let due = self.0.get(&said).is_none_or(|at| now.duration_since(*at) >= Duration::from_secs(300));
+        if due {
+            self.0.insert(said, now);
+        }
+        due
+    }
+}
+
 #[cfg(unix)]
 fn stderr_takes_a_line(until: Instant) -> bool {
     loop {
@@ -19802,6 +19823,23 @@ mod tests {
         assert!(SuperJournals::is_there(name.as_ptr()));
         assert_eq!(unsafe { router_delete(&mut router, name.as_ptr(), 1) }, ffi::SQLITE_OK);
         assert!(!SuperJournals::is_there(name.as_ptr()));
+    }
+
+    #[test]
+    fn a_refusal_is_said_at_once_and_then_every_five_minutes() {
+        let (mut refusals, now) = (Refusals::default(), Instant::now());
+        for (prefix, why, secs, due) in [
+            ("c1", "with 9 pages", 0, true),
+            ("c1", "with 9 pages", 1, false),
+            ("c1", "with 10 pages", 2, false),
+            ("c2", "with 9 pages", 2, true),
+            ("c1", "another reason", 3, true),
+            ("c1", "with 11 pages", 299, false),
+            ("c1", "with 12 pages", 300, true),
+            ("c1", "with 13 pages", 301, false),
+        ] {
+            assert_eq!(refusals.is_due(prefix, why, now + Duration::from_secs(secs)), due, "{prefix}, {why}, after {secs} s");
+        }
     }
 
     #[test]

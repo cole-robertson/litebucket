@@ -37,6 +37,7 @@ use litebucket_vfs::{
     rekey_prefix_with_store, repair_prefix_with_store_opts, resolve_txid_at_timestamp,
     restore_in_place_with_store, shred_prefix_with_store, verify_prefix_streaming_with_store,
 };
+use litebucket_vfs::vfs::Refusals;
 use std::sync::Arc;
 use tokio::process::{Child, Command};
 use tracing::{error, info, warn};
@@ -3455,6 +3456,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \x20 --retain <N>                Minimum recent LTX txids retained for PITR during GC (default: 32 / LITEBUCKET_RETAIN_TXIDS)\n\
              \x20 --retain-hours <H>          Time-based PITR retention window in hours (default: 168 / LITEBUCKET_RETAIN_HOURS)\n\
              \x20 --force-overwrite           Let much smaller databases replace their backups: ALL of them, tenants too (only for one start)\n\
+             \x20 --only-if-refused           With --once --force-overwrite: upload nothing if the database isn't refused (any more)\n\
              \x20 --metrics-addr <host:port>  Expose Gear 1 Prometheus /metrics, /healthz, and /ready HTTP endpoints\n\
              \x20 --max-lag-secs <N>          /ready says 503 until the first pass was good, and once the last good one is more than\n\
              \x20                             N seconds ago (default: 60; 0: however long ago). Also when another writer has taken\n\
@@ -3512,6 +3514,10 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     }
     if flag_args.iter().any(|a| a == "--force-overwrite") {
         rep_cfg.allow_destructive_shrink = true;
+    }
+    rep_cfg.only_if_refused = flag_args.iter().any(|a| a == "--only-if-refused");
+    if rep_cfg.only_if_refused && !once {
+        return Err("--only-if-refused only goes with --once: otherwise there would be no backup from then on".into());
     }
     let passive_shadow = flag_args.iter().any(|a| a == "--passive");
     if passive_shadow {
@@ -3665,7 +3671,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     }
 
     let run_pool_pass = {
-        let (pool, status) = (Arc::clone(&pool), Arc::clone(&status));
+        let (pool, status, refusals) = (Arc::clone(&pool), Arc::clone(&status), Arc::new(std::sync::Mutex::new(Refusals::default())));
         move |emit_noop: bool| -> Result<bool, VfsError> {
             let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
             let outcomes = guard.sync_pass();
@@ -3690,9 +3696,19 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                             single_fenced = true;
                         }
                     }
+                    // With `--once`, this is the only thing it says.
+                    Err((pfx, e)) if once => {
+                        had_error = true;
+                        error!(prefix = %pfx, error = %e, "WAL replication pass failed");
+                    }
                     Err((pfx, e)) => {
                         had_error = true;
-                        warn!(prefix = %pfx, error = %e, "WAL replication pass failed; will retry");
+                        let why = e.to_string();
+                        if !Refusals::is_one(&why) {
+                            warn!(prefix = %pfx, error = %e, "WAL replication pass failed; will retry");
+                        } else if refusals.lock().unwrap_or_else(|e| e.into_inner()).is_due(&pfx, &why, Instant::now()) {
+                            error!(prefix = %pfx, error = %e, "WAL replication pass failed; will retry");
+                        }
                     }
                 }
             }

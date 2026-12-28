@@ -1403,6 +1403,245 @@ async fn cli_says_which_state_at_has_found() {
     assert_eq!(run(&["pull", "--prefix", "app/db", "--txid", "2", "-o", out]).1, "", "it is that one, or none");
 }
 
+/// Two customers whose server was lost. The next one has begun a new database for each, and both are refused. Only acme's is the right one.
+#[cfg(unix)]
+struct TwoCustomers {
+    s3: MockS3,
+    tmp: TempDirGuard,
+    endpoint: String,
+    key: Option<String>,
+}
+
+#[cfg(unix)]
+impl TwoCustomers {
+    async fn new(tag: &str, key: Option<String>) -> Self {
+        let (s3, tmp) = (MockS3::default(), TempDirGuard::new(tag));
+        let (addr, _srv) = s3.clone().start().await;
+        let it = Self { s3, tmp, endpoint: format!("http://{addr}"), key };
+        for name in ["acme", "beta"] {
+            it.add("old", name, 60);
+            it.add("new", name, 1);
+        }
+        let out = it.replicate("old", &["--once"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        it
+    }
+    fn add(&self, server: &str, name: &str, rows: usize) {
+        drop(self.open(server, name, rows));
+    }
+    fn open(&self, server: &str, name: &str, rows: usize) -> rusqlite::Connection {
+        let dir = self.tmp.path().join(server);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = rusqlite::Connection::open(dir.join(format!("{name}.sqlite3"))).unwrap();
+        db.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS t (who, pad)").unwrap();
+        for _ in 0..rows {
+            db.execute("INSERT INTO t VALUES (?1, hex(randomblob(1500)))", [server]).unwrap();
+        }
+        db
+    }
+    fn cli(&self) -> Command {
+        let mut cli = cli_cmd(&self.endpoint);
+        cli.env("NO_COLOR", "1").env_remove("RUST_LOG");
+        if let Some(key) = &self.key {
+            cli.env("LITEBUCKET_ENCRYPTION_KEY", key);
+        }
+        cli
+    }
+    fn replicate(&self, server: &str, more: &[&str]) -> Command {
+        let mut cli = self.cli();
+        cli.args(["replicate", "--interval-ms", "50", "--tenants-dir"]).arg(self.tmp.path().join(server)).args(more);
+        if self.key.is_some() {
+            cli.arg("--per-tenant-key");
+        }
+        cli
+    }
+    fn start(&self, more: &[&str]) -> Replicate {
+        let stderr = self.tmp.path().join("stderr");
+        let mut replicate = self.replicate("new", more);
+        replicate.args(["--metrics-addr", "127.0.0.1:0"]).env("RUST_LOG", "info").stdout(Stdio::null());
+        let process = replicate.stderr(std::fs::File::create(&stderr).unwrap()).spawn().unwrap();
+        Replicate { s3: self.s3.clone(), process, dbs: Vec::new(), stderr }
+    }
+    /// Typed into a shell that has the same environment.
+    fn typed(&self, command: &str) -> Command {
+        let (cli, mut shell) = (self.cli(), Command::new("sh"));
+        for (name, value) in cli.get_envs() {
+            match value {
+                Some(value) => shell.env(name, value),
+                None => shell.env_remove(name),
+            };
+        }
+        shell.args(["-c", command]);
+        shell
+    }
+    /// What the line with `what` in it says after `begin`.
+    fn advice(&self, said: &str, what: &str, begin: &str) -> String {
+        let line = said.lines().find(|line| line.contains(what)).unwrap_or_else(|| panic!("{said}"));
+        line.split_once(begin).unwrap_or_else(|| panic!("{line}")).1.trim().to_string()
+    }
+    fn backup(&self, name: &str) -> ObjectMap {
+        let there = format!("tenants/{name}/");
+        self.s3.objects.lock().unwrap().iter().filter(|(key, _)| key.contains(&there)).map(|(key, object)| (key.clone(), object.clone())).collect()
+    }
+    /// Whose rows are in the backup, and how many.
+    fn rows(&self, name: &str) -> String {
+        let out = self.tmp.path().join("pulled");
+        let mut pull = self.cli();
+        pull.args(["pull", "--prefix", &format!("tenants/{name}"), "-o"]).arg(&out);
+        if self.key.is_some() {
+            pull.args(["--tenant-key-id", name]);
+        }
+        let got = pull.output().unwrap();
+        assert!(got.status.success(), "{got:?}");
+        let db = rusqlite::Connection::open(&out).unwrap();
+        db.query_row(WHOSE, [], |r| r.get(0)).unwrap()
+    }
+    /// Types in the command from the line about a takeover. Whose rows are in the file then?
+    fn old_state(&self, command: &str, name: &str) -> String {
+        let out = self.typed(command).output().unwrap();
+        assert!(out.status.success(), "{command}: {out:?}");
+        let file = self.tmp.path().join(format!("new/{name}.sqlite3.txid-1"));
+        rusqlite::Connection::open(file).unwrap().query_row(WHOSE, [], |r| r.get(0)).unwrap()
+    }
+}
+
+#[cfg(unix)]
+const WHOSE: &str = "SELECT count(*) || ' ' || group_concat(DISTINCT who) FROM t";
+#[cfg(unix)]
+const TAKEN_OVER: &str = "THIS BACKUP IS BEING REPLACED";
+
+/// The command from the message, typed in while everything goes on.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_a_refused_small_database_is_uploaded_by_its_command_alone() {
+    let two = TwoCustomers::new("refused-small", None).await;
+    let beta = two.backup("beta");
+    let running = two.start(&[]);
+    let said = || std::fs::read_to_string(&running.stderr).unwrap();
+    until("both are refused", || said().matches("refusing to overwrite").count() >= 2).await;
+    for name in ["acme", "beta"] {
+        running.until_metrics(&format!("litebucket_wal_prefix_failing{{prefix=\"tenants/{name}\"}} 1")).await;
+    }
+    // Each pass counts as an error, but says nothing new, also if the database has grown a little.
+    let passes = |metrics: String| metrics.lines().find_map(|line| line.strip_prefix("litebucket_wal_errors_total ")?.parse::<u64>().ok());
+    for rows in 1..=8 {
+        two.add("new", "acme", 1);
+        while passes(running.ask("/metrics", Duration::from_secs(30)).await.unwrap().1).unwrap() < rows * 6 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert_eq!(said().matches("refusing to overwrite").count(), 2, "{}", said());
+    let refused = "remote DB 'tenants/acme'";
+    assert!(!two.advice(&said(), refused, "If the local DB is the right one, ").contains("replace_larger_backup"), "it counts for all of them");
+    let command_for_acme = two.advice(&said(), refused, "this uploads only this one, and everything can keep running: ");
+    let out = two.typed(&command_for_acme).output().unwrap();
+    assert!(out.status.success(), "{command_for_acme}: {out:?}");
+    assert_eq!((two.rows("acme"), two.rows("beta")), ("9 new".into(), "60 old".into()));
+    // Whoever has done that by mistake can go back as well.
+    let command = two.advice(&String::from_utf8_lossy(&out.stderr), TAKEN_OVER, "everything can keep running: ");
+    assert_eq!(two.old_state(&command, "acme"), "60 old");
+    // The running one goes on from there.
+    let acme = two.backup("acme");
+    two.add("new", "acme", 1);
+    until("the running one goes on", || two.backup("acme") != acme).await;
+    assert_eq!(two.rows("acme"), "10 new");
+    // Pasted once more, hours later. There is a new commit, and the running one hasn't uploaded it yet.
+    unsafe { libc::kill(running.process.id() as libc::pid_t, libc::SIGSTOP) };
+    let acme = two.backup("acme");
+    two.add("new", "acme", 1);
+    let out = two.typed(&command_for_acme).output().unwrap();
+    unsafe { libc::kill(running.process.id() as libc::pid_t, libc::SIGCONT) };
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("isn't refused any more, so nothing was uploaded"), "{out:?}");
+    until("the running one still goes on", || two.backup("acme") != acme).await;
+    assert_eq!(two.rows("acme"), "11 new");
+    assert!(!said().contains(TAKEN_OVER) && !said().contains("SPLIT-BRAIN"), "{}", said());
+    running.until_metrics("litebucket_wal_prefix_failing{prefix=\"tenants/acme\"} 0").await;
+    assert!(two.backup("beta") == beta, "beta's backup has changed");
+}
+
+/// The same with everything that the command has to carry along. Without the key it uploads nothing, least of all in clear text.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_a_refused_small_database_keeps_its_key_and_its_state_dir() {
+    let two = TwoCustomers::new("refused-key", Some("ab".repeat(32))).await;
+    let (acme, beta, state) = (two.backup("acme"), two.backup("beta"), two.tmp.path().join("state"));
+    let start = || two.replicate("new", &["--once", "--state-dir", state.to_str().unwrap(), "--retain-hours", "5"]).output().unwrap();
+    let said = String::from_utf8(start().stderr).unwrap();
+    let command = two.advice(&said, "remote DB 'tenants/acme'", "this uploads only this one, and everything can keep running: ");
+    let out = two.typed(&command).env_remove("LITEBUCKET_ENCRYPTION_KEY").output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("no key is set here"), "{out:?}");
+    // Without --once, it would go on, and upload nothing once the database has grown.
+    let mut goes_on = two.replicate("new", &["--force-overwrite", "--only-if-refused"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    until("it ends", || goes_on.try_wait().unwrap().is_some_and(|ended| !ended.success())).await;
+    assert!(two.backup("acme") == acme, "uploaded without the key");
+    let out = two.typed(&command).output().unwrap();
+    assert!(out.status.success(), "{command}: {out:?}");
+    assert_eq!(two.rows("acme"), "1 new");
+    // It says until when the running one keeps the old state.
+    let until = two.advice(&String::from_utf8_lossy(&out.stderr), TAKEN_OVER, "Until ");
+    let until = chrono::NaiveDateTime::parse_from_str(&until[..16], "%Y-%m-%d %H:%M").unwrap().and_utc();
+    let hours = (until - chrono::Utc::now()).num_minutes() as f64 / 60.0;
+    assert!((4.9..5.1).contains(&hours), "{hours}");
+    // The next start finds the position where it looks for it.
+    two.add("new", "acme", 1);
+    start();
+    assert_eq!(two.rows("acme"), "2 new");
+    assert!(two.backup("beta") == beta, "beta's backup has changed");
+    let ours = |file: std::io::Result<std::fs::DirEntry>| file.unwrap().file_name().to_string_lossy().contains("litebucket");
+    assert!(!std::fs::read_dir(two.tmp.path().join("new")).unwrap().any(ours), "a position beside the database");
+}
+
+/// The refused database has grown, and replaces the backup. Whoever reads that can fetch the old state with one command.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_a_takeover_says_how_to_fetch_the_old_state() {
+    for (key, more, begin) in [
+        (None, vec![], "everything can keep running: "),
+        (Some("ab".repeat(32)), vec!["--state-dir", "state"], "everything can keep running: "),
+        (None, vec!["--retain-hours", "0"], "the next cleanup deletes it: "),
+    ] {
+        let two = TwoCustomers::new("taken-over", key).await;
+        let (beta, stderr) = (two.backup("beta"), two.tmp.path().join("stderr"));
+        let mut replicate = two.replicate("new", &more);
+        replicate.args(["--metrics-addr", "127.0.0.1:0"]).current_dir(two.tmp.path()).env("RUST_LOG", "error,litebucket=info");
+        let process = replicate.stdout(Stdio::null()).stderr(std::fs::File::create(&stderr).unwrap()).spawn().unwrap();
+        let running = Replicate { s3: two.s3.clone(), process, dbs: Vec::new(), stderr };
+        let said = || std::fs::read_to_string(&running.stderr).unwrap();
+        until("both are refused", || said().matches("refusing to overwrite").count() >= 2).await;
+        running.until_metrics("litebucket_wal_takeovers_total 0").await;
+        two.add("new", "acme", 30);
+        until("it is said", || said().contains(TAKEN_OVER)).await;
+        running.until_metrics("litebucket_wal_takeovers_total 1").await;
+        // Straight to stderr, so it doesn't hang on RUST_LOG.
+        assert!(said().lines().any(|line| line.starts_with("[litebucket] tenants/acme: ") && line.contains(TAKEN_OVER)), "{}", said());
+        let command = two.advice(&said(), TAKEN_OVER, begin);
+        // Without retention, the command comes first.
+        let command = command.split(". THIS BACKUP").next().unwrap();
+        assert_eq!(two.old_state(command, "acme"), "60 old");
+        // The file in the folder of the customers isn't another customer.
+        two.add("new", "acme", 1);
+        until("the new one goes on", || two.rows("acme") == "32 new").await;
+        assert!(!two.s3.objects.lock().unwrap().keys().any(|key| key.contains("txid-")));
+        assert_eq!((said().matches(TAKEN_OVER).count(), two.rows("beta")), (1, "60 old".into()));
+        assert!(two.backup("beta") == beta, "beta's backup has changed");
+    }
+}
+
+/// Whoever starts it with `--once`, for example with cron, sees nothing else.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_replicate_once_says_why_it_failed() {
+    let two = TwoCustomers::new("once-refused", None).await;
+    let once = || two.replicate("new", &["--once"]).env("RUST_LOG", "error").output().unwrap();
+    let refused = once();
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&refused.stderr).matches("refusing to overwrite").count(), 2, "{refused:?}");
+    *two.s3.refused.lock().unwrap() = Some("/");
+    let failed = once();
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("tenants/acme"), "it says nothing: {failed:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_branch_ttl_gc_and_envelope_1put_rekey() {
     let s3 = MockS3::default();

@@ -250,13 +250,16 @@ begin
 
       cur_errors = st["total_errors"].to_i
       cur_fenced = Array(st["fenced_prefixes"])
-      if cur_errors != last_errors || cur_fenced != last_fenced
+      # A refusal lasts until somebody acts, and each pass counts as an error. The line "[litebucket] ..." says it in full every five minutes.
+      refused = st["last_error"].to_s.match?(/refusing to overwrite populated remote DB|NOTHING IS UPLOADED/)
+      st = st.merge("last_error" => st["last_error"].split(" (txid=").first) if refused
+      if (cur_errors != last_errors && !refused) || cur_fenced != last_fenced
         warn "[litebucket-replicate] ERROR status #{JSON.generate(st)}"
         last_errors = cur_errors
         last_fenced = cur_fenced
         last_error_log_at = now
         last_log_at = now
-      elsif cur_errors > 0 && (now - last_error_log_at) >= 10.0
+      elsif cur_errors > 0 && (now - last_error_log_at) >= (refused ? 300.0 : 10.0)
         warn "[litebucket-replicate] ERROR heartbeat #{JSON.generate(st)}"
         last_error_log_at = now
         last_log_at = now

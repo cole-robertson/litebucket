@@ -239,7 +239,8 @@ Or build from source: `cargo install litebucket`.
 # production.sqlite3 or a --db file was there and is gone. Don't restart the app only because of it, read the lines on stderr
 # first: the newest rows may only be on this server. It stays at 200 if only one of several databases keeps failing:
 # set an alert for litebucket_wal_prefix_failing, which says 1 for that one, and for litebucket_wal_prefix_broken: nobody can
-# restore that backup any more, although every upload succeeds
+# restore that backup any more, although every upload succeeds. litebucket_wal_takeovers_total counts how often a smaller, new or
+# older database has replaced a backup: stderr has the command that fetches the state before
 litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs 30
 
 # Supervise an app process with zero-RPO SIGTERM drain. On a new server, it fetches production.sqlite3 first

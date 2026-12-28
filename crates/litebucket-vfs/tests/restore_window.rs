@@ -183,6 +183,78 @@ fn a_replaced_backup_can_be_fetched_for_the_whole_period() {
     }
 }
 
+/// stderr says it if a smaller or older database takes over, with a command for the old state, and until when that works. That has to be true
+/// after the next two cleanups as well. There is one every 64 commits.
+#[test]
+fn whenever_a_takeover_is_said_the_old_state_can_be_fetched() {
+    type Then = fn(Server) -> Server;
+    /// The same server goes on, after something has happened to its file.
+    fn starts_again(old: Server, then: impl FnOnce(&std::path::Path)) -> Server {
+        let Server { s, key, path, app, r, step } = old;
+        drop((app, r));
+        then(&path);
+        let r = WalReplicator::with_config(s.clone(), &path, "app", key.clone(), WalReplicatorConfig { async_compact: false, ..WalReplicatorConfig::production() });
+        Server { app: Connection::open(&path).unwrap(), s, key, path, r, step }
+    }
+    const SMALLER: &str = "DELETE FROM items WHERE id > 1000; VACUUM; PRAGMA wal_checkpoint(TRUNCATE)";
+    // What happens, how often it is said, and whether the old state has to stay.
+    let cases: [(&str, u64, bool, Then); 7] = [
+        ("a new one", 1, true, |old| Server::start(&old.s, None, |path| new_database(path, 30))),
+        ("a new one that was refused first", 1, true, |old| {
+            let mut new = Server::start(&old.s, None, |path| new_database(path, 1));
+            assert!(new.r.sync_once().unwrap_err().to_string().contains("refusing to overwrite"));
+            (100..200).for_each(|i| new.app.execute_batch(&format!("CREATE TABLE t{i} (id INTEGER PRIMARY KEY)")).unwrap());
+            new
+        }),
+        ("the disk of yesterday", 1, true, |mut old| {
+            let (pos, aside) = (litebucket_vfs::wal_pos_path_for(&old.path), old.path.with_extension("aside"));
+            old = starts_again(old, |path| {
+                std::fs::copy(path, &aside).unwrap();
+                std::fs::copy(&pos, aside.with_extension("pos")).unwrap();
+            });
+            old.commit();
+            old.commit();
+            starts_again(old, |path| {
+                std::fs::rename(&aside, path).unwrap();
+                std::fs::rename(aside.with_extension("pos"), &pos).unwrap();
+            })
+        }),
+        ("its own gets far smaller while nobody looks", 1, true, |old| starts_again(old, |path| {
+            let app = Connection::open(path).unwrap();
+            (0..18).for_each(|i| app.execute_batch(&format!("DROP TABLE t{i}")).unwrap());
+            app.execute_batch(SMALLER).unwrap();
+        })),
+        // Like every VACUUM with `--once` from cron. Nobody knows that it is the same database, so the old state stays.
+        ("its own gets a little smaller while nobody looks", 0, true, |old| {
+            starts_again(old, |path| Connection::open(path).unwrap().execute_batch(SMALLER).unwrap())
+        }),
+        // The old state goes as always, and nobody says anything else.
+        ("its own gets smaller", 0, false, |old| {
+            old.app.execute_batch(SMALLER).unwrap();
+            old
+        }),
+        // Nothing shows that it is another one.
+        ("a larger one", 0, false, |old| Server::start(&old.s, None, |path| new_database(path, 400))),
+    ];
+    for (what, said, stays, then) in cases {
+        let s = Bucket::new();
+        let mut old = old_server(&s, None);
+        old.commit();
+        let mut new = then(old);
+        let last = *s.frames("app").last().unwrap();
+        let rows = restore(&s, "app", last, None).unwrap();
+        new.r.sync_once().unwrap();
+        assert_eq!(new.r.takeovers(), said, "{what}");
+        for cleanup in 1..=2 {
+            new.hours(65);
+            if stays {
+                assert!(still_there(&new, last, rows), "{what}, after cleanup {cleanup}");
+            }
+        }
+        assert_eq!(new.r.takeovers(), said, "{what}, later");
+    }
+}
+
 /// Without days of retention there is nothing to keep, so the upload is the usual one.
 #[test]
 fn a_replaced_backup_is_not_kept_without_retention() {
