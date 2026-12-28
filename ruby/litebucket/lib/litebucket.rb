@@ -923,6 +923,9 @@ module LiteBucket
     # AND dynamic `tenants_dir` (`"storage/tenants"`) in one parallel pool, plus an optional
     # `lock_file` (`flock`) for zero-overlap Kamal container handoffs.
     #
+    # `metrics_addr: "127.0.0.1:9100"` opens `/metrics`, `/healthz` and `/ready` there. `/ready` says 503 if the last good pass was
+    # more than `max_lag_secs` ago (60 by default).
+    #
     # `replace_larger_backup: true` lets a database replace its backup although it is much smaller. It counts
     # for ALL databases and tenants until it ends, also for a new, empty one. So set it for one start only.
     def start_replicator(
@@ -938,6 +941,8 @@ module LiteBucket
       compact_every: nil,
       retain_txids: nil,
       retain_hours: nil,
+      metrics_addr: nil,
+      max_lag_secs: nil,
       once: false,
       replace_larger_backup: false
     )
@@ -982,6 +987,8 @@ module LiteBucket
         "compact_every" => compact_every&.to_i,
         "retain_txids" => retain_txids&.to_i,
         "retain_hours" => retain_hours&.to_i,
+        "metrics_addr" => metrics_addr&.to_s,
+        "max_lag_secs" => max_lag_secs&.to_i,
         "once" => !!once,
         "replace_larger_backup" => replace_larger_backup # not `!!`: only `true` may destroy
       }.compact

@@ -98,6 +98,13 @@ export interface ReplicateConfig {
   retain_hours?: number;
   /** @deprecated Has no effect. Use `retain_hours`, in hours. */
   retain_duration_secs?: number;
+  /**
+   * Opens `/ready`, `/healthz` and `/metrics` there, for example `127.0.0.1:9100`. Off by default. `/metrics` has the names of all databases:
+   * with `LITEBUCKET_METRICS_TOKEN`, it needs `Authorization: Bearer <token>`.
+   */
+  metrics_addr?: string;
+  /** `/ready` says 503 if the last good pass was longer ago (60 by default). `0`: however long ago. */
+  max_lag_secs?: number;
   once?: boolean;
   /**
    * Lets a database replace its backup in the bucket although it is much smaller. It counts for ALL databases and

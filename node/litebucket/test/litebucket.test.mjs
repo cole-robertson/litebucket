@@ -598,6 +598,20 @@ async function replicate(prefix, options, { entry = {}, rows = 1, commits = 0, p
 
 const newPrefix = () => `node-options/${crypto.randomUUID()}`;
 
+test('A wrong address or number for /ready is no reason to have no backup', async () => {
+  const nobody = 'nobody can ask for /metrics and /ready there: an address looks like 127.0.0.1:9100. The backup goes on, and this is tried again every second';
+  await Promise.all([
+    [{ metrics_addr: 9100 }, [`[litebucket] 9100: ${nobody}`]],
+    [{ metrics_addr: false }, []],
+    [{ metrics_addr: null, max_lag_secs: null }, []],
+    [{ metrics_addr: '127.0.0.1:0', max_lag_secs: '30' }, []],
+    [{ metrics_addr: '127.0.0.1:0', max_lag_secs: 'soon' }, ['[litebucket] "max_lag_secs" has no effect, because "soon" is no whole number of seconds. 60 counts']],
+  ].map(async ([options, said]) => {
+    const end = await replicate(newPrefix(), options, { commits: 3 });
+    assert.deepEqual([end.transactions, end.said], [4, said], JSON.stringify(options));
+  }));
+});
+
 // Apps may have them, and they have never done anything. An upgrade must not switch them on.
 test('Three old names stay without effect, whatever else is set, and a line names the one that works', async () => {
   const works = { checkpoint_threshold_pages: 'checkpoint_pages', compact_every_txids: 'compact_every', retain_duration_secs: 'retain_hours' };

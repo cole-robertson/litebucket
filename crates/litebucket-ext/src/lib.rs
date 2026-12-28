@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use litebucket_cas::fork::PerProcess;
 
+mod endpoints;
 mod worker;
 pub use worker::litebucket_worker_main;
 
@@ -493,6 +494,12 @@ struct ReplicateFfiConfig {
     retain_txids: Option<u64>,
     #[serde(default)]
     retain_hours: Option<u64>,
+    /// Where `/metrics`, `/healthz` and `/ready` can be asked, for example `127.0.0.1:9100`. Nowhere by default. Python and Node hand over whatever
+    /// they got: a wrong one is no reason to have no backup.
+    #[serde(default)]
+    metrics_addr: Option<serde_json::Value>,
+    #[serde(default)]
+    max_lag_secs: Option<serde_json::Value>,
     #[serde(default)]
     once: bool,
     #[serde(skip)]
@@ -502,6 +509,20 @@ struct ReplicateFfiConfig {
 }
 
 impl ReplicateFfiConfig {
+    /// Where, if anywhere. With `once`, it would be over before somebody asks.
+    fn metrics_addr(&self) -> Option<String> {
+        let addr = self.metrics_addr.as_ref().filter(|addr| **addr != serde_json::Value::Bool(false))?;
+        let addr = addr.as_str().map_or_else(|| addr.to_string(), str::to_string);
+        Some(addr.trim().to_string()).filter(|addr| !addr.is_empty() && !self.once)
+    }
+
+    /// A minute, unless there is a number.
+    fn max_lag_secs(&self) -> Result<u64, String> {
+        let Some(secs) = &self.max_lag_secs else { return Ok(60) };
+        let number = secs.as_u64().or_else(|| secs.as_str()?.trim().parse().ok());
+        number.ok_or_else(|| format!("\"max_lag_secs\" has no effect, because {secs} is no whole number of seconds. 60 counts"))
+    }
+
     /// Reads `replace_larger_backup`. Returns a line for stderr if it is on, and one about each option without effect. That
     /// is no error, because apps run with such options today.
     fn read_other_names(&mut self, json: &str) -> Vec<String> {
@@ -620,7 +641,7 @@ fn replicate_handles()
 ///
 /// Accepts JSON config (`dbs`, `tenants_dir`, `prefix_root`, `per_tenant_key`, `lock_file`,
 /// `interval_ms`, `auto_restore`, `max_workers`, `checkpoint_pages`, `compact_every`,
-/// `retain_txids`, `retain_hours`, `once`, `replace_larger_backup`). An option without effect is named
+/// `retain_txids`, `retain_hours`, `metrics_addr`, `max_lag_secs`, `once`, `replace_larger_backup`). An option without effect is named
 /// on stderr. Returns a positive handle id (`> 0`) on success, or `-1` on invalid config / missing
 /// credentials (writing the error message to `out_err_buf`).
 ///
@@ -680,6 +701,11 @@ unsafe fn replicate_start_here(
     for line in cfg.read_other_names(cfg_str) {
         litebucket_vfs::vfs::say_on_stderr(&line, until);
     }
+    let metrics_addr = cfg.metrics_addr();
+    let max_lag_secs = cfg.max_lag_secs().unwrap_or_else(|line| {
+        litebucket_vfs::vfs::say_on_stderr(&line, until);
+        60
+    });
     if cfg.dbs.is_empty() && cfg.tenants_dir.is_none() {
         write_err("replicate config requires at least one entry in `dbs` or a `tenants_dir`");
         return -1;
@@ -801,22 +827,40 @@ unsafe fn replicate_start_here(
 
     let stop_bg = std::sync::Arc::clone(&stop);
     let status_bg = std::sync::Arc::clone(&status);
+    // What the endpoints answer with. The pool itself is busy for as long as a pass takes.
+    let answers = std::sync::Arc::new(std::sync::Mutex::new(pool.status()));
+    let waits_for = std::sync::Arc::new(std::sync::Mutex::new(None));
+    if let Some(addr) = metrics_addr {
+        let endpoints = endpoints::Endpoints {
+            addr,
+            max_lag_secs,
+            token: std::env::var("LITEBUCKET_METRICS_TOKEN").ok().map(|token| token.trim().to_string()).filter(|token| !token.is_empty()),
+            status: std::sync::Arc::clone(&answers),
+            waits_for: std::sync::Arc::clone(&waits_for),
+            is_draining: std::sync::Arc::clone(&stop),
+        };
+        if let Err(e) = endpoints.start() {
+            write_err(&format!("failed to start the thread for /metrics: {e}"));
+            return -1;
+        }
+    }
 
     let join = match std::thread::Builder::new()
         .name("litebucket-replicate".into())
         .spawn(move || {
             use std::sync::atomic::Ordering;
 
-            struct FinishGuard(std::sync::Arc<std::sync::Mutex<ReplicateFfiStatus>>);
+            struct FinishGuard(std::sync::Arc<std::sync::Mutex<ReplicateFfiStatus>>, std::sync::Arc<std::sync::atomic::AtomicBool>);
             impl Drop for FinishGuard {
                 fn drop(&mut self) {
+                    self.1.store(true, Ordering::Release);
                     let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
                     st.running = false;
                     st.waiting_for_lock = false;
                     st.finished = true;
                 }
             }
-            let _finish_guard = FinishGuard(std::sync::Arc::clone(&status_bg));
+            let _finish_guard = FinishGuard(std::sync::Arc::clone(&status_bg), std::sync::Arc::clone(&stop_bg));
 
             let mut _volume_lock = Vec::new();
             for lock_path in &lock_files {
@@ -846,6 +890,11 @@ unsafe fn replicate_start_here(
                                 ));
                                 return;
                             }
+                            // Everybody may ask for this, and the file is named after the database, so often after a customer.
+                            waits_for.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| {
+                                let since = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
+                                format!("waits for another replicator, which has the lock, since {since}. Nothing is backed up here until that one ends")
+                            });
                             std::thread::sleep(std::time::Duration::from_millis(50));
                         }
                         Err(e) => {
@@ -862,6 +911,7 @@ unsafe fn replicate_start_here(
             }
 
             status_bg.lock().unwrap_or_else(|e| e.into_inner()).waiting_for_lock = false;
+            *waits_for.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
             if pool_cfg.auto_restore {
                 let mut restored_attempted = std::collections::BTreeSet::new();
@@ -991,6 +1041,7 @@ unsafe fn replicate_start_here(
                 (String, litebucket_vfs::VfsError),
             >]| {
                 let snap = pool.snapshot();
+                *answers.lock().unwrap_or_else(|e| e.into_inner()) = pool.status();
                 let mut last_err = None;
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
                 for out in outcomes {

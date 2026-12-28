@@ -3779,65 +3779,15 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         let draining_m = Arc::clone(&draining_flag);
         let bound = listener.local_addr()?;
         info!(metrics_addr = %bound, "litebucket replicate serving /metrics, /healthz, /ready");
-        let router = axum::Router::new()
-            .route(
-                "/metrics",
-                axum::routing::get({
-                    let pool_m = Arc::clone(&pool_m);
-                    move || async move {
-                        let body = pool_m
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .prometheus_metrics();
-                        (
-                            [(
-                                axum::http::header::CONTENT_TYPE,
-                                "text/plain; version=0.0.4; charset=utf-8",
-                            )],
-                            body,
-                        )
-                    }
-                }),
-            )
-            .route(
-                "/healthz",
-                axum::routing::get({
-                    let pool_m = Arc::clone(&pool_m);
-                    move || async move {
-                        let fenced = !pool_m
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .fenced_prefixes()
-                            .is_empty();
-                        if fenced {
-                            (axum::http::StatusCode::SERVICE_UNAVAILABLE, "fenced\n")
-                        } else {
-                            (axum::http::StatusCode::OK, "ok\n")
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/ready",
-                axum::routing::get({
-                    let pool_m = Arc::clone(&pool_m);
-                    let draining_m = Arc::clone(&draining_m);
-                    move || async move {
-                        if draining_m.load(std::sync::atomic::Ordering::Acquire) {
-                            return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "draining\n");
-                        }
-                        let healthy = pool_m
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .is_healthy(max_lag_secs);
-                        if healthy {
-                            (axum::http::StatusCode::OK, "ready\n")
-                        } else {
-                            (axum::http::StatusCode::SERVICE_UNAVAILABLE, "unhealthy\n")
-                        }
-                    }
-                }),
-            );
+        let answer = move |axum::extract::Path(path): axum::extract::Path<String>| {
+            let is_draining = draining_m.load(std::sync::atomic::Ordering::Acquire);
+            let status = pool_m.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let answer = status.answer(&format!("/{path}"), max_lag_secs, is_draining);
+            let (code, kind, body) = answer.unwrap_or((404, "text/plain; charset=utf-8", String::new()));
+            let code = axum::http::StatusCode::from_u16(code).unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+            std::future::ready((code, [(axum::http::header::CONTENT_TYPE, kind)], body))
+        };
+        let router = axum::Router::new().route("/{path}", axum::routing::get(answer));
         Some(tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         }))
