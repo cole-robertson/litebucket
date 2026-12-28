@@ -868,6 +868,45 @@ impl Drop for Replicate {
     }
 }
 
+/// Capistrano's `linked_files`: each release has a folder of its own, with a link to the one database.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_replicate_waits_for_the_one_beside_the_real_file() {
+    let s3 = MockS3::default();
+    let (addr, _srv) = s3.clone().start().await;
+    let tmp = TempDirGuard::new("replicate-linked");
+    let [shared, one, two] = ["shared", "one", "two"].map(|dir| tmp.path().join(dir));
+    let real = shared.join("production.sqlite3");
+    for dir in [&shared, &one, &two] {
+        std::fs::create_dir(dir).unwrap();
+        if *dir != shared {
+            std::os::unix::fs::symlink(&real, dir.join("production.sqlite3")).unwrap();
+        }
+    }
+    let app = rusqlite::Connection::open(&real).unwrap();
+    app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (v); INSERT INTO t VALUES (1)").unwrap();
+
+    let replicate = |dir: &Path| {
+        let mut cmd = cli_cmd(&format!("http://{addr}"));
+        cmd.arg("replicate").arg(dir).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd
+    };
+    for running in [&one, &shared] {
+        let mut first = replicate(running).spawn().unwrap();
+        // It prints a line for the first upload, and it has the lock by then.
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(first.stdout.as_mut().unwrap()), &mut String::new()).unwrap();
+        for dir in [&one, &two, &shared] {
+            let second = replicate(dir).arg("--once").output().unwrap();
+            let said = String::from_utf8_lossy(&second.stderr);
+            assert!(!second.status.success() && said.contains("is held by another process"), "{}: {said}", dir.display());
+        }
+        first.kill().unwrap();
+        first.wait().unwrap();
+        app.execute_batch("INSERT INTO t VALUES (2)").unwrap(); // for the first line of the next one
+    }
+    assert!(replicate(&two).arg("--once").output().unwrap().status.success());
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_replicate_status_never_waits_for_the_bucket() {

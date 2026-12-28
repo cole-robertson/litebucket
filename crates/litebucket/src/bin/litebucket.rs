@@ -20,6 +20,7 @@ mod playground;
 #[path = "../workflows.rs"]
 mod workflows;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -479,7 +480,7 @@ fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             };
             let bound_opts = parse_merge_options(rest)?;
             let allow_tables_raw = flag_vals(rest, "--allow-table");
-            let allowed_tables: Option<std::collections::BTreeSet<String>> =
+            let allowed_tables: Option<BTreeSet<String>> =
                 if allow_tables_raw.is_empty() {
                     None
                 } else {
@@ -3408,7 +3409,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     let max_lag_secs: u64 = flag_val(flag_args, "--max-lag-secs")
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(60);
-    let mut lock_file = flag_val(flag_args, "--lock-file").map(PathBuf::from);
+    let mut lock_files: BTreeSet<PathBuf> = flag_val(flag_args, "--lock-file").map(PathBuf::from).into_iter().collect();
     let mut tenants_dir = flag_val(flag_args, "--tenants-dir").map(PathBuf::from);
     let mut prefix_root = flag_val(flag_args, "--prefix-root")
         .unwrap_or_else(|| "tenants".into())
@@ -3491,8 +3492,10 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                 tenant_key_id: tenant_key_id.clone(),
             });
             tenants_dir = Some(dir.join("tenants"));
-            if lock_file.is_none() {
-                lock_file = Some(dir.join("litebucket.lock"));
+            if lock_files.is_empty() {
+                // If the database is a link, another replicator may have been started in the folder of the real file.
+                let real = litebucket_vfs::real_path(&dir.join("production.sqlite3"));
+                lock_files = [litebucket_vfs::real_path(&dir).join("litebucket.lock"), real.with_file_name("litebucket.lock")].into();
             }
         } else {
             return Err(
@@ -3525,14 +3528,14 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
 
     // Optional exclusive volume flock handoff (Kamal zero-downtime deploy overlap!).
     // Waits cleanly for the previous container's replicator to drain and release its lock.
-    let mut _volume_lock: Option<VolumeLock> = None;
-    if let Some(ref lock_path) = lock_file {
+    let mut _volume_locks = Vec::new();
+    for lock_path in &lock_files {
         let mut logged_wait = false;
         loop {
             match VolumeLock::try_acquire(lock_path)? {
                 Some(lock) => {
                     info!(lock = %lock.path().display(), "acquired exclusive replication volume lock");
-                    _volume_lock = Some(lock);
+                    _volume_locks.push(lock);
                     break;
                 }
                 None => {
@@ -3814,7 +3817,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     if let Some(task) = metrics_task {
         task.abort();
     }
-    drop(_volume_lock);
+    drop(_volume_locks);
     Ok(exit_code)
 }
 

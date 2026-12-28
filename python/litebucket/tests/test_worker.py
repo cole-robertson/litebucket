@@ -290,6 +290,8 @@ class TestWorker(unittest.TestCase):
         """)
         assert first.stdout is not None
         first.stdout.readline()
+        real, self.db = self.db, self.tmp / "link.sqlite3"
+        self.db.symlink_to(real)  # It's the same database.
         second = self.app("""
             time.sleep(0.5)
             print(rep.status()["waiting_for_lock"], flush=True)

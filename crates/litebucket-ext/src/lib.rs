@@ -724,7 +724,7 @@ unsafe fn replicate_start_here(
     // again has a new one while the old one still does its last upload. Sorted, so that two workers
     // never wait for each other.
     let beside = |path: &std::path::Path| {
-        let mut name = std::fs::canonicalize(path).unwrap_or(path.to_owned()).into_os_string();
+        let mut name = litebucket_vfs::real_path(path).into_os_string();
         name.push("-litebucket.lock");
         std::path::PathBuf::from(name)
     };

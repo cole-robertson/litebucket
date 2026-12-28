@@ -85,6 +85,9 @@ struct PersistedWalPosition {
     /// commit right after it may have left it as it was.
     #[serde(default)]
     stamp_is_settled: bool,
+    /// Older releases looked for the `-wal` beside a link to the database, and so missed what was in it.
+    #[serde(default)]
+    follows_links: bool,
 }
 
 /// Optional mutation-testing hooks for [`WalReplicator`] (always all-false in production).
@@ -408,17 +411,37 @@ pub(crate) fn normalize_page1_for_vfs(pgno: u32, page: &mut [u8]) {
     }
 }
 
+/// The file that SQLite uses for the database at `path`: what a link points to, also if there is no such file
+/// yet. SQLite keeps `-wal`, `-shm` and `-journal` beside this one, so everything of ours belongs there too.
+pub fn real_path(path: &Path) -> PathBuf {
+    let mut path = path.to_path_buf();
+    // SQLite follows as many.
+    for _ in 0..200 {
+        if let Ok(real) = path.canonicalize() {
+            return real;
+        }
+        let Ok(target) = path.read_link() else { break };
+        path = path.with_file_name("").join(target);
+    }
+    match (path.with_file_name(".").canonicalize(), path.file_name()) {
+        (Ok(dir), Some(name)) => dir.join(name),
+        _ => path,
+    }
+}
+
+fn beside_real_file(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = real_path(db_path).into_os_string();
+    name.push(suffix);
+    name.into()
+}
+
 pub(crate) fn wal_path_for(db_path: &Path) -> PathBuf {
-    let mut os = db_path.as_os_str().to_os_string();
-    os.push("-wal");
-    PathBuf::from(os)
+    beside_real_file(db_path, "-wal")
 }
 
 /// Path of the persisted WAL replication position bookmark (`<db_path>-litebucket-pos.json`).
 pub fn wal_pos_path_for(db_path: &Path) -> PathBuf {
-    let mut os = db_path.as_os_str().to_os_string();
-    os.push("-litebucket-pos.json");
-    PathBuf::from(os)
+    beside_real_file(db_path, "-litebucket-pos.json")
 }
 
 /// Verify in O(1) (a single 24-byte seek) that the WAL file at `wal_path` still has `hdr` and
@@ -702,6 +725,7 @@ pub(crate) fn prepare_unnamed_db(
         cleanly_truncated: true,
         restarted_wal: None,
         stamp_is_settled: true,
+        follows_links: true,
     };
     if let Err(e) = write_persisted_position_atomic(&wal_pos_path_for(db_path), &pos) {
         tracing::warn!(
@@ -947,6 +971,9 @@ impl Drop for Looking {
 /// Hardened incremental SQLite WAL-frame replicator shipping native LiteBucket `LTX1` frames to S3/R2.
 pub struct WalReplicator {
     store: Arc<dyn BlockingObjectStore>,
+    /// As we were given it. It may be a link.
+    given_path: PathBuf,
+    /// What [`real_path`] says about it, looked up once per pass, so that one pass never mixes two files.
     db_path: PathBuf,
     prefix: String,
     encryption_key: Option<EncryptionKey>,
@@ -1054,9 +1081,11 @@ impl WalReplicator {
         if config.passive_shadow {
             config.checkpoint_threshold_pages = 0;
         }
+        let given_path = db_path.into();
         Self {
             store,
-            db_path: db_path.into(),
+            db_path: real_path(&given_path),
+            given_path,
             prefix: prefix.into(),
             encryption_key,
             config,
@@ -1129,6 +1158,7 @@ impl WalReplicator {
         }
     }
 
+    /// The real file, if we were given a link.
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
@@ -1273,6 +1303,7 @@ impl WalReplicator {
             cleanly_truncated: self.cleanly_truncated,
             restarted_wal: self.restarted_wal,
             stamp_is_settled: true,
+            follows_links: true,
         };
         if let Err(e) = write_persisted_position_atomic(&pos_path, &pos) {
             tracing::warn!(
@@ -1344,6 +1375,15 @@ impl WalReplicator {
                     prefix = %self.prefix,
                     path = %self.db_path.display(),
                     "an older release wrote this bookmark, which may have missed a commit; uploading once more"
+                );
+                return false;
+            }
+            // A position beside the real file is one of ours. In a `position_dir`, it can be an older one.
+            if !pos.follows_links && self.config.position_dir.is_some() && pos.wal_header.is_none() {
+                tracing::info!(
+                    prefix = %self.prefix,
+                    path = %self.db_path.display(),
+                    "an older release wrote this bookmark, and missed the newest rows if it was given a link to the database; uploading once more"
                 );
                 return false;
             }
@@ -1945,13 +1985,34 @@ impl WalReplicator {
         }
     }
 
+    /// What we know is about the old file if a link points to another one by now.
+    fn follow_link(&mut self) {
+        let real = real_path(&self.given_path);
+        if real == self.db_path {
+            return;
+        }
+        tracing::info!(prefix = %self.prefix, path = %real.display(), "the link to the database points to another file; uploading all of it");
+        self.db_path = real;
+        self.read_mark_conn = None;
+        self.read_mark_active = false;
+        self.last_wal_header = None;
+        self.cleanly_truncated = false;
+        self.last_main_mtime_and_len = None;
+        for put in &mut self.unanswered_puts {
+            put.next_wal_header = None;
+            put.next_cleanly_truncated = false;
+            put.next_main_stamp = None;
+        }
+    }
+
     fn sync_once_inner(&mut self) -> Result<WalSyncReport, VfsError> {
-        if !self.db_path.exists() {
+        if !self.given_path.exists() {
             return Err(VfsError::S3(S3Error::Config(format!(
                 "local sqlite file not found: {}",
-                self.db_path.display()
+                self.given_path.display()
             ))));
         }
+        self.follow_link();
 
         let wal_path = wal_path_for(&self.db_path);
 
@@ -3575,7 +3636,7 @@ impl WalReplicatorPool {
         // 3. Prune deleted dynamic tenant DBs cleanly (prevents leaks & log spam after offboarding)
         let explicit = &self.explicit_prefixes;
         self.replicators
-            .retain(|pfx, rep| explicit.contains(pfx) || rep.db_path().exists());
+            .retain(|pfx, rep| explicit.contains(pfx) || rep.given_path.exists());
 
         // 4. Collect unfenced, existing replicators for parallel execution
         let mut active: Vec<(String, WalReplicator)> = Vec::new();
@@ -3586,7 +3647,7 @@ impl WalReplicatorPool {
                 continue;
             }
             if let Some(rep) = self.replicators.get(&k)
-                && !rep.db_path().exists()
+                && !rep.given_path.exists()
             {
                 // An explicit one, and it was there: step 3 has forgotten the tenants that are gone.
                 self.failing.insert(k);
