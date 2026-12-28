@@ -135,7 +135,8 @@ fn small_db(key: Option<&EncryptionKey>) -> Arc<Bucket> {
     db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b');").unwrap();
     db.conn().execute_batch("INSERT INTO t VALUES (3, 'c');").unwrap();
     drop(db);
-    assert!(manifest(&b, MAIN).is_none());
+    // An encrypted one has an empty one from its first commit on: it says which key it has.
+    assert_eq!(manifest(&b, MAIN).map(|m| m.snapshot_txid), key.map(|_| 0));
     b
 }
 
