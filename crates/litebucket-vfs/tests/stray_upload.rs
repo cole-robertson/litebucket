@@ -85,9 +85,12 @@ impl BlockingObjectStore for Node {
         Ok(ObjectData { body: Bytes::copy_from_slice(body), etag: etag.clone() })
     }
     fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
-        let body = self.get_object(key)?.body;
+        self.get_range_with_etag(key, start, end_inclusive).map(|(bytes, _)| bytes)
+    }
+    fn get_range_with_etag(&self, key: &str, start: u64, end_inclusive: u64) -> Result<(Bytes, Option<String>), S3Error> {
+        let ObjectData { body, etag } = self.get_object(key)?;
         let end = (end_inclusive as usize + 1).min(body.len());
-        Ok(body.slice((start as usize).min(end)..end))
+        Ok((body.slice((start as usize).min(end)..end), Some(etag)))
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         self.put(key, body, |_| true)
@@ -392,9 +395,9 @@ fn a_stray_that_is_already_there() {
     assert!(!numbers().contains(&stray), "still there: {:?}", numbers());
 }
 
-/// Whoever keeps up pays nothing: one listing and one download per commit, also across a cleanup.
+/// Whoever keeps up never loads anything anew, also across a cleanup: one listing and one download per commit, and a look at the manifest.
 #[test]
-fn keeping_up_costs_no_extra_request() {
+fn keeping_up_costs_three_requests() {
     let bucket = bucket();
     let other = open(&bucket, Who::Other, STRICT, |o| o.retain_txids = 4);
     other.conn().execute_batch(TABLE).unwrap();
@@ -407,8 +410,9 @@ fn keeping_up_costs_no_extra_request() {
         bucket.asked.lock().unwrap().clear();
         assert_eq!(follower.catch_up().unwrap(), 1);
         let asked = std::mem::take(&mut *bucket.asked.lock().unwrap());
-        assert_eq!(asked.len(), 2, "commit {i}: {asked:?}");
-        assert!(asked[0].starts_with("list") && asked[1].starts_with("get 0"), "commit {i}: {asked:?}");
+        assert_eq!(asked.len(), 3, "commit {i}: {asked:?}");
+        assert!(asked[0].starts_with("list") && asked[1..].iter().any(|a| a.starts_with("get 0")), "commit {i}: {asked:?}");
+        assert!(asked[1..].iter().any(|a| a == "get manifest.json"), "commit {i}: {asked:?}");
     }
     assert_eq!(look(follower.conn()), rows(&[("other", 600)]));
 }
@@ -432,7 +436,7 @@ fn the_first_commits_in_a_new_branch() {
         main.asked.lock().unwrap().clear();
         follower.catch_up().unwrap();
         let asked = std::mem::take(&mut *main.asked.lock().unwrap());
-        assert!(i == 1 || asked.len() == 2, "commit {i}: {asked:?}");
+        assert!(i == 1 || asked.len() == 3, "commit {i}: {asked:?}");
         assert_eq!(look(follower.conn()), rows(&[("new", i * 10), ("seed", 300)]), "commit {i}");
     }
 }

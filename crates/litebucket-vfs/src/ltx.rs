@@ -17,6 +17,10 @@ pub const LTX_FLAG_CHUNK_COMMIT: u32 = 1 << 3;
 
 const CRC64: Crc<u64> = Crc::<u64>::new(&CRC_64_XZ);
 
+pub(crate) fn checksum(bytes: &[u8]) -> u64 {
+    CRC64.checksum(bytes)
+}
+
 #[derive(Debug, Error)]
 pub enum LtxError {
     #[error("ltx buffer too short: expected at least {expected}, got {actual}")]
@@ -70,6 +74,11 @@ impl LtxHeader {
         } else {
             self.page_size as usize
         }
+    }
+
+    /// The whole file, if it is a commit in pieces.
+    pub(crate) fn chunk_commit_len(&self) -> u64 {
+        LTX_HEADER_SIZE as u64 + u64::from(self.page_count)
     }
 
     pub fn index_byte_len(&self) -> usize {
