@@ -156,8 +156,8 @@ fn replicators() -> MutexGuard<'static, Replicators> {
     lock(REPLICATORS.get_or_init(Mutex::default))
 }
 
-const COUNTERS: [&str; 4] =
-    ["total_syncs", "total_checkpoints", "total_compactions", "total_errors"];
+const COUNTERS: [&str; 5] =
+    ["total_syncs", "total_checkpoints", "total_compactions", "total_errors", "total_full_syncs"];
 
 impl Replicator {
     fn heard(&mut self, mut status: Value) {
