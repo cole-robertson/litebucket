@@ -71,6 +71,7 @@ jobs:
           --test catch_up_unflushed
           --test clone_ttl
           --test cloud_force
+          --test cloud_ops_cache
           --test compact_pragma
           --test compacted_right_after
           --test count_lost_commits
