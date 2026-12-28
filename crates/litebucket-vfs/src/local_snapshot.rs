@@ -299,7 +299,7 @@ pub(crate) fn page_size_of(page1: &[u8]) -> u32 {
     }
 }
 
-fn change_counter_of(page1: &[u8]) -> u32 {
+pub(crate) fn change_counter_of(page1: &[u8]) -> u32 {
     u32::from_be_bytes([page1[24], page1[25], page1[26], page1[27]])
 }
 

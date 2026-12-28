@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::{EncryptionKey, sanitize_tenant_id};
 use crate::local_snapshot::{
-    LocalSnapshot, committed_wal_frames, page_size_of, read_change_counter, read_db_header,
+    LocalSnapshot, change_counter_of, committed_wal_frames, page_size_of, read_change_counter, read_db_header,
 };
 use crate::ltx::{
     BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
@@ -84,6 +84,9 @@ struct PersistedWalPosition {
     /// commit right after it may have left it as it was.
     #[serde(default)]
     stamp_is_settled: bool,
+    /// Older releases went on with SQLite's page numbers after a restore, also where the bucket counts in other pages.
+    #[serde(default)]
+    counts_our_pages: bool,
 }
 
 /// Optional mutation-testing hooks for [`WalReplicator`] (always all-false in production).
@@ -691,6 +694,7 @@ pub(crate) fn prepare_unnamed_db(
         cleanly_truncated: true,
         restarted_wal: None,
         stamp_is_settled: true,
+        counts_our_pages: true,
     };
     if let Err(e) = write_persisted_position_atomic(&wal_pos_path_for(db_path), &pos) {
         tracing::warn!(
@@ -1072,6 +1076,7 @@ impl WalReplicator {
             cleanly_truncated: self.cleanly_truncated,
             restarted_wal: self.restarted_wal,
             stamp_is_settled: true,
+            counts_our_pages: true,
         };
         if let Err(e) = write_persisted_position_atomic(&pos_path, &pos) {
             tracing::warn!(
@@ -1088,6 +1093,7 @@ impl WalReplicator {
         remote_txid: u64,
         remote_commit_pages: u32,
         wal_path: &Path,
+        header: Option<[u8; 100]>,
     ) -> bool {
         if !self.config.persist_position {
             return false;
@@ -1113,7 +1119,7 @@ impl WalReplicator {
                 return false;
             }
             if pos.change_counter.is_some()
-                && read_change_counter(&self.db_path) != pos.change_counter
+                && header.map(|h| change_counter_of(&h)) != pos.change_counter
             {
                 return false;
             }
@@ -1123,6 +1129,15 @@ impl WalReplicator {
                     prefix = %self.prefix,
                     path = %self.db_path.display(),
                     "an older release wrote this bookmark, which may have missed a commit; uploading once more"
+                );
+                return false;
+            }
+            // The position looks the same if all is well, but nearly every bucket counts in 4096 bytes.
+            if !pos.counts_our_pages && !header.is_some_and(|h| page_size_of(&h) == 4096) {
+                tracing::info!(
+                    prefix = %self.prefix,
+                    path = %self.db_path.display(),
+                    "an older release wrote this bookmark, and may have damaged the backup, as this database has another page size than 4096; uploading once more"
                 );
                 return false;
             }
@@ -1696,9 +1711,15 @@ impl WalReplicator {
                             ))));
                         }
                     }
+                    // It can't be opened right now, for example because too many files are open. That says nothing about the position, but
+                    // it would look wrong, and the whole database would go up. The next pass looks again.
+                    let header = read_db_header(&self.db_path).map(|(header, _)| header);
+                    if header.is_none() && file_stamp(&self.db_path).is_some_and(|(_, len)| len > 0) {
+                        return Err(VfsError::S3(S3Error::Config(format!("can't read {} right now", self.db_path.display()))));
+                    }
                     self.current_txid = txid;
                     self.last_commit_pages = commit_pages;
-                    self.try_hydrate_from_persisted_position(txid, commit_pages, &wal_path);
+                    self.try_hydrate_from_persisted_position(txid, commit_pages, &wal_path, header);
                     self.try_load_page_hashes(txid, commit_pages);
                 }
                 Ok(None) | Err(VfsError::S3(S3Error::NotFound(_))) => {}
@@ -3693,6 +3714,10 @@ mod tests {
 
         fn starts(&self, store: &Arc<MemStore>, key: Option<EncryptionKey>, force: bool) -> Result<WalSyncReport, VfsError> {
             self.app.execute("INSERT INTO t (v) VALUES ('a secret')", []).unwrap();
+            self.replicator("app.db", store, key, force).sync_once()
+        }
+
+        fn replicator(&self, file: &str, store: &Arc<MemStore>, key: Option<EncryptionKey>, force: bool) -> WalReplicator {
             let config = WalReplicatorConfig {
                 persist_position: true,
                 position_dir: Some(self.dir.join(format!("{:p}", Arc::as_ptr(store)))),
@@ -3701,7 +3726,7 @@ mod tests {
                 ..WalReplicatorConfig::default()
             };
             std::fs::create_dir_all(config.position_dir.as_ref().unwrap()).unwrap();
-            WalReplicator::with_config(Arc::clone(store) as _, self.dir.join("app.db"), "app", key, config).sync_once()
+            WalReplicator::with_config(Arc::clone(store) as _, self.dir.join(file), "app", key, config)
         }
 
         /// Whether a restore with this key brings back what the app has now.
@@ -3754,6 +3779,43 @@ mod tests {
             // A new key, and the old one as the previous one.
             server.starts(&store, Some(key_no(2).with_previous(key_no(1))), false).unwrap();
             assert!(server.is_restored_with(&store, Some(key_no(2).with_previous(key_no(1)))), "{rows} rows, {commits} commits");
+        }
+    }
+
+    /// For example because too many files are open. Its position would look wrong, and the whole database would go up.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_that_cant_be_opened_right_now_keeps_its_position() {
+        use std::os::unix::fs::PermissionsExt;
+        for noted_by_an_older_release in [false, true] {
+            let (server, store) = (Server::new(100), Arc::new(MemStore::default()));
+            server.starts(&store, None, false).unwrap();
+            server.app.execute("INSERT INTO t (v) VALUES ('one more')", []).unwrap();
+            // A copy, because SQLite takes a file again that this process still has open.
+            let (file, copy) = (server.dir.join("app.db"), server.dir.join("copy.db"));
+            std::fs::copy(&file, &copy).unwrap();
+            std::fs::copy(wal_path_for(&file), wal_path_for(&copy)).unwrap();
+            let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+            std::fs::File::options().write(true).open(&copy).unwrap().set_modified(time).unwrap();
+            let mut replicator = server.replicator("copy.db", &store, None, false);
+            let noted = std::fs::read(server.replicator("app.db", &store, None, false).position_file_path()).unwrap();
+            let mut position: serde_json::Value = serde_json::from_slice(&noted).unwrap();
+            if noted_by_an_older_release {
+                position.as_object_mut().unwrap().remove("counts_our_pages").unwrap();
+            }
+            std::fs::write(replicator.position_file_path(), position.to_string()).unwrap();
+
+            let (before, may) = (all(&store), |mode| std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(mode)).unwrap());
+            may(0o000);
+            if std::fs::File::open(&copy).is_ok() {
+                return; // root may open everything
+            }
+            replicator.sync_once().unwrap_err();
+            assert_eq!(all(&store), before);
+            may(0o600);
+            let next = replicator.sync_once().unwrap();
+            assert!(next.pages_shipped < next.commit_pages as usize / 2, "{} of {}", next.pages_shipped, next.commit_pages);
+            assert!(server.is_restored_with(&store, None));
         }
     }
 

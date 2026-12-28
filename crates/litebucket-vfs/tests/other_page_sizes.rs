@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use common::{Bucket, Op, digest, tmp, unavailable};
-use litebucket_vfs::wal_replicator::WalReplicator;
+use litebucket_vfs::wal_replicator::{WalReplicator, wal_pos_path_for};
 use litebucket_vfs::{
     EncryptionKey, LogicalMergeOptions, OverlayOptions, OverlaySession, S3SqliteDb, S3VfsOptions,
     SyncMode, apply_overlay_changeset_with_store, branch_sqlite_prefix_with_store_keys,
@@ -552,4 +552,66 @@ fn compare(ours: u32, size: u32, row: u32) {
         (77, 5),
         "{what}: merged into one that has changed, too"
     );
+}
+
+/// Older releases went on with SQLite's page numbers after a restore, on top of ours, and noted that all was well. The first
+/// start uploads everything once, and that repairs the backup.
+#[test]
+fn the_first_start_after_an_older_release_repairs_the_backup() {
+    for size in [1024, 8192] {
+        let case = Case {
+            size,
+            way: Way::BeforeTheFirstTable,
+            sync: SyncMode::Strict,
+            lease: false,
+            encrypted: false,
+        };
+        let mut app = App::new(case);
+        app.db = None;
+        let path = tmp("restored");
+        let txid =
+            pull_sqlite_file_for_replication(app.bucket.clone(), "app", &path, None).unwrap().txid;
+        let noted = wal_pos_path_for(&path);
+        assert!(!noted.exists(), "{size}: there's no position for other pages");
+
+        // What an older release did.
+        let file = std::fs::metadata(&path).unwrap();
+        let time = file.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let position = serde_json::json!({
+            "version": 1, "prefix": "app", "txid": txid, "commit_pages": file.len() / 4096, "main_mtime_nanos": time.as_nanos() as u64,
+            "main_len": file.len(), "change_counter": null, "wal_header": null, "synced_wal_frames": 0, "running_wal_cksum": [0, 0],
+            "cleanly_truncated": true, "restarted_wal": null, "stamp_is_settled": true, "counts_our_pages": true,
+        });
+        std::fs::write(&noted, position.to_string()).unwrap();
+        let local = Connection::open(&path).unwrap();
+        let start = || WalReplicator::new(app.bucket.clone(), &path, "app", None);
+        let write = |v: &str| {
+            for c in [&local, &app.truth] {
+                c.execute_batch(&format!("UPDATE settings SET v = '{v}'")).unwrap();
+            }
+        };
+        write("by an older release");
+        start().sync_once().unwrap();
+        let damaged = pull_sqlite_file_with_store_opts(
+            app.bucket.clone(),
+            "app",
+            &tmp("damaged"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_ne!(damaged.integrity_check, "ok", "{size}: without damage, this shows nothing");
+        let mut position: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&noted).unwrap()).unwrap();
+        position.as_object_mut().unwrap().remove("counts_our_pages").unwrap();
+        std::fs::write(&noted, position.to_string()).unwrap();
+
+        let first = start().sync_once().unwrap();
+        assert_eq!(first.pages_shipped, first.commit_pages as usize, "{size}: everything");
+        app.check("repaired");
+        assert_eq!(start().sync_once().unwrap().mode, "noop", "{size}: once is enough");
+        write("by this release");
+        start().sync_once().unwrap();
+        app.check("and goes on");
+    }
 }
