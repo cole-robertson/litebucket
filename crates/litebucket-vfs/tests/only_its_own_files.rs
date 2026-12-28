@@ -481,7 +481,7 @@ fn an_app_that_began_on_top_of_another_one_stops() {
         missing(OverlaySession::create_with_store(&overlay, options, b.clone(), None).err().expect("an overlay"));
     }
     for (from, to) in [("a", "other"), ("other", "a")] {
-        missing(diff_prefixes_with_store(b.clone(), from, to, None, None, true).err().expect("a diff"));
+        missing(diff_prefixes_with_store(b.clone(), from, to, None, None, true).expect_err("a diff"));
         let merged = merge_branch_with_store_opts(b.clone(), from, to, None, None, &LogicalMergeOptions::default(), None, None);
         assert!(merged.is_err(), "merged {from} into {to}");
     }
