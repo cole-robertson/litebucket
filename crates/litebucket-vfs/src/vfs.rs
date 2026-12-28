@@ -10032,24 +10032,44 @@ pub fn flush_error_message(error: &VfsError) -> String {
     }
 }
 
-/// Copies a text into memory that SQLite can free.
-pub type SqliteText = unsafe extern "C" fn(*const c_char) -> *mut c_char;
+/// Functions of the SQLite that uses the VFS. Memory that it frees has to come from it, and only it knows its connections.
+#[derive(Clone, Copy)]
+pub struct HostSqlite {
+    /// Copies a text into memory that SQLite can free.
+    pub text: unsafe extern "C" fn(*const c_char) -> *mut c_char,
+    /// `sqlite3_db_filename`.
+    pub db_filename: unsafe extern "C" fn(*mut ffi::sqlite3, *const c_char) -> *const c_char,
+    /// `sqlite3_txn_state`, or -2 before SQLite 3.34, which doesn't have it.
+    pub txn_state: unsafe extern "C" fn(*mut ffi::sqlite3, *const c_char) -> c_int,
+}
 
-/// The SQLite that loaded this library as an extension: the VFS it was given, and its allocator.
-static HOST: RwLock<Option<(usize, SqliteText)>> = RwLock::new(None);
+/// The SQLite that loaded this library as an extension: the VFS it was given, and its functions. No lock: a child that is forked
+/// while the parent writes this would wait for it for good.
+static HOST: std::sync::atomic::AtomicPtr<(usize, HostSqlite)> = std::sync::atomic::AtomicPtr::new(ptr::null_mut());
 
-/// Call this before `vfs` is registered in another SQLite than the one linked in here. Memory that SQLite
-/// frees has to come from the same SQLite.
-pub fn set_host_sqlite(vfs: *mut ffi::sqlite3_vfs, text: SqliteText) {
-    *HOST.write() = Some((vfs as usize, text));
+/// Call this before `vfs` is registered in another SQLite than the one linked in here.
+pub fn set_host_sqlite(vfs: *mut ffi::sqlite3_vfs, host: HostSqlite) {
+    HOST.store(Box::into_raw(Box::new((vfs as usize, host))), Ordering::Release); // once per load, and never freed
 }
 
 unsafe extern "C" fn own_sqlite_text(text: *const c_char) -> *mut c_char {
     unsafe { ffi::sqlite3_mprintf(c"%s".as_ptr(), text) }
 }
 
-fn sqlite_text_for(vfs: *mut ffi::sqlite3_vfs) -> SqliteText {
-    HOST.read().filter(|(host, _)| *host == vfs as usize).map_or(own_sqlite_text, |(_, text)| text)
+unsafe extern "C" fn own_db_filename(db: *mut ffi::sqlite3, name: *const c_char) -> *const c_char {
+    unsafe { ffi::sqlite3_db_filename(db, name) }
+}
+
+unsafe extern "C" fn own_txn_state(db: *mut ffi::sqlite3, name: *const c_char) -> c_int {
+    unsafe { ffi::sqlite3_txn_state(db, name) }
+}
+
+fn sqlite_for(vfs: *mut ffi::sqlite3_vfs) -> HostSqlite {
+    let own = HostSqlite { text: own_sqlite_text, db_filename: own_db_filename, txn_state: own_txn_state };
+    // Somebody can register a copy of our VFS under another name. Only what is registered in our own SQLite belongs to it.
+    let is_own = || [c"litebucket", c"litebucket-router"].iter().any(|name| unsafe { ffi::sqlite3_vfs_find(name.as_ptr()) } == vfs);
+    let host = unsafe { HOST.load(Ordering::Acquire).as_ref() };
+    host.filter(|(host, _)| *host == vfs as usize || !is_own()).map_or(own, |(_, host)| *host)
 }
 
 /// How often this process lost commits of a database, and how many that had said OK, by prefix. Outlives the open
@@ -15530,9 +15550,11 @@ struct S3MainFile {
     schema_given: u32,
     /// The list of tables in it, see [`tables_on_page_1`]. `None`: SQLite has no page 1 yet.
     tables: Option<Option<u64>>,
-    sqlite_text: SqliteText,
     /// `PRAGMA locking_mode = EXCLUSIVE`
     exclusive: bool,
+    sqlite: HostSqlite,
+    /// Until SQLite tells whose file this is. Null if there is nothing to say about its name.
+    unclear: *mut UnclearName,
     /// SQLite synced again after a failed commit: to roll back, or because COMMIT was run again.
     /// Only a commit goes on to `SQLITE_FCNTL_COMMIT_PHASETWO`, which refuses it.
     synced_after_failure: bool,
@@ -15553,7 +15575,7 @@ impl S3MainFile {
     /// Fail a `PRAGMA` with [`LOST_COMMIT`]. `az` is the argument of `SQLITE_FCNTL_PRAGMA`: SQLite shows
     /// the text in its first element, and frees it.
     unsafe fn lost_commit(&self, az: *mut *mut c_char) -> c_int {
-        unsafe { *az = (self.sqlite_text)(LOST_COMMIT.as_ptr()) };
+        unsafe { *az = (self.sqlite.text)(LOST_COMMIT.as_ptr()) };
         ffi::SQLITE_ABORT_ROLLBACK
     }
 }
@@ -15630,6 +15652,9 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let file_id = file as usize;
         let f = unsafe { &mut *(file as *mut S3MainFile) };
+        if !f.unclear.is_null() {
+            drop(unsafe { Box::from_raw(std::mem::replace(&mut f.unclear, ptr::null_mut())) });
+        }
         if !f.state.is_null() {
             let state = unsafe { Box::from_raw(f.state) };
             f.state = ptr::null_mut();
@@ -15706,6 +15731,10 @@ unsafe extern "C" fn main_read(
             return ffi::SQLITE_IOERR_READ;
         }
         let state = unsafe { &*f.state };
+        // Otherwise its lock has been checked. SQLite takes none with `?nolock=1`.
+        if f.lock_level == ffi::SQLITE_LOCK_NONE && unsafe { may_not_use(f) } {
+            return ffi::SQLITE_CANTOPEN;
+        }
         let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, i_amt as usize) };
         let is_header_version_probe = i_ofst == 24 && i_amt == 16;
 
@@ -16016,6 +16045,10 @@ unsafe extern "C" fn main_write(
             return ffi::SQLITE_IOERR_WRITE;
         }
         let state = unsafe { &*f.state };
+        // With a shared cache and `locking_mode = EXCLUSIVE`, the lock can be that of another connection.
+        if unsafe { may_not_use(f) } {
+            return ffi::SQLITE_CANTOPEN;
+        }
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_WRITE;
         }
@@ -16286,6 +16319,9 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
         }
         let prev = f.lock_level;
         let state = unsafe { &*f.state };
+        if unsafe { may_not_use(f) } {
+            return ffi::SQLITE_CANTOPEN;
+        }
         if state.is_inherited() {
             return ffi::SQLITE_MISUSE;
         }
@@ -16534,14 +16570,18 @@ unsafe extern "C" fn main_file_control(
         {
             return ffi::SQLITE_MISUSE;
         }
-        // The connection has its file. In a shared cache, another connection can have opened it, which decides how all commit.
-        // Whoever wants `sync=strict` must not hear OK before the commit is uploaded. Not in a forked child that gets its
-        // parent's file: a thread of the parent may hold the lock. The child hears why at its first statement.
-        if op == ffi::SQLITE_FCNTL_PDB && SHARED_AND_STRICT.try_with(std::cell::Cell::take).unwrap_or(false) && !f.state.is_null() {
-            let state = unsafe { &*f.state };
-            if state.made_in.is_this_process() {
-                state.inner.lock().flush_max_pages = 1;
+        if op == ffi::SQLITE_FCNTL_PDB && !p_arg.is_null() {
+            unsafe { opened_by(f, p_arg.cast()) };
+            // The connection has its file. In a shared cache, another connection can have opened it, which decides how all commit.
+            // Whoever wants `sync=strict` must not hear OK before the commit is uploaded. Not in a forked child that gets its
+            // parent's file: a thread of the parent may hold the lock. The child hears why at its first statement.
+            if SHARED_AND_STRICT.try_with(std::cell::Cell::take).unwrap_or(false) && !f.state.is_null() {
+                let state = unsafe { &*f.state };
+                if state.made_in.is_this_process() {
+                    state.inner.lock().flush_max_pages = 1;
+                }
             }
+            return ffi::SQLITE_OK;
         }
         if op == ffi::SQLITE_FCNTL_SYNC && !p_arg.is_null() && !f.state.is_null() {
             // With a super-journal it is a commit, and SQLite ignores what phase two says.
@@ -16999,6 +17039,8 @@ static DEFAULT_VFS_EXPLICIT: AtomicBool = AtomicBool::new(false);
 /// Register `"litebucket"` as the **default** SQLite VFS for this process (`make_default = 1`),
 /// so drivers like `sqlx-sqlite` / `laravel-rust` (which pass `vfs = NULL` to `sqlite3_open_v2`)
 /// transparently run all queries, transactions, and migrations directly over `litebucket` on S3/R2!
+///
+/// In `ATTACH` and `VACUUM INTO`, a local file then needs `file:/data/import.db?vfs=unix`.
 pub fn register_default_vfs() {
     static DEFAULT_INIT: Once = Once::new();
     DEFAULT_VFS_EXPLICIT.store(true, Ordering::Release);
@@ -18069,6 +18111,196 @@ fn open_dynamic_uri_state(
     Ok(S3DbState::from_inner(inner_arc))
 }
 
+/// `ATTACH '/data/import.db'` and `VACUUM INTO` use the VFS of their connection, so a local file ended up in the bucket,
+/// or was even taken for the database in `LITEBUCKET_PREFIX`: a `DELETE` meant for the file emptied production. So there
+/// the name has to say what is meant. An app may go on opening its own database by any name.
+///
+/// `xOpen` gets the same flags for both. Which one it is shows only right after it, see [`opened_by`].
+struct UnclearName {
+    /// All that SQLite gave us, and where it keeps that. No other file has the same address.
+    name: CString,
+    address: *const c_char,
+    /// What `ATTACH` and `VACUUM INTO` say: why they don't open it, or that it is a new database.
+    line: String,
+    is_refused: bool,
+    /// Where SQLite writes down which connection is using this file. Null if everybody may.
+    user: *const *mut ffi::sqlite3,
+    /// The one that has opened it as its own database, if it wasn't `ATTACH`.
+    opener: *mut ffi::sqlite3,
+}
+
+/// SQLite hands over the connection once the file is open, before it takes a lock (`SQLITE_FCNTL_PDB`). If this file isn't what
+/// the connection is being opened for, it comes from `ATTACH` or `VACUUM INTO`. If SQLite never tells, or a VFS on top of ours
+/// keeps it to itself, the file is open like any other.
+///
+/// Only the first call is about the connection that has opened the file. With a shared cache, others can get it later, and at that
+/// moment SQLite still has the one before them there. Asking about that one can wait for another thread for good.
+unsafe fn opened_by(f: &mut S3MainFile, user: *const *mut ffi::sqlite3) {
+    let Some(this) = (unsafe { f.unclear.as_mut() }).filter(|this| this.user.is_null()) else { return };
+    let db = unsafe { *user };
+    if db.is_null() {
+        return;
+    }
+    let is_own = unsafe { is_being_opened(&f.sqlite, db, &this.name) };
+    if this.is_refused {
+        (this.user, this.opener) = (user, if is_own { db } else { ptr::null_mut() });
+        return;
+    }
+    if !is_own {
+        say_again_after(A_MINUTE, &this.line);
+    }
+    drop(unsafe { Box::from_raw(std::mem::replace(&mut f.unclear, ptr::null_mut())) });
+}
+
+/// Whether the connection that is using this file now has got it from `ATTACH` or `VACUUM INTO`, with a name that isn't clear enough.
+/// Only while SQLite takes a lock, reads or writes: then it holds that connection. With a shared cache, the next one to use the file
+/// can be an app whose own database it is, so a refusal never holds for longer than this.
+unsafe fn may_not_use(f: &mut S3MainFile) -> bool {
+    let Some(this) = (unsafe { f.unclear.as_mut() }).filter(|this| !this.user.is_null()) else { return false };
+    let db = unsafe { *this.user };
+    if db.is_null() || unsafe { main_name(&f.sqlite, db) } == this.address {
+        return false;
+    }
+    if db == this.opener {
+        this.user = ptr::null(); // a VFS on top of ours has handed on a copy of the name, so nothing tells its connections apart
+        return false;
+    }
+    say_again_after(A_MINUTE, &this.line);
+    set_last_vfs_error(this.line.clone());
+    true
+}
+
+/// SQLite takes no lock for this answer.
+unsafe fn main_name(sqlite: &HostSqlite, db: *mut ffi::sqlite3) -> *const c_char {
+    unsafe { (sqlite.db_filename)(db, c"main".as_ptr()) }
+}
+
+/// SQLite gives the databases of a connection their names only once the first one is open, so until then it doesn't know "temp".
+/// Before 3.34, it can't be asked. There, the connection's main database has the name of this file, or none yet.
+unsafe fn is_being_opened(sqlite: &HostSqlite, db: *mut ffi::sqlite3, name: &CStr) -> bool {
+    match unsafe { (sqlite.txn_state)(db, c"temp".as_ptr()) } {
+        -2 => {
+            let main = unsafe { main_name(sqlite, db) };
+            main.is_null() || unsafe { CStr::from_ptr(main) } == name
+        }
+        state => state < 0,
+    }
+}
+
+fn is_our_address(path: &str) -> bool {
+    path.starts_with("litebucket://") || path.starts_with("s3ltx://")
+}
+
+/// Whether a name says that a database in the bucket is meant. Any other parameter can belong to a local file.
+fn names_the_bucket(path: &str, params: &HashMap<String, String>, vfs_is_read: bool) -> bool {
+    let has_prefix = params.get("prefix").is_some_and(|prefix| !prefix.trim().is_empty());
+    // `litebucket://acme` opens the database `litebucket:/acme`, so it doesn't say what it opens.
+    let has_vfs = params.contains_key("vfs") && !is_our_address(path);
+    !has_another_vfs(params, vfs_is_read) && (has_prefix || has_vfs || changes_no_database(params))
+}
+
+/// An overlay, which never writes to the database it is a copy of, or an older state, which can only be read. Only LiteBucket has
+/// these parameters.
+fn changes_no_database(params: &HashMap<String, String>) -> bool {
+    is_overlay(params) || params.contains_key("pin_txid")
+}
+
+/// Whether SQLite itself has read `vfs=` in the address. Its parameters stand behind the name, each with a zero at its end.
+unsafe fn sqlite_has_read_vfs(z_name: *const c_char) -> bool {
+    let next = |text: *const c_char| unsafe { text.add(CStr::from_ptr(text).to_bytes_with_nul().len()) };
+    let mut key = next(z_name);
+    while unsafe { *key } != 0 {
+        if unsafe { CStr::from_ptr(key) } == c"vfs" {
+            return true;
+        }
+        key = next(next(key));
+    }
+    false
+}
+
+/// Whoever writes another `vfs=` doesn't mean the bucket. But if SQLite has read it, it has chosen that VFS, and we are asked
+/// because it is on top of ours. It doesn't read `VFS=`.
+fn has_another_vfs(params: &HashMap<String, String>, vfs_is_read: bool) -> bool {
+    let is_read = |key: &str| key == "vfs" && vfs_is_read;
+    let is_ours = |vfs: &str| vfs == VFS_NAME || vfs == ROUTER_VFS_NAME;
+    params.iter().any(|(key, vfs)| key.eq_ignore_ascii_case("vfs") && !is_ours(vfs) && !is_read(key))
+}
+
+/// SQLite itself takes only a `file:` in lower case off, and only on some connections.
+fn without_file(name: &str) -> &str {
+    if name.get(..5).is_some_and(|start| start.eq_ignore_ascii_case("file:")) { &name[5..] } else { name }
+}
+
+fn ends_like_a_database(name: &str) -> bool {
+    let lower = name.trim_end().trim_end_matches(['/', '\\']).to_ascii_lowercase();
+    [".db", ".sqlite", ".sqlite3"].iter().any(|end| lower.ends_with(end))
+}
+
+/// Every name that `resolve_dynamic_prefix_from` takes for the database in `LITEBUCKET_PREFIX` has to be among them.
+fn looks_like_a_local_file(name: &str) -> bool {
+    let name = without_file(name.trim_start());
+    matches!(name.split(['/', '\\']).next(), Some("" | "." | ".."))
+        || name.starts_with('~')
+        || matches!(name.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+        || ends_like_a_database(name)
+}
+
+/// The messages only say what isn't opened and why. An address that they put together left out what else was in it, such as the
+/// overlay, and a `DELETE` there emptied production.
+const HOW_TO_ATTACH: &str = "https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md";
+
+/// Why `ATTACH` and `VACUUM INTO` don't open it. `name` is all that SQLite gave us, `path` the part before `?` and `;`. A name
+/// such as `backups/copy` is a database in the bucket, unless there is a file of that name on this machine.
+fn why_not_attach(name: &str, path: &str, params: &HashMap<String, String>, vfs_is_read: bool) -> Option<String> {
+    if names_the_bucket(path, params, vfs_is_read) {
+        // `file:queue.db?vfs=litebucket` is the database in the variable, and nobody would think so.
+        return ambiguous_with(path, params).map(|variable| format!("because {variable} is set, it doesn't say which database it means"));
+    }
+    let is_file = |name: &str| std::path::Path::new(name).is_file();
+    let looks_local = looks_like_a_local_file(path) || looks_like_a_local_file(name) || is_file(path) || is_file(name);
+    if is_our_address(path) {
+        Some("such an address is only for opening a database".into())
+    } else if name.starts_with("file:") && looks_local {
+        Some("it looks like a file on this machine, and this connection was opened without SQLITE_OPEN_URI, so it reads no addresses".into())
+    } else if looks_local || has_another_vfs(params, vfs_is_read) {
+        Some("it looks like a file on this machine, and this connection opens databases in the bucket".into())
+    } else {
+        None
+    }
+}
+
+/// The variable that decides which database a name means, if the name itself could mean another one.
+fn ambiguous_with(path: &str, params: &HashMap<String, String>) -> Option<&'static str> {
+    if changes_no_database(params) {
+        return None;
+    }
+    let used = std::cell::Cell::new(None);
+    let prefix = resolve_dynamic_prefix_from(path, params, |name| {
+        let value = env_non_empty(name)?;
+        used.set(["LITEBUCKET_PREFIX", "S3_PREFIX"].into_iter().find(|known| *known == name));
+        Some(value)
+    });
+    let itself = resolve_dynamic_prefix_from(path, params, |_| None);
+    used.get().filter(|_| prefix.is_ok_and(|prefix| itself.ok() != Some(prefix)))
+}
+
+const A_MINUTE: Duration = Duration::from_secs(60);
+
+/// Not more often than that: an app may try the same name again and again.
+fn say_again_after(pause: Duration, line: &str) {
+    static SAID: PerProcess<Mutex<HashMap<String, Instant>>> = PerProcess::new();
+    let now = Instant::now();
+    if is_due(&mut SAID.get_or_init(Mutex::default).lock(), line, now, pause) {
+        say_on_stderr(line, now + STDERR_WAIT);
+    }
+}
+
+/// Forgets the older ones: an app can attach another name for each customer, for months.
+fn is_due(said: &mut HashMap<String, Instant>, line: &str, now: Instant, pause: Duration) -> bool {
+    said.retain(|_, last| now.duration_since(*last) < pause);
+    !said.contains_key(line) && said.insert(line.to_string(), now).is_none()
+}
+
 unsafe extern "C" fn vfs_open(
     vfs: *mut ffi::sqlite3_vfs,
     z_name: *const c_char,
@@ -18086,7 +18318,8 @@ unsafe extern "C" fn vfs_open(
         let is_main = (flags & ffi::SQLITE_OPEN_MAIN_DB) != 0;
         if is_main && !z_name.is_null() {
             let name = unsafe { CStr::from_ptr(z_name) }.to_string_lossy();
-            if let Some(state) = registry().read().get(without_mark(&name)).cloned() {
+            let name = without_mark(&name); // the messages show it, and nobody has written the mark
+            if let Some(state) = registry().read().get(name).cloned() {
                 let init_gen = {
                     let g = state.inner.lock();
                     keep_temp_files_in_memory(&g);
@@ -18103,8 +18336,9 @@ unsafe extern "C" fn vfs_open(
                 f.schema_shift = 0;
                 f.schema_given = 0;
                 f.tables = None;
-                f.sqlite_text = sqlite_text_for(vfs);
                 f.exclusive = false;
+                f.sqlite = sqlite_for(vfs);
+                f.unclear = ptr::null_mut();
                 f.synced_after_failure = false;
                 f.taken_for_rollback = false;
                 f.page1_counter = None;
@@ -18129,9 +18363,28 @@ unsafe extern "C" fn vfs_open(
                 f.data = Box::into_raw(Box::new(Vec::new()));
                 return ffi::SQLITE_OK;
             }
+            let vfs_is_read = flags & ffi::SQLITE_OPEN_URI != 0 && unsafe { sqlite_has_read_vfs(z_name) };
+            let prefix = resolve_dynamic_prefix_from(&path, &params, env_non_empty).unwrap_or_default();
+            let refusal = why_not_attach(name, &path, &params, vfs_is_read).map(|why| {
+                format!(
+                    "LiteBucket didn't open {name:?} for ATTACH or VACUUM INTO: {why}. Up to v0.8.3, that was the database {prefix:?} in \
+                     the bucket. What to write instead: {HOW_TO_ATTACH}"
+                )
+            });
             match open_dynamic_uri_state(&path, &params) {
                 Ok(state) => {
                     clear_last_vfs_error();
+                    let is_new = flags & ffi::SQLITE_OPEN_CREATE != 0 && state.inner.lock().current_txid == 0;
+                    let may_be_a_mistake = !names_the_bucket(&path, &params, vfs_is_read)
+                        || name.starts_with("file:") && !params.contains_key("prefix");
+                    let is_refused = refusal.is_some();
+                    let line = refusal.or_else(|| {
+                        (is_new && may_be_a_mistake).then(|| {
+                            format!("{name:?} is a new database in the bucket, {prefix:?}. For a file on this machine, see {HOW_TO_ATTACH}")
+                        })
+                    });
+                    let raw_name = unsafe { CStr::from_ptr(z_name) };
+                    let unclear = line.map(|line| UnclearName { name: raw_name.into(), address: z_name, line, is_refused, user: ptr::null(), opener: ptr::null_mut() });
                     if !p_out_flags.is_null() && state.inner.lock().pin_txid.is_some() {
                         unsafe {
                             *p_out_flags =
@@ -18154,8 +18407,9 @@ unsafe extern "C" fn vfs_open(
                     f.schema_shift = 0;
                     f.schema_given = 0;
                     f.tables = None;
-                    f.sqlite_text = sqlite_text_for(vfs);
                     f.exclusive = false;
+                    f.sqlite = sqlite_for(vfs);
+                    f.unclear = unclear.map_or(ptr::null_mut(), |name| Box::into_raw(Box::new(name)));
                     f.synced_after_failure = false;
                     f.taken_for_rollback = false;
                     f.page1_counter = None;
@@ -21065,6 +21319,129 @@ mod tests {
         )
         .unwrap();
         assert_eq!(empty_path_pfx, "fallback/s3");
+    }
+
+    /// With a shared cache, `ATTACH` and an app that opens its own database can use the same file at the same time.
+    #[test]
+    fn a_refusal_is_only_for_whoever_it_was_made_for() {
+        unsafe extern "C" fn is_opening(_: *mut ffi::sqlite3, _: *const c_char) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn has_opened(_: *mut ffi::sqlite3, _: *const c_char) -> c_int {
+            0
+        }
+        unsafe extern "C" fn nobody_may_ask(_: *mut ffi::sqlite3, _: *const c_char) -> c_int {
+            panic!("this can wait for another thread for good")
+        }
+        for (first, is_on_top) in [(has_opened as unsafe extern "C" fn(_, _) -> _, false), (is_opening, false), (is_opening, true)] {
+            let app = S3SqliteDb::open_with_store(Arc::new(MemStore::default()), S3VfsOptions::new("shop/main")).unwrap();
+            app.conn().execute_batch("CREATE TABLE orders (id)").unwrap();
+            let rows = || app.conn().query_row("SELECT count(*) FROM orders", [], |r| r.get::<_, i64>(0));
+            let db = unsafe { app.conn().handle() };
+            let mut file: *mut S3MainFile = ptr::null_mut();
+            let found = unsafe { ffi::sqlite3_file_control(db, ptr::null(), ffi::SQLITE_FCNTL_FILE_POINTER, (&raw mut file).cast()) };
+            assert_eq!(found, ffi::SQLITE_OK);
+            let main = unsafe { own_db_filename(db, c"main".as_ptr()) };
+            let address = if is_on_top { c"a copy".as_ptr() } else { main };
+            let line = "a_refusal_is_only_for_whoever_it_was_made_for".to_string();
+            let name = UnclearName { name: c"import.sqlite3".into(), address, line, is_refused: true, user: ptr::null(), opener: ptr::null_mut() };
+            let unclear = Box::into_raw(Box::new(name));
+            unsafe { (*file).unclear = unclear };
+            let use_as = |address, opener| unsafe { ((*unclear).address, (*unclear).opener) = (address, opener) };
+            // What SQLite does right after `xOpen`, and again whenever another connection gets the same file.
+            let hand_over = |txn_state, user: &*mut ffi::sqlite3| {
+                let file = file; // the pointer, not a field of it
+                unsafe {
+                    (*file).sqlite.txn_state = txn_state;
+                    let control = (*(*file).base.pMethods).xFileControl.unwrap();
+                    control(file.cast(), ffi::SQLITE_FCNTL_PDB, ptr::from_ref(user).cast_mut().cast())
+                }
+            };
+            assert_eq!(hand_over(first, &db), ffi::SQLITE_OK);
+            assert_eq!(rows(), Ok(0), "the app can't use its own database");
+            if is_on_top {
+                assert!(unsafe { (*unclear).user.is_null() }, "nothing tells its connections apart");
+                continue;
+            }
+            // Then a connection with another main database uses it, and SQLite unlocks after a lock that has failed.
+            use_as(c"another file".as_ptr(), ptr::null_mut());
+            for _ in 0..3 {
+                assert!(rows().is_err(), "ATTACH reads what it may not have");
+            }
+            let write = unsafe { (*(*file).base.pMethods).xWrite.unwrap() };
+            assert_eq!(unsafe { write(file.cast(), [0u8; 4096].as_ptr().cast(), 4096, 0) }, ffi::SQLITE_CANTOPEN, "ATTACH writes");
+            use_as(main, ptr::null_mut());
+            assert_eq!(rows(), Ok(0), "the app can't use its own database any more");
+            let gone = ptr::dangling_mut::<ffi::sqlite3>();
+            assert_eq!(hand_over(nobody_may_ask, &gone), ffi::SQLITE_OK);
+            assert_eq!(rows(), Ok(0));
+        }
+    }
+
+    #[test]
+    fn a_line_is_said_once_a_minute_and_then_forgotten() {
+        let (mut said, start) = (HashMap::new(), Instant::now());
+        let mut is_due = |line: &str, second: u64| {
+            let due = is_due(&mut said, line, start + Duration::from_secs(second), A_MINUTE);
+            (due, said.len())
+        };
+        assert_eq!([is_due("a", 0), is_due("a", 59), is_due("b", 59)], [(true, 1), (false, 1), (true, 2)]);
+        // It counts from when it was said, not from the last try.
+        assert_eq!([is_due("a", 60), is_due("b", 60)], [(true, 2), (false, 2)]);
+        // A name for each customer, one per second, for two hours.
+        for second in 200..7_400 {
+            let (due, remembered) = is_due(&format!("customer {second}"), second);
+            assert!(due && remembered <= 60, "{second}: {remembered}");
+        }
+    }
+
+    /// What SQLite passes on for a plain name, and for one that it has read itself: `file:` is off then, and it hands over
+    /// the parameters separately, which comes to the same here.
+    #[test]
+    fn a_name_that_looks_like_a_local_file_needs_a_sign_of_the_bucket() {
+        let refused = |name: &str| {
+            let raw = std::ffi::CString::new(name).unwrap();
+            let (path, params) = unsafe { parse_uri_params(raw.as_ptr(), 0) }.unwrap();
+            // SQLite hasn't read anything of it.
+            !names_the_bucket(&path, &params, false) && why_not_attach(name, &path, &params, false).is_some()
+        };
+        for name in [
+            "/data/import.sqlite3", "/data/import", "./import", "../import", "~/import", ".\\import", "C:\\import", "c:/import",
+            "\\\\server\\import", "import.db", "backups/import.sqlite", "IMPORT.DB", "import.Sqlite3", "/data/x.db?mode=ro&cache=private",
+            " ./import", "import.db ", "import.db/", "import?vfs=unix", "import?VFS=unix", "import?vfs=", "x.db?vfs=unix&prefix=app/main", "a;b.db", "a?b.db",
+            "./a;b", "/data/x.db?_fk=1", "/data/x.db?readonly", "/data/x.db?VFS=litebucket", "/data/x.db?prefix=",
+            "x.db?sync=strict", "FILE:/data/x.db", "File:/data/import", " file:/data/x.db?vfs=unix", "sqlite:///data/x.db", "litebucket://acme",
+            "litebucket://acme?vfs=litebucket", "main?Vfs=unix&prefix=app/main",
+        ] {
+            assert!(refused(name), "{name} would be a database in the bucket");
+        }
+        for name in [
+            "app/main", "main", "backups/copy", "import.sqlite3-old", "a.b/c", "./db.sqlite3?vfs=litebucket", "/tenants/acme?vfs=litebucket",
+            "factory.sqlite3;prefix=factory/main?vfs=litebucket", "/x.db;prefix=app/main", "litebucket://app/x.db;prefix=app/x.db", "app/main?sync=strict",
+            "app/main?_fk=1", "x.db;prefix=app/main?vfs=litebucket-router", "litebucket://shop/main?overlay=/data/trial.lbo", "x.db?pin_txid=3", "x.db?at=5",
+        ] {
+            assert!(!refused(name), "{name} is meant to be in the bucket");
+        }
+        // Without our sign, no name at all reaches the database in LITEBUCKET_PREFIX.
+        let starts = ["", " ", "file:", "FILE:", "file://", "sqlite:", "./", "../", "/", "//", "~/", "C:/", "a/", "./a/", "a;", "a?", "./a;"];
+        let names = ["x", "x.db", "X.SQLITE3", "x.sqlite", "x.db3", "x.db-old", "x;y.db", "x?y.db", "ü.db", ".db", ".", ""];
+        let ends = [
+            "", " ", "/", "/.", "?", ";", "?&", "#y", "?vfs=unix", ";vfs=unix", "?vfs=", "?VFS=litebucket", "?mode=ro", "?mode=ro&vfs=unix", "?_fk=1",
+            "?x", ";x", "?prefix=", ";prefix= ", "?Prefix=y", "?sync=strict", "?shared", "?at=5", "?base=y", "?overlay=y", "?x=.db", ";x=./y",
+        ];
+        let production = |key: &str| (key == "LITEBUCKET_PREFIX").then(|| "production".to_string());
+        for (start, name, end) in starts.iter().flat_map(|s| names.iter().map(move |n| (s, n))).flat_map(|(s, n)| ends.map(|e| (s, n, e))) {
+            let name = format!("{start}{name}{end}");
+            let raw = std::ffi::CString::new(name.as_str()).unwrap();
+            let Ok((path, params)) = (unsafe { parse_uri_params(raw.as_ptr(), 0) }) else { continue };
+            if changes_no_database(&params) {
+                continue;
+            }
+            assert!(!names_the_bucket(&path, &params, false), "{name}");
+            let in_memory = path.is_empty() || path == ":memory:";
+            let goes_to = resolve_dynamic_prefix_from(&path, &params, production);
+            assert!(in_memory || refused(&name) || !goes_to.is_ok_and(|to| to == "production"), "{name}");
+        }
     }
 
     #[test]
