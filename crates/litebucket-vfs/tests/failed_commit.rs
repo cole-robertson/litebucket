@@ -1071,9 +1071,12 @@ fn a_refused_app_goes_on_in_the_database_that_replaced_its_own() {
                 let commits = if how.contains("fewer") { 3 } else if how.contains("as many") { 5 } else { 8 };
                 if how.starts_with("branch") {
                     new(&bucket, "other", commits);
-                    // Then it shares the pieces, and starts at the same number.
+                    // Then it shares the pieces, and starts at the same number. `branch --force` did that up to v0.8.3.
                     S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new("other")).unwrap().compact().unwrap();
-                    branch_sqlite_prefix_with_store_keys(bucket.clone(), "other", PREFIX, None, true, None, None, true).unwrap();
+                    for old in bucket.list_prefix(&format!("{PREFIX}/")).unwrap() {
+                        bucket.delete_object(&old.key).unwrap();
+                    }
+                    branch_sqlite_prefix_with_store_keys(bucket.clone(), "other", PREFIX, None, false, None, None, true).unwrap();
                 } else {
                     shred_prefix_with_store(bucket.clone(), PREFIX).unwrap();
                     if how != "shred" {

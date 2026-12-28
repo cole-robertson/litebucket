@@ -2267,6 +2267,14 @@ fn try_branch(
             }
         }
 
+        // An app that still has the replaced database open goes on with its next number, and the bucket only refuses that if the new
+        // one is past it. A branch that shares the pieces has the numbers of its source. Too low: a full copy begins above the old one.
+        if can_virtual && force {
+            let old = read_manifest(store.as_ref(), &dst_ps)?.map_or(0, |m| m.snapshot_txid);
+            let old = list_own_files(store.as_ref(), &format!("{dst_ps}ltx/"))?.iter().filter_map(|o| parse_txid_from_key_pub(&o.key)).fold(old, u64::max);
+            can_virtual = old < tail_objs.iter().map(|(t, _)| *t).fold(src_manifest.snapshot_txid, u64::max);
+        }
+
         if can_virtual {
             // First what can fail without the destination being touched, such as a wrong key.
             let wrapped_dek = rewrap_dek(&src_manifest, from_prefix, to_prefix, &src_encryption_key, &dst_encryption_key)?;
