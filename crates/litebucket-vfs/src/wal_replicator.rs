@@ -7234,7 +7234,7 @@ mod tests {
                 assert_eq!(conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
             }
             let config = WalReplicatorConfig { passive_shadow, ..Default::default() };
-            let mut replicator = WalReplicator::with_config(store.clone(), &path, "t", None, config);
+            let mut replicator = WalReplicator::with_config(store.clone(), &path, "t", None, config.clone());
             replicator.sync_once().unwrap();
             other.execute_batch("PRAGMA cache_size = 1; BEGIN; INSERT INTO t SELECT hex(randomblob(1500)) FROM t, t, t").unwrap();
             let header = || read_wal_header_and_len(&wal_path_for(&path)).unwrap().0;
@@ -7245,6 +7245,9 @@ mod tests {
             let after = header();
             assert!((before.salt1, before.salt2) == (after.salt1, after.salt2) && before != after);
             assert_eq!(replicator.sync_once().unwrap().mode, "incremental_wal");
+            // The new header is in the position file, too, or the next start uploads the whole database.
+            let mut next = WalReplicator::with_config(store.clone(), &path, "t", None, config);
+            assert_eq!(next.sync_once().unwrap().mode, "noop");
             let out = dir.join("back");
             crate::pull_sqlite_file_with_store(store, "t", &out, None).unwrap();
             assert_eq!(count_rows(&out), 4);
