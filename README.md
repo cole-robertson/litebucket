@@ -121,6 +121,8 @@ production:
 
 Set `DATABASE_URL=litebucket://myapp/primary` as well: without it, an app whose bucket name is missing starts without a message and writes to files inside the container.
 
+**Solid Queue with its database in the bucket has to run inside the web server, in a single Puma process.** As Rails generates it, also with `bin/jobs`, several processes share that database and keep waiting for each other: 2.2 orders a second with one job each in our tests, and 68 inside Puma. [What to change, and what to watch out for](ruby/litebucket/README.md#solid-queue-with-its-database-in-the-bucket).
+
 ```ruby
 # config/routes.rb — Prometheus /metrics & draining-aware readiness check
 # /metrics is open to everyone unless you set LITEBUCKET_METRICS_TOKEN
@@ -131,8 +133,6 @@ get "/ready" => ->(_env) { LiteBucket.draining? ? [503, {}, ["draining"]] : [200
 `/metrics` doesn't wait for a database that is busy, for example with a request to the bucket. Such a database has only `litebucket_database_busy 1`: its other numbers are missing until the next time, and the database is still there. So set an alert for `litebucket_database_busy` staying at 1, too. An alert on one of the other numbers says nothing while that number is missing.
 
 One wait is left in Ruby: while a `SELECT` or a strict `COMMIT` waits for the bucket, the `sqlite3` gem lets no other thread of the process run, and `/metrics` answers only after that.
-
-**Solid Queue with its database in the bucket has to run inside the web server, in a single Puma process.** With Solid Queue's default, several processes share that database and keep waiting for each other: in our tests, a new Rails app got 7 to 12 jobs done per minute out of 106. [What to change, and what to watch out for](ruby/litebucket/README.md#solid-queue-with-its-database-in-the-bucket).
 
 ## 1-Line `laravel-rust` Quick Start
 

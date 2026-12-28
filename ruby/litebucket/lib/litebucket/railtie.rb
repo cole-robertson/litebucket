@@ -118,6 +118,9 @@ module LiteBucket
       %i[on_exit on_worker_exit on_dispatcher_exit on_scheduler_exit].each do |hook|
         ::SolidQueue.public_send(hook, &drain) if defined?(::SolidQueue) && ::SolidQueue.respond_to?(hook)
       end
+      if defined?(::SolidQueue) && ::SolidQueue.respond_to?(:on_worker_start)
+        ::SolidQueue.on_worker_start { LiteBucket.say_that_solid_queue_forks unless Process.pid == app }
+      end
     end
 
     rake_tasks do

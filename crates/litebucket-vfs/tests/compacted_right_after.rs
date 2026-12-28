@@ -296,3 +296,33 @@ fn next_to_a_cleaner(bucket: Arc<Bucket>, node: Arc<Node>, app: S3SqliteDb) {
     compactions.join().unwrap();
     assert_eq!((told, there(&bucket).len()), (0, 100), "commits reported as failed, and commits that are there");
 }
+
+/// Why the look at the manifest has to come after the upload, although both at the same moment would be twice as fast. While our upload is on
+/// its way, others need a few requests to use our number and to free it again: a second server saves under it, a third saves on top of that
+/// and compacts, and the second one takes its file back, because it can't prove that it is in the snapshot. Then our upload lands there, and
+/// nobody ever reads it. A look before that has seen nothing of it, so the commit would say OK and be gone.
+#[test]
+fn a_number_that_is_freed_during_the_upload() {
+    for sync_mode in [SyncMode::Strict, SyncMode::Batched] {
+        let bucket = Arc::new(Bucket::default());
+        let (_, first) = start(&bucket, SyncMode::Strict, false);
+        first.conn().execute_batch("CREATE TABLE t(v TEXT)").unwrap();
+        let (node, mine) = start(&bucket, sync_mode, false);
+        mine.conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
+        let shared = Arc::clone(&bucket);
+        let run = move || {
+            let (_, others) = start(&shared, SyncMode::Strict, false);
+            insert_and_flush(&others, "second").unwrap();
+            let second = format!("app/ltx/{:016x}.ltx", others.current_txid());
+            insert_and_flush(&others, "third").unwrap();
+            drop(others);
+            compact(&shared);
+            // By hand, as every version up to now does it. So this test doesn't depend on how the others look.
+            assert!(shared.objects.lock().unwrap().remove(&second).is_some());
+        };
+        *node.before.lock().unwrap() = Some(Hook { what: "PUT", key: "/ltx/", run: Box::new(run) });
+        let told = insert_and_flush(&mine, "mine");
+        assert_eq!(there(&bucket), ["second", "third"], "{sync_mode:?}: that isn't the order this is about");
+        assert!(told.is_err(), "{sync_mode:?}: the commit said OK, and nobody will ever read it");
+    }
+}
