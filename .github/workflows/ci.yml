@@ -136,6 +136,7 @@ jobs:
           --test ttl_while_open
           --test two_databases
           --test verify_deep
+          --test whole_check_memory
           --test writer_without_lease
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
