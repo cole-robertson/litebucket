@@ -12,6 +12,7 @@ require "open3"
 require "rbconfig"
 require "tmpdir"
 require "uri"
+require "zlib"
 require_relative "../lib/litebucket"
 require_relative "../lib/litebucket/write_forwarding_middleware"
 
@@ -694,6 +695,49 @@ class PrefixesTest < Minitest::Test
       assert_raises(ArgumentError, name) { LiteBucket::WriteForwardingMiddleware.new(app, prefix: name) }
       assert_raises(ArgumentError, name) { LiteBucket::WriteForwardingMiddleware.new(app, prefix_template: "#{name}/%{tenant}") }
     end
+  end
+
+  # If only the answer is missing, the other server may have done it. Half an answer went to the client as a whole one.
+  def test_a_write_is_done_once
+    LiteBucket.define_singleton_method(:bind_native) { |*, **| ->(*) { 0 } }
+    heard = Queue.new
+    other = TCPServer.new("127.0.0.1", 0)
+    answer = ->(status, length, body, more = "") { "HTTP/1.1 #{status} X\r\n#{more}Content-Length: #{length}\r\nConnection: close\r\n\r\n".b + body }
+    answers = {
+      "/half" => answer.(201, 100, "half"),
+      "/packed" => answer.(201, 22, Zlib.gzip("ok"), "Content-Encoding: gzip\r\n"),
+      "/plain" => answer.(201, 2, "ok"),
+      "/its-own" => answer.(503, 6, "theirs")
+    }
+    serving = Thread.new do
+      loop do
+        Thread.new(other.accept) do |client|
+          head = +""
+          head << client.readpartial(4096) until head.include?("\r\n\r\n")
+          path = head[/\APOST (\S+)/, 1]
+          heard << path
+          path = "/plain" if path == "/packed" && head.match?(/^accept-encoding: identity\r$/i) # as `Rack::Deflater` does it
+          path == "/slow" ? sleep : client.write(answers[path].to_s)
+          client.close
+        end
+      end
+    end
+    there = other.addr[1]
+    gone = TCPServer.new("127.0.0.1", 0).then { |server| server.addr[1].tap { server.close } }
+    said = with_env("LITEBUCKET_ALLOWED_PEERS" => "127.0.0.1") do
+      { "/slow" => there, "/cut" => there, "/half" => there, "/packed" => there, "/its-own" => there, "/nobody-listens" => gone }.map do |path, port|
+        here = 0
+        app = LiteBucket::WriteForwardingMiddleware.new(->(_) { here += 1 and [200, {}, ["here"]] }, forward_secret: "s", read_timeout: 0.5, owner_resolver: -> { "http://127.0.0.1:#{port}" })
+        status, _, body = app.call({ "REQUEST_METHOD" => "POST", "PATH_INFO" => path, "rack.input" => StringIO.new("row") })
+        [path, heard.size.times.map { heard.pop }.size, here, status, body.join[0, 44]]
+      end
+    end
+    nobody_knows = "The server that writes gave no answer. This "
+    assert_equal [["/slow", 1, 0, 504, nobody_knows], ["/cut", 1, 0, 502, nobody_knows], ["/half", 1, 0, 502, nobody_knows],
+                  ["/packed", 1, 0, 201, "ok"], ["/its-own", 1, 0, 503, "theirs"], ["/nobody-listens", 0, 1, 200, "here"]], said
+  ensure
+    serving&.kill
+    other&.close
   end
 
   # The row is saved before the other servers are told. An error there would be a 500 for a write that is saved.

@@ -4,9 +4,10 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
-import { gzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 
 // Instead of the library: it notes what it gets.
 class Reached extends Error {}
@@ -507,6 +508,24 @@ test('A variable that the app takes away after its start', () => {
   });
 });
 
+/** Runs with another server that answers as `answer` says. What it has heard is in `heard`. */
+const withAnother = async (answer, run) => {
+  const heard = [];
+  const server = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const part of req) body += part;
+    heard.push({ url: req.url, headers: req.headers, body });
+    answer(req, res);
+  });
+  await new Promise((ready) => { server.listen(0, '127.0.0.1', ready); });
+  try {
+    return await run(`http://127.0.0.1:${server.address().port}`, heard);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((closed) => { server.close(closed); });
+  }
+};
+
 test('A cookie between two versions', async () => {
   // v0.8.1 and older signed the text that the app gave, and compared it exactly.
   const signed = (prefix, txid) => `_lb_txid=${encodeURIComponent(`${prefix}:${txid}`)}.${crypto.createHmac('sha256', 's').update(`lb-ryw:${prefix}:${txid}`).digest('hex').slice(0, 32)}`;
@@ -517,23 +536,28 @@ test('A cookie between two versions', async () => {
   }
   let txid = 0;
   library = () => ++txid;
-  const { fetch } = globalThis;
-  const redirects = [];
-  globalThis.fetch = async (url, { redirect }) => { redirects.push(redirect); return new Response('other', { headers: { 'x-litebucket-txid': '70' } }); };
   try {
-    for (const owner of [null, 'http://other']) {
-      const options = { forwardSecret: 's', prefix: '/a/b/', ownerResolver: () => owner, standbyPeers: ['http://standby'] };
-      const answer = await createFetchWriteForwarding(async () => new Response('app'), options)(new Request('http://x/', { method: 'POST' }));
-      const said = [answer.headers.get('set-cookie')];
-      const res = { setHeader(name, value) { if (name === 'set-cookie') said.push(value); }, end() {} };
-      const req = Object.assign((async function* () { yield Buffer.from(''); })(), { method: 'POST', url: '/', headers: {} });
-      await createWriteForwardingMiddleware(options)(req, res, () => res.end());
-      const at = owner ? [70, 70] : [2, 4];
-      assert.deepEqual(said.map((cookie, i) => cookie?.startsWith(signed('/a/b/', at[i]))), [true, true], said.join());
-    }
-    assert.deepEqual(redirects, ['manual', 'manual', 'manual']); // a notice to the standby, and two requests to the owner
+    await withAnother((req, res) => {
+      if (req.url === '/_litebucket/notify') res.writeHead(307, { location: '/elsewhere' });
+      else res.setHeader('x-litebucket-txid', '70');
+      res.end();
+    }, async (other, heard) => {
+      for (const owner of [null, other]) {
+        const options = { forwardSecret: 's', prefix: '/a/b/', ownerResolver: () => owner, standbyPeers: [other] };
+        const answer = await createFetchWriteForwarding(async () => new Response('app'), options)(new Request('http://x/', { method: 'POST' }));
+        const said = [answer.headers.get('set-cookie')];
+        const res = { setHeader(name, value) { if (name === 'set-cookie') said.push(value); }, end() {} };
+        const req = Object.assign(Readable.from([]), { method: 'POST', url: '/', headers: {} });
+        await createWriteForwardingMiddleware(options)(req, res, () => res.end());
+        const at = owner ? [70, 70] : [2, 4];
+        assert.deepEqual(said.map((cookie, i) => cookie?.startsWith(signed('/a/b/', at[i]))), [true, true], said.join());
+      }
+      // A notice to the standby follows no redirect. Nobody waits for it.
+      for (let i = 0; i < 100 && !heard.some(({ url }) => url === '/_litebucket/notify'); i++) await new Promise((soon) => { setTimeout(soon, 20); });
+      await new Promise((soon) => { setTimeout(soon, 100); });
+      assert.deepEqual(heard.map(({ url }) => url).sort(), ['/', '/', '/_litebucket/notify']);
+    });
   } finally {
-    globalThis.fetch = fetch;
     library = null;
   }
 });
@@ -661,7 +685,7 @@ const makers = {
     const middleware = createWriteForwardingMiddleware(asItIs ? options : { forwardSecret: 's', ...options });
     return async (method, more = {}) => {
       const [res, app] = [{ headers: {}, setHeader() {}, end(body) { this.body = body; } }, []];
-      const req = Object.assign((async function* () { yield Buffer.from(more.body ?? ''); })(), { method, url: more.url ?? '/', headers: more.headers ?? {} });
+      const req = Object.assign(Readable.from(more.body ? [Buffer.from(more.body)] : []), { method, url: more.url ?? '/', headers: more.headers ?? {}, ...more.req });
       await middleware(req, res, () => app.push(200));
       return app[0] ?? res.statusCode;
     };
@@ -702,28 +726,90 @@ test('The middleware', async () => {
   }
 });
 
-test('The path of a request that is forwarded', async () => {
-  const [{ fetch, URL }, went] = [globalThis, []];
-  globalThis.fetch = async (url) => { went.push(String(url)); return new Response(null, { status: 201 }); };
-  // Whatever the path is, the finished address has to be the other server's.
-  globalThis.URL = class extends URL { get origin() { return this.pathname === '/moved' ? 'http://elsewhere' : super.origin; } };
-  try {
-    const options = { ownerResolver: () => 'http://other' };
-    const ask = async (kind, url) => { went.length = 0; return [await makers[kind](options)('POST', { url }), ...went]; };
-    for (const kind of Object.keys(makers)) {
-      for (const url of ['/', '/a', '/a//b', '/a:b', '/@a', '/a?b=//c']) assert.deepEqual(await ask(kind, url), [201, `http://other${url}`], kind);
-      for (const url of ['//a', '/moved']) assert.deepEqual(await ask(kind, url), [400], url);
-    }
-    for (const url of ['', 'a', '*', '/\\a', 'a://b/c', '/a\nb', '/a\0b', '/a\x7fb']) {
-      assert.deepEqual(await ask('http', url), [400], url);
-      assert.equal(await makers.http({ ownerResolver: () => null })('POST', { url }), 200); // it isn't forwarded, so that's up to the app
-    }
-    const forward = createFetchWriteForwarding(() => assert.fail(), { forwardSecret: 's', ...options });
-    assert.equal((await forward({ method: 'POST', url: 'a:b', headers: new Headers() })).status, 400);
-  } finally {
-    Object.assign(globalThis, { fetch, URL });
+test('The path of a request that is forwarded', () => withAnother((req, res) => { res.statusCode = 201; res.end(); }, async (other, heard) => {
+  const options = { ownerResolver: () => other };
+  const ask = async (kind, url) => { heard.length = 0; return [await makers[kind](options)('POST', { url }), ...heard.map((one) => one.url)]; };
+  for (const kind of Object.keys(makers)) {
+    for (const url of ['/', '/a', '/a//b', '/a:b', '/@a', '/a?b=//c']) assert.deepEqual(await ask(kind, url), [201, url], kind);
+    assert.deepEqual(await ask(kind, '//a'), [400]);
   }
-});
+  for (const url of ['', 'a', '*', '/\\a', 'a://b/c', '/a\nb', '/a\0b', '/a\x7fb']) {
+    assert.deepEqual(await ask('http', url), [400], url);
+    assert.equal(await makers.http({ ownerResolver: () => null })('POST', { url }), 200); // it isn't forwarded, so that's up to the app
+  }
+  const forward = createFetchWriteForwarding(() => assert.fail(), { forwardSecret: 's', ...options });
+  assert.equal((await forward({ method: 'POST', url: 'a:b', headers: new Headers() })).status, 400);
+}));
+
+test('The whole body reaches whoever does the write', () => withAnother((req, res) => { res.statusCode = 201; res.end(); }, async (other, heard) => {
+  const long = 'x'.repeat(300_000);
+  const closed = await withAnother(() => {}, async (address) => address);
+  // The app reads the body itself, with a body parser behind us. It could do that only if nobody was there and we had not touched it.
+  const read = async (stream) => { let text = ''; for await (const part of stream) text += part; return text; };
+  const ways = {
+    http: (owner, before) => {
+      const middleware = createWriteForwardingMiddleware({ forwardSecret: 's', ownerResolver: () => owner });
+      return http.createServer(async (req, res) => { req.body = await before?.(req); middleware(req, res, async () => res.end(`here: ${req.body ?? await read(req)}`)); });
+    },
+    fetch: (owner, before) => {
+      const handler = createFetchWriteForwarding(async (request) => new Response(`here: ${request.parsed ?? await request.text()}`), { forwardSecret: 's', ownerResolver: () => owner });
+      return http.createServer(async (req, res) => {
+        const request = new Request(`http://x${req.url}`, { method: req.method, headers: req.headers, body: Readable.toWeb(req), duplex: 'half' });
+        request.parsed = before && await request.text();
+        const answer = await handler(request);
+        res.writeHead(answer.status).end(await answer.text());
+      });
+    },
+  };
+  const ask = async (server, body, headers) => {
+    await new Promise((ready) => { server.listen(0, '127.0.0.1', ready); });
+    heard.length = 0;
+    const answer = await fetch(`http://127.0.0.1:${server.address().port}/`, { method: 'POST', body, headers, duplex: 'half' });
+    const got = [answer.status, await answer.text(), ...heard.map((one) => one.body)];
+    server.closeAllConnections();
+    await new Promise((done) => { server.close(done); });
+    return got;
+  };
+  for (const [kind, way] of Object.entries(ways)) {
+    for (const body of ['', 'name=ada', long]) {
+      assert.deepEqual(await ask(way(other), body || undefined), [201, '', body], kind);
+      assert.equal(heard[0].headers['content-length'], String(body.length), kind);
+      assert.deepEqual(await ask(way(closed), body || undefined), [200, `here: ${body}`], kind);
+    }
+    const inPieces = Readable.toWeb(Readable.from(['a', 'b', long]));
+    assert.deepEqual(await ask(way(other), inPieces), [201, '', `ab${long}`], `${kind}, without a length`);
+    // Somebody has read it before us. An error, and not an empty write.
+    const [status, text, ...sent] = await ask(way(other, read), 'name=ada');
+    assert.deepEqual([status, sent, /its body was read before/.test(text)], [500, [], true], kind);
+    // If nobody is there, the app here still has what `express.json()` has read.
+    assert.deepEqual(await ask(way(closed, read), 'name=ada'), [200, 'here: name=ada'], kind);
+  }
+  const empty = new Request('http://x/', { method: 'POST', headers: { 'content-length': '8' } });
+  assert.equal((await createFetchWriteForwarding(() => assert.fail(), { forwardSecret: 's', ownerResolver: () => other })(empty)).status, 500);
+  assert.equal(heard.length, 0);
+  const keepsIt = async (req) => { req.rawBody = Buffer.from(await read(req)); };
+  assert.deepEqual(await ask(ways.http(other, keepsIt), 'name=ada'), [201, '', 'name=ada']);
+}));
+
+test('A write is done once', () => withAnother((req, res) => {
+  if (req.url === '/no-answer') return;
+  if (req.url === '/half-an-answer') {
+    res.writeHead(200, { 'content-length': 10 });
+    res.write('half', () => req.socket.destroy());
+  } else if (req.url === '/gone') req.socket.destroy();
+  else res.writeHead(Number(req.url.slice(1))).end();
+}, async (other, heard) => {
+  // Nobody is there any more. It can't have been done, so it's done here.
+  const closed = await withAnother(() => {}, async (address) => address);
+  for (const [kind, make] of Object.entries(makers)) {
+    const ask = (owner, url) => make({ ownerResolver: () => owner, timeoutMs: 300 })('POST', { url });
+    for (const [url, status] of [['/no-answer', 504], ['/half-an-answer', 502], ['/gone', 502], ['/500', 500], ['/502', 502], ['/503', 503]]) {
+      heard.length = 0;
+      assert.deepEqual([await ask(other, url), heard.length], [status, 1], `${kind}, ${url}`);
+    }
+    assert.equal(await ask(closed, '/500'), 200, kind);
+  }
+}));
 
 test("The other server's answer goes to the client as it is", async () => {
   const [heard, cookies] = [[], ['a=1; Path=/', 'b=2; Path=/']];
@@ -743,14 +829,14 @@ test("The other server's answer goes to the client as it is", async () => {
   const kinds = {
     http: (path) => new Promise((done, fail) => {
       http.request({ host: '127.0.0.1', port: mine, path, method: 'POST' }, async (res) => {
-        let body = '';
-        for await (const part of res) body += part;
-        done([res.statusCode, res.headers['set-cookie'], res.headers.location, res.headers['content-encoding'] ?? (res.headers['keep-alive']?.includes('77') || undefined), body]);
+        const parts = [];
+        for await (const part of res) parts.push(part);
+        done([res.statusCode, res.headers['set-cookie'], res.headers.location, res.headers['content-encoding'], Buffer.concat(parts), res.headers['keep-alive']]);
       }).on('error', fail).end();
     }),
     fetch: async (path) => {
       const res = await handler(new Request(`http://x${path}`, { method: 'POST' }));
-      return [res.status, res.headers.getSetCookie(), res.headers.get('location'), res.headers.get('content-encoding') ?? res.headers.get('keep-alive') ?? undefined, await res.text()];
+      return [res.status, res.headers.getSetCookie(), res.headers.get('location'), res.headers.get('content-encoding') ?? undefined, Buffer.from(await res.arrayBuffer()), res.headers.get('keep-alive')];
     },
   };
   for (const [kind, ask] of Object.entries(kinds)) {
@@ -758,27 +844,22 @@ test("The other server's answer goes to the client as it is", async () => {
       for (const packed of ['', '/packed']) {
         heard.length = 0;
         const empty = [204, 205, 304].includes(status);
-        const [got, set, location, encoding, body] = await ask(`/${status}${packed}`);
-        assert.deepEqual([got, set, location, body, heard], [status, cookies, '/elsewhere', empty ? '' : 'ok', [`POST /${status}${packed}`]], kind);
-        assert.equal(encoding, undefined);
+        const [got, set, location, encoding, body, betweenThem] = await ask(`/${status}${packed}`);
+        assert.deepEqual([got, set, location, heard], [status, cookies, '/elsewhere', [`POST /${status}${packed}`]], kind);
+        assert.deepEqual([encoding, String(packed && body.length ? gunzipSync(body) : body)], [packed ? 'gzip' : undefined, empty ? '' : 'ok'], kind);
+        assert.doesNotMatch(String(betweenThem), /77/);
       }
     }
   }
   for (const server of [front, other]) server.closeAllConnections();
 });
 
-test("A client's own headers of ours stay here", async () => {
-  const [{ fetch }, sent] = [globalThis, []];
-  globalThis.fetch = async (url, { headers }) => { sent.push(Object.fromEntries(new Headers(headers))); return new Response(null, { status: 201 }); };
-  try {
-    const headers = { 'x-litebucket-peer': 'http://a', 'x-litebucket-forwarded': '1', 'x-litebucket-new': '1', 'x-app': '1', te: 'trailers' };
-    for (const make of Object.values(makers)) assert.equal(await make({ ownerResolver: () => 'http://other' })('POST', { headers }), 201);
-  } finally {
-    globalThis.fetch = fetch;
-  }
-  for (const one of sent) assert.deepEqual([Object.keys(one).filter((name) => /^(x-|te$)/.test(name)), one['x-litebucket-forwarded'] === '1'], [['x-app', 'x-litebucket-forwarded'], false]);
-  assert.equal(sent.length, 2);
-});
+test("A client's own headers of ours stay here", () => withAnother((req, res) => { res.statusCode = 201; res.end(); }, async (other, heard) => {
+  const headers = { 'x-litebucket-peer': 'http://a', 'x-litebucket-forwarded': '1', 'x-litebucket-new': '1', 'x-app': '1', te: 'trailers' };
+  for (const make of Object.values(makers)) assert.equal(await make({ ownerResolver: () => other })('POST', { headers }), 201);
+  assert.equal(heard.length, 2);
+  for (const one of heard) assert.deepEqual([Object.keys(one.headers).filter((name) => /^(x-|te$)/.test(name)), one.headers['x-litebucket-forwarded'] === '1'], [['x-app', 'x-litebucket-forwarded'], false]);
+}));
 
 test("The middleware's prefix can change", async () => {
   // v0.8.1 and older looked at it with each request.

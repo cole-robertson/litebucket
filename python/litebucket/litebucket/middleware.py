@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import hashlib
 import hmac
+import http.client
 import json
 import os
+import socket
 import string
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any, Callable
 
 from . import (
@@ -60,6 +59,11 @@ FORWARD_SECRET_ENV_KEYS = (
     "SECRET_KEY_BASE",
 )
 COMMIT_NOTIFY_PATH = "/_litebucket/notify"
+BODY_IS_GONE = (
+    b"LiteBucket couldn't forward this request: its body was read before, or it isn't whole. Add WriteForwardingMiddleware after every middleware that "
+    b"reads the body, so that it gets the request first."
+)
+NO_ANSWER = b"The server that writes gave no answer. This may have been done or not, so look before you send it again."
 
 
 def _resolve_secret(explicit: str | None) -> str:
@@ -160,53 +164,44 @@ def _parse_ryw_cookie(secret: str, cookie_header: str | None, expected_prefix: s
     return None
 
 
-class _NoRedirects(urllib.request.HTTPRedirectHandler):
-    """The answer of the other server is the client's, also if it's a redirect."""
-
-    def redirect_request(self, *_: Any) -> None:
-        return None
-
-
-@functools.lru_cache(maxsize=1)
-def _opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(_NoRedirects)
-
-
-def _forward_address(origin: str, path: str, query: bytes) -> str | None:
-    """Where the request goes on the other server. None if the path doesn't begin with exactly one slash, or if it could be another server."""
+def _request_target(path: str, query: bytes) -> str | None:
+    """What is asked of the other server. None if the path doesn't begin with exactly one slash."""
     if path[:1] != "/" or path[1:2] in ("/", "\\") or any(ord(c) < 32 or ord(c) == 127 for c in path + query.decode("latin-1")):
         return None
-    address = origin + urllib.parse.quote(path, safe="/:@!$&'()*+,;=")  # the server has decoded it
-    if query:
-        address += "?" + urllib.parse.quote(query, safe=string.punctuation)
-    request = urllib.request.Request(address)
-    return address if f"{request.type}://{request.host}" == origin else None
+    target = urllib.parse.quote(path, safe="/:@!$&'()*+,;=")  # the server has decoded it
+    return f"{target}?{urllib.parse.quote(query, safe=string.punctuation)}" if query else target
+
+
+class _NotReached(Exception):
+    """There was no connection, so the other server can't have heard the request."""
 
 
 def _forward_http_sync(
-    url: str,
+    origin: str,
+    target: str,
     method: str,
     headers: dict[str, str],
     body: bytes,
     timeout: float,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
-    req = urllib.request.Request(url, data=body if body else None, headers=headers, method=method)
+    """The other server's answer as it is, also if it's a redirect or an error."""
+    where = urllib.parse.urlsplit(origin)
+    connection = (http.client.HTTPSConnection if where.scheme == "https" else http.client.HTTPConnection)(where.netloc, timeout=timeout)
     try:
-        with _opener().open(req, timeout=timeout) as resp:
-            status = resp.status
-            resp_headers = [
-                (k.lower().encode("latin-1"), v.encode("latin-1"))
-                for k, v in resp.getheaders()
-                if k.lower() not in HOP_BY_HOP
-            ]
-            return status, resp_headers, resp.read()
-    except urllib.error.HTTPError as err:
+        try:
+            connection.connect()
+        except OSError as error:
+            raise _NotReached from error
+        connection.request(method, target, body=body or None, headers=headers)
+        resp = connection.getresponse()
         resp_headers = [
             (k.lower().encode("latin-1"), v.encode("latin-1"))
-            for k, v in err.headers.items()
+            for k, v in resp.getheaders()
             if k.lower() not in HOP_BY_HOP
         ]
-        return err.code, resp_headers, err.read()
+        return resp.status, resp_headers, resp.read()
+    finally:
+        connection.close()
 
 
 class WriteForwardingMiddleware:
@@ -322,11 +317,14 @@ class WriteForwardingMiddleware:
 
         replay_body: bytes | None = None
         if owner_origin and owner_origin != self_origin:
-            target_url = _forward_address(owner_origin, path, scope.get("query_string", b""))
-            if target_url is None:
+            target = _request_target(path, scope.get("query_string", b""))
+            if target is None:
                 await _send_plain(send, 400, b"Invalid request path")
                 return
             replay_body = await _read_asgi_body(receive)
+            if len(replay_body) < int(headers_map.get("content-length") or 0):
+                await _send_plain(send, 500, BODY_IS_GONE)
+                return
             fwd_headers = {k: v for k, v in headers_map.items() if k not in HOP_BY_HOP and not k.startswith("x-litebucket-")}
             if self.secret:
                 fwd_headers["x-litebucket-forwarded"] = _sign_loop_token(self.secret, int(time.time()))
@@ -335,33 +333,38 @@ class WriteForwardingMiddleware:
 
             try:
                 status, resp_headers, resp_body = await asyncio.to_thread(
-                    _forward_http_sync,
-                    target_url,
-                    method,
-                    fwd_headers,
-                    replay_body,
-                    self.timeout_secs,
+                    _forward_http_sync, owner_origin, target, method, fwd_headers, replay_body, self.timeout_secs
                 )
-                if status not in (502, 503):
-                    tx_hdr = next((v.decode("latin-1") for k, v in resp_headers if k == b"x-litebucket-txid"), None)
-                    if tx_hdr and prefix:
-                        try:
-                            committed_tx = int(tx_hdr)
-                            if committed_tx > 0:
-                                await asyncio.to_thread(
-                                    catch_up_to_txid, prefix, committed_tx, self.ryw_max_wait_ms
-                                )
-                                if self.secret:
-                                    cookie = f"_lb_txid={_sign_ryw_cookie(self.secret, str(given), committed_tx)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax"
-                                    resp_headers.append((b"set-cookie", cookie.encode("latin-1")))
-                        except Exception:
-                            pass
-                    await send({"type": "http.response.start", "status": status, "headers": resp_headers})
-                    await send({"type": "http.response.body", "body": resp_body})
-                    return
-            except Exception:
-                # Primary unreachable -> invalidate cached owner & fail over locally with zero 502!
-                pass
+            except _NotReached:
+                status = 0  # so the write is done here
+            except Exception as error:
+                # The other server may have done the write, and only its answer is missing. Done here as well, it would be there twice.
+                status = 504 if isinstance(error, (TimeoutError, socket.timeout)) else 502
+                resp_headers, resp_body = [(b"content-type", b"text/plain")], NO_ANSWER
+                _say_once(
+                    f"no answer {status}",
+                    f"a forwarded write was answered with {status}, because {owner_origin} was reached and gave no whole answer ({type(error).__name__}). "
+                    "The write may have been done there, so it isn't done again. This is only said once.",
+                )
+                if prefix:
+                    invalidate_cached_owner(prefix)
+            if status:
+                tx_hdr = next((v.decode("latin-1") for k, v in resp_headers if k == b"x-litebucket-txid"), None)
+                if tx_hdr and prefix:
+                    try:
+                        committed_tx = int(tx_hdr)
+                        if committed_tx > 0:
+                            await asyncio.to_thread(
+                                catch_up_to_txid, prefix, committed_tx, self.ryw_max_wait_ms
+                            )
+                            if self.secret:
+                                cookie = f"_lb_txid={_sign_ryw_cookie(self.secret, str(given), committed_tx)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax"
+                                resp_headers.append((b"set-cookie", cookie.encode("latin-1")))
+                    except Exception:
+                        pass
+                await send({"type": "http.response.start", "status": status, "headers": resp_headers})
+                await send({"type": "http.response.body", "body": resp_body})
+                return
             if prefix:
                 invalidate_cached_owner(prefix)
 
@@ -376,7 +379,7 @@ class WriteForwardingMiddleware:
             if not body_sent:
                 body_sent = True
                 return {"type": "http.request", "body": replay_body, "more_body": False}
-            return {"type": "http.request", "body": b"", "more_body": False}
+            return await receive()  # whether the client is still there. Django asks at once, and stops at any other answer
 
         async def wrapped_send(message: dict[str, Any]) -> None:
             if message.get("type") == "http.response.start" and prefix:

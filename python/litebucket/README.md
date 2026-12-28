@@ -114,6 +114,8 @@ app = FastAPI()
 app.add_middleware(WriteForwardingMiddleware, prefix="myapp/primary")
 ```
 
+If the other server was reached but its answer is missing, the client gets a 502, or a 504 after `timeout_secs` (15 by default), because the write may already be done. **`timeout_secs` has to be longer than your app's slowest write.** Add this middleware after every other one that reads the body, so that it gets each request first.
+
 ## Persistent Disk Mode (Gear 1 WAL Replicator)
 
 The replicator runs in a small process of its own, `litebucket-worker`, and ends with your app. It never opens your database inside your app's process, because SQLite's locks would not survive that. If it dies, it is started again, and the status counts that in `worker_restarts`.

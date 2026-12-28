@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+import { Readable } from 'node:stream';
 import {
   librarysName,
   same,
@@ -52,6 +55,7 @@ const FORWARD_SECRET_ENV_KEYS = [
   'SECRET_KEY_BASE',
 ];
 export const COMMIT_NOTIFY_PATH = '/_litebucket/notify';
+const NO_ANSWER = 'The server that writes gave no answer. This may have been done or not, so look before you send it again.';
 
 function resolveForwardSecret(explicit) {
   if (explicit && String(explicit).trim()) return String(explicit).trim();
@@ -184,19 +188,79 @@ function notified(prefix, txid) {
 /** Our own headers are only said by us. A client's could name another server as the one that wants to hear of commits. */
 const notPassedOn = (header) => HOP_BY_HOP.has(header.toLowerCase()) || header.toLowerCase().startsWith('x-litebucket-');
 
-/** Where the request goes on the other server. Null if the path doesn't begin with exactly one slash, or if it could be another server. */
-function forwardAddress(origin, path) {
-  if (!/^\/(?![/\\])/.test(path) || /[\u0000-\u001f\u007f]/.test(path)) return null;
-  const address = new URL(origin + path);
-  return address.origin === origin ? address : null;
+const lengthOf = (length) => (length ? { 'content-length': String(length) } : {});
+/** Somebody has read the body before us. If nobody is there, that's no harm: the app here has what they made of it, such as `req.body`. */
+const GONE = Symbol('gone');
+const BODY_IS_GONE =
+  "LiteBucket couldn't forward this request: its body was read before. Put LiteBucket's middleware in front of express.json() and " +
+  'everything else that reads a body, or keep the body in req.rawBody.';
+
+/** What may be asked of the other server: a path that begins with exactly one slash. */
+const isPath = (path) => /^\/(?![/\\])/.test(path) && !/[\u0000-\u001f\u007f]/.test(path);
+
+/**
+ * The other server's answer as it is, also if it's a redirect or an error. `null` if there was no connection. Then nobody has asked for
+ * the `body`, so the app here can read it itself.
+ */
+function ask(origin, path, { method, headers, body }, timeoutMs) {
+  return new Promise((done, fail) => {
+    const secure = origin.startsWith('https:');
+    let isConnected = false;
+    let timer;
+    const wait = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => request.destroy(Object.assign(new Error('no answer in time'), { isLate: true })), timeoutMs);
+    };
+    const request = (secure ? https : http).request(origin, { path, method, headers, agent: false }, async (res) => {
+      try {
+        const parts = [];
+        for await (const part of res) parts.push(part);
+        const outHeaders = new Headers();
+        for (let i = 0; i < res.rawHeaders.length; i += 2) {
+          if (!HOP_BY_HOP.has(res.rawHeaders[i].toLowerCase())) outHeaders.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
+        }
+        done({ status: res.statusCode, headers: outHeaders, body: Buffer.concat(parts) });
+      } catch (error) {
+        fail(error);
+      }
+    });
+    request.on('close', () => clearTimeout(timer));
+    request.on('error', (error) => (isConnected ? fail(error) : done(null)));
+    request.on('socket', (socket) => socket.once(secure ? 'secureConnect' : 'connect', () => {
+      isConnected = true;
+      clearTimeout(timer); // a large upload may take its time
+      request.once('finish', wait);
+      const stream = body();
+      if (stream === GONE) return request.destroy(Object.assign(new Error('its body was read before'), { isGone: true }));
+      if (!stream) return request.end();
+      stream.once('error', (error) => request.destroy(error));
+      stream.once('close', () => stream.readableEnded || request.destroy(new Error('the client is gone')));
+      stream.pipe(request);
+    }));
+    wait();
+  });
 }
 
-/** The headers of the other server's answer. `fetch` has unpacked its body. */
-function answered({ headers }) {
-  const out = new Headers(headers);
-  for (const name of HOP_BY_HOP) out.delete(name);
-  if (/^[\s,]*(x-gzip|gzip|deflate|br)\b/i.test(out.get('content-encoding') ?? '')) out.delete('content-encoding');
-  return out;
+/**
+ * `null` if the other server wasn't reached, so the write is done here. After any other error, it may have done the write, and only its
+ * answer is missing. Done here as well, it would be there twice, so the client gets a 504 if there was no answer in time, or else a 502.
+ */
+async function answerOf(origin, path, request, timeoutMs, prefix) {
+  let answer = { status: 502, headers: new Headers({ 'content-type': 'text/plain' }), body: Buffer.from(NO_ANSWER) };
+  try {
+    answer = await ask(origin, path, request, timeoutMs);
+    if (answer) return answer;
+  } catch (error) {
+    if (error?.isGone) return { ...answer, status: 500, body: Buffer.from(BODY_IS_GONE) };
+    if (error?.isLate) answer.status = 504;
+    sayOnce(
+      `no answer ${answer.status}`,
+      `a forwarded write was answered with ${answer.status}, because ${origin} was reached and gave no whole answer (${error?.code ?? error?.message}). ` +
+        "The write may have been done there, so it isn't done again. This is only said once."
+    );
+  }
+  if (prefix) invalidateCachedOwner(prefix);
+  return answer;
 }
 
 /** A fixed name that is refused stops at the start, unless the app looks up the owner itself. The app can change it later, so nothing is kept. */
@@ -231,7 +295,7 @@ const leftOut = (name, { ownerResolver }, reads) => name === undefined && (reads
 /**
  * Create an Express / Connect / raw Node `http` middleware providing transparent horizontal
  * write forwarding, HMAC-signed `_lb_txid` read-your-writes cookies, `POST /_litebucket/notify`
- * standby invalidation, and zero-502 failover on leader crash.
+ * standby invalidation, and running a write here if the other server can't be reached.
  *
  * @param {object} [options]
  * @param {string | ((req: any) => string)} [options.prefix]
@@ -349,16 +413,17 @@ export function createWriteForwardingMiddleware(options = {}) {
       : null;
 
     if (ownerOrigin && ownerOrigin !== selfOrigin) {
-      const address = forwardAddress(ownerOrigin, String(req.url));
-      if (!address) {
+      const path = String(req.url);
+      if (!isPath(path)) {
         res.statusCode = 400;
         res.end('Invalid request path');
         return false;
       }
-      const chunks = [];
-      for await (const c of req) chunks.push(c);
-      const bodyBuf = Buffer.concat(chunks);
-      const headers = {};
+      // Something in front of us may have read it, such as `express.json()`. Then only a copy helps.
+      const copy = req.rawBody === undefined ? null : Buffer.from(req.rawBody);
+      const isGone = !copy && (req.readableDidRead || (req.readableEnded && Number(req.headers['content-length']) > 0));
+      const body = () => (isGone ? GONE : copy ? Readable.from([copy]) : req);
+      const headers = lengthOf(copy ? copy.length : req.headers['content-length']);
       for (const [k, v] of Object.entries(req.headers)) {
         if (notPassedOn(k) || v === undefined) continue;
         headers[k] = Array.isArray(v) ? v.join(', ') : String(v);
@@ -370,47 +435,33 @@ export function createWriteForwardingMiddleware(options = {}) {
         headers['x-litebucket-peer'] = selfOrigin;
       }
 
-      try {
-        const upstream = await fetch(address, {
-          method,
-          headers,
-          body: bodyBuf.length > 0 ? bodyBuf : undefined,
-          redirect: 'manual',
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-        if (upstream.status !== 502 && upstream.status !== 503) {
-          const respBuf = Buffer.from(await upstream.arrayBuffer());
-          res.statusCode = upstream.status;
-          const outHeaders = answered(upstream);
-          outHeaders.forEach((val, key) => key !== 'set-cookie' && res.setHeader(key, val));
-          if (outHeaders.has('set-cookie')) res.setHeader('set-cookie', outHeaders.getSetCookie());
-          // Sync local standby immediately if Primary stamped `X-LiteBucket-Txid`
-          const committedTxid = Number(upstream.headers.get('x-litebucket-txid') || 0);
-          if (committedTxid > 0 && prefix) {
+      const answer = await answerOf(ownerOrigin, path, { method, headers, body }, timeoutMs, prefix);
+      if (answer) {
+        res.statusCode = answer.status;
+        answer.headers.forEach((val, key) => key !== 'set-cookie' && res.setHeader(key, val));
+        if (answer.headers.has('set-cookie')) res.setHeader('set-cookie', answer.headers.getSetCookie());
+        // Sync local standby immediately if Primary stamped `X-LiteBucket-Txid`
+        const committedTxid = Number(answer.headers.get('x-litebucket-txid') || 0);
+        if (committedTxid > 0 && prefix) {
+          try {
+            catchUpToTxid(prefix, committedTxid, rywMaxWaitMs);
+          } catch {
             try {
-              catchUpToTxid(prefix, committedTxid, rywMaxWaitMs);
+              catchUpPrefix(prefix);
             } catch {
-              try {
-                catchUpPrefix(prefix);
-              } catch {
-                // ignore
-              }
-            }
-            if (secret) {
-              const cookie = `_lb_txid=${signRywCookie(secret, String(given), committedTxid)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax`;
-              res.appendHeader
-                ? res.appendHeader('set-cookie', cookie)
-                : res.setHeader('set-cookie', cookie);
+              // ignore
             }
           }
-          res.end(respBuf);
-          return false;
+          if (secret) {
+            const cookie = `_lb_txid=${signRywCookie(secret, String(given), committedTxid)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax`;
+            res.appendHeader
+              ? res.appendHeader('set-cookie', cookie)
+              : res.setHeader('set-cookie', cookie);
+          }
         }
-      } catch {
-        // Primary died or unreachable -> invalidate cached owner and execute locally (zero-502 failover)!
+        res.end(answer.body);
+        return false;
       }
-      if (prefix) invalidateCachedOwner(prefix);
-      req.rawBody = bodyBuf;
     }
 
     // 4. Local write execution (we are Primary or just failed over): stamp TXID header + RYW cookie + push notify
@@ -486,12 +537,12 @@ export function createFetchWriteForwarding(handler, options = {}) {
       ? validatePeerOrigin(process.env.LITEBUCKET_ADVERTISE_ADDR)
       : null;
 
-    let bufferedBody = null;
     if (ownerOrigin && ownerOrigin !== selfOrigin) {
-      const address = forwardAddress(ownerOrigin, url.pathname + url.search);
-      if (!address) return new Response('Invalid request path', { status: 400 });
-      bufferedBody = await request.arrayBuffer();
-      const fwdHeaders = new Headers();
+      const path = url.pathname + url.search;
+      if (!isPath(path)) return new Response('Invalid request path', { status: 400 });
+      const isGone = request.bodyUsed || (!request.body && Number(request.headers.get('content-length')) > 0);
+      const body = () => (isGone ? GONE : request.body && Readable.fromWeb(request.body));
+      const fwdHeaders = new Headers(lengthOf(request.headers.get('content-length')));
       request.headers.forEach((v, k) => {
         if (!notPassedOn(k)) fwdHeaders.set(k, v);
       });
@@ -500,52 +551,29 @@ export function createFetchWriteForwarding(handler, options = {}) {
       }
       if (selfOrigin) fwdHeaders.set('x-litebucket-peer', selfOrigin);
 
-      try {
-        const upstream = await fetch(address, {
-          method,
-          headers: fwdHeaders,
-          body: bufferedBody.byteLength > 0 ? bufferedBody : undefined,
-          redirect: 'manual',
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-        if (upstream.status !== 502 && upstream.status !== 503) {
-          const outHeaders = answered(upstream);
-          const committedTxid = Number(upstream.headers.get('x-litebucket-txid') || 0);
-          if (committedTxid > 0 && prefix) {
-            try {
-              catchUpToTxid(prefix, committedTxid, rywMaxWaitMs);
-            } catch {
-              // ignore
-            }
-            if (secret) {
-              outHeaders.append(
-                'set-cookie',
-                `_lb_txid=${signRywCookie(secret, String(given), committedTxid)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax`
-              );
-            }
+      const answer = await answerOf(ownerOrigin, path, { method, headers: Object.fromEntries(fwdHeaders), body }, timeoutMs, prefix);
+      if (answer) {
+        const committedTxid = Number(answer.headers.get('x-litebucket-txid') || 0);
+        if (committedTxid > 0 && prefix) {
+          try {
+            catchUpToTxid(prefix, committedTxid, rywMaxWaitMs);
+          } catch {
+            // ignore
           }
-          return new Response(upstream.body && (await upstream.arrayBuffer()), { // a 204 can't have one, not even an empty one
-            status: upstream.status,
-            headers: outHeaders,
-          });
+          if (secret) {
+            answer.headers.append(
+              'set-cookie',
+              `_lb_txid=${signRywCookie(secret, String(given), committedTxid)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax`
+            );
+          }
         }
-      } catch {
-        // failover locally
+        const body = answer.body.length > 0 ? answer.body : null; // a 204 can't have one, not even an empty one
+        return new Response(body, { status: answer.status, headers: answer.headers });
       }
-      if (prefix) invalidateCachedOwner(prefix);
     }
 
-    const reqForLocal =
-      bufferedBody !== null
-        ? new Request(request.url, {
-            method,
-            headers: request.headers,
-            body: bufferedBody.byteLength > 0 ? bufferedBody : undefined,
-          })
-        : request;
-
     const txBefore = prefix ? effectiveTxid(prefix) : 0;
-    const response = await handler(reqForLocal, ...rest);
+    const response = await handler(request, ...rest);
     if (prefix) {
       const txAfter = effectiveTxid(prefix);
       if (txAfter > txBefore) {

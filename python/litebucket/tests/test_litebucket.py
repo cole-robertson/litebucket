@@ -466,6 +466,14 @@ print(",".join(row[0] for row in conn.execute("SELECT v FROM t ORDER BY v")))
                 pconn.commit()
                 tx = litebucket.effective_txid(prefix)
                 pconn.close()
+                if payload["text"] == "too slow":
+                    time.sleep(2.5)
+                if payload["text"] == "dies while it answers":
+                    self.send_response(201)
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    self.wfile.write(b"half")
+                    return
                 resp = json.dumps({"writtenBy": "primary"}).encode("utf-8")
                 self.send_response(201)
                 self.send_header("Content-Type", "application/json")
@@ -500,6 +508,7 @@ print(",".join(row[0] for row in conn.execute("SELECT v FROM t ORDER BY v")))
             prefix=prefix,
             forward_secret="py-cluster-secret",
             owner_resolver=lambda _: owner_box[0],
+            timeout_secs=1.5,
         )
 
         async def run_asgi(method: str, path: str, body: bytes = b"", headers: list | None = None):
@@ -534,7 +543,17 @@ print(",".join(row[0] for row in conn.execute("SELECT v FROM t ORDER BY v")))
         self.assertEqual(st2, 200)
         self.assertEqual(json.loads(b2)["count"], 1)
 
-        # 3. Shut down Primary -> next POST fails over to Standby locally with zero 502!
+        # 3. The Primary has written, but its answer is missing. Written here as well, the row would be there twice.
+        for text, error in (("too slow", 504), ("dies while it answers", 502)):
+            status, _, body = asyncio.run(run_asgi("POST", "/notes", json.dumps({"text": text}).encode()))
+            self.assertEqual((status, b"may have been done" in body), (error, True), text)
+            litebucket.catch_up_prefix(prefix)
+            rows = db.execute("SELECT count(*) FROM notes WHERE text = ?", (text,)).fetchone()[0]
+            self.assertEqual(rows, 1, text)
+        db.execute("DELETE FROM notes WHERE id > 1")
+        db.commit()
+
+        # 4. Shut down Primary -> it can't be reached, so the next POST is done on the Standby
         primary_srv.shutdown()
         primary_srv.server_close()
         st3, _, b3 = asyncio.run(run_asgi("POST", "/notes", json.dumps({"text": "after-failover"}).encode()))
