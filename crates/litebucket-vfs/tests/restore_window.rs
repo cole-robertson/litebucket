@@ -1245,9 +1245,13 @@ fn rekey_envelope_says_how_to_read_what_a_replicator_has_mixed() {
     replicate(&other, 5..8);
     let added: Vec<_> = other.objects.lock().iter().filter(|(k, _)| !s.objects.lock().contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     s.objects.lock().extend(added);
+    // `app/ltx/b` is another database, and has come further.
+    let newest = *s.frames("app").last().unwrap();
+    s.put_object("app/ltx/b/ltx/00000000000000ff.ltx", b"not of app".to_vec()).unwrap();
     let before = s.objects.lock().clone();
     let e = rekey_envelope_with_store(s.clone(), "app", key(1), key(2), None).unwrap_err().to_string();
     assert!(*s.objects.lock() == before);
+    assert!(e.contains(&format!("--txid {newest} ")), "{e}");
     assert_eq!(what_it_says_gives(&s, &e), digest(&c));
     std::fs::remove_file(&file).unwrap();
 }

@@ -30,6 +30,7 @@ use crate::ltx::{
     encode_ltx_entries_with_key, encode_ltx_with_key, page_checksum, verify_full_ltx,
 };
 use crate::local_snapshot::main_file;
+use crate::ops::{list_own_files, list_own_files_after, name_in_bucket, own_files_and_others};
 use crate::restore_base::{self, Runs};
 use crate::wal_replicator::normalize_page1_for_vfs;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
@@ -189,7 +190,7 @@ pub const DEFAULT_HOTLIST_MAX_PAGES: usize = 16_384;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotManifest {
     pub snapshot_txid: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::ops::names_in_json::one")]
     pub snapshot_key: String,
     pub page_size: u32,
     pub commit_pages: u32,
@@ -220,14 +221,14 @@ pub struct SnapshotManifest {
     /// LZ4-compressed (and AES-256-GCM encrypted when encryption is active) bundle of Page 1,
     /// B-tree interior pages, and hot pages (up to 256 KiB compressed) so cold boots on
     /// 10 MB – 10 GB DBs hydrate the entire B-tree spine in ONE single GET!
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::ops::names_in_json::maybe")]
     pub boot_pack_key: Option<String>,
     /// Ancestor prefixes for instant 1-PUT virtual CoW branches (Neon-style branching).
     /// Chunks or boot packs under `{parent}/snapshots/` are immutable shared parent objects:
     /// reads fetch them with zero copies, compaction rewrites only dirty chunks under this
     /// branch's own prefix, and parent Phase 3 GC preserves any chunk pinned under
     /// `{parent}/branches/*.json`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::ops::names_in_json::many")]
     pub parent_prefixes: Vec<String>,
     /// Optional wall-clock expiration timestamp (Unix epoch ms) for ephemeral PR preview or
     /// AI agent sandbox branches (`litebucket branch --ttl 24h` + `litebucket gc-branches`).
@@ -338,6 +339,7 @@ pub(crate) fn new_life() -> Option<u64> {
 pub(crate) struct BranchPinRecord {
     pub branch_prefix: String,
     pub manifest_txid: u64,
+    #[serde(deserialize_with = "crate::ops::names_in_json::many")]
     pub pinned_keys: Vec<String>,
     pub created_at_ms: i64,
     /// Optional wall-clock expiration timestamp (Unix epoch ms) mirrored from the branch manifest.
@@ -1240,6 +1242,9 @@ pub struct S3VfsOptions {
     /// Optional historical base `SnapshotManifest` override (e.g. a branch pin's `fork_manifest`)
     /// used when opening a PITR `pin_txid` older than the live `{prefix}/manifest.json`.
     pub base_manifest_override: Option<SnapshotManifest>,
+    /// Takes a commit that holds every page, although commits before it are missing. For `pull` of a certain commit.
+    #[doc(hidden)]
+    pub behind_a_gap: bool,
     /// If `true`, refreshes LTX metadata from S3 automatically whenever SQLite takes a SHARED lock.
     pub auto_refresh_on_lock: bool,
     /// Minimum milliseconds between automatic `xLock(SHARED)` refreshes (0 = every lock).
@@ -1327,6 +1332,7 @@ impl S3VfsOptions {
             cache_pages: 1024,
             pin_txid: None,
             base_manifest_override: None,
+            behind_a_gap: false,
             auto_refresh_on_lock: false,
             refresh_interval_ms: 0,
             sync_mode: SyncMode::Strict,
@@ -1393,7 +1399,8 @@ pub fn s3_prefix_exists_and_prefetch(
     bucket: &str,
     prefix: &str,
 ) -> Result<bool, VfsError> {
-    let trimmed = prefix.trim_matches('/');
+    let trimmed = name_in_bucket(prefix);
+    let trimmed = trimmed.trim_matches('/');
     if trimmed.is_empty() {
         return Ok(false);
     }
@@ -1425,7 +1432,7 @@ pub fn s3_prefix_exists_and_prefetch(
         Err(e) => return Err(VfsError::S3(e)),
     };
     let ltx_objects = list_res?;
-    if manifest_obj.is_none() && ltx_objects.is_empty() {
+    if manifest_obj.is_none() && own_files_and_others(&ltx_prefix, ltx_objects.clone())?.0.is_empty() {
         return Ok(false);
     }
 
@@ -1452,7 +1459,8 @@ pub fn s3_prefix_exists_and_prefetch(
 
 /// Remove any stashed existence/list prefetch entries for `prefix` (called on tenant shred/delete).
 pub fn invalidate_prefetched_prefix(prefix: &str) {
-    let trimmed = prefix.trim_matches('/');
+    let trimmed = name_in_bucket(prefix);
+    let trimmed = trimmed.trim_matches('/');
     if trimmed.is_empty() {
         return;
     }
@@ -1779,6 +1787,7 @@ struct DbInner {
     page_size: usize,
     pin_txid: Option<u64>,
     base_manifest_override: Option<SnapshotManifest>,
+    behind_a_gap: bool,
     auto_refresh_on_lock: bool,
     refresh_interval_ms: u64,
     last_refresh: Option<Instant>,
@@ -2354,7 +2363,10 @@ impl DbInner {
         let before = LoadedIndex::take(self);
         let had_prior_state = before.current_txid > 0 || before.commit_pages > 0;
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.load_index_retrying(had_prior_state)
+            if self.load_index_retrying(had_prior_state)? {
+                self.stop_if_mixed()?;
+            }
+            Ok(())
         }));
         if matches!(res, Ok(Ok(()))) {
             // Anything fetched before this reload is older than it.
@@ -2373,7 +2385,7 @@ impl DbInner {
 
     /// Starts over when a cleanup deleted commits it was about to read. A compaction publishes its
     /// manifest before it deletes anything, so if that is still the same one, they are really gone.
-    fn load_index_retrying(&mut self, had_prior_state: bool) -> Result<(), VfsError> {
+    fn load_index_retrying(&mut self, had_prior_state: bool) -> Result<bool, VfsError> {
         let mut tried = None;
         let mut newer = None;
         for _ in 0..8 {
@@ -2385,7 +2397,7 @@ impl DbInner {
                     warn!(prefix = %self.prefix, %gone, "history moved while loading; starting over");
                     tried = Some(self.last_manifest_etag.clone());
                 }
-                res => return res.map_err(|e| self.no_such_point(e)),
+                res => return res.map_err(|e| with_the_one_below(&self.s3, &self.ltx_prefix(), self.no_such_point(e))),
             }
         }
         self.load_index(had_prior_state, &mut newer).map_err(|e| self.no_such_point(e))
@@ -2416,7 +2428,9 @@ impl DbInner {
     /// have freed numbers in between, and the listing has a rejected upload under one of them. Whoever deletes commits has
     /// published a manifest with them first: so one from after the listing tells which of the listed ones still count.
     /// If there is a newer one, this fails and leaves it in `newer`, with the listing. That is all the next try needs.
-    fn load_index(&mut self, had_prior_state: bool, newer: &mut Option<Wave1>) -> Result<(), VfsError> {
+    ///
+    /// `true`: this is the first load, v0.8.3 or older has written the newest commit, and others lie below. See [`Self::stop_if_mixed`].
+    fn load_index(&mut self, had_prior_state: bool, newer: &mut Option<Wave1>) -> Result<bool, VfsError> {
         let unsaved_key = self.has_unsaved_key();
         self.page_index = PageIndex::new(self.page_size);
         self.last_committed_change_counter = None;
@@ -2570,7 +2584,7 @@ impl DbInner {
             usable_manifest = Some(ov.clone());
         }
 
-        let mut objects = list_res?;
+        let (mut objects, others) = own_files_and_others(&ltx_prefix, list_res?)?;
         objects.sort_by(|a, b| a.key.cmp(&b.key));
         let newest_txid = objects.last().and_then(|o| parse_txid_from_key(&o.key)).unwrap_or(0).max(live_txid);
 
@@ -2687,7 +2701,8 @@ impl DbInner {
         // The commits after the snapshot, as they were listed. A newer manifest needs no others.
         let not_commits = items_to_fetch.len();
         let mut listed = Vec::new();
-        let listing: Vec<_> = objects.iter().filter(|obj| parse_txid_from_key(&obj.key) > Some(base_txid)).cloned().collect();
+        let commits = objects.iter().filter(|obj| parse_txid_from_key(&obj.key) > Some(base_txid));
+        let listing: Vec<_> = commits.chain(others.first()).cloned().collect();
         let mut merged_later: Vec<String> = Vec::new();
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for obj in objects {
@@ -2727,6 +2742,7 @@ impl DbInner {
         // 1-RTT `boot_pack` concurrently (plus `write_lock.json` if Wave 1 came from prefetch and
         // write-forwarding is active).
         let mut boot_pack_raw: Option<(bytes::Bytes, u32, u64)> = None;
+        let mut newest: Option<LtxHeader> = None;
         if !items_to_fetch.is_empty() || boot_pack_to_fetch.is_some() {
             let need_lock_w2 = want_write_lock && !fetched_write_lock;
             let fetched = if self.s3.supports_parallel_io()
@@ -2796,6 +2812,7 @@ impl DbInner {
                 *newer = Wave1::after(used_manifest.as_ref(), manifest, listing);
                 return Err(S3Error::NotFound("commits that a cleanup has deleted".into()).into());
             }
+            newest = fetched.iter().map(|f| f.0).max_by_key(|hdr| hdr.max_txid);
             let keys = items_to_fetch.iter().map(|(key, _)| key.as_str());
             let later = fetch_ltx_headers_batch(&self.s3, &merged_later)?;
             if let (Some(pin), Some(next), true) = (self.pin_txid, next_snapshot, usable_manifest.is_none()) {
@@ -2829,7 +2846,14 @@ impl DbInner {
                 if states[idx] == FrameState::Damaged {
                     damaged = Some((hdr.min_txid, hdr.max_txid));
                 }
-                check_follows(key, &hdr, self.current_txid)?;
+                if let Err(gap) = check_follows(key, &hdr, self.current_txid) {
+                    // Only `pull` of a certain commit gets it. An app stops, see `with_the_one_below`. So do `diff`, `merge` and
+                    // overlays: they name the newest commit without being asked for one.
+                    if !self.behind_a_gap || !hdr.holds_every_page() {
+                        return Err(gap);
+                    }
+                    say_that_some_are_missing(&self.prefix, self.current_txid + 1, hdr.min_txid);
+                }
                 if hdr.is_chunk_commit() {
                     let body = match inline_body {
                         Some(b) => b,
@@ -2993,6 +3017,46 @@ impl DbInner {
         self.fenced = false;
         self.last_refresh = Some(Instant::now());
         self.sync_fast_read();
+        if others.is_empty() || had_prior_state || self.pin_txid.is_some() {
+            return Ok(false);
+        }
+        let pieces = usable_manifest.iter().flat_map(|m| &m.chunks);
+        if let (None, Some(piece)) = (&newest, pieces.max_by_key(|piece| txid_in_name(&piece.key))) {
+            newest = Some(fetch_ltx_header_only_store(self.s3.as_ref(), &piece.key)?);
+        }
+        Ok(newest.is_some_and(|newest| newest.can_be_mixed()))
+    }
+
+    /// Up to v0.8.3, somebody who wrote to this database also had the pages of one below its `ltx/`, see [`Mix`]. No number tells, but
+    /// most of the time SQLite finds pages that don't fit. That means reading all of them, so nobody waits for it for long, and once
+    /// this version has written a commit, nobody asks again.
+    fn stop_if_mixed(&self) -> Result<(), VfsError> {
+        static SOUND: PerProcess<Mutex<HashMap<(String, String), u64>>> = PerProcess::new();
+        let name = (self.s3_bucket.clone(), self.prefix.clone());
+        let sound = SOUND.get_or_init(Default::default);
+        if sound.lock().get(&name) == Some(&self.current_txid) {
+            return Ok(());
+        }
+        let Some(mix) = Mix::up_to(&self.s3, &self.ltx_prefix(), self.current_txid, self.current_txid)? else { return Ok(()) };
+        let mut opts = S3VfsOptions::new(self.prefix.as_str());
+        opts.pin_txid = Some(self.current_txid);
+        opts.encryption_key = self.kek_encryption_key.clone();
+        opts.allow_plaintext_read = self.allow_plaintext_read;
+        opts.shared_ram_cache = Some(crate::cache::SharedRamCache::global().clone());
+        let mut db = S3SqliteDb::open_with_store(Arc::clone(&self.s3), opts)?;
+        let what = match is_sound(&mut db.conn, LOOK_FOR_A_MIX) {
+            Ok(None) => format!("SQLite finds nothing wrong in {}, but look at its rows", mix.name()),
+            Ok(Some(why)) => format!("{0} can be damaged, and this check of it stopped ({why}). `litebucket verify --prefix {0}` checks all of it", mix.name()),
+            Err(found) => {
+                let why = with_the_way_back(&self.s3, &self.prefix, self.current_txid, found);
+                say_once_per_process(&why);
+                return Err(VfsError::S3(S3Error::Config(why)));
+            }
+        };
+        if !self.s3_bucket.is_empty() {
+            sound.lock().insert(name, self.current_txid);
+        }
+        say_on_stderr(&mix.way_back(&what), Instant::now() + STDERR_WAIT);
         Ok(())
     }
 
@@ -3038,9 +3102,7 @@ impl DbInner {
         let old_txid = self.current_txid;
         let ltx_prefix = self.ltx_prefix();
         let start_after = self.current_txid.checked_sub(1).map(|before| self.ltx_key(before));
-        let objects = self
-            .s3
-            .list_prefix_after(&ltx_prefix, start_after.as_deref())?;
+        let objects = list_own_files_after(self.s3.as_ref(), &ltx_prefix, start_after.as_deref())?;
 
         let mut items: Vec<(String, Option<u64>)> = Vec::new();
         let mut listed = Vec::new();
@@ -5692,12 +5754,23 @@ fn gc_and_rollup_ltx_history_with_config(
                 effective_cutoff = 0;
             }
         }
+        match crate::ops::held_from_elsewhere(s3, prefix_root) {
+            // Whoever replaces the whole database doesn't wait for a branch that is just being made of the old one.
+            Ok(held) => {
+                let held = held.into_iter().filter(|(branch, _)| !branch.is_empty() || !rollup.another_database);
+                pinned_branch_snap_keys.extend(held.flat_map(|(_, keys)| keys));
+            }
+            Err(_) => {
+                safe_to_delete_orphans = false;
+                effective_cutoff = 0;
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
     // Phase 1: O(log N) Time-Based PITR Expiration GC
     // -------------------------------------------------------------------------
-    let mut ltx_objs = s3.list_prefix(ltx_prefix)?;
+    let mut ltx_objs = list_own_files(s3.as_ref(), ltx_prefix)?;
     ltx_objs.sort_by(|a, b| a.key.cmp(&b.key));
 
     let mut eligible: Vec<(u64, LtxLevel, String)> = Vec::new();
@@ -5793,7 +5866,7 @@ fn gc_and_rollup_ltx_history_with_config(
         }
     };
 
-    let snap_objs = s3.list_prefix(snapshots_prefix)?;
+    let snap_objs = list_own_files(s3.as_ref(), snapshots_prefix)?;
     let prefix_slash = snapshots_prefix.strip_suffix("snapshots/").unwrap_or_default();
     let whole = || match eligible.first().or(protected.first()) {
         Some((_, _, key)) => Ok(fetch_ltx_header_only_store(s3.as_ref(), key)?.min_txid <= 1),
@@ -7280,12 +7353,11 @@ fn build_chunked_manifest_and_upload(
         None
     };
 
-    let own_snaps = format!("{prefix_slash}snapshots/");
     let mut parent_prefixes: Vec<String> = Vec::new();
+    // `db-snapshots` and `prod/snapshots/x` are databases, too. The second one can be the parent of `prod`.
     let mut record_parent = |key: &str| {
-        if !key.is_empty()
-            && !key.starts_with(&own_snaps)
-            && let Some((owner_ps, _)) = key.split_once("snapshots/")
+        if let Some((owner_ps, _)) = key.rsplit_once("snapshots/")
+            && owner_ps != prefix_slash
         {
             let p = owner_ps.trim_end_matches('/');
             if !p.is_empty() && !parent_prefixes.iter().any(|x| x == p) {
@@ -8697,7 +8769,7 @@ fn nothing_there(s3: &dyn BlockingObjectStore, ps: &str) -> Result<Option<String
         Err(S3Error::NotFound(_)) => None,
         Err(e) => return Err(VfsError::S3(e)),
     };
-    if !s3.list_prefix(&format!("{ps}ltx/"))?.is_empty() {
+    if !list_own_files(s3, &format!("{ps}ltx/"))?.is_empty() {
         return Err(VfsError::Fenced);
     }
     Ok(empty_manifest)
@@ -8788,10 +8860,10 @@ impl ReplacedDb {
             Err(S3Error::NotFound(_)) => {}
             Err(e) => return Err(VfsError::S3(e)),
         }
-        for o in s3.list_prefix(&format!("{ps}ltx/"))? {
+        for o in list_own_files(s3.as_ref(), &format!("{ps}ltx/"))? {
             head_txid = head_txid.max(parse_txid_from_key(&o.key).unwrap_or(0));
         }
-        let mut unpublished = s3.list_prefix(&format!("{ps}snapshots/"))?;
+        let mut unpublished = list_own_files(s3.as_ref(), &format!("{ps}snapshots/"))?;
         unpublished.retain(|o| parse_txid_from_key(&o.key).is_some_and(|t| t > head_txid));
         let unpublished = unpublished.into_iter().map(|o| o.key).collect();
         Ok(Self { head_txid, key, data_key, unpublished })
@@ -8887,6 +8959,9 @@ impl ReplacedDb {
                     let branch: BranchPinRecord = serde_json::from_slice(&s3.get_object(&marker.key)?.body)
                         .map_err(|e| VfsError::S3(S3Error::Config(format!("{}: {e}", marker.key))))?;
                     old.retain(|key| !branch.pinned_keys.contains(key));
+                }
+                for held in crate::ops::held_from_elsewhere(s3, ps)?.into_values() {
+                    old.retain(|key| !held.contains(key));
                 }
             }
             delete_keys_batch(s3.as_ref(), &old, true)
@@ -9117,6 +9192,7 @@ fn pull_file(
     let (given_path, out_path) = (out_path, &crate::real_path(out_path));
     let mut opts = S3VfsOptions::new(prefix);
     opts.pin_txid = pin_txid;
+    opts.behind_a_gap = pin_txid.is_some();
     opts.readahead_pages = 64;
     opts.warmup_mode = WarmupMode::Off;
     opts.disk_cache_bytes = 0;
@@ -9361,6 +9437,7 @@ fn pull_file(
     let found = open_local_sqlite(&tmp_path)
         .and_then(|c| c.query_row("PRAGMA integrity_check;", [], |r| r.get::<_, String>(0)))
         .unwrap_or_else(|e| e.to_string());
+    let found = with_the_way_back(&s3, prefix, txid, found);
     if refuse_damaged && found != "ok" {
         let (path, before) = (out_path.display(), txid.saturating_sub(1));
         // It may be the only copy left. Always the same name, as we may be started again and again.
@@ -9550,7 +9627,8 @@ pub fn verify_prefix_streaming_with_store(
                 "'{prefix}' moved from txid {txid} to {now} while it was verified; run it again"
             ))));
         }
-        verdict
+        let s3 = Arc::clone(&db.state.inner.lock().s3);
+        with_the_way_back(&s3, prefix, txid, verdict)
     };
 
     Ok(DeepVerifyReport {
@@ -9775,7 +9853,8 @@ fn open_dbs() -> &'static Mutex<Vec<OpenDb>> {
 /// The open databases with this prefix, or all of them. Nobody may wait for a database while the list is locked: whoever
 /// opens one, or asks for the status, needs the list too.
 fn open_dbs_with(prefix: Option<&str>) -> Vec<Arc<Mutex<DbInner>>> {
-    let clean = prefix.map(|p| p.trim_matches('/'));
+    let clean = prefix.map(name_in_bucket);
+    let clean = clean.as_deref().map(|p| p.trim_matches('/'));
     let mut list = open_dbs().lock();
     list.retain(|open| open.strong_count() > 0);
     let wanted = |open: &&OpenDb| clean.is_none_or(|clean| open.prefix.trim_matches('/') == clean);
@@ -11642,7 +11721,200 @@ pub(crate) fn check_follows(key: &str, hdr: &LtxHeader, current_txid: u64) -> Re
         return Ok(());
     }
     let last = hdr.min_txid - 1;
-    Err(VfsError::S3(S3Error::NotFound(format!("no commits for txid {next}..={last}, before {key}"))))
+    Err(VfsError::S3(S3Error::NotFound(format!("{COMMITS_ARE_MISSING} {next}..={last}, before {key}"))))
+}
+
+const COMMITS_ARE_MISSING: &str = "no commits for txid";
+
+/// Commit `taken` holds every page, so it can be read without the ones before it. But it can be one of an app that had read another
+/// database, see [`with_the_one_below`].
+fn say_that_some_are_missing(prefix: &str, first: u64, taken: u64) {
+    let line = format!(
+        "'{}': this begins with commit {taken}, which holds every page. The commits {first} to {} before it are missing, so rows of \
+         another database can be in it, and some of its own can be missing. Look at the rows first: `litebucket push --force` deletes \
+         everything that the bucket has of '{0}'",
+        prefix.trim_matches('/'),
+        taken - 1
+    );
+    say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+}
+
+/// A database below `folder`, an `ltx/`, that has come as far as `last`. Up to v0.8.3, the one above has counted its commits, too.
+pub(crate) fn one_below(s3: &dyn BlockingObjectStore, folder: &str, last: u64) -> Option<String> {
+    let own = crate::ops::database_of(folder);
+    let files = s3.list_prefix(folder).unwrap_or_default();
+    let mut far = files.iter().filter(|o| parse_txid_from_key(&o.key).is_some_and(|txid| txid >= last));
+    far.find_map(|o| crate::ops::database_of(&o.key).filter(|db| Some(*db) != own)).map(|db| db.trim_end_matches('/').to_string())
+}
+
+/// Up to v0.8.3, a database took the commits of one below its `ltx/` for its own and went on counting after them. Then commits
+/// seem to be missing. SQLite only tells the app that it can't open the file, so stderr says why, once per process.
+///
+/// That also stops a backup by `replicate`, whose rows are right: in the bucket it looks like a small database that an app has
+/// written on top of the other one's rows.
+fn with_the_one_below(s3: &Arc<dyn BlockingObjectStore>, ltx_prefix: &str, e: VfsError) -> VfsError {
+    let VfsError::S3(S3Error::NotFound(what)) = &e else { return e };
+    let gap = what.strip_prefix(COMMITS_ARE_MISSING).and_then(|gap| gap.split(',').next());
+    let gap = gap.and_then(|gap| gap.trim().split_once("..=")).map(|(next, last)| (next.parse::<u64>(), last.parse::<u64>()));
+    let Some((Ok(next), Ok(last))) = gap else { return e };
+    let folder = name_in_bucket(ltx_prefix);
+    let Some(below) = one_below(s3.as_ref(), &folder, last) else { return e };
+    // `pull --txid` gets this far: after each gap, the first commit has to hold every page.
+    let header = |key: &str| fetch_ltx_header_only_store(s3.as_ref(), key).ok();
+    let mut commits = list_own_files(s3.as_ref(), &folder).unwrap_or_default();
+    commits.retain(|o| parse_txid_from_key(&o.key).is_some_and(|txid| txid > last));
+    commits.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut newest = None;
+    for (key, txid) in commits.iter().filter_map(|o| Some((&o.key, parse_txid_from_key(&o.key)?))) {
+        if newest.is_none_or(|newest| txid > newest + 1) && header(key).is_none_or(|header| !header.holds_every_page()) {
+            break;
+        }
+        newest = Some(txid);
+    }
+    let encrypted = commits.first().and_then(|o| header(&o.key)).is_some_and(|header| header.is_encrypted());
+    let own = crate::ops::database_of(&folder).unwrap_or_default().trim_end_matches('/').to_string();
+    // The state from before the gap can be a mix already, if the other one had as many commits as this one.
+    let before = match Mix::up_to(s3, &folder, next.saturating_sub(1), next.saturating_sub(1)) {
+        Ok(Some(mix)) => mix.before.or(mix.newest),
+        _ => next.checked_sub(1).filter(|txid| *txid > 0),
+    };
+    let mix = Mix { own, below, before, newest, encrypted };
+    let why = mix.way_back(what);
+    say_once_per_process(&why);
+    VfsError::S3(S3Error::NotFound(why))
+}
+
+fn say_once_per_process(why: &str) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        say_on_stderr(why, Instant::now() + STDERR_WAIT);
+    }
+}
+
+/// How long an app waits for [`is_sound`] when it opens a database. A deploy must not fail because of it.
+const LOOK_FOR_A_MIX: Duration = Duration::from_secs(10);
+
+/// What SQLite also reports in a sound database: rows from before a constraint, and a full-text index if the app has a tokenizer of its own.
+const NO_DAMAGE: [&str; 3] = [" value in ", "CHECK constraint failed", "inverted index for FTS"];
+
+/// An error is the damage that SQLite has found. `Some`: why it couldn't read everything, perhaps for lack of time.
+fn is_sound(conn: &mut Connection, within: Duration) -> Result<Option<String>, String> {
+    let until = Instant::now() + within;
+    let _ = conn.progress_handler(100, Some(move || Instant::now() >= until));
+    let found = conn.prepare("PRAGMA integrity_check").and_then(|mut check| {
+        let mut found = check.query_map([], |r| r.get::<_, String>(0))?;
+        found.find(|line| !line.as_ref().is_ok_and(|line| NO_DAMAGE.iter().any(|no_damage| line.contains(no_damage)))).transpose()
+    });
+    match found {
+        Ok(damage) => damage.filter(|line| line != "ok").map_or(Ok(None), Err),
+        Err(e) if matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)) => Err(e.to_string()),
+        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) => Ok(Some(format!("after {within:?}"))),
+        Err(e) => Ok(Some(e.to_string())),
+    }
+}
+
+/// `own` can have the rows of `below`, a database below its `ltx/`, because v0.8.3 or older took the commits of both for its own.
+struct Mix {
+    own: String,
+    below: String,
+    /// The last commit from before that.
+    before: Option<u64>,
+    /// The newest one that can be read, with the rows of both.
+    newest: Option<u64>,
+    encrypted: bool,
+}
+
+impl Mix {
+    /// Was anybody below there before commit `txid` of the database whose `ltx/` this is? The way back leads to commit `good` at most.
+    fn up_to(s3: &Arc<dyn BlockingObjectStore>, ltx_prefix: &str, txid: u64, good: u64) -> Result<Option<Self>, VfsError> {
+        let folder = name_in_bucket(ltx_prefix);
+        let own = crate::ops::database_of(&folder);
+        let mut files = s3.list_prefix(&folder)?;
+        files.sort_by(|a, b| a.key.cmp(&b.key));
+        let is_commit = |o: &litebucket_cas::ListedObject| o.key.ends_with(".ltx") && parse_txid_from_key(&o.key).is_some();
+        let (mut commits, others) = own_files_and_others(&folder, files)?;
+        commits.retain(|o| is_commit(o) && parse_txid_from_key(&o.key).is_some_and(|t| t <= txid));
+        // `None`: a cleanup has just deleted it, or it is damaged. The others' files must not keep this database from being opened.
+        let header = |key: &str| match fetch_ltx_header_only_store(s3.as_ref(), key) {
+            Ok(header) => Ok(Some(header)),
+            Err(VfsError::S3(S3Error::NotFound(_)) | VfsError::Ltx(_)) => Ok(None),
+            Err(e) => Err(e),
+        };
+        let newest = commits.last().map(|o| header(&o.key)).transpose()?.flatten();
+
+        // The first commit of each of them that can be read.
+        let mut below: BTreeMap<&str, Option<(LtxHeader, bool)>> = BTreeMap::new();
+        for (o, db) in others.iter().filter_map(|o| Some((o, crate::ops::database_of(&o.key)?))) {
+            let first = below.entry(db).or_default();
+            if first.is_none() && is_commit(o) {
+                let is_first = |hdr: &LtxHeader| o.key[db.len()..].starts_with("ltx/") && hdr.max_txid <= 1;
+                *first = header(&o.key)?.map(|hdr| (hdr, is_first(&hdr)));
+            }
+        }
+        // The clocks of two servers differ. And if its first commit is gone, it can have been there all along: up to v0.8.3, the
+        // cleanup of the one above deletes its files. Then only the manifest is left, perhaps.
+        let too_late = |hdr: &LtxHeader| newest.is_some_and(|newest| hdr.timestamp_ms > newest.timestamp_ms + 3_600_000);
+        let there = below.into_iter().filter(|(_, first)| !first.as_ref().is_some_and(|(hdr, is_first)| *is_first && too_late(hdr)));
+        let first = there.map(|(db, first)| (first.map_or(0, |(hdr, _)| hdr.timestamp_ms), db)).min();
+        let Some((when, below)) = first else { return Ok(None) };
+        let own = own.unwrap_or_default().trim_end_matches('/').to_string();
+        // Only the points that can still be restored. If `txid` isn't damaged, or nobody knows what was before, then the newest one, too.
+        let mut points = crate::ops::list_ltx_history_with_store(Arc::clone(s3), &own).unwrap_or_default();
+        points.retain(|point| point.txid <= good);
+        let newest_point = points.last().map(|point| point.txid).filter(|_| good == txid || when == 0);
+        points.retain(|point| point.timestamp_ms < when);
+        Ok(Some(Self {
+            own,
+            below: below.trim_end_matches('/').into(),
+            before: points.last().map(|point| point.txid),
+            newest: newest_point,
+            encrypted: newest.is_some_and(|hdr| hdr.is_encrypted()),
+        }))
+    }
+
+    fn name(&self) -> String {
+        crate::ops::in_quotes(&self.own)
+    }
+
+    /// `what` is wrong, and what to do. What a command deletes has to stand before that command: people type while they read.
+    fn way_back(&self, what: &str) -> String {
+        let (Self { own, below, .. }, name) = (self, self.name());
+        let before = self.before.filter(|txid| self.newest.is_none_or(|newest| *txid < newest));
+        let before = before.map(|txid| format!("`litebucket pull --prefix {name} --txid {txid} -o before.sqlite3`"));
+        let (steps, file) = match (self.newest, before) {
+            (Some(newest), before) => {
+                let all = format!("`litebucket pull --prefix {name} --txid {newest} -o newest.sqlite3` gets commit {newest}.");
+                let more = before.map(|before| format!(" Rows that are missing in it can be in the state from before that: {before}. Copy those over."));
+                (all + &more.unwrap_or_default(), "newest.sqlite3")
+            }
+            (None, Some(before)) => (format!("{before} gets the state from before that."), "before.sqlite3"),
+            (None, None) => (format!("There is no state from before that, so make new.sqlite3 yourself, with the tables of '{own}'."), "new.sqlite3"),
+        };
+        // Many type such commands over ssh, without the variables of the app.
+        let key = format!("'{own}' is encrypted, so do this where LITEBUCKET_ENCRYPTION_KEY is set as for your app: without it, the push would upload clear text. ");
+        let key = if self.encrypted { key } else { String::new() };
+        format!(
+            "{what}. That can come from '{below}', which lies in a folder of '{own}': LiteBucket v0.8.3 or older took the commits of '{below}' \
+             for some of '{own}', so '{own}' can have the rows of both. The way back: don't push yet. An app on an older version may still show \
+             rows that the next commands don't get. v0.8.0 shows the most: https://github.com/cole-robertson/litebucket/releases/tag/v0.8.0. \
+             Copy them out there first, and write nothing there. {key}Then, while nothing uses '{own}': {steps} Delete the rows of '{below}' from \
+             {file}, and add the ones that you have copied out. The last command deletes everything that the bucket has of '{own}', so type it \
+             only once every row that you need is in that file: `litebucket push --prefix {name} --force {file}`. After that, '{own}' only has \
+             what is in that file"
+        )
+    }
+}
+
+/// For a check that has `found` something in commit `txid`: the way back, if this can come from a database below.
+fn with_the_way_back(s3: &Arc<dyn BlockingObjectStore>, prefix: &str, txid: u64, found: String) -> String {
+    if found == "ok" {
+        return found;
+    }
+    let folder = crate::ops::canonical_prefix_slash(prefix, true).map(|ps| format!("{ps}ltx/"));
+    match folder.and_then(|folder| Mix::up_to(s3, &folder, txid, txid.saturating_sub(1))) {
+        Ok(Some(mix)) => mix.way_back(&format!("{} is damaged: {}", mix.name(), found.lines().take(2).collect::<Vec<_>>().join(" "))),
+        _ => found,
+    }
 }
 
 /// Build a complete `PreloadedRemoteSnapshot` entirely OFF-LOCK (never holding `DbInner`'s mutex!)
@@ -11667,7 +11939,7 @@ fn fetch_full_index_off_lock(
         let lp = ltx_prefix.to_string();
         std::thread::scope(|s| {
             let h_manifest = s.spawn(move || s3_a.get_object(&mk));
-            let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+            let h_list = s.spawn(move || list_own_files(s3_b.as_ref(), &lp));
             (
                 h_manifest.join().expect("bg reload manifest thread panicked"),
                 h_list.join().expect("bg reload list thread panicked"),
@@ -11676,7 +11948,7 @@ fn fetch_full_index_off_lock(
     } else {
         let m = s3.get_object(manifest_key);
         let l = match &m {
-            Err(S3Error::NotFound(_)) | Ok(_) => s3.list_prefix(ltx_prefix),
+            Err(S3Error::NotFound(_)) | Ok(_) => list_own_files(s3.as_ref(), ltx_prefix),
             Err(_) => Ok(Vec::new()),
         };
         (m, l)
@@ -11976,7 +12248,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             let mut listed = Vec::new();
             let mut fetched = Vec::new();
             if !has_gap {
-                let Ok(objects) = s3.list_prefix_after(&ltx_prefix, start_after.as_deref()) else {
+                let Ok(objects) = list_own_files_after(s3.as_ref(), &ltx_prefix, start_after.as_deref()) else {
                     return;
                 };
                 match frames_after(objects, base_txid, pin_txid) {
@@ -12638,7 +12910,7 @@ fn ensure_write_lease_unlocked(
     };
 
     // Has nobody else committed after our state? `None`: no answer, so nobody knows.
-    let look = || match s3.list_prefix_after(&ltx_prefix, start_after.as_deref()) {
+    let look = || match list_own_files_after(s3.as_ref(), &ltx_prefix, start_after.as_deref()) {
         Ok(objs) => {
             let any_newer_ltx = objs.iter().any(|o| {
                 parse_txid_from_key(&o.key).is_some_and(|t| t > base_txid)
@@ -13464,7 +13736,8 @@ pub fn effective_txid_for_prefix(prefix: Option<&str>) -> Option<u64> {
 ///
 /// Compute a deterministic 32-bit hash of a normalized database prefix for causal session bookmarks.
 pub fn bookmark_prefix_hash(prefix: &str) -> u32 {
-    let clean = prefix.trim_matches('/');
+    let clean = name_in_bucket(prefix);
+    let clean = clean.trim_matches('/');
     (page_checksum(0, clean.as_bytes()) & 0xFFFF_FFFF) as u32
 }
 
@@ -13839,7 +14112,8 @@ pub fn all_open_dbs_prometheus_metrics() -> String {
 /// live replica currently holds `write_lock.json` and advertises an `owner_addr`, or `None` if
 /// this process is the active writer (or no peer owner is known).
 pub fn current_write_owner_addr(prefix_filter: Option<&str>) -> Option<String> {
-    let clean = prefix_filter.map(|p| p.trim_matches('/'));
+    let clean = prefix_filter.map(name_in_bucket);
+    let clean = clean.as_deref().map(|p| p.trim_matches('/'));
     let arcs: Vec<Arc<Mutex<DbInner>>> = {
         let mut list = open_dbs().lock();
         list.retain(|w| w.strong_count() > 0);
@@ -13878,7 +14152,8 @@ fn cold_owner_cache() -> &'static Mutex<ColdOwnerCacheMap> {
 /// Remove any cached cold-tenant write-owner entry for `prefix` (called when forwarding to a
 /// cached peer fails with a connection error so subsequent requests fail over immediately).
 pub fn invalidate_cached_write_owner(prefix: &str) {
-    let clean = prefix.trim_matches('/');
+    let clean = name_in_bucket(prefix);
+    let clean = clean.trim_matches('/');
     if clean.is_empty() {
         return;
     }
@@ -13892,7 +14167,8 @@ pub fn invalidate_cached_write_owner(prefix: &str) {
 ///
 /// Completely inert (returns `None` with zero S3 calls) when `LITEBUCKET_ADVERTISE_ADDR` is unset.
 pub fn current_write_owner_addr_or_probe(prefix: &str) -> Option<String> {
-    let clean = prefix.trim_matches('/');
+    let clean = name_in_bucket(prefix);
+    let clean = clean.trim_matches('/');
     if clean.is_empty() {
         return None;
     }
@@ -13954,7 +14230,8 @@ pub fn current_write_owner_addr_or_probe_with_store(
     my_advertise_addr: &str,
     store: &dyn BlockingObjectStore,
 ) -> Option<String> {
-    let clean = prefix.trim_matches('/');
+    let clean = name_in_bucket(prefix);
+    let clean = clean.trim_matches('/');
     if clean.is_empty() {
         return None;
     }
@@ -14076,10 +14353,11 @@ impl DbInner {
             local: None,
             s3,
             s3_bucket,
-            prefix: opts.prefix.clone(),
+            prefix: crate::ops::real_prefix(&opts.prefix),
             page_size: DEFAULT_PAGE_SIZE,
             pin_txid: opts.pin_txid,
             base_manifest_override: opts.base_manifest_override.clone(),
+            behind_a_gap: opts.behind_a_gap,
             auto_refresh_on_lock: opts.auto_refresh_on_lock,
             refresh_interval_ms: opts.refresh_interval_ms,
             last_refresh: None,
@@ -14816,7 +15094,7 @@ impl S3SqliteDb {
             Err(e) => return Err(VfsError::S3(e)),
         }
 
-        let mut objects = g.s3.list_prefix(&g.ltx_prefix())?;
+        let mut objects = list_own_files(g.s3.as_ref(), &g.ltx_prefix())?;
         objects.sort_by(|a, b| a.key.cmp(&b.key));
         let mut expected_txid: Option<u64> = if snap_txid == 0 { Some(1) } else { None };
         let mut max_verified = snap_txid;
@@ -17450,6 +17728,7 @@ fn open_dynamic_uri_state(
         page_size: DEFAULT_PAGE_SIZE,
         pin_txid,
         base_manifest_override: None,
+        behind_a_gap: false,
         auto_refresh_on_lock: auto_refresh,
         refresh_interval_ms,
         last_refresh: None,
@@ -18169,6 +18448,26 @@ mod tests {
             self.puts.store(0, Ordering::Relaxed);
             self.deletes.store(0, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn an_app_does_not_wait_for_the_check_for_long() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let rows = "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 20000) INSERT INTO t SELECT x FROM n;";
+        conn.execute_batch(&format!("CREATE TABLE t (id); CREATE INDEX i ON t(id); {rows}")).unwrap();
+        assert_eq!(is_sound(&mut conn, Duration::ZERO), Ok(Some("after 0ns".into())));
+        assert_eq!(is_sound(&mut conn, LOOK_FOR_A_MIX), Ok(None));
+        // SQLite reports these, too, and the database is whole.
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON; CREATE TABLE c (x CHECK (x > 0)); INSERT INTO c VALUES (-1), (-2)").unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints = OFF; CREATE TABLE n (x); INSERT INTO n VALUES (NULL)").unwrap();
+        conn.execute_batch("PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = 'CREATE TABLE n (x NOT NULL)' WHERE name = 'n'").unwrap();
+        conn.execute_batch("PRAGMA writable_schema = RESET").unwrap();
+        let lines = conn.prepare("PRAGMA integrity_check").unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().count();
+        assert_eq!(lines, 3);
+        assert_eq!(is_sound(&mut conn, LOOK_FOR_A_MIX), Ok(None));
+        conn.execute_batch("PRAGMA writable_schema = ON; UPDATE sqlite_schema SET rootpage = 2 WHERE name = 'i'").unwrap();
+        conn.execute_batch("PRAGMA writable_schema = RESET").unwrap();
+        assert!(is_sound(&mut conn, LOOK_FOR_A_MIX).is_err());
     }
 
     #[test]

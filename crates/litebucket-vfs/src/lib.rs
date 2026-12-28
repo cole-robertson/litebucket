@@ -151,9 +151,113 @@ pub fn parse_litebucket_url(url: &str) -> Option<(String, Vec<(String, String)>)
     Some((prefix.to_string(), params))
 }
 
+/// The name of the database in `DATABASE_URL`. `None`: the address isn't for LiteBucket. One that is and can't be used is an
+/// error: whoever went on with a default name would change another database. See [`nothing_was_done`].
+///
+/// `also` is the name in `LITEBUCKET_PREFIX`. `litebucket run` gives its child both, and an address can't hold every name, such as
+/// `50% off/main`. If both mean the same one, there is no doubt, also with a slash too many.
+pub fn prefix_in_database_url(url: &str, also: Option<&str>) -> Result<Option<String>, String> {
+    let url = url.trim();
+    if !url.get(..11).is_some_and(|scheme| scheme.eq_ignore_ascii_case("litebucket:")) {
+        return Ok(None);
+    }
+    let rest = &url[11..];
+    if let Some((prefix, _)) = parse_litebucket_url(&format!("litebucket:{rest}")) {
+        return Ok(Some(prefix));
+    }
+    let same = |name: &str| ops::name_in_bucket(name).trim_matches('/').to_string();
+    if let Some(name) = also
+        && let Some(typed) = rest.strip_prefix("//")
+        && same(typed.split("?sync=").next().unwrap_or_default()) == same(name)
+    {
+        return Ok(Some(name.to_string()));
+    }
+    // Behind the name, and before an `@`, there can be a password or a key.
+    let name = rest.split(['?', '#', ';', '&']).next().unwrap_or_default();
+    let more = if name.len() < rest.len() { "..." } else { "" };
+    let name = name.rsplit_once('@').map_or(name.to_string(), |(_, name)| format!("//...@{name}"));
+    Err(format!(
+        "DATABASE_URL is 'litebucket:{name}{more}', and LiteBucket can't use that. It has to be litebucket://<name>. The name needs \
+         at least one part, none that is empty, `.` or `..`, and none of the characters # ; & % \\"
+    ))
+}
+
+/// What a command says that stops because of [`prefix_in_database_url`].
+pub fn nothing_was_done(why: String) -> String {
+    format!("{why}. So nothing was done. Commands that are told the name, for example with --prefix, still work")
+}
+
+/// `litebucket://tenants/%{tenant}/main` is an address for many databases, one for each tenant. The app puts the name in.
+pub fn is_for_many_databases(url: &str) -> bool {
+    // With `%{tenant}` only in an option, the address names one.
+    prefix_in_database_url(url, None).is_err() && matches!(prefix_in_database_url(&url.replace("%{tenant}", "tenant"), None), Ok(Some(_)))
+}
+
 #[cfg(test)]
 mod litebucket_url_tests {
     use super::*;
+
+    #[test]
+    fn an_address_that_cannot_be_used_is_an_error_and_never_the_default() {
+        for other in ["", "sqlite:///data/app.sqlite3", "postgres://u:p@host/db", "litebucket", "x"] {
+            assert_eq!(prefix_in_database_url(other, None), Ok(None), "{other}");
+        }
+        for (url, name) in [
+            ("litebucket://prod/main", "prod/main"),
+            ("LITEBUCKET://prod/main?sync=strict", "prod/main"),
+            (" litebucket:///prod/main/ ", "prod/main"),
+            ("litebucket://my app/main", "my app/main"),
+            ("litebucket://prod/main?something=new&else", "prod/main"),
+        ] {
+            // The address counts.
+            for also in [None, Some("prod"), Some("other")] {
+                assert_eq!(prefix_in_database_url(url, also), Ok(Some(name.into())), "{url}");
+            }
+        }
+        for name in ["50% off/main", "a;b", "a&b", "a#b"] {
+            for url in [format!("litebucket://{name}"), format!("litebucket://{name}?sync=batched")] {
+                assert_eq!(prefix_in_database_url(&url, Some(name)), Ok(Some(name.into())));
+                for also in [None, Some("50"), Some("a"), Some("other"), Some(""), Some("50% off")] {
+                    assert!(prefix_in_database_url(&url, also).is_err(), "{url}, {also:?}");
+                }
+            }
+        }
+        for (url, also) in [("litebucket://x//y", "x/y"), ("litebucket://x//y?sync=batched", "x//y"), ("litebucket:///x//y/", "/x/y/")] {
+            assert_eq!(prefix_in_database_url(url, Some(also)), Ok(Some(also.into())), "{url}");
+            for other in ["x", "y", "x/y/z", "", "/"] {
+                assert!(prefix_in_database_url(url, Some(other)).is_err(), "{url}, {other}");
+            }
+        }
+        for (url, many) in [
+            ("litebucket://tenants/%{tenant}/main", true),
+            ("litebucket://%{tenant}?tenant_key_id=%{tenant}", true),
+            ("litebucket://tenants/acme/main", false),
+            ("litebucket://acme/main?tenant_key_id=%{tenant}", false),
+            ("litebucket://x//y", false),
+            ("litebucket://tenants//%{tenant}", false),
+            ("litebucket://%{tenant}/50%", false),
+            ("sqlite:///data/%{tenant}.sqlite3", false),
+        ] {
+            assert_eq!(is_for_many_databases(url), many, "{url}");
+        }
+        for (url, shown) in [
+            ("litebucket://x//y", "'litebucket://x//y'"),
+            ("LiteBucket://../x", "'litebucket://../x'"),
+            ("litebucket://x/./y", "'litebucket://x/./y'"),
+            ("litebucket://", "'litebucket://'"),
+            ("litebucket:x/y", "'litebucket:x/y'"),
+            ("litebucket://?key=secret", "'litebucket://...'"),
+            ("litebucket://x//y?key=secret", "'litebucket://x//y...'"),
+            ("litebucket://x#secret", "'litebucket://x...'"),
+            ("litebucket://x;key=secret", "'litebucket://x...'"),
+            ("litebucket://x&key=secret", "'litebucket://x...'"),
+            ("litebucket://me:secret@host//x", "'litebucket://...@host//x'"),
+            ("litebucket://x%2Fy", "'litebucket://x%2Fy'"),
+        ] {
+            let said = prefix_in_database_url(url, None).unwrap_err();
+            assert!(said.contains(shown) && !said.contains("secret"), "{url}: {said}");
+        }
+    }
 
     #[test]
     fn parses_litebucket_urls_and_rejects_traversal() {

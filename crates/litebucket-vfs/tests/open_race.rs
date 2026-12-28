@@ -269,7 +269,8 @@ fn commits_that_are_really_gone_fail_the_open_after_one_more_try() {
     bucket.lists.store(0, SeqCst);
     let err = open(&bucket, |_| {}).err().expect("it must not skip txid 7 and 8").to_string();
     assert!(err.contains("no commits for txid 7..=8"), "{err}");
-    assert_eq!(bucket.lists.load(SeqCst), 2);
+    // Two tries, and one look for a database below this one that could be the reason.
+    assert_eq!(bucket.lists.load(SeqCst), 3);
     // Everything before the hole can still be read.
     assert_eq!(whole(&open(&bucket, |o| o.pin_txid = Some(6)).unwrap()), Ok(5));
 }

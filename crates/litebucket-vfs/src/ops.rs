@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
+use litebucket_cas::fork::PerProcess;
 use litebucket_cas::{BlockingObjectStore, BlockingS3Client, ListedObject, S3Config, S3Error};
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +80,9 @@ pub struct ShredReport {
     pub deleted_objects: usize,
     pub deleted_bytes: u64,
     pub remaining_objects: usize,
+    /// How many files below this name stay, and whose they are: `{"a": 3}` after `a/snapshots` was deleted.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub left_for_others: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -261,6 +265,54 @@ pub fn parse_pitr_timestamp(spec: &str, now_ms: i64) -> Result<i64, String> {
     ))
 }
 
+/// What the bucket calls `typed`. The client leaves out empty parts, so `x//y` is `x/y` there. A name that it refuses stays as
+/// it is: the client says why.
+pub(crate) fn name_in_bucket(typed: &str) -> String {
+    S3Config::validate_and_normalize_prefix(typed).unwrap_or_else(|_| typed.to_string())
+}
+
+/// The name of a database that somebody typed. Whoever keeps it as it was typed compares it with names from the bucket sooner
+/// or later, and they never match: up to v0.8.3, the cleanup took pieces that `x//y` still needed for old ones.
+pub(crate) fn real_prefix(typed: &str) -> String {
+    let real = name_in_bucket(typed);
+    if real.trim_matches('/') == typed.trim_matches('/') {
+        return typed.to_string();
+    }
+    let real = real.trim_matches('/').to_string();
+    if let Some(line) = another_name(typed, &real) {
+        crate::vfs::say_on_stderr(&line, std::time::Instant::now() + std::time::Duration::from_secs(1));
+    }
+    real
+}
+
+/// What to say about it, once per name and process.
+fn another_name(typed: &str, real: &str) -> Option<String> {
+    static SAID: PerProcess<parking_lot::Mutex<BTreeSet<String>>> = PerProcess::new();
+    SAID.get_or_init(Default::default).lock().insert(typed.to_string()).then(|| {
+        format!("the database '{typed}' is '{real}' in the bucket. Please use that name everywhere: v0.8.3 and older can delete parts of a backup called '{typed}'")
+    })
+}
+
+/// A name in a command that somebody can copy.
+pub fn in_quotes(name: &str) -> String {
+    format!("'{}'", name.replace('\'', "'\\''"))
+}
+
+/// For names in JSON. Up to v0.8.3, they are in there as somebody typed them.
+pub(crate) mod names_in_json {
+    use serde::{Deserialize, Deserializer};
+
+    pub(crate) fn one<'de, D: Deserializer<'de>>(json: D) -> Result<String, D::Error> {
+        String::deserialize(json).map(|name| super::name_in_bucket(&name))
+    }
+    pub(crate) fn maybe<'de, D: Deserializer<'de>>(json: D) -> Result<Option<String>, D::Error> {
+        Option::<String>::deserialize(json).map(|name| name.map(|name| super::name_in_bucket(&name)))
+    }
+    pub(crate) fn many<'de, D: Deserializer<'de>>(json: D) -> Result<Vec<String>, D::Error> {
+        Vec::<String>::deserialize(json).map(|names| names.iter().map(|name| super::name_in_bucket(name)).collect())
+    }
+}
+
 pub(crate) fn canonical_prefix_slash(prefix: &str, allow_empty: bool) -> Result<String, VfsError> {
     let norm = S3Config::validate_and_normalize_prefix(prefix).map_err(VfsError::S3)?;
     let clean = norm.trim_matches('/');
@@ -320,11 +372,14 @@ pub(crate) fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &
 ///
 /// `None`, or that something wasn't found, means that there is no backup, and a replicator begins a new one. So only a missing
 /// manifest without any commits may be that. If anything else is gone, a cleanup was faster, or the backup is damaged.
+///
+/// The last one is true if nobody can restore that: the commits begin above 1 without a snapshot, or v0.8.3 or older has counted
+/// those of a database below `ltx/`, too.
 pub(crate) fn discover_remote_head_with_store(
     store: &Arc<dyn BlockingObjectStore>,
     prefix: &str,
     key: Option<&EncryptionKey>,
-) -> Result<Option<(u64, u32)>, VfsError> {
+) -> Result<Option<(u64, u32, bool)>, VfsError> {
     remote_head(store, prefix, key).map_err(|e| match e {
         VfsError::S3(S3Error::NotFound(object)) => VfsError::S3(S3Error::Config(format!(
             "NOTHING IS UPLOADED for '{prefix}': {object} is missing in the bucket. A cleanup may just have removed it, so the next \
@@ -338,11 +393,12 @@ fn remote_head(
     store: &Arc<dyn BlockingObjectStore>,
     prefix: &str,
     key: Option<&EncryptionKey>,
-) -> Result<Option<(u64, u32)>, VfsError> {
+) -> Result<Option<(u64, u32, bool)>, VfsError> {
     let ps = canonical_prefix_slash(prefix, true)?;
     let mut head: Option<(u64, u32)> = None;
     let mut start_after: Option<String> = None;
     let mut snapshot = None;
+    let mut readable = true;
     match store.get_object(&format!("{ps}manifest.json")) {
         Ok(obj) => {
             if let Ok(m) = serde_json::from_slice::<SnapshotManifest>(&obj.body) {
@@ -351,14 +407,21 @@ fn remote_head(
                     start_after = Some(format!("{ps}ltx/{:016x}.ltx", m.snapshot_txid));
                 }
                 snapshot = Some(m);
+            } else {
+                readable = false;
             }
         }
         Err(S3Error::NotFound(_)) => {}
         Err(e) => return Err(VfsError::S3(e)),
     }
-    let mut ltx_objs = store.list_prefix_after(&format!("{ps}ltx/"), start_after.as_deref())?;
+    let mut ltx_objs = list_own_files_after(store.as_ref(), &format!("{ps}ltx/"), start_after.as_deref())?;
     ltx_objs.sort_by(|a, b| a.key.cmp(&b.key));
     ltx_objs.retain(|o| parse_txid_from_key_pub(&o.key).is_some_and(|tx| tx > head.map_or(0, |h| h.0)));
+    let (mut next, mut gap) = (head.map_or(0, |h| h.0) + 1, None);
+    for tx in ltx_objs.iter().filter_map(|o| parse_txid_from_key_pub(&o.key)) {
+        gap = gap.or((tx > next).then(|| (next, tx - 1)));
+        next = next.max(tx + 1);
+    }
     let mut newest = None;
     if let Some(latest) = ltx_objs.pop() {
         let (hdr, pgnos) = header(store, &latest.key)?;
@@ -377,7 +440,9 @@ fn remote_head(
         }
     }
     check_backup_key(store, prefix, key, snapshot, &ltx_objs, newest)?;
-    Ok(head)
+    let below = |last| crate::vfs::one_below(store.as_ref(), &name_in_bucket(&format!("{ps}ltx/")), last).is_some();
+    let cannot_be_restored = readable && gap.is_some_and(|(first, last)| first == 1 || below(last));
+    Ok(head.map(|(txid, commit_pages)| (txid, commit_pages, cannot_be_restored)))
 }
 
 type Commit = (String, LtxHeader, Vec<u32>);
@@ -512,7 +577,7 @@ fn list_ltx_history_once(
                 keys.push((m.snapshot_txid, true, m.snapshot_key));
             }
         }
-    let mut ltx_objs = store.list_prefix(&format!("{ps}ltx/"))?;
+    let mut ltx_objs = list_own_files(store.as_ref(), &format!("{ps}ltx/"))?;
     ltx_objs.sort_by(|a, b| a.key.cmp(&b.key));
     for obj in ltx_objs {
         if let Some(txid) = parse_txid_from_key_pub(&obj.key) {
@@ -528,7 +593,7 @@ fn list_ltx_history_once(
     let named = raw_keys.iter().map(String::as_str);
     let states = frame_states(&named.zip(fetched.iter().map(|(hdr, _)| *hdr)).collect::<Vec<_>>());
     let live = by_txid.keys().next().copied().or(keys.first().filter(|k| k.1).map(|k| k.0)).unwrap_or(u64::MAX);
-    let mut bases = Bases::new(&store.list_prefix(&format!("{ps}snapshots/"))?);
+    let mut bases = Bases::new(&list_own_files(store.as_ref(), &format!("{ps}snapshots/"))?);
     let spans = keys.iter().zip(&fetched).filter(|(k, _)| !k.1).map(|(_, (hdr, _))| (hdr.min_txid, hdr.max_txid));
     let runs = Runs::new(spans.collect());
     // The last frame, the oldest snapshot that does because of a gap or damage, and one that is whole.
@@ -731,7 +796,11 @@ pub fn clone_sqlite_prefix_with_store_keys(
         let mut tail_objs: Vec<(u64, String)> = Vec::new();
         let mut tail_compatible = !src_manifest.chunks.is_empty() && uniform_encryption;
         if tail_compatible {
-            let src_ltx = store.list_prefix(&format!("{src_ps}ltx/"))?;
+            let folder = format!("{src_ps}ltx/");
+            let (src_ltx, others) = own_files_and_others(&folder, store.list_prefix(&folder)?)?;
+            if !others.is_empty() {
+                refuse_a_mix(&store, from_prefix, &src_encryption_key)?;
+            }
             for obj in src_ltx {
                 if let Some(t) = parse_txid_from_key_pub(&obj.key)
                     && t >= src_manifest.snapshot_txid
@@ -768,8 +837,8 @@ pub fn clone_sqlite_prefix_with_store_keys(
             }
         }
         let dst_exists = tail_compatible
-            && (!store.list_prefix(&format!("{dst_ps}ltx/"))?.is_empty()
-                || !store.list_prefix(&format!("{dst_ps}snapshots/"))?.is_empty()
+            && (!list_own_files(store.as_ref(), &format!("{dst_ps}ltx/"))?.is_empty()
+                || !list_own_files(store.as_ref(), &format!("{dst_ps}snapshots/"))?.is_empty()
                 || store.get_object(&format!("{dst_ps}manifest.json")).is_ok());
         if dst_exists && !force {
             return Err(VfsError::S3(S3Error::Config(format!(
@@ -913,7 +982,7 @@ pub fn clone_sqlite_prefix_with_store_keys(
     if force {
         let old = |key: &str| !key.contains("/.retiring/") && txid_in_name(key).is_none_or(|t| t < push.txid);
         for sub in ["ltx/", "snapshots/"] {
-            let objs = store.list_prefix(&format!("{dst_ps}{sub}"))?;
+            let objs = list_own_files(store.as_ref(), &format!("{dst_ps}{sub}"))?;
             if objs.iter().any(|o| old(&o.key)) {
                 return Err(VfsError::S3(S3Error::Config(format!(
                     "'{to_prefix}' now has the clone, but parts of the database it replaced are still in the bucket. Run the clone again"
@@ -1379,6 +1448,7 @@ pub fn inspect_prefix_with_store(
     let mut ltx_by_txid: BTreeMap<u64, String> = BTreeMap::new();
     for obj in &all_objs {
         if obj.key.starts_with(&ltx_prefix)
+            && database_of(&obj.key).unwrap_or("") == ps
             && let Some(txid) = parse_txid_from_key_pub(&obj.key)
         {
             ltx_by_txid.insert(txid, obj.key.clone());
@@ -1534,7 +1604,7 @@ pub fn poll_cdc_events_with_store(
     } else {
         None
     };
-    let mut objs = store.list_prefix_after(&ltx_prefix, start_after.as_deref())?;
+    let mut objs = list_own_files_after(store.as_ref(), &ltx_prefix, start_after.as_deref())?;
     objs.sort_by(|a, b| a.key.cmp(&b.key));
     let keys: Vec<String> = objs
         .into_iter()
@@ -1733,6 +1803,82 @@ pub(crate) fn escape_prom_label(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
+/// The branch behind a marker, and the database it still needs. `chunk` and `parent` say which chunks and which parents count.
+/// `None`: nothing reads this marker any more. Whatever can't be read counts as needed: without a name if it is the marker, and
+/// without a database if it is the manifest of whoever has that name now.
+fn who_needs(
+    store: &Arc<dyn BlockingObjectStore>,
+    marker: &str,
+    chunk: impl Fn(&str) -> bool,
+    parent: impl Fn(&str) -> bool,
+) -> Option<(String, Option<String>)> {
+    let pin = store.get_object(marker).ok().and_then(|o| serde_json::from_slice::<BranchPinRecord>(&o.body).ok());
+    let Some(pin) = pin.filter(|pin| !pin.branch_prefix.trim_matches('/').is_empty()) else {
+        return Some(Default::default());
+    };
+    let name = name_in_bucket(&pin.branch_prefix).trim_matches('/').to_string();
+    let needs = match store.get_object(&format!("{name}/manifest.json")) {
+        Ok(manifest) => match serde_json::from_slice::<SnapshotManifest>(&manifest.body) {
+            Ok(m) => {
+                // Without the boot pack, an app only starts a little slower.
+                let read = m.chunks.iter().map(|c| &c.key).find(|key| chunk(key));
+                // A marker without chunks only helps to merge the child. Nothing it reads is here.
+                let parents = m.parent_prefixes.iter().filter(|_| !pin.pinned_keys.is_empty());
+                let needs = read.and_then(|key| database_of(key)).or(parents.map(String::as_str).find(|p| parent(p.trim_matches('/'))))?;
+                Some(needs.trim_matches('/').to_string())
+            }
+            Err(_) => None,
+        },
+        // Only a manifest can say that a database reads pieces of another one. Without it, the branch is gone, and files under its
+        // name belong to a small new database, or to one below.
+        Err(S3Error::NotFound(_)) => return None,
+        Err(_) => None,
+    };
+    Some((name, needs))
+}
+
+/// The markers directly in this folder. It can be called `db-branches/`, too.
+fn markers_in(folder: &str, files: Vec<ListedObject>) -> Result<Vec<ListedObject>, S3Error> {
+    keep_files(folder, files, |name| is_marker(&format!("/branches/{}", &name[folder.len()..])))
+}
+
+/// The branches that still read pieces of `ps`, and which pieces, if an older version has put their marker into a wrong folder:
+/// see [`misplaced_folder`](crate::vfs::overlay::publish::misplaced_folder). Nobody may delete one there. The folder can belong
+/// to another database, as `prod/branches/` does for `prod/snapshots/x`, and the marker can hold pieces of more than one. Without a
+/// name: a branch that is just being made.
+pub(crate) fn held_from_elsewhere(store: &Arc<dyn BlockingObjectStore>, ps: &str) -> Result<BTreeMap<String, Vec<String>>, VfsError> {
+    let mut held: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Some(folder) = crate::vfs::overlay::publish::misplaced_folder(ps) else { return Ok(held) };
+    let ours = |key: &str| database_of(key) == Some(ps);
+    for marker in markers_in(&folder, store.list_prefix(&folder)?)? {
+        let pin = match store.get_object(&marker.key) {
+            Ok(pin) => serde_json::from_slice::<BranchPinRecord>(&pin.body)
+                .map_err(|e| VfsError::S3(S3Error::Config(format!("{}: {e}", marker.key))))?,
+            Err(S3Error::NotFound(_)) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        // `branch` writes the marker before the manifest, and an older version may be just between the two.
+        let is_new = pin.created_at_ms > Utc::now().timestamp_millis() - 3_600_000;
+        let keys: Vec<_> = pin.pinned_keys.into_iter().filter(|key| ours(key)).collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let branch = who_needs(store, &marker.key, ours, |parent| parent == ps.trim_end_matches('/')).map(|(branch, _)| branch);
+        if let Some(branch) = branch.or(is_new.then(String::new)) {
+            held.entry(branch).or_default().extend(keys);
+        }
+    }
+    Ok(held)
+}
+
+/// Not before it is clear that the caller goes ahead: until then `merge`, or a branch that is just being created, still needs
+/// them.
+fn delete_markers(store: &dyn BlockingObjectStore, retired: &[String]) {
+    for marker in retired {
+        let _ = store.delete_object(marker);
+    }
+}
+
 /// Fail closed if any live child virtual CoW branch still holds a `{ps}branches/*.json` pin
 /// marker referencing snapshot chunks under `ps`.
 fn ensure_no_active_child_branch_pins(
@@ -1740,84 +1886,107 @@ fn ensure_no_active_child_branch_pins(
     ps: &str,
     display_prefix: &str,
 ) -> Result<(), VfsError> {
-    let pins: Vec<_> = crate::vfs::overlay::publish::pins(store.as_ref(), ps)?
-        .into_iter()
-        .filter(|o| o.key.ends_with(".json"))
-        .collect();
-    if pins.is_empty() {
-        return Ok(());
-    }
-    let owner_clean = ps.trim_end_matches('/');
     let snaps_prefix = format!("{ps}snapshots/");
-    let mut active_count = 0usize;
-    let mut names = Vec::new();
-    let mut retired_keys = Vec::new();
-    for p in &pins {
-        let mut retired = false;
-        let mut child_name: Option<String> = None;
-        if let Ok(obj) = store.get_object(&p.key)
-            && let Ok(rec) = serde_json::from_slice::<BranchPinRecord>(&obj.body)
-        {
-            let child_clean = rec.branch_prefix.trim_matches('/').to_string();
-            if !child_clean.is_empty() {
-                child_name = Some(child_clean.clone());
-                let child_ps = format!("{child_clean}/");
-                match store.get_object(&format!("{child_ps}manifest.json")) {
-                    Ok(m_obj) => {
-                        if let Ok(bm) = serde_json::from_slice::<SnapshotManifest>(&m_obj.body) {
-                            // A marker without chunks only helps to merge the child. Nothing it reads is here.
-                            let still_refs = !rec.pinned_keys.is_empty()
-                                && bm.parent_prefixes.iter().any(|par| par.trim_matches('/') == owner_clean)
-                                || bm.chunks.iter().any(|c| c.key.starts_with(&snaps_prefix))
-                                || bm
-                                    .boot_pack_key
-                                    .as_deref()
-                                    .is_some_and(|k| k.starts_with(&snaps_prefix));
-                            if !still_refs {
-                                retired = true;
-                            }
-                        }
-                    }
-                    Err(S3Error::NotFound(_)) => {
-                        // Child manifest is gone: only treat as orphaned if child prefix is empty
-                        // (fail closed on any transient list error).
-                        if matches!(store.list_prefix(&child_ps), Ok(objs) if objs.is_empty()) {
-                            retired = true;
-                        }
-                    }
-                    Err(_) => {
-                        // Transient S3 error: fail closed (keep pin active).
-                    }
+    let (mut alive, mut names, mut retired) = (0, Vec::new(), Vec::new());
+    for pin in crate::vfs::overlay::publish::pins(store.as_ref(), ps)?.into_iter().filter(|o| o.key.ends_with(".json")) {
+        match who_needs(store, &pin.key, |chunk| chunk.starts_with(&snaps_prefix), |parent| parent == ps.trim_end_matches('/')) {
+            None => retired.push(pin.key),
+            Some((name, _)) => {
+                alive += 1;
+                if names.len() < 4 && !name.is_empty() {
+                    names.push(name);
                 }
             }
         }
-        if retired {
-            retired_keys.push(&p.key);
-            continue;
-        }
-        active_count += 1;
-        if names.len() < 4
-            && let Some(n) = child_name
-        {
-            names.push(n);
+    }
+    for branch in held_from_elsewhere(store, ps)?.into_keys() {
+        if !branch.is_empty() && !names.contains(&branch) {
+            alive += 1;
+            names.push(branch);
         }
     }
-    if active_count > 0 {
+    if alive > 0 {
         let detail = if names.is_empty() {
-            format!("{active_count} active child branch pin(s)")
+            format!("{alive} active child branch pin(s)")
         } else {
-            format!("{active_count} active child branch(es): {}", names.join(", "))
+            format!("{alive} active child branch(es): {}", names.join(", "))
         };
         return Err(VfsError::S3(S3Error::Config(format!(
             "cannot shred or overwrite prefix '{display_prefix}': {detail} still pin its snapshot chunks (shred or compact child branches first)"
         ))));
     }
-    // Not before it is clear that the caller goes ahead: until then `merge`, or a branch that is just
-    // being created, still needs them.
-    for key in retired_keys {
-        let _ = store.delete_object(key);
-    }
+    delete_markers(store.as_ref(), &retired);
     Ok(())
+}
+
+/// `shred` deletes every database below a name. A branch that lies elsewhere can need any of them, not only the one with exactly
+/// this name. `files` is everything that goes. Returns the markers for them that lie somewhere else.
+fn ensure_no_branch_elsewhere_needs(
+    store: &Arc<dyn BlockingObjectStore>,
+    ps: &str,
+    display_prefix: &str,
+    files: &[ListedObject],
+) -> Result<Vec<String>, VfsError> {
+    use crate::vfs::overlay::publish::{misplaced_folder, pin_root, pins};
+    let databases: BTreeSet<&str> = files.iter().filter_map(|o| database_of(&o.key)).filter(|db| db.starts_with(ps)).collect();
+    let list = |folder: &str| {
+        store.list_prefix(folder).map_err(|e| match e {
+            S3Error::Status { status: 403, .. } => S3Error::Config(format!(
+                "nothing was deleted. This key may not list '{folder}'. A marker in there can say that a branch still needs what is in \
+                 '{display_prefix}'"
+            )),
+            e => e,
+        })
+    };
+    // MinIO doesn't list what lies below a file, so it is asked for the folder itself, too.
+    let mut markers: BTreeSet<String> = pins(store.as_ref(), ps)?.into_iter().map(|o| o.key).collect();
+    markers.extend(files.iter().filter(|o| is_marker(&o.key)).map(|o| o.key.clone()));
+    // Those of overlays are in a folder of their own for each database. A key that sees one customer may not list those of all.
+    for db in databases.iter().filter(|db| **db != ps) {
+        markers.extend(list(&format!("{}branches/", pin_root(db)))?.into_iter().map(|o| o.key));
+    }
+    // Some are in the folder of another database, next to that one's.
+    let elsewhere: BTreeSet<String> = databases.iter().filter_map(|db| misplaced_folder(db)).filter(|folder| !folder.starts_with(ps)).collect();
+    let mut misplaced = BTreeSet::new();
+    for folder in &elsewhere {
+        misplaced.extend(markers_in(folder, list(folder)?)?.into_iter().map(|o| o.key));
+    }
+
+    let goes = |name: &str| format!("{name}/").starts_with(ps);
+    let chunk_goes = |key: &str| database_of(key).is_some_and(|owner| owner.starts_with(ps));
+    // A branch can have more than one marker.
+    let (mut needed, mut unclear, mut retired) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+    for marker in markers.union(&misplaced) {
+        match who_needs(store, marker, chunk_goes, goes) {
+            Some((name, _)) if name.is_empty() => unclear.insert(format!("'{marker}'")),
+            Some((name, Some(needs))) if !goes(&name) => needed.insert(format!("'{name}' needs '{needs}'")),
+            Some((name, None)) if !goes(&name) => unclear.insert(format!("'{name}/manifest.json'")),
+            _ if misplaced.contains(marker) || marker.starts_with(ps) => continue,
+            _ => {
+                retired.push(marker.clone());
+                continue;
+            }
+        };
+    }
+    if needed.is_empty() && unclear.is_empty() {
+        return Ok(retired);
+    }
+    let first = |found: BTreeSet<String>| {
+        let more = if found.len() > 4 { format!(", and {} more", found.len() - 4) } else { String::new() };
+        (found.len(), found.into_iter().take(4).collect::<Vec<_>>().join(", ") + &more)
+    };
+    let mut why = "nothing was deleted".to_string();
+    if let (count @ 1.., some) = first(needed) {
+        why += &format!(
+            ". {count} branch(es) elsewhere still need what is in '{display_prefix}': {some}. To keep a branch, copy it first: \
+             `litebucket clone --from <branch> --to <new name>`. Then shred the branch, and after that '{display_prefix}'"
+        );
+    }
+    // The name of a branch that is gone can belong to somebody else by now. So here, nobody is told to shred anything.
+    if let (1.., some) = first(unclear) {
+        why += &format!(". Nobody can say whether a branch still needs what is in '{display_prefix}', because these can't be read: {some}");
+    }
+    Err(VfsError::S3(S3Error::Config(why)))
 }
 
 /// Release any parent `branches/{hash}.json` pin markers held by `branch_ps` before overwriting
@@ -2039,7 +2208,11 @@ fn try_branch(
             && uniform_encryption
             && parent_prefixes.len() <= MAX_VIRTUAL_BRANCH_ANCESTORS;
         if can_virtual {
-            let src_ltx = store.list_prefix(&format!("{src_ps}ltx/"))?;
+            let folder = format!("{src_ps}ltx/");
+            let (src_ltx, others) = own_files_and_others(&folder, store.list_prefix(&folder)?)?;
+            if !others.is_empty() {
+                refuse_a_mix(store, from_prefix, &src_encryption_key)?;
+            }
             for obj in src_ltx {
                 if let Some(t) = parse_txid_from_key_pub(&obj.key)
                     && t > src_manifest.snapshot_txid
@@ -2074,7 +2247,7 @@ fn try_branch(
             let wrapped_dek = rewrap_dek(&src_manifest, from_prefix, to_prefix, &src_encryption_key, &dst_encryption_key)?;
             // Single S3 LIST instead of 3 serial LIST/GET calls to check if destination prefix exists!
             let dst_existing = store.list_prefix(&dst_ps)?;
-            let dst_exists = dst_existing.iter().any(|o| {
+            let dst_exists = dst_existing.iter().filter(|o| database_of(&o.key) == Some(dst_ps.as_str())).any(|o| {
                 o.key == format!("{dst_ps}manifest.json")
                     || o.key.starts_with(&format!("{dst_ps}ltx/"))
                     || o.key.starts_with(&format!("{dst_ps}snapshots/"))
@@ -2090,7 +2263,7 @@ fn try_branch(
                 // A commit of the old branch that stays would be applied on top of the new one.
                 store.delete_object(&format!("{dst_ps}manifest.json"))?;
                 for sub in ["ltx/", "snapshots/"] {
-                    for o in store.list_prefix(&format!("{dst_ps}{sub}"))? {
+                    for o in list_own_files(store.as_ref(), &format!("{dst_ps}{sub}"))? {
                         store.delete_object(&o.key)?;
                     }
                 }
@@ -2102,7 +2275,7 @@ fn try_branch(
             //    any referenced snapshot chunk or boot pack.
             let mut pins_by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for c in &src_manifest.chunks {
-                if let Some((owner_ps, _)) = c.key.split_once("snapshots/") {
+                if let Some((owner_ps, _)) = c.key.rsplit_once("snapshots/") {
                     pins_by_owner
                         .entry(owner_ps.to_string())
                         .or_default()
@@ -2110,7 +2283,7 @@ fn try_branch(
                 }
             }
             if let Some(ref bp) = src_manifest.boot_pack_key
-                && let Some((owner_ps, _)) = bp.split_once("snapshots/")
+                && let Some((owner_ps, _)) = bp.rsplit_once("snapshots/")
             {
                 pins_by_owner
                     .entry(owner_ps.to_string())
@@ -2299,19 +2472,25 @@ pub fn shred_prefix_with_store(
 }
 
 /// `only_this_one`: not the databases that lie below its name, such as `preview/pr-1` below `preview`. The command deletes
-/// those too.
+/// those too, but never a file of the database above.
 fn shred(store: &Arc<dyn BlockingObjectStore>, prefix: &str, only_this_one: bool) -> Result<ShredReport, VfsError> {
     let ps = canonical_prefix_slash(prefix, false)?;
+    // The pins in `branches/` are none of its files: those of dead branches are gone by now, and one that comes later is
+    // somebody's.
+    let meant = |o: &ListedObject| {
+        if only_this_one { database_of(&o.key) == Some(ps.as_str()) } else { of_the_one_above(&o.key, &ps).is_none() }
+    };
+    let mut objs = keep_files(&ps, store.list_prefix(&ps)?, |_| true)?;
+    objs.retain(meant);
     // Fail closed if live child virtual CoW branches still pin snapshot chunks under this prefix!
-    ensure_no_active_child_branch_pins(store, &ps, prefix)?;
+    if only_this_one {
+        ensure_no_active_child_branch_pins(store, &ps, prefix)?;
+    } else {
+        delete_markers(store.as_ref(), &ensure_no_branch_elsewhere_needs(store, &ps, prefix, &objs)?);
+    }
     crate::vfs::invalidate_prefetched_prefix(prefix);
     // Release any parent virtual-branch GC pin markers BEFORE deleting our manifest.json.
     release_branch_pins(store, &ps)?;
-    // The pins in `branches/` are none of its files: those of dead branches are gone by now, and one that comes later is
-    // somebody's.
-    let meant = |o: &ListedObject| !only_this_one || database_of(&o.key) == Some(ps.as_str());
-    let mut objs = store.list_prefix(&ps)?;
-    objs.retain(meant);
     // The manifest goes first: whoever still finds it after their last read has read all of it. Then
     // the commits, oldest first: without its first commit nothing opens as a database.
     objs.sort_by_key(|o| !o.key.ends_with("/manifest.json"));
@@ -2329,26 +2508,123 @@ fn shred(store: &Arc<dyn BlockingObjectStore>, prefix: &str, only_this_one: bool
         deleted_objects += 1;
         deleted_bytes += obj.size;
     }
-    let remaining_objects = store.list_prefix(&ps)?.into_iter().filter(meant).count();
-    Ok(ShredReport {
-        prefix: prefix.to_string(),
-        deleted_objects,
-        deleted_bytes,
-        remaining_objects,
-    })
+    let (mut remaining_objects, mut left_for_others, mut unclear) = (0, BTreeMap::new(), Vec::new());
+    for o in store.list_prefix(&ps)? {
+        match of_the_one_above(&o.key, &ps) {
+            _ if meant(&o) => remaining_objects += 1,
+            Some((owner, true)) => *left_for_others.entry(owner.trim_end_matches('/').to_string()).or_default() += 1,
+            Some((_, false)) => unclear.push(in_quotes(&o.key)),
+            None => {}
+        }
+    }
+    if !unclear.is_empty() && !only_this_one {
+        let (count, some) = (unclear.len(), unclear.into_iter().take(4).collect::<Vec<_>>().join(", "));
+        let e = VfsError::S3(S3Error::Config(format!(
+            "'{prefix}' is NOT fully deleted: {count} file(s) are left that may belong to the database above it, such as {some}. LiteBucket \
+             gives no such names. If nobody needs them, delete them with a tool for your bucket"
+        )));
+        crate::vfs::set_last_vfs_error(e.to_string());
+        return Err(e);
+    }
+    Ok(ShredReport { prefix: prefix.to_string(), deleted_objects, deleted_bytes, remaining_objects, left_for_others })
+}
+
+/// `a/snapshots` can be a database, and it is also a folder of `a`. If `key`, a file below `ps`, belongs to such a database above:
+/// which one, and whether that is certain. Whatever else lies there, such as somebody's exports, is no file of `a`.
+fn of_the_one_above<'k>(key: &'k str, ps: &str) -> Option<(&'k str, bool)> {
+    if is_marker(key) {
+        return key.rsplit_once("branches/").map(|(owner, _)| (owner, true)).filter(|(owner, _)| !owner.starts_with(ps));
+    }
+    let owner = database_of(key).filter(|owner| !owner.starts_with(ps))?;
+    let (_, name) = key[owner.len()..].split_once('/')?;
+    if name.starts_with(".retiring/") {
+        return Some((owner, true));
+    }
+    if name.contains('/') || ![".ltx", ".lbp", ".manifest"].iter().any(|end| name.ends_with(end)) {
+        return None;
+    }
+    // `000000000000002a`, `c00000000`, or one of these words, and the 16 digits of a commit.
+    let start = name.split(['-', '.']).next().unwrap_or_default();
+    let ours = ["chunk", "boot", "base"].contains(&start) || start.len() >= 9 && start.bytes().all(|b| b.is_ascii_hexdigit());
+    Some((owner, ours && crate::vfs::txid_in_name(key).is_some()))
 }
 
 /// The prefix, with a slash, of the database that a file belongs to. `None`: it is no file of one.
 ///
 /// `lease.json` is what `litebucket run` writes.
-fn database_of(key: &str) -> Option<&str> {
+pub(crate) fn database_of(key: &str) -> Option<&str> {
     for name in ["manifest.json", "write_lock.json", "lease.json"] {
         if let Some(ps) = key.strip_suffix(name).filter(|ps| ps.ends_with('/')) {
             return Some(ps);
         }
     }
+    if is_marker(key) {
+        return None;
+    }
     let end = ["/ltx/", "/snapshots/"].iter().filter_map(|dir| key.rfind(dir)).max()?;
     Some(&key[..=end])
+}
+
+/// `{prefix}/branches/{16 hex digits}.json`: another database, a branch, still needs files of `prefix`. A database can be called
+/// `a/branches/b`, too.
+pub(crate) fn is_marker(key: &str) -> bool {
+    key.rsplit_once('/').is_some_and(|(folder, name)| {
+        let id = name.strip_suffix(".json").unwrap_or_default();
+        folder.ends_with("/branches") && id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+/// Lists `folder`, the `ltx/` or `snapshots/` of a database, without the files of other databases below it, such as
+/// `a/snapshots/b` below `a`. Whoever reads or deletes what a listing finds has to use this one.
+pub(crate) fn list_own_files(store: &dyn BlockingObjectStore, folder: &str) -> Result<Vec<ListedObject>, S3Error> {
+    own_files(folder, store.list_prefix(folder)?)
+}
+
+/// [`list_own_files`], only what comes after `start_after`.
+pub(crate) fn list_own_files_after(
+    store: &dyn BlockingObjectStore,
+    folder: &str,
+    start_after: Option<&str>,
+) -> Result<Vec<ListedObject>, S3Error> {
+    own_files(folder, store.list_prefix_after(folder, start_after.map(name_in_bucket).as_deref())?)
+}
+
+fn own_files(folder: &str, files: Vec<ListedObject>) -> Result<Vec<ListedObject>, S3Error> {
+    own_files_and_others(folder, files).map(|(own, _)| own)
+}
+
+pub(crate) fn own_files_and_others(folder: &str, files: Vec<ListedObject>) -> Result<(Vec<ListedObject>, Vec<ListedObject>), S3Error> {
+    let folder = name_in_bucket(folder);
+    let owner = database_of(&folder);
+    let files = keep_files(&folder, files, |_| true)?;
+    Ok(files.into_iter().partition(|file| database_of(&name_in_bucket(&file.key)) == owner))
+}
+
+/// For whoever copies `prefix` without opening it: opening refuses what v0.8.3 or older has mixed with a database below.
+fn refuse_a_mix(store: &Arc<dyn BlockingObjectStore>, prefix: &str, key: &Option<EncryptionKey>) -> Result<(), VfsError> {
+    let mut opts = S3VfsOptions::new(prefix);
+    opts.encryption_key = key.clone();
+    S3SqliteDb::open_with_store(Arc::clone(store), opts).map(drop)
+}
+
+/// The files in a listing of `folder` whose name `wanted` takes. A file from somewhere else is an error: otherwise a listing
+/// that doesn't fit would make a full database look like an empty one, or a branch like one that nobody has.
+pub(crate) fn keep_files(
+    folder: &str,
+    files: Vec<ListedObject>,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Vec<ListedObject>, S3Error> {
+    let mut kept = Vec::with_capacity(files.len());
+    for file in files {
+        let name = name_in_bucket(&file.key);
+        if !name.starts_with(folder) {
+            return Err(S3Error::Config(format!("asked for the files in '{folder}', and the bucket answered with '{}'", file.key)));
+        }
+        if wanted(&name) {
+            kept.push(file);
+        }
+    }
+    Ok(kept)
 }
 
 /// Reap expired ephemeral CoW branches (`litebucket branch --ttl ...` -> `litebucket gc-branches`).
@@ -2382,7 +2658,6 @@ pub fn gc_expired_branches_with_store(
                     // Fast O(branches) path for a parent database prefix: avoid listing `ltx/`.
                     let pins = crate::vfs::overlay::publish::pins(store.as_ref(), &ps)?
                         .into_iter()
-                        .filter(|o| o.key.contains("/branches/") && o.key.ends_with(".json"))
                         .map(|o| o.key)
                         .collect();
                     (pins, Vec::new())
@@ -2393,7 +2668,7 @@ pub fn gc_expired_branches_with_store(
                     let mut pins = Vec::new();
                     let mut manifests = Vec::new();
                     for o in listed {
-                        if o.key.contains("/branches/") && o.key.ends_with(".json") {
+                        if is_marker(&o.key) {
                             pins.push(o.key);
                         } else if o.key.ends_with("/manifest.json") {
                             manifests.push(o.key);
@@ -2407,7 +2682,7 @@ pub fn gc_expired_branches_with_store(
                 let mut pins = Vec::new();
                 let mut manifests = Vec::new();
                 for o in listed {
-                    if o.key.contains("/branches/") && o.key.ends_with(".json") {
+                    if is_marker(&o.key) {
                         pins.push(o.key);
                     } else if o.key.ends_with("/manifest.json") {
                         manifests.push(o.key);
@@ -2686,7 +2961,7 @@ fn can_be_read(store: &Arc<dyn BlockingObjectStore>, prefix: &str, kek: &Encrypt
     if matches!(&e, VfsError::S3(e) if e.is_retryable()) {
         return Err(e);
     }
-    let commits = store.list_prefix(&format!("{}ltx/", canonical_prefix_slash(prefix, true)?))?;
+    let commits = list_own_files(store.as_ref(), &format!("{}ltx/", canonical_prefix_slash(prefix, true)?))?;
     let newest = commits.iter().filter_map(|commit| parse_txid_from_key_pub(&commit.key)).max().unwrap_or(0);
     Err(VfsError::S3(S3Error::Config(format!(
         "'{prefix}' can't be read with its own key ({e}), so nothing was changed. That happens if a `rekey` without \
@@ -2820,7 +3095,7 @@ fn read_prefix_head_meta(
     let snap_txid = manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
     let mut head_txid = snap_txid;
     let mut tail_ltx = Vec::new();
-    for obj in store.list_prefix(&format!("{ps}ltx/"))? {
+    for obj in list_own_files(store.as_ref(), &format!("{ps}ltx/"))? {
         if let Some(t) = parse_txid_from_key_pub(&obj.key) {
             if t > head_txid {
                 head_txid = t;
@@ -2913,7 +3188,7 @@ fn collect_ltx_modified_pages_range(
     if up_to_txid == after_txid {
         return Some(BTreeSet::new());
     }
-    let ltx_objs = store.list_prefix(&format!("{ps}ltx/")).ok()?;
+    let ltx_objs = list_own_files(store.as_ref(), &format!("{ps}ltx/")).ok()?;
     let keys: Vec<String> = ltx_objs
         .into_iter()
         .filter(|o| {
@@ -3285,7 +3560,8 @@ fn promote_branch_at(
     let mut chunks_copied = 0usize;
 
     for (idx, chunk) in branch_manifest.chunks.iter().enumerate() {
-        if chunk.key.starts_with(&target_snaps_prefix) {
+        // Not one of `a/snapshots/b`, if that is promoted into `a`: it would go with its database.
+        if database_of(&chunk.key) == Some(target_ps.as_str()) {
             promoted_chunks.push(chunk.clone());
             chunks_reused += 1;
         } else {
@@ -3790,12 +4066,97 @@ mod tests {
             ("a/snapshots/b/ltx/0000000000000001.ltx", Some("a/snapshots/b/")),
             ("a/ltx/b/snapshots/c00000000-0000000000000001-0123456789ab.ltx", Some("a/ltx/b/")),
             // A pin says that another branch still needs files of `a`.
-            ("a/branches/b.json", None),
+            ("a/branches/0123456789abcdef.json", None),
+            ("a/ltx/b/branches/0123456789abcdef.json", None),
+            ("a/branches/b/ltx/0000000000000001.ltx", Some("a/branches/b/")),
+            ("a/branches/b/manifest.json", Some("a/branches/b/")),
+            ("a/branches/manifest.json", Some("a/branches/")),
             ("a/my-manifest.json", None),
             ("a/notes.txt", None),
         ] {
             assert_eq!(database_of(key), db, "{key}");
         }
+    }
+
+    /// Every open comes by here. Otherwise the line would fill an app's log.
+    #[test]
+    fn it_says_once_that_a_name_is_another_one_in_the_bucket() {
+        let said = another_name("once//only", "once/only").unwrap();
+        assert!(said.contains("'once//only' is 'once/only' in the bucket"), "{said}");
+        assert_eq!(another_name("once//only", "once/only"), None);
+        assert!(another_name("once//other", "once/other").is_some());
+    }
+
+    #[test]
+    fn a_listing_knows_its_own_files_under_every_spelling() {
+        let store = OpsMemStore::default();
+        for key in ["x/y/ltx/0000000000000001.ltx", "x/y/ltx/0000000000000002.ltx", "x/y/ltx/z/ltx/0000000000000001.ltx"] {
+            store.put_object(key, vec![1]).unwrap();
+        }
+        for folder in ["x/y/ltx/", "x//y/ltx/", "/x/y//ltx/"] {
+            assert_eq!(list_own_files(&store, folder).unwrap().len(), 2, "{folder}");
+            assert_eq!(list_own_files_after(&store, folder, Some("x//y/ltx/0000000000000001.ltx")).unwrap().len(), 1, "{folder}");
+        }
+    }
+
+    /// The functions that delete objects, and why they can't hit another database. If this fails because of a new one:
+    /// deleting what a listing finds takes `list_own_files`, or the files of databases below this one go too.
+    ///
+    /// It's a reminder and no proof. It doesn't see another call in a function that is here already, a call over two lines, a
+    /// second function with the same name, or a delete that is passed on as a value. `tests/only_its_own_files.rs` tests what
+    /// the commands do.
+    #[test]
+    fn everybody_who_deletes_is_on_this_list() {
+        let own = "a file that this database has listed with `list_own_files`";
+        let marker = "the marker of a branch, by its full name";
+        let mine = "a file that this call has just written, by its full name";
+        let known = BTreeMap::from([
+            ("delete_keys_batch", "does it for the ones below"),
+            ("delete_or_note", "does it for the ones below"),
+            ("gc_and_rollup_ltx_history_with_config", own),
+            ("merge_and_write_rollup_window", own),
+            ("rollup_l0_batch_into_l1", own),
+            ("replace_with", own),
+            ("try_branch", own),
+            ("shred", "everything below the name, as documented, or `database_of` for `gc-branches`"),
+            ("delete_markers", marker),
+            ("release_branch_pins", marker),
+            ("release_retired_branch_pins", marker),
+            ("gc_expired_branches_with_store", marker),
+            ("check_not_behind_compacted_snapshot", mine),
+            ("commit_version", mine),
+            ("promote_branch_at", mine),
+            ("drop", mine),
+        ]);
+        let mut found = BTreeSet::new();
+        let mut folders = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        while let Some(folder) = folders.pop() {
+            for file in std::fs::read_dir(folder).unwrap() {
+                let path = file.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") || path.to_str().unwrap().ends_with("_tests.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let mut function = String::new();
+                for line in text.split("\nmod tests {").next().unwrap().lines().map(str::trim) {
+                    if line.starts_with("//") {
+                        continue;
+                    }
+                    if ["fn ", "pub", "async ", "unsafe "].iter().any(|start| line.starts_with(start))
+                        && let Some((_, name)) = line.split_once("fn ")
+                    {
+                        function = name.split(['(', '<']).next().unwrap().to_string();
+                    } else if ["delete_object(", "delete_objects(", "delete_keys_batch("].iter().any(|call| line.contains(call)) {
+                        found.insert(function.clone());
+                    }
+                }
+            }
+        }
+        assert_eq!(found, known.keys().map(|name| name.to_string()).collect());
     }
 
     #[test]

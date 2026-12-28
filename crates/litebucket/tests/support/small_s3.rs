@@ -35,7 +35,7 @@ fn answer(mut stream: TcpStream, objects: &Objects) -> std::io::Result<()> {
             return Ok(());
         }
         let (method, path) = line.split_once(' ').unwrap();
-        let (method, path) = (method.to_string(), path.split(' ').next().unwrap().replace("%2F", "/").replace("%3A", ":"));
+        let (method, path) = (method.to_string(), path.split(' ').next().unwrap().replace("%2F", "/").replace("%3A", ":").replace("%27", "'"));
         loop {
             let mut header = String::new();
             from.read_line(&mut header)?;
@@ -61,6 +61,7 @@ fn answer(mut stream: TcpStream, objects: &Objects) -> std::io::Result<()> {
                 let there = objects.iter().filter_map(|(key, object)| Some((key.strip_prefix(&bucket)?, object)));
                 let found = there.filter(|(key, _)| key.starts_with(prefix)).map(|(key, (body, etag))| {
                     let etag = etag.replace('"', "&quot;");
+                    let key = key.replace('\'', "&#39;"); // as MinIO and others written in Go do it
                     format!("<Contents><Key>{key}</Key><Size>{}</Size><ETag>{etag}</ETag></Contents>", body.len())
                 });
                 let found = found.collect::<String>();
