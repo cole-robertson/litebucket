@@ -14987,6 +14987,8 @@ struct S3MainFile {
     /// SQLite synced again after a failed commit: to roll back, or because COMMIT was run again.
     /// Only a commit goes on to `SQLITE_FCNTL_COMMIT_PHASETWO`, which refuses it.
     synced_after_failure: bool,
+    /// The last `xSync` was taken for the end of a rollback, and dropped pages. If it was a commit after all, phase two refuses it, too.
+    taken_for_rollback: bool,
     /// Change counter of the page 1 that SQLite works from: the last one it read or committed here.
     /// A commit writes page 1 with a higher one, and a rollback puts this one back.
     page1_counter: Option<u32>,
@@ -15591,6 +15593,7 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         let (page1, pages, look) = {
             let mut g = state.inner.lock();
             f.synced_after_failure = g.failed_sync_in_txn;
+            f.taken_for_rollback = false;
             // The journal mode, for writing and for reading, and from byte 24 on the change counter.
             let mut bytes = [0; 10];
             let page1 = match g.dirty_pages.copy_slice_into(1, 18, &mut bytes) {
@@ -15616,7 +15619,7 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
                 // Nothing to commit. (A stale commit does not get here, its counter is higher.) If it was
                 // a commit after all, SQLite goes on to phase two, and it fails there.
                 g.lost_pages = g.dirty_pages.dirty_pgnos().into_iter().collect();
-                f.synced_after_failure = !g.lost_pages.is_empty();
+                f.taken_for_rollback = !g.lost_pages.is_empty();
                 g.dirty_pages.clear();
                 g.pending_truncate_pages = None;
                 return ffi::SQLITE_OK;
@@ -15870,6 +15873,7 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
         }
         if e_lock <= ffi::SQLITE_LOCK_SHARED && !f.state.is_null() {
             f.synced_after_failure = false;
+            f.taken_for_rollback = false;
             let state = unsafe { &*f.state };
             if !state.made_in.is_this_process() {
                 return ffi::SQLITE_OK;
@@ -15956,7 +15960,9 @@ unsafe extern "C" fn main_file_control(
             let failed = unsafe { &*f.state }.inner.lock().failed_sync_in_txn;
             return if failed { ffi::SQLITE_IOERR_FSYNC } else { ffi::SQLITE_OK };
         }
-        if op == ffi::SQLITE_FCNTL_COMMIT_PHASETWO && std::mem::take(&mut f.synced_after_failure) {
+        if op == ffi::SQLITE_FCNTL_COMMIT_PHASETWO
+            && std::mem::take(&mut f.synced_after_failure) | std::mem::take(&mut f.taken_for_rollback)
+        {
             let mut g = unsafe { &*f.state }.inner.lock();
             if !g.lost_pages.is_empty() && !g.mutant_hooks.accept_repeated_commit {
                 // After SQLITE_BUSY the transaction would stay open, and the next COMMIT would say OK.
@@ -16074,10 +16080,13 @@ fn turns_sync_off(value: &str) -> bool {
 
 /// SQLite asks for this when it opens the database, and at the very end of each rollback that has written pages back. With
 /// `locking_mode = EXCLUSIVE`, nothing else tells us that the rollback is over. If an empty transaction came next, its second commit
-/// phase would fail. A commit never asks between its `xSync` and that phase. If a later SQLite did, `failed_commit` would be red.
+/// phase would fail. A commit never asks between its `xSync` and that phase.
+///
+/// Only for a rollback that we have recognized. After a `COMMIT` that has failed, SQLite may not have put everything back, and there the
+/// next commit has to fail.
 unsafe extern "C" fn main_sector_size(file: *mut ffi::sqlite3_file) -> c_int {
     if !file.is_null() {
-        unsafe { (*(file as *mut S3MainFile)).synced_after_failure = false };
+        unsafe { (*(file as *mut S3MainFile)).taken_for_rollback = false };
     }
     DEFAULT_PAGE_SIZE as c_int
 }
@@ -17428,6 +17437,7 @@ unsafe extern "C" fn vfs_open(
                 f.tables = None;
                 f.sqlite_text = sqlite_text_for(vfs);
                 f.synced_after_failure = false;
+                f.taken_for_rollback = false;
                 f.page1_counter = None;
                 f.page1_wal = false;
                 f.committed_since_unlock = false;
@@ -17477,6 +17487,7 @@ unsafe extern "C" fn vfs_open(
                     f.tables = None;
                     f.sqlite_text = sqlite_text_for(vfs);
                     f.synced_after_failure = false;
+                    f.taken_for_rollback = false;
                     f.page1_counter = None;
                     f.page1_wal = false;
                     f.committed_since_unlock = false;
