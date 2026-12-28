@@ -533,14 +533,15 @@ impl LocalBranchRepo {
     }
 
     /// Another branch whose file is the same one, because this disk, a Mac's for example, takes `try` and `Try` for one name.
-    fn shares_its_file_with(&self, cat: &Connection, name: &str) -> Result<Option<String>, VfsError> {
+    fn shares_its_file_with(&self, cat: &Connection, name: &str, copy: Option<&Path>) -> Result<Option<String>, VfsError> {
         let other = "SELECT name FROM branches WHERE name = ?1 COLLATE NOCASE AND name NOT IN (?1, 'main') AND status = 'active'";
         let other: Option<String> = cat.query_row(other, params![name], |r| r.get(0)).optional()?;
-        // We never write `.SQLITE3`. If the other branch's file is there under that name, this folder folds capitals. Don't
-        // compare inode numbers: some shared folders have one for each spelling.
-        Ok(other.filter(|other| match self.branch_file(other).exists() {
-            true => self.branches_dir().join(format!("{other}.SQLITE3")).exists(),
-            false => self.catalog_dir.join("BRANCHES").exists(),
+        // We never write `.SQLITE3`. If one of these files is there under that name, this folder folds capitals. If none of them is
+        // there, nobody can lose anything yet, and the look with `copy` decides. Don't compare inode numbers: some shared folders have
+        // one for each spelling. A link counts even if nothing is behind it right now.
+        Ok(other.filter(|other| {
+            let files = [Some(self.branch_file(other)), Some(self.branch_file(name)), copy.map(Path::to_path_buf)];
+            files.into_iter().flatten().any(|file| fs::symlink_metadata(file.with_extension("SQLITE3")).is_ok())
         }))
     }
 
@@ -1081,7 +1082,7 @@ impl LocalBranchRepo {
         let mut from_rev_id = from_rev_id;
         let cat = self.open_catalog()?;
         // Also with `force`: that replaces the branch with this name, not another one.
-        if let Some(other) = self.shares_its_file_with(&cat, &clean)? {
+        if let Some(other) = self.shares_its_file_with(&cat, &clean, None)? {
             return Err(same_file(&clean, &other));
         }
         let exists: bool = cat
@@ -1173,7 +1174,7 @@ impl LocalBranchRepo {
         if cat.query_row("SELECT EXISTS (SELECT 1 FROM branches WHERE name = ?1 AND status = 'active')", params![clean], |r| r.get(0))? {
             return Err(branch_exists(clean));
         }
-        if let Some(other) = self.shares_its_file_with(&cat, clean)? {
+        if let Some(other) = self.shares_its_file_with(&cat, clean, Some(copy.path()))? {
             return Err(same_file(clean, &other));
         }
         // One statement, so `gc` and `prune` see the branch or the branch sees them.
@@ -2037,7 +2038,7 @@ impl LocalBranchRepo {
             ))));
         }
         // Older versions gave two branches the same file. Then it stays until the last one is deleted.
-        if self.shares_its_file_with(cat, branch_name)?.is_none() {
+        if self.shares_its_file_with(cat, branch_name, None)?.is_none() {
             let _ = remove_sqlite_and_sidecars(&self.branch_file(branch_name));
         }
         Ok(())

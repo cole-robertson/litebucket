@@ -219,6 +219,28 @@ fn a_branch_never_takes_the_file_of_one_in_other_capitals() {
     }
 }
 
+/// The list can be on a disk that folds capitals while `branches` is a link to one that doesn't. `BRANCHES` stands for such a disk.
+#[test]
+fn a_branch_without_its_file_takes_no_name_from_others() {
+    let (dir, r) = repo("WAL");
+    if takes_capitals_for_small_letters(&dir) {
+        return; // two spellings are one file here
+    }
+    std::fs::create_dir(r.catalog_dir().join("BRANCHES")).unwrap();
+    let file = |branch: &str| r.catalog_dir().join("branches").join(format!("{branch}.sqlite3"));
+    r.branch("main", "try", None, None, false).unwrap();
+    r.branch("main", "Try", None, None, false).unwrap();
+    std::fs::remove_file(file("try")).unwrap();
+
+    r.branch("main", "Try", None, None, true).unwrap();
+    r.branch("main", "TRY", None, None, false).unwrap();
+    for name in ["Try", "TRY"] {
+        assert_eq!(state(&r.open_branch_conn(name).unwrap()), "ok old=4000", "{name}");
+        r.shred_branch(name).unwrap();
+        assert!(!file(name).exists(), "{name} is deleted, and its rows are still there");
+    }
+}
+
 /// Each of them looks before it copies, and once more when it writes the branch down.
 #[test]
 fn names_in_other_capitals_at_the_same_moment() {
