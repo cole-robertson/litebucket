@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use crate::crypto::{EncryptionKey, sanitize_tenant_id};
 use crate::local_snapshot::{
     LocalSnapshot, UNREADABLE, change_counter_of, committed_wal_frames, page_size_of, read_change_counter, read_db_header, read_up_to,
+    read_wal_up_to,
 };
 use crate::ltx::{
     BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
@@ -54,7 +55,7 @@ use crate::vfs::{
 const WAL_MAGIC_LE: u32 = 0x377f_0682;
 const WAL_MAGIC_BE: u32 = 0x377f_0683;
 pub(crate) const WAL_HEADER_SIZE: usize = 32;
-const WAL_FRAME_HEADER_SIZE: usize = 24;
+pub(crate) const WAL_FRAME_HEADER_SIZE: usize = 24;
 const WAL_POS_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,7 +307,7 @@ fn wal_checksum(data: &[u8], init: (u32, u32), big_endian: bool) -> (u32, u32) {
     (s0, s1)
 }
 
-fn parse_wal_header(buf: &[u8]) -> Option<WalHeader> {
+pub(crate) fn parse_wal_header(buf: &[u8]) -> Option<WalHeader> {
     if buf.len() < WAL_HEADER_SIZE {
         return None;
     }
@@ -389,12 +390,7 @@ fn parse_wal_tail(
     (frames, last_commit_cksum)
 }
 
-/// Parse all valid, checksum-verified, committed frames from a full SQLite `-wal` byte slice.
-pub(crate) fn parse_committed_wal(raw: &[u8]) -> Option<CommittedWal> {
-    parse_committed_wal_up_to(raw, usize::MAX)
-}
-
-/// The same, but only the first `counted` frames, see [`committed_wal_frames`].
+/// Parse the valid, checksum-verified, committed frames from a SQLite `-wal` byte slice, `counted` at most: see [`committed_wal_frames`].
 pub(crate) fn parse_committed_wal_up_to(raw: &[u8], counted: usize) -> Option<CommittedWal> {
     let hdr = parse_wal_header(raw)?;
     let (frames, end_cksum) =
@@ -440,8 +436,9 @@ fn read_wal_tail_frames(
         return None;
     }
     f.seek(SeekFrom::Start(start_offset)).ok()?;
-    let mut tail = Vec::with_capacity((len - start_offset) as usize);
-    f.read_to_end(&mut tail).ok()?;
+    // Not up to the end of the file: see `read_wal_up_to`.
+    let mut tail = Vec::new();
+    f.take((new_frames as u64).saturating_mul(frame_size)).read_to_end(&mut tail).ok()?;
     Some(parse_wal_tail(hdr, &tail, init_cksum, new_frames))
 }
 
@@ -2513,7 +2510,7 @@ impl WalReplicator {
                 Ok(Some(_)) if self.config.only_a_new_name => return Err(VfsError::Fenced),
                 Ok(Some((txid, commit_pages, cannot_be_restored))) => {
                     // Too many open files, or half a file. The next pass has to compare, not to go on.
-                    let Some(local_pages) = local_db_committed_pages(&self.db_path, &wal_path) else {
+                    let Some(local_pages) = local_db_committed_pages(&self.db_path) else {
                         return Err(VfsError::S3(S3Error::Config(format!(
                             "'{}' can't be read now, so nothing of it is uploaded. The next pass looks again",
                             self.db_path.display()
@@ -2580,8 +2577,7 @@ impl WalReplicator {
 
         // Case 1: Brand-new S3 prefix -> bootstrap cleanly as txid=1 (pin read-mark after!).
         if self.current_txid == 0 {
-            let wal_bytes = std::fs::read(&wal_path).ok();
-            let parsed_wal = wal_bytes.as_deref().and_then(parse_committed_wal);
+            let parsed_wal = committed_wal(&self.db_path);
             if parsed_wal.is_none() {
                 self.warn_if_not_wal_mode();
             }
@@ -2742,8 +2738,7 @@ impl WalReplicator {
             self.say_whole_upload(if is_known { "somebody else has started its WAL over since the last upload" } else { "the place in its WAL is lost" });
             self.cleanly_truncated = false;
             self.restarted_wal = None;
-            let wal_bytes = std::fs::read(&wal_path).ok();
-            let parsed_wal = wal_bytes.as_deref().and_then(parse_committed_wal);
+            let parsed_wal = committed_wal(&self.db_path);
             let next_txid = self.current_txid + 1;
             return self.upload_full_frame(next_txid, parsed_wal.as_ref(), "wal_reset_sync");
         }
@@ -3730,7 +3725,14 @@ fn on_simulated_clock(nanos: u64) -> u64 {
 
 /// Fast local SQLite committed page count (main DB pages + any committed WAL size update) used by
 /// the cold-start anti-clobber guard.
-fn local_db_committed_pages(db_path: &Path, wal_path: &Path) -> Option<u32> {
+/// The committed frames of the WAL.
+fn committed_wal(db_path: &Path) -> Option<CommittedWal> {
+    let wal_path = wal_path_for(db_path);
+    let counted = committed_wal_frames(db_path).unwrap_or(usize::MAX);
+    parse_committed_wal_up_to(&read_wal_up_to(&wal_path, counted).ok()?, counted)
+}
+
+fn local_db_committed_pages(db_path: &Path) -> Option<u32> {
     if std::fs::metadata(db_path).ok()?.len() < 100 {
         return Some(0);
     }
@@ -3741,8 +3743,7 @@ fn local_db_committed_pages(db_path: &Path, wal_path: &Path) -> Option<u32> {
         return None;
     }
     let mut pages = (len / page_size) as u32;
-    if let Ok(wal_bytes) = std::fs::read(wal_path)
-        && let Some((whdr, frames, _)) = parse_committed_wal(&wal_bytes)
+    if let Some((whdr, frames, _)) = committed_wal(db_path)
         && whdr.page_size as u64 == page_size
     {
         for wf in frames {
@@ -9716,6 +9717,46 @@ mod tests {
         pull_sqlite_file_with_store_opts(store, "t", &dir.join("copy"), None, None).unwrap();
         let count = |db: &Connection| db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!((count(&Connection::open(dir.join("copy")).unwrap()), count(&app)), (42, 42));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SQLite starts a WAL over, but leaves the file as long as it ever was. This one was 256 MB long, and Linux counts what a thread reads.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nobody_reads_the_old_rest_of_a_wal() {
+        const LONG: u64 = 256 << 20;
+        let bytes_read = || {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            io.lines().find_map(|line| line.strip_prefix("rchar: ")).unwrap().parse::<u64>().unwrap()
+        };
+        let dir = std::env::temp_dir().join(format!("lb-old-rest-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+        let app = rows(&db, 20);
+        app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+        // raw open: a WAL, and nobody locks those.
+        std::fs::File::options().write(true).open(wal_path_for(&db)).unwrap().set_len(LONG).unwrap();
+        let start = || WalReplicator::with_config(store.clone(), &db, "t", None, WalReplicatorConfig::default());
+        let mut rep = start();
+        let pass = |rep: &mut WalReplicator, mode: &str| {
+            app.execute("INSERT INTO t VALUES ('one more')", []).unwrap();
+            let before = bytes_read();
+            assert_eq!(rep.sync_once().unwrap().mode, mode);
+            let read = bytes_read() - before;
+            assert!(read > 0 && read < LONG / 8, "{mode}: {read} bytes");
+        };
+        pass(&mut rep, "bootstrap");
+        pass(&mut rep, "incremental_wal");
+        // A start without its place, and one that finds a larger backup than its database.
+        rep.last_wal_header = None;
+        pass(&mut rep, "wal_reset_sync");
+        drop(rep);
+        std::fs::remove_file(wal_pos_path_for(&db)).unwrap();
+        pass(&mut start(), "wal_reset_sync");
+        assert_eq!(std::fs::metadata(wal_path_for(&db)).unwrap().len(), LONG, "nobody has cut it");
+        pull_sqlite_file_with_store_opts(store.clone(), "t", &dir.join("copy"), None, None).unwrap();
+        let count = |db: &Connection| db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((count(&Connection::open(dir.join("copy")).unwrap()), count(&app)), (24, 24));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

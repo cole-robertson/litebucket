@@ -39,8 +39,8 @@ use rusqlite::{Connection, ffi};
 use crate::sync::Mutex;
 use crate::vfs::{VfsError, collect_schema_root_pages, open_local_sqlite_ro};
 use crate::wal_replicator::{
-    CommittedWal, WAL_HEADER_SIZE, WalHeader, normalize_page1_for_vfs, parse_committed_wal_up_to,
-    real_path, wal_path_for,
+    CommittedWal, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, WalHeader, normalize_page1_for_vfs, parse_committed_wal_up_to,
+    parse_wal_header, real_path, wal_path_for,
 };
 
 const DB_HEADER_SIZE: usize = 100;
@@ -260,7 +260,7 @@ fn read_settled_wal(
     for _ in 0..3 {
         let before = read_up_to(wal_path, WAL_HEADER_SIZE as u64)?;
         let counted = if before.is_empty() { 0 } else { committed_wal_frames(db_path)? };
-        let raw = read_up_to(wal_path, u64::MAX)?;
+        let raw = read_wal_up_to(wal_path, counted)?;
         after_read();
         if raw.starts_with(&before) && before == read_up_to(wal_path, WAL_HEADER_SIZE as u64)? {
             let wal = parse_committed_wal_up_to(&raw, counted);
@@ -289,6 +289,14 @@ pub(crate) fn committed_wal_frames(db_path: &Path) -> Result<usize, VfsError> {
     conn.query_row("PRAGMA user_version;", [], |_| Ok(()))?;
     let frames: i64 = conn.query_row("PRAGMA wal_checkpoint(NOOP);", [], |r| r.get(1))?;
     Ok(frames.max(0) as usize)
+}
+
+/// The header of the WAL and its first `counted` frames. SQLite starts a WAL over, but leaves the file as long as it ever was: after an import, a
+/// GB of old frames can follow.
+pub(crate) fn read_wal_up_to(wal_path: &Path, counted: usize) -> Result<Vec<u8>, VfsError> {
+    let header = read_up_to(wal_path, WAL_HEADER_SIZE as u64)?;
+    let frame = parse_wal_header(&header).map_or(0, |hdr| WAL_FRAME_HEADER_SIZE + hdr.page_size);
+    read_up_to(wal_path, counted.saturating_mul(frame).saturating_add(WAL_HEADER_SIZE) as u64)
 }
 
 /// The first `limit` bytes of a file, or nothing if there is no such file.
