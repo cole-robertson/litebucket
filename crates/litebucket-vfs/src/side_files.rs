@@ -8,24 +8,36 @@
 
 use std::path::Path;
 
-use crate::wal_replicator::beside_real_file;
+use crate::wal_replicator::{beside_real_file, real_path};
 
 /// Device and inode.
 type FileId = (u64, u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SideFiles {
+    db: Option<FileId>,
     wal: Option<FileId>,
     shm: Option<FileId>,
 }
 
 impl SideFiles {
     pub(crate) fn of(db_path: &Path) -> Self {
-        Self { wal: file_id(&beside_real_file(db_path, "-wal")), shm: file_id(&beside_real_file(db_path, "-shm")) }
+        Self {
+            db: file_id(&real_path(db_path)),
+            wal: file_id(&beside_real_file(db_path, "-wal")),
+            shm: file_id(&beside_real_file(db_path, "-shm")),
+        }
     }
 
     pub(crate) fn are_both_there(&self) -> bool {
         self.wal.is_some() && self.shm.is_some()
+    }
+
+    /// Whether the database itself is another file now, for example a restored one. Whoever opens it from now on has nothing to do with
+    /// the files from before.
+    pub(crate) fn are_of_another_database(&self, db_path: &Path) -> bool {
+        let now = file_id(&real_path(db_path));
+        now.is_some() && self.db.is_some() && now != self.db
     }
 
     /// Whether they are gone, or others lie there now. A file that wasn't there when we looked doesn't count: SQLite has made it since.
@@ -34,7 +46,7 @@ impl SideFiles {
     pub(crate) fn were_exchanged(&self, db_path: &Path) -> bool {
         let another = |then: Option<FileId>, now: Option<FileId>| then.is_some() && then != now;
         let now = Self::of(db_path);
-        (another(self.wal, now.wal) || another(self.shm, now.shm)) && now == Self::of(db_path)
+        now.db == self.db && (another(self.wal, now.wal) || another(self.shm, now.shm)) && now == Self::of(db_path)
     }
 }
 

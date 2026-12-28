@@ -122,6 +122,8 @@ pub struct WalReplicatorMutantHooks {
     /// is released and before `PRAGMA wal_checkpoint(PASSIVE)`. Lets the simulator attempt a write
     /// at the one moment `BEGIN IMMEDIATE` must block it, instead of hoping a thread lands there.
     pub in_checkpoint_window: Option<fn(&Path)>,
+    /// Called with the database path right after our connection has opened the `-wal` and the `-shm`, before we look which ones they were.
+    pub after_opening: Option<fn(&Path)>,
     /// Remember the modification time of the main file without waiting until the next write is
     /// sure to change it.
     pub trust_fresh_stamps: bool,
@@ -1104,6 +1106,7 @@ pub struct WalReplicator {
     begin_anew_after: Option<u64>,
     /// What lay beside the database when `read_mark_conn` began to use it, see [`crate::side_files`].
     side_files: Option<SideFiles>,
+    said_exchanged: bool,
     /// For the line about a broken backup: the key of this database was made for this id.
     tenant_key_id: Option<String>,
     /// The look that is under way, when the last one began and at which txid, and what they have found.
@@ -1207,6 +1210,7 @@ impl WalReplicator {
             read_mark_active: false,
             begin_anew_after: None,
             side_files: None,
+            said_exchanged: false,
             tenant_key_id: None,
             look: None,
             looked: None,
@@ -1580,6 +1584,9 @@ impl WalReplicator {
         }
         // Touching `sqlite_master` acquires the SHARED WAL read-mark immediately.
         let _ = conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1;", [], |_| Ok(()));
+        if let Some(hook) = self.mutants.after_opening {
+            hook(&self.db_path);
+        }
         // From now on, SQLite keeps these two. Before, there may have been no WAL.
         if !self.side_files.is_some_and(|files| files.are_both_there()) {
             if before.were_exchanged(&self.db_path) {
@@ -1686,6 +1693,21 @@ impl WalReplicator {
         self.release_read_mark();
         if let Some(hook) = self.mutants.in_checkpoint_window {
             hook(&self.db_path);
+        }
+
+        // Programs that were started since use another `-shm`. They don't see our lock, and we don't see their newer pages: we would write
+        // old ones over them.
+        if self.side_files_were_exchanged() {
+            if !self.said_exchanged {
+                let line = format!(
+                    "{}: somebody has deleted or replaced the -shm or -wal file of {} while it was in use. The backup can stand still from now \
+                     on. Stop every program that uses this database, litebucket last, and start them again. Never delete these two files",
+                    self.prefix.trim_matches('/'),
+                    self.db_path.display()
+                );
+                self.said_exchanged = say_on_stderr(&line, Instant::now() + std::time::Duration::from_secs(1));
+            }
+            return Ok((false, tail_pages_shipped, tail_bytes_uploaded));
         }
 
         let pre_ckpt_salt_ok = match read_wal_header_and_len(&wal_path) {
@@ -2044,6 +2066,12 @@ impl WalReplicator {
             ))));
         }
         self.follow_link();
+        if self.side_files.is_some_and(|files| files.are_of_another_database(&self.db_path)) {
+            // Our connection still has the old one, and holds nothing in the new one.
+            self.read_mark_conn = None;
+            self.read_mark_active = false;
+            self.side_files = None;
+        }
         if let Some((why, wal, at)) = &self.standstill.refused
             && at.elapsed() < Standstill::TRY_AGAIN
             && *wal == self.start_of_the_wal()
@@ -8117,6 +8145,103 @@ mod tests {
         rep.read_mark_conn = None;
         rep.pin_or_advance_read_mark();
         assert!(!rep.side_files_were_exchanged(), "a new connection doesn't have the old one");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whoever opens the database after that uses a new one, and may have written newer pages into the file.
+    #[cfg(unix)]
+    #[test]
+    fn there_is_no_checkpoint_after_the_shm_was_deleted() {
+        fn delete(db: &Path) {
+            std::fs::remove_file(beside_real_file(db, "-shm")).unwrap();
+        }
+        // In good order, before the checkpoint, and at the last moment, when we have the lock already.
+        for (before, in_window) in [(false, false), (true, false), (false, true)] {
+            let dir = std::env::temp_dir().join(format!("lb-shm-ckpt-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("app.db");
+            let app = open_local_sqlite(&db).unwrap();
+            app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1)").unwrap();
+            let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 10, ..Default::default() };
+            let mut rep = WalReplicator::with_config(Arc::new(MemStore::default()), &db, "t", None, cfg);
+            rep.sync_once().unwrap();
+            app.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+            assert!(!rep.sync_once().unwrap().checkpointed && rep.read_mark_conn.is_some());
+            let file = std::fs::read(&db).unwrap();
+            for x in 3..13 {
+                app.execute_batch(&format!("INSERT INTO t VALUES ({x})")).unwrap();
+            }
+            if before {
+                delete(&db);
+            }
+            rep.mutants.in_checkpoint_window = in_window.then_some(delete);
+            let checkpointed = rep.sync_once().unwrap().checkpointed;
+            let exchanged = before || in_window;
+            assert_eq!((checkpointed, rep.said_exchanged), (!exchanged, exchanged));
+            assert_eq!(std::fs::read(&db).unwrap() == file, exchanged, "nothing was written into the file");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// As with a restore: the app is stopped, the database deleted with everything beside it, and another one put there.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_database_gets_its_checkpoints_and_no_message() {
+        let dir = std::env::temp_dir().join(format!("lb-replaced-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.db");
+        let start_app = || {
+            let app = open_local_sqlite(&db).unwrap();
+            app.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (x); INSERT INTO t VALUES (1)").unwrap();
+            app
+        };
+        let app = start_app();
+        let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 10, ..Default::default() };
+        let mut rep = WalReplicator::with_config(Arc::new(MemStore::default()), &db, "t", None, cfg);
+        rep.sync_once().unwrap();
+        app.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+        rep.sync_once().unwrap();
+        assert!(rep.read_mark_conn.is_some());
+        drop(app);
+        // Our connection still has the old one open, so the new one gets another number.
+        for file in ["app.db", "app.db-wal", "app.db-shm"] {
+            let _ = std::fs::remove_file(dir.join(file));
+        }
+        let app = start_app();
+        assert!(!rep.side_files_were_exchanged(), "another database, not other files of the same one");
+        let mut checkpoints = 0;
+        for x in 2..30 {
+            app.execute_batch(&format!("INSERT INTO t VALUES ({x})")).unwrap();
+            checkpoints += u32::from(rep.sync_once().unwrap().checkpointed);
+        }
+        assert_eq!((checkpoints > 0, rep.said_exchanged), (true, false));
+        app.execute_batch("INSERT INTO t VALUES (30)").unwrap();
+        rep.sync_once().unwrap();
+        std::fs::remove_file(dir.join("app.db-shm")).unwrap();
+        assert!(rep.side_files_were_exchanged(), "it looks at the files of the new one");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_is_not_kept_if_the_shm_goes_while_it_opens() {
+        fn replace(db: &Path) {
+            let shm = beside_real_file(db, "-shm");
+            std::fs::copy(&shm, db.with_extension("new")).unwrap();
+            std::fs::rename(db.with_extension("new"), shm).unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("lb-shm-opening-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.db");
+        let app = open_local_sqlite(&db).unwrap();
+        app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1)").unwrap();
+        let mut rep = WalReplicator::new(Arc::new(MemStore::default()), &db, "t", None);
+        rep.mutants.after_opening = Some(replace);
+        rep.pin_or_advance_read_mark();
+        assert!(rep.read_mark_conn.is_none(), "it has the old one, and we would take it for the new one");
+        rep.mutants.after_opening = None;
+        rep.pin_or_advance_read_mark();
+        assert!(rep.read_mark_conn.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
