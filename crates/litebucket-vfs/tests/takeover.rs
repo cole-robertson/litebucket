@@ -1,11 +1,13 @@
 //! In batched mode a process can die, or shut down, while its last upload is still on its way. The
 //! next process takes over the write lease and can't know about that upload. When it lands, it must not
 //! cost the new process commits that it has already acknowledged.
+//!
+//! At the end: a process that comes back in the middle of a transaction, after another one has committed.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
@@ -134,13 +136,16 @@ fn start(bucket: &Arc<Bucket>, sync_mode: SyncMode) -> (S3SqliteDb, Arc<Network>
 }
 
 fn start_with(bucket: &Arc<Bucket>, sync_mode: SyncMode, write_lease: bool) -> (S3SqliteDb, Arc<Network>) {
+    start_as(bucket, |opts| (opts.sync_mode, opts.write_lease) = (sync_mode, write_lease))
+}
+
+fn start_as(bucket: &Arc<Bucket>, set: impl Fn(&mut S3VfsOptions)) -> (S3SqliteDb, Arc<Network>) {
     let network = Arc::new(Network::default());
     let mut opts = S3VfsOptions::new("app");
-    opts.sync_mode = sync_mode;
-    opts.write_lease = write_lease;
     opts.snapshot_chunk_pages = 32;
     opts.write_lease_ttl_ms = TTL_MS;
     opts.flush_interval_ms = 0;
+    set(&mut opts);
     let node = Node { bucket: Arc::clone(bucket), network: Arc::clone(&network) };
     let db = S3SqliteDb::open_with_store(Arc::new(node), opts).unwrap();
     db.conn().busy_timeout(Duration::from_secs(10)).unwrap();
@@ -356,6 +361,284 @@ fn after_an_unclean_takeover_each_commit_waits_for_its_upload() {
         for (n, v) in ["b", "c", "d"].into_iter().enumerate() {
             insert(&new, v).unwrap();
             assert_eq!(bucket.ltx_puts.load(SeqCst) - before, each * (n + 1), "{v}");
+        }
+    }
+}
+
+/// How long an app waits for a locked database here. Nobody may need that.
+const WAITS_FOR: Duration = Duration::from_secs(20);
+
+/// A process can't reach the bucket for a while, its write lease runs out, and another one commits.
+fn another_commits(bucket: &Arc<Bucket>, network: &Network) {
+    network.down.store(true, SeqCst);
+    let (other, _) = start(bucket, SyncMode::Batched);
+    insert(&other, "another process").unwrap();
+    drop(other);
+    network.down.store(false, SeqCst);
+}
+
+fn rows(db: &S3SqliteDb) -> Vec<String> {
+    let reader = db.open_pooled_conn().unwrap();
+    let mut stmt = reader.prepare("SELECT v FROM t ORDER BY v").unwrap();
+    stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// It can never be saved, and has to say so at once: as long as SQLite keeps asking for the last lock, nobody else can use the database.
+fn overtaken_in_a_transaction(sync_mode: SyncMode, large: bool, repeats: bool) {
+    let bucket = Arc::new(Bucket::default());
+    let (db, network) = start_with(&bucket, sync_mode, true);
+    db.conn().execute_batch("CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('old')").unwrap();
+    db.flush().unwrap();
+    let writer = db.open_pooled_conn().unwrap();
+    writer.busy_timeout(WAITS_FOR).unwrap();
+    writer.execute_batch("PRAGMA cache_size = 5; BEGIN IMMEDIATE; INSERT INTO t VALUES ('taken back')").unwrap();
+    another_commits(&bucket, &network);
+
+    let began = Instant::now();
+    if large {
+        // It doesn't fit into the cache, so SQLite writes pages out before the COMMIT.
+        let many = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) SELECT hex(randomblob(500)) FROM n";
+        writer.execute_batch(&format!("INSERT INTO t {many}")).unwrap();
+    }
+    let refused = writer.execute_batch("COMMIT").unwrap_err();
+    assert!(began.elapsed() < WAITS_FOR / 2, "the database stood still for {:?}: {refused}", began.elapsed());
+    assert_eq!(refused.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy), "{refused}");
+    assert_eq!(rows(&db), ["old"], "others can read, although the app hasn't taken it back yet");
+    for _ in 0..if repeats { 3 } else { 0 } {
+        // Many apps do that after "locked". It must never say OK.
+        let refused = writer.execute_batch("COMMIT").unwrap_err();
+        assert_eq!(refused.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy), "{refused}");
+    }
+    assert!(began.elapsed() < WAITS_FOR / 2);
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(rows(&db), ["another process", "old"]);
+
+    writer.execute("INSERT INTO t VALUES ('the next one')", []).unwrap();
+    db.flush().unwrap();
+    assert_eq!(durable(&bucket), ["another process", "old", "the next one"]);
+}
+
+#[test]
+fn a_transaction_that_was_overtaken_does_not_block_the_database() {
+    overtaken_in_a_transaction(SyncMode::Batched, false, false);
+}
+
+#[test]
+fn a_transaction_that_was_overtaken_and_is_repeated_never_says_ok() {
+    overtaken_in_a_transaction(SyncMode::Batched, false, true);
+}
+
+#[test]
+fn a_strict_transaction_that_was_overtaken_does_not_block_the_database() {
+    overtaken_in_a_transaction(SyncMode::Strict, false, false);
+    overtaken_in_a_transaction(SyncMode::Strict, false, true);
+}
+
+#[test]
+fn a_large_transaction_that_was_overtaken_does_not_block_the_database() {
+    overtaken_in_a_transaction(SyncMode::Batched, true, false);
+    overtaken_in_a_transaction(SyncMode::Batched, true, true);
+}
+
+/// The usual case: a single statement waits until a query ends, and is overtaken meanwhile.
+#[test]
+fn a_statement_that_was_overtaken_does_not_block_the_database() {
+    let (bucket, db, network) = first_process();
+    let conn = || {
+        let conn = db.open_pooled_conn().unwrap();
+        conn.busy_timeout(WAITS_FOR).unwrap();
+        conn
+    };
+    insert(&db, "old").unwrap();
+    db.flush().unwrap();
+    let (writer, reader, probe) = (conn(), conn(), conn());
+    probe.busy_timeout(Duration::ZERO).unwrap();
+    let mut query = reader.prepare("SELECT v FROM t").unwrap();
+    let mut open = query.query([]).unwrap();
+    open.next().unwrap().unwrap();
+    std::thread::scope(|s| {
+        let writes = s.spawn(move || writer.execute("INSERT INTO t VALUES ('one statement')", []).map_err(|e| e.to_string()));
+        // As soon as it waits for the query, nobody else may begin to read.
+        while probe.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).is_ok() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        another_commits(&bucket, &network);
+        let ended = Instant::now();
+        drop(open);
+        let refused = writes.join().unwrap().unwrap_err();
+        assert!(ended.elapsed() < WAITS_FOR / 4, "the database stood still for {:?}: {refused}", ended.elapsed());
+        assert_eq!(rows(&db), ["another process", "old"]);
+    });
+    insert(&db, "the next one").unwrap();
+    db.flush().unwrap();
+    assert_eq!(durable(&bucket), ["another process", "old", "the next one"]);
+}
+
+/// It notices that at its own upload of an earlier commit, in the middle of the next transaction.
+#[test]
+fn overtaken_with_a_commit_that_waits_does_not_block_the_database() {
+    let (bucket, db, network) = first_process();
+    let writer = db.open_pooled_conn().unwrap();
+    writer.busy_timeout(WAITS_FOR).unwrap();
+    insert(&db, "said ok, and is lost").unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES ('taken back')").unwrap();
+    another_commits(&bucket, &network);
+    db.flush().unwrap_err();
+    let began = Instant::now();
+    let refused = writer.execute_batch("COMMIT").unwrap_err();
+    assert!(began.elapsed() < WAITS_FOR / 2, "the database stood still for {:?}: {refused}", began.elapsed());
+    writer.execute_batch("ROLLBACK; INSERT INTO t VALUES ('the next one')").unwrap();
+    db.flush().unwrap();
+    assert_eq!(durable(&bucket), ["another process", "the next one"]);
+}
+
+/// Two databases on one connection.
+struct Two {
+    buckets: [Arc<Bucket>; 2],
+    networks: [Arc<Network>; 2],
+    dbs: [S3SqliteDb; 2],
+    conn: rusqlite::Connection,
+}
+
+const OURS: &str = "INSERT INTO main.t VALUES ('ours'); INSERT INTO other.t VALUES ('ours')";
+
+impl Two {
+    /// In batched mode, `at_once` uploads each commit before it says OK.
+    fn new(sync_mode: SyncMode, at_once: bool) -> Self {
+        let buckets = [(); 2].map(|()| Arc::new(Bucket::default()));
+        let [(a, a_network), (b, b_network)] = [0, 1].map(|n| {
+            start_as(&buckets[n], |opts| {
+                (opts.sync_mode, opts.write_lease) = (sync_mode, true);
+                if at_once {
+                    opts.flush_max_pages = 1;
+                }
+            })
+        });
+        for db in [&a, &b] {
+            db.conn().execute_batch("CREATE TABLE t(v TEXT)").unwrap();
+            db.flush().unwrap();
+        }
+        let conn = a.open_pooled_conn().unwrap();
+        conn.busy_timeout(WAITS_FOR).unwrap();
+        conn.execute("ATTACH ?1 AS other", [b.conn().path().unwrap()]).unwrap();
+        Two { buckets, networks: [a_network, b_network], dbs: [a, b], conn }
+    }
+
+    fn durable(&self) -> [Vec<String>; 2] {
+        for db in &self.dbs {
+            db.flush().unwrap();
+        }
+        self.buckets.each_ref().map(durable)
+    }
+}
+
+/// One COMMIT over two databases, and the leases have run out before it. If somebody has written into one of them meanwhile, nothing of
+/// it may be saved: also if the other one is all right, and wherever SQLite asks for the last lock first.
+#[test]
+fn a_transaction_over_two_databases_is_saved_as_a_whole_or_not_at_all() {
+    #[derive(Clone, Copy, Debug)]
+    struct Setup {
+        sync_mode: SyncMode,
+        at_once: bool,
+        overtaken: [bool; 2],
+        /// Writes so much that SQLite writes pages out before the COMMIT, and takes the last lock for that.
+        large: Option<&'static str>,
+        end: [&'static str; 2],
+        locking: &'static str,
+        /// Without a journal, SQLite rolls back in another way.
+        journal: &'static str,
+    }
+    fn run(setup: Setup) {
+        let Setup { sync_mode, at_once, overtaken, large, end: [begin, end], locking, journal } = setup;
+        let two = Two::new(sync_mode, at_once);
+        let c = &two.conn;
+        for name in ["main", "other"] {
+            c.query_row(&format!("PRAGMA {name}.journal_mode = {journal}"), [], |_| Ok(())).unwrap();
+        }
+        c.execute_batch(&format!("PRAGMA main.cache_size = 5; PRAGMA other.cache_size = 5; {begin}; {OURS}")).unwrap();
+        two.networks.iter().for_each(|network| network.down.store(true, SeqCst));
+        std::thread::scope(|s| {
+            for n in [0, 1] {
+                s.spawn(move || std::thread::sleep(Duration::from_millis(TTL_MS as u64 + 200)));
+                if overtaken[n] {
+                    let (bucket, network) = (&two.buckets[n], &two.networks[n]);
+                    s.spawn(move || another_commits(bucket, network));
+                }
+            }
+        });
+        two.networks.iter().for_each(|network| network.down.store(false, SeqCst));
+        if locking == "EXCLUSIVE" {
+            c.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(())).unwrap();
+        }
+        let began = Instant::now();
+        if let Some(name) = large {
+            let many = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) SELECT hex(randomblob(500)) FROM n";
+            c.execute_batch(&format!("CREATE TABLE {name}.large(v); INSERT INTO {name}.large {many}")).unwrap();
+        }
+        let nobody_wrote = overtaken == [false; 2];
+        for _ in 0..if nobody_wrote { 1 } else { 4 } {
+            let answer = c.execute_batch(end).map_err(|e| e.sqlite_error_code());
+            assert_eq!(answer, if nobody_wrote { Ok(()) } else { Err(Some(rusqlite::ErrorCode::DatabaseBusy)) }, "{setup:?}");
+        }
+        assert!(began.elapsed() < WAITS_FOR / 2, "{setup:?}: the databases stood still for {:?}", began.elapsed());
+        let expect = |rows: &[&'static str]| overtaken.map(|theirs| if theirs { [&["another process"], rows].concat() } else { rows.to_vec() });
+        if nobody_wrote {
+            assert_eq!(two.durable(), [["ours"]; 2], "{setup:?}");
+            return;
+        }
+        c.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(two.durable(), expect(&[]), "{setup:?}: nothing was saved");
+        if locking == "EXCLUSIVE" {
+            // It keeps its locks, so it can't load what the others wrote. But it can still use the database that is all right.
+            let healthy = if overtaken[0] { "other" } else { "main" };
+            c.execute_batch(&format!("INSERT INTO {healthy}.t VALUES ('later')")).unwrap();
+            return;
+        }
+        c.execute_batch(&format!("BEGIN; {OURS}; COMMIT")).unwrap();
+        assert_eq!(two.durable(), expect(&["ours"]), "{setup:?}: running it again saves it once");
+    }
+    let modes = [(SyncMode::Batched, false), (SyncMode::Batched, true), (SyncMode::Strict, false)];
+    let whose = [[false, false], [true, false], [false, true], [true, true]];
+    let ends = [["BEGIN", "COMMIT"], ["SAVEPOINT s", "RELEASE s"]];
+    let mut setups = vec![];
+    for ((sync_mode, at_once), overtaken) in modes.into_iter().flat_map(|mode| whose.map(|w| (mode, w))) {
+        let all = [None, Some("main"), Some("other")].into_iter().flat_map(|large| ends.map(|end| (large, end)));
+        setups.extend(all.map(|(large, end)| Setup { sync_mode, at_once, overtaken, large, end, locking: "NORMAL", journal: "DELETE" }));
+        let setup = Setup { sync_mode, at_once, overtaken, large: None, end: ends[0], locking: "NORMAL", journal: "OFF" };
+        setups.push(setup);
+        if overtaken[0] != overtaken[1] {
+            setups.push(Setup { locking: "EXCLUSIVE", journal: "DELETE", ..setup });
+        }
+    }
+    std::thread::scope(|s| setups.into_iter().map(|setup| s.spawn(move || run(setup))).collect::<Vec<_>>().into_iter().for_each(|run| run.join().unwrap()));
+}
+
+/// The lease of the second database runs out while the first one is uploaded. That alone changes nothing. If somebody writes into the second
+/// one in exactly that time, nobody can take the first upload back: other processes may have read it already. But the answer says so.
+#[test]
+fn a_lease_that_runs_out_between_two_uploads_of_one_transaction() {
+    for (sync_mode, somebody_writes) in [SyncMode::Batched, SyncMode::Strict].into_iter().flat_map(|mode| [false, true].map(|w| (mode, w))) {
+        let what = format!("{sync_mode:?}, somebody writes: {somebody_writes}");
+        let two = Two::new(sync_mode, true);
+        two.conn.execute_batch(&format!("BEGIN; {OURS}")).unwrap();
+        let (bucket, network) = (Arc::clone(&two.buckets[1]), Arc::clone(&two.networks[1]));
+        *two.buckets[0].before_put.lock().unwrap() = Some(Box::new(move |_| {
+            if somebody_writes {
+                return another_commits(&bucket, &network);
+            }
+            network.down.store(true, SeqCst);
+            std::thread::sleep(Duration::from_millis(TTL_MS as u64 + 200));
+            network.down.store(false, SeqCst);
+        }));
+        let answer = two.conn.execute_batch("COMMIT").map_err(|e| e.sqlite_error_code());
+        assert!(two.conn.is_autocommit(), "{what}: the app must not go on with half of it");
+        if somebody_writes {
+            assert_eq!(answer, Err(Some(rusqlite::ErrorCode::SystemIoFailure)), "{what}");
+            let said = litebucket_vfs::last_vfs_error().unwrap();
+            assert!(said.contains("this database wasn't saved, but another one of the same COMMIT was"), "{what}: {said}");
+            assert_eq!(two.durable(), [["ours"], ["another process"]], "{what}");
+        } else {
+            assert_eq!((answer, two.durable()), (Ok(()), [["ours"]; 2].map(|rows| rows.map(String::from).to_vec())), "{what}");
         }
     }
 }
