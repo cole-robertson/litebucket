@@ -3,6 +3,7 @@ require "net/http"
 require "openssl"
 require "resolv"
 require "socket"
+require "stringio"
 require "uri"
 
 module LiteBucket
@@ -70,6 +71,8 @@ module LiteBucket
       @prefix = prefix.to_s.empty? ? nil : LiteBucket.librarys_name(prefix)
       @prefix_template = prefix_template.to_s.empty? ? prefix_template : LiteBucket.librarys_name(prefix_template)
       @tenant_resolver = tenant_resolver
+      # Said now, and not with every request.
+      LiteBucket.send(:render_tenant_prefix, @prefix_template, "a") if tenant_resolver && !@prefix_template.to_s.empty?
       @owner_resolver = owner_resolver
       @open_timeout = open_timeout
       @read_timeout = read_timeout
@@ -171,7 +174,7 @@ module LiteBucket
     # The customer's name goes in as it is, as in `tenanted_database_uri`: `Acme` and `acme` are two customers.
     def resolve_target_prefix(env)
       tenant = @tenant_resolver&.call(env)
-      return @prefix if tenant.to_s.empty?
+      return @prefix if !tenant || tenant.to_s.empty? || @prefix_template.to_s.empty?
 
       LiteBucket.send(:render_tenant_prefix, @prefix_template, tenant)
     end
@@ -585,9 +588,18 @@ module LiteBucket
       query.empty? ? encoded_path : "#{encoded_path}?#{percent_encode_non_ascii(query)}"
     end
 
-    def read_bounded_body(input)
+    # From its beginning: `Rack::MethodOverride` and others have often read it before us. Afterwards, the app can read it, too.
+    # `:gone` if it can't be read a second time, which Rack 3 allows. Without that, the other server would save an empty form.
+    def read_bounded_body(env)
+      input = env["rack.input"]
       return nil unless input
 
+      again = begin
+        input.rewind
+        true
+      rescue StandardError # NoMethodError, too
+        false
+      end
       chunks = []
       total = 0
       limit = @max_body_bytes
@@ -597,8 +609,12 @@ module LiteBucket
 
         chunks << chunk
       end
-      input.rewind if input.respond_to?(:rewind)
-      chunks.empty? ? nil : chunks.join
+      # Without a length, only what others have found in it says that there was something.
+      return :gone if total < env["CONTENT_LENGTH"].to_i || (total.zero? && env["rack.request.form_hash"]&.any?)
+
+      body = chunks.join
+      again ? input.rewind : env["rack.input"] = StringIO.new(body)
+      body.empty? ? nil : body
     end
 
     def forward_request(env, owner_url)
@@ -626,9 +642,13 @@ module LiteBucket
         return [400, { "content-type" => "text/plain" }, ["Invalid forwarded target URL"]]
       end
 
-      body = read_bounded_body(env["rack.input"])
+      body = read_bounded_body(env)
       if body == :too_large
         return [413, { "content-type" => "text/plain" }, ["Request body exceeds LiteBucket forward limit"]]
+      end
+      if body == :gone
+        return [500, { "content-type" => "text/plain" }, ["LiteBucket couldn't forward this request: its body was read before, and can't be read again. " \
+                                                          "Put Rack::RewindableInput::Middleware first in the middleware stack"]]
       end
 
       method_str = env["REQUEST_METHOD"].to_s.upcase
@@ -828,7 +848,7 @@ module LiteBucket
 
     def handle_commit_notify(env)
       sig = env["HTTP_X_LITEBUCKET_NOTIFY_SIG"].to_s
-      raw_body = read_bounded_body(env["rack.input"])
+      raw_body = read_bounded_body(env)
       return [413, { "content-type" => "text/plain" }, ["Notify body too large"]] if raw_body == :too_large
 
       parsed = begin
