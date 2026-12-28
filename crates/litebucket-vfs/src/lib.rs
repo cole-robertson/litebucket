@@ -17,6 +17,7 @@ pub mod overlay_store;
 pub mod page_index;
 mod restore_base;
 pub mod runner;
+mod side_files;
 mod sync;
 pub mod vfs;
 pub mod wal_replicator;

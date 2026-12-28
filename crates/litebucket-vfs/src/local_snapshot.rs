@@ -243,6 +243,9 @@ fn begin_read(conn: &Connection) -> Result<(), VfsError> {
     Ok(locked?)
 }
 
+/// In the error if a database is refused because SQLite counts frames that we can't read, and in no other one.
+pub(crate) const UNREADABLE: &str = "committed frames, but not all of them can be read";
+
 /// The committed frames of a WAL that may be restarted while we read it.
 ///
 /// That can happen when every frame is in the main file already. Reading only the first part of
@@ -260,7 +263,13 @@ fn read_settled_wal(
         let raw = read_up_to(wal_path, u64::MAX)?;
         after_read();
         if raw.starts_with(&before) && before == read_up_to(wal_path, WAL_HEADER_SIZE as u64)? {
-            return Ok(parse_committed_wal_up_to(&raw, counted));
+            let wal = parse_committed_wal_up_to(&raw, counted);
+            // The main file can hold newer pages than the frames that we could read. Without a readable header, these are none.
+            let readable = wal.as_ref().map_or(0, |(_, frames, _)| frames.len());
+            if readable < counted {
+                return Err(fail(format!("'{}' has {counted} {UNREADABLE}, only {readable}", wal_path.display())));
+            }
+            return Ok(wal);
         }
     }
     Err(fail(format!("'{}' kept changing while it was being read", wal_path.display())))
@@ -283,7 +292,7 @@ pub(crate) fn committed_wal_frames(db_path: &Path) -> Result<usize, VfsError> {
 }
 
 /// The first `limit` bytes of a file, or nothing if there is no such file.
-fn read_up_to(path: &Path, limit: u64) -> Result<Vec<u8>, VfsError> {
+pub(crate) fn read_up_to(path: &Path, limit: u64) -> Result<Vec<u8>, VfsError> {
     let mut raw = Vec::new();
     // raw open: a WAL, and nobody locks those.
     match File::open(path).and_then(|f| f.take(limit).read_to_end(&mut raw)) {
