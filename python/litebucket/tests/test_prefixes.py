@@ -209,7 +209,7 @@ class TestPrefixes(unittest.TestCase):
         for function in MAY_BE_EMPTY:
             self.assertNotIsInstance(self.outcome(EXACT[function], ""), ValueError, function)
         self.assertIn(b"base", self.outcome(EXACT["AgentCheckpointStore.save_checkpoint"], ""))
-        self.is_refused(names, NOT_TEXT, "it isn't valid text.*Change only this name")
+        self.is_refused(names, NOT_TEXT, "it isn't valid text.*To go on with its database, write .encode")
 
     def test_a_clean_up_takes_no_space_at_either_end(self) -> None:
         # Here the library takes off every kind of space, and in no other function.

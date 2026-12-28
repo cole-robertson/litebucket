@@ -171,7 +171,7 @@ test('Every function takes a name exactly, or refuses it', () => {
   isRefused(Object.fromEntries(Object.entries(all).filter(([what]) => ![...mayBeEmpty, 'gcBranches'].includes(what))), [''], refused);
   isRefused({ gcBranches }, [''], /it's empty\. For the whole bucket, leave it out or pass null$/);
   for (const what of mayBeEmpty) assert.equal(typeof outcome(all[what], ''), 'string', what);
-  isRefused(names, NOT_TEXT, /it isn't valid text.*Change only this name/);
+  isRefused(names, NOT_TEXT, /it isn't valid text.*To go on with its database, write .toWellFormed\(\) behind the name/);
 });
 
 test('A clean-up takes no space at either end', () => {
