@@ -28,6 +28,7 @@ pub fn start() -> (Objects, Vec<(&'static str, String)>) {
 }
 
 fn answer(mut stream: TcpStream, objects: &Objects) -> std::io::Result<()> {
+    stream.set_nodelay(true)?; // or each answer takes 40 ms
     let mut from = BufReader::new(stream.try_clone()?);
     loop {
         let (mut line, mut length, mut only_if_new, mut only_if) = (String::new(), 0, false, None);
