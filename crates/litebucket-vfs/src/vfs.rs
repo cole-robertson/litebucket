@@ -10535,7 +10535,15 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 // rollback pages can never overwrite `staged_pages` or commit rolled-back state!
                 let mut g = wait_for_commit_publish_slot(inner);
                 if !g.mutant_hooks.skip_batched_should_flush_rollback_suppression {
-                    if g.pending_ambiguous_flush.is_some() {
+                    if let Some(txid) = g.pending_ambiguous_flush.as_ref().map(|flush| flush.txid) {
+                        // An app that swallows the error leaves no other trace. In an outage, there can be many of these, and
+                        // the database is locked. So don't wait for a reader.
+                        let line = format!(
+                            "{}: a COMMIT has failed (txid {txid}), but its upload may have arrived, or still arrive. Look \
+                             for its rows before you write them again, both in one transaction.",
+                            g.prefix.trim_matches('/')
+                        );
+                        say_on_stderr(&line, Instant::now());
                         // PUT may have landed in S3 before the transient error: NEVER leave
                         // `pending_ambiguous_flush` or restore `prev_staged` while SQLite rolls
                         // back this transaction — fence so the next op catches up cleanly from S3!
