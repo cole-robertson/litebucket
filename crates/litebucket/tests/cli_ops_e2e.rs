@@ -1023,14 +1023,16 @@ async fn cli_replicate_status_never_waits_for_the_bucket() {
     app.speak_again();
     app.until("/ready", 200).await;
 
-    // One of them keeps failing. `/ready` leaves that to `/metrics`, which says which one it is.
+    // One of them keeps failing. The other two find nothing to upload, and don't hide that. `/metrics` says which one it is.
     let failing = |n: u8, yes: u8| format!("litebucket_wal_prefix_failing{{prefix=\"e2e/db{n}\"}} {yes}");
     *s3.refused.lock().unwrap() = Some("e2e/db1/");
     app.write();
     let metrics = app.until_metrics(&failing(1, 1)).await;
     assert!(metrics.contains(&failing(0, 0)) && metrics.contains(&failing(2, 0)), "{metrics}");
+    app.until("/ready", 503).await;
     *s3.refused.lock().unwrap() = None;
     app.until_metrics(&failing(1, 0)).await;
+    app.until("/ready", 200).await;
 
     // One of them is gone. The other two don't hide that.
     let (db, away) = (&app.dbs[2], tmp.path().join("away"));

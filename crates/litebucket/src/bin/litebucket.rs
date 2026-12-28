@@ -3461,8 +3461,10 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \x20 --only-if-refused           With --once --force-overwrite: upload nothing if the database isn't refused (any more)\n\
              \x20 --metrics-addr <host:port>  Expose Gear 1 Prometheus /metrics, /healthz, and /ready HTTP endpoints\n\
              \x20 --max-lag-secs <N>          /ready says 503 until the first pass was good, and once the last good one is more than\n\
-             \x20                             N seconds ago (default: 60; 0: however long ago). Also when another writer has taken\n\
-             \x20                             over a database, and while replicate is ending\n\
+             \x20                             N seconds ago (default: 60; 0: however long ago). A pass isn't good if a --db file\n\
+             \x20                             can't be uploaded, or if one fails and nothing else was. Also 503 if nobody can restore the\n\
+             \x20                             backup of a --db file, if another writer has taken over a database, and while replicate is\n\
+             \x20                             ending\n\
              \x20 --once                      Run one replication pass (and auto-restore if absent) then exit\n\
              \x20 --exec \"<shell cmd>\"        Supervise app process, forward SIGTERM/SIGINT, and drain final WAL before exit\n\
              \x20 -- <cmd...>                 Supervise app argv directly (alternative to --exec)"

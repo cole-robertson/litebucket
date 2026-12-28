@@ -249,9 +249,10 @@ Or build from source: `cargo install litebucket`.
 # Expose Prometheus /metrics, /healthz, and /ready on :9100. They never wait for an upload.
 # /ready answers 200 once the first pass was good, and 503 if the last good one is more than 30 s ago, also because
 # production.sqlite3 or a --db file was there and is gone. Don't restart the app only because of it, read the lines on stderr
-# first: the newest rows may only be on this server. It stays at 200 if only one of several databases keeps failing:
-# set an alert for litebucket_wal_prefix_failing, which says 1 for that one, and for litebucket_wal_prefix_broken: nobody can
-# restore that backup any more, although every upload succeeds. litebucket_wal_takeovers_total counts how often a smaller, new or
+# first: the newest rows may only be on this server. It also says 503 if production.sqlite3 or a --db file can't be uploaded, or
+# if nobody can restore its backup any more. If only a customer in storage/tenants keeps failing, it stays at 200 as long as others are
+# uploaded: set an alert for litebucket_wal_prefix_failing, which says 1 for that one, and for litebucket_wal_prefix_broken: nobody
+# can restore that backup any more, although every upload succeeds. litebucket_wal_takeovers_total counts how often a smaller, new or
 # older database has replaced a backup: stderr has the command that fetches the state before
 litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs 30
 

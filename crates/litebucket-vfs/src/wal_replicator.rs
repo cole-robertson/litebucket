@@ -4441,6 +4441,11 @@ impl WalReplicatorPool {
         for (pfx, rep) in active {
             self.replicators.insert(pfx, rep);
         }
+        // Whoever has nothing to upload doesn't ask the bucket, so that says nothing about it. If one fails, only a real upload shows that the bucket
+        // works. And a database that is named may never fail, just as it may not be gone.
+        let one_fails = results.iter().any(Result::is_err);
+        let is_named = |prefix: &String| self.explicit_prefixes.contains(prefix);
+        let is_good = !gone && !results.iter().any(|res| res.as_ref().is_err_and(|(prefix, _)| is_named(prefix)));
         for res in &results {
             match res {
                 Ok(r) => self.failing.remove(&r.prefix),
@@ -4460,7 +4465,7 @@ impl WalReplicatorPool {
                     self.total_bytes_uploaded =
                         self.total_bytes_uploaded.saturating_add(r.bytes_uploaded as u64);
                     self.last_success_unix_secs = Utc::now().timestamp().max(0) as u64;
-                    if !gone {
+                    if is_good && (!one_fails || r.mode != "noop") {
                         self.last_good_pass = Some(Instant::now());
                     }
                 }
@@ -4510,6 +4515,7 @@ impl WalReplicatorPool {
             txids: self.replicators.iter().map(|(prefix, rep)| (prefix.clone(), rep.current_txid())).collect(),
             failing: self.failing.clone(),
             broken: self.replicators.iter().filter(|(_, rep)| rep.is_broken()).map(|(prefix, _)| prefix.clone()).collect(),
+            a_named_one_is_broken: self.replicators.iter().any(|(prefix, rep)| rep.is_broken() && self.explicit_prefixes.contains(prefix)),
         }
     }
 
@@ -4545,6 +4551,7 @@ pub struct ReplicatePoolStatus {
     txids: Vec<(String, u64)>,
     failing: HashSet<String>,
     broken: HashSet<String>,
+    a_named_one_is_broken: bool,
 }
 
 impl ReplicatePoolStatus {
@@ -4558,11 +4565,12 @@ impl ReplicatePoolStatus {
     }
 
     /// True when zero databases are fenced, and the last pass that uploaded something or found nothing to upload was
-    /// at most `max_lag_secs` ago (`0`: however long ago). False as long as there was none. A pass doesn't count if the
-    /// file of an explicit database that was there is gone.
+    /// at most `max_lag_secs` ago (`0`: however long ago). False as long as there was none. A pass doesn't count if an explicit
+    /// database failed or its file is gone, or if any other one failed and nothing was uploaded: whoever finds nothing to upload hasn't asked the
+    /// bucket. False as well if nobody can restore the backup of an explicit one.
     pub fn is_healthy(&self, max_lag_secs: u64) -> bool {
         let in_time = |last: Instant| max_lag_secs == 0 || last.elapsed().as_secs() <= max_lag_secs;
-        self.pool.fenced_prefixes.is_empty() && self.last_good_pass.is_some_and(in_time)
+        self.pool.fenced_prefixes.is_empty() && !self.a_named_one_is_broken && self.last_good_pass.is_some_and(in_time)
     }
 
     pub fn fenced_prefixes(&self) -> &[String] {
@@ -4725,6 +4733,8 @@ mod tests {
         no_answer: AtomicBool,
         no_credentials: AtomicBool,
         takes_no_commits: AtomicBool,
+        /// The same for one database only.
+        takes_none_of: RwLock<Option<String>>,
     }
 
     impl MemStore {
@@ -4770,7 +4780,8 @@ mod tests {
                 self.on_its_way.write().insert(key.into(), (body, "\"late\"".into()));
                 return Err(S3Error::Config("no answer".into()));
             }
-            if self.takes_no_commits.load(Ordering::Relaxed) && key.contains("/ltx/") {
+            let refuses_this_one = self.takes_none_of.read().as_ref().is_some_and(|prefix| key.starts_with(prefix));
+            if (self.takes_no_commits.load(Ordering::Relaxed) || refuses_this_one) && key.contains("/ltx/") {
                 return Err(S3Error::Config("no answer".into()));
             }
             let mut g = self.objs.write();
@@ -6109,6 +6120,51 @@ mod tests {
         assert!(good(&mut fenced));
         fenced.fenced_prefixes.insert("a".into());
         assert!(!fenced.status().is_healthy(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Four databases as in Rails, and the app writes to only one. The others find nothing to upload, so they never notice that the bucket is gone.
+    #[test]
+    fn a_quiet_database_does_not_hide_that_another_one_fails() {
+        let dir = std::env::temp_dir().join(format!("lb-ready-{}", uuid::Uuid::new_v4()));
+        let tenants = dir.join("tenants");
+        std::fs::create_dir_all(&tenants).unwrap();
+        for named in [true, false] {
+            let file = |name: &str| if named { dir.join(format!("{name}.sqlite3")) } else { tenants.join(format!("{name}.sqlite3")) };
+            let apps = ["a", "b", "c"].map(|name| rows(&file(name), 1));
+            let dbs = ["a", "b", "c"].map(|name| ReplicateDbTarget { path: file(name), prefix: format!("t/{name}"), tenant_key_id: None });
+            let config = ReplicatePoolConfig {
+                dbs: if named { dbs.to_vec() } else { vec![] },
+                tenants_dir: (!named).then(|| tenants.clone()),
+                prefix_root: "t".into(),
+                ..Default::default()
+            };
+            let store = Arc::new(MemStore::default());
+            let mut pool = WalReplicatorPool::new(store.clone(), None, config);
+            let mut is_good = |writes: &[usize], bucket_is_gone: bool| {
+                for app in writes {
+                    apps[*app].execute("INSERT INTO t VALUES (1)", []).unwrap();
+                }
+                store.takes_no_commits.store(bucket_is_gone, Ordering::Relaxed);
+                pool.last_good_pass = None;
+                pool.sync_pass();
+                (pool.status().is_healthy(60), pool.status().failing.len())
+            };
+            assert_eq!(is_good(&[], false), (true, 0), "the first pass, named: {named}");
+            assert_eq!(is_good(&[], true), (true, 0), "nobody has anything to upload, named: {named}");
+            assert_eq!(is_good(&[0], true), (false, 1), "one can't, and the others don't ask, named: {named}");
+            assert_eq!(is_good(&[], true), (false, 1), "it still can't, named: {named}");
+            assert_eq!(is_good(&[], false), (true, 0), "it is over, named: {named}");
+            // Only one can't be uploaded, and another one shows that the bucket works.
+            *store.takes_none_of.write() = Some("t/a/".into());
+            assert_eq!(is_good(&[0], false), (false, 1), "named: {named}");
+            assert_eq!(is_good(&[1], false), (!named, 1), "only for a customer, others count, named: {named}");
+            *store.takes_none_of.write() = None;
+            assert_eq!(is_good(&[], false), (true, 0), "named: {named}");
+            // Nobody can restore it any more.
+            pool.replicators.get_mut("t/b").unwrap().broken.looks = 2;
+            assert_eq!(pool.status().is_healthy(60), !named, "named: {named}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
