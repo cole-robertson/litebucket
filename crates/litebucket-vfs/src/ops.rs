@@ -449,8 +449,9 @@ fn check_backup_key(
     if key.is_some() && has_plain_text {
         return refused(&format!(
             "a key is set here, and this backup isn't encrypted, or not all of it. Start the replicator under a new name, with the key: \
-             then the whole database is uploaded there. After that, delete the old backup with `litebucket shred --prefix {prefix}`, \
-             because its rows can be read in the bucket. That deletes everything below the old name, so the new name must not be below it"
+             then the whole database is uploaded there. Once `litebucket verify --prefix <new name>` ends with 0, delete the old \
+             backup with `litebucket shred --prefix {prefix}`, because its rows can be read in the bucket. That deletes everything \
+             below the old name, so the new name must not be below it"
         ));
     }
     Ok(())
