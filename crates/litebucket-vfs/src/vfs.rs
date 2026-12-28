@@ -1879,6 +1879,12 @@ struct DbInner {
     auto_refresh_on_lock: bool,
     refresh_interval_ms: u64,
     last_refresh: Option<Instant>,
+    /// When the bucket has answered a look last. `last_refresh` also counts those without an answer.
+    looked_at: Option<Instant>,
+    /// The last look had no answer, or it took too long.
+    look_failed: bool,
+    /// When the look in the background began. `None`: it waits in the queue.
+    look_began: Option<Instant>,
     standby_unchanged_polls: u32,
     sync_mode: SyncMode,
     flush_interval_ms: u64,
@@ -2304,6 +2310,46 @@ impl DbInner {
         applied
     }
 
+    fn looked(&mut self, began: Instant, answered: bool) {
+        // A look that takes so long would hold up the next query again. So it counts like one without an answer.
+        self.look_failed = !answered || began.elapsed() >= WAITS_FOR_A_LOOK;
+        if answered {
+            self.looked_at = Some(Instant::now());
+        }
+        if self.refresh_interval_ms > 0 {
+            let bucket = self.s3.bucket_scope();
+            if self.look_failed { _ = looks_fail().lock().insert(bucket, Instant::now()) } else { _ = looks_fail().lock().remove(&bucket) }
+        }
+    }
+
+    /// Nobody has looked for ten times `refresh_ms`, or for a second if that's longer. While an app is in use, the background looks more
+    /// often than that: with the lease, at least every eight times, until it was quiet for 30 seconds. In an outage, nobody waits.
+    fn look_is_overdue(&self) -> bool {
+        let pause = Duration::from_millis(self.refresh_interval_ms).saturating_mul(10).max(Duration::from_secs(1));
+        self.auto_refresh_on_lock
+            && self.refresh_interval_ms > 0
+            && self.pin_txid.is_none()
+            && !self.look_failed
+            && self.looked_at.is_some_and(|t| t.elapsed() >= pause)
+            && !self.lease_held_until.is_some_and(|t| t > Instant::now()) // then nobody else has written
+            && self.idle_for_swap()
+            && !looks_fail().lock().get(&self.s3.bucket_scope()).is_some_and(|t| t.elapsed() < NOBODY_WAITS_AFTER_A_FAILURE)
+    }
+
+    /// Nobody reads or writes, and nothing waits for its upload: another version can take the place of this one.
+    fn idle_for_swap(&self) -> bool {
+        self.shared_readers.is_empty() && self.writer_owner.is_none() && !self.has_staged() && self.flushing_pages.is_empty()
+    }
+
+    /// Whether the caller may look now: there is one look at a time.
+    fn begins_a_look(&mut self) -> bool {
+        let begins = self.refresh_in_flight.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+        if begins {
+            self.look_began = None;
+        }
+        begins
+    }
+
     /// A background refresh brought newer commits. That lifts the fence, unless we hold the write lease:
     /// the refresh may have listed the bucket before the last holder's final upload, and we would write
     /// on an old state. The next query that starts while no other is running lists it again (`main_lock`).
@@ -2508,12 +2554,14 @@ impl DbInner {
     fn load_initial_index(&mut self) -> Result<(), VfsError> {
         let before = LoadedIndex::take(self);
         let had_prior_state = before.current_txid > 0 || before.commit_pages > 0;
+        let began = Instant::now();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if self.load_index_retrying(had_prior_state)? {
                 self.stop_if_mixed()?;
             }
             Ok(())
         }));
+        self.looked(began, matches!(res, Ok(Ok(()))));
         if matches!(res, Ok(Ok(()))) {
             // Anything fetched before this reload is older than it.
             self.pending_refresh = None;
@@ -3239,7 +3287,9 @@ impl DbInner {
 
     /// When this fails, the handle still has its last good version.
     fn catch_up_inner_opts(&mut self, check_manifest: bool) -> Result<u64, VfsError> {
+        let began = Instant::now();
         let res = self.catch_up_frames(check_manifest);
+        self.looked(began, res.is_ok());
         if let Err(ref e) = res
             && !self.may_be_behind
         {
@@ -11916,13 +11966,50 @@ fn spawn_background_catch_up(inner: Arc<Mutex<DbInner>>) {
 }
 
 fn enqueue_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
-    if flag
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
+    if inner.lock().begins_a_look() {
+        enqueue_global_bg_task(GlobalBgTask::Refresh(inner, flag));
     }
-    enqueue_global_bg_task(GlobalBgTask::Refresh(inner, flag));
+}
+
+/// How long the first query after a pause waits for its look at the bucket. Then it answers with what is there.
+const WAITS_FOR_A_LOOK: Duration = Duration::from_secs(1);
+
+/// After a look without an answer, no database of the process waits for so long.
+const NOBODY_WAITS_AFTER_A_FAILURE: Duration = Duration::from_secs(30);
+
+/// When a look at a bucket has failed last, or a query has waited for one in vain. For all databases together: an app with one for each
+/// customer would wait for each of them, one after the other, and in Ruby the whole process stands still meanwhile.
+fn looks_fail() -> &'static Mutex<HashMap<Option<String>, Instant>> {
+    static SINCE: PerProcess<Mutex<HashMap<Option<String>, Instant>>> = PerProcess::new();
+    SINCE.get_or_init(Default::default)
+}
+
+/// The first query after a pause would get a version as old as the last look, for example the one from the evening before. So it looks
+/// first. Not in the queue: that has a few threads for all databases, and all of them can be asked at once after a quiet night.
+fn wait_for_a_look<'a>(inner: &'a Arc<Mutex<DbInner>>, mut g: MutexGuard<'a, DbInner>) -> MutexGuard<'a, DbInner> {
+    let mut arrived = None;
+    while g.look_is_overdue() {
+        let now = Instant::now();
+        let arrived = *arrived.get_or_insert(now);
+        // One that hangs holds up nobody who comes later.
+        if now >= g.look_began.map_or(arrived, |began| began.min(arrived)) + WAITS_FOR_A_LOOK && g.refresh_in_flight.load(Ordering::SeqCst) {
+            looks_fail().lock().insert(g.s3.bucket_scope(), now);
+            break;
+        }
+        if g.begins_a_look() {
+            g.last_refresh = Some(now);
+            let (inner, flag) = (Arc::clone(inner), Arc::clone(&g.refresh_in_flight));
+            let look = std::thread::Builder::new().name("litebucket-look".into());
+            if look.spawn(move || run_background_catch_up(inner, flag)).is_err() {
+                g.refresh_in_flight.store(false, Ordering::SeqCst);
+                break;
+            }
+        }
+        drop(g);
+        std::thread::sleep(Duration::from_millis(1));
+        g = inner.lock();
+    }
+    g
 }
 
 /// The frames after `base` in a listing that starts with `base`'s own. `None`: load the manifest instead. That's also the way across a
@@ -12495,7 +12582,16 @@ fn fetch_full_index_off_lock(
 }
 
 fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
-            let _guard = AtomicClearGuard(flag);
+    let _guard = AtomicClearGuard(flag);
+    let began = Instant::now();
+    inner.lock().look_began = Some(began);
+    if let Some(answered) = look_for_newer_commits(&inner) {
+        inner.lock().looked(began, answered);
+    }
+}
+
+/// Whether the bucket has answered. `None`: it wasn't asked, or our own commits came first.
+fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
             let (
                 s3,
                 prefix_slash,
@@ -12514,7 +12610,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             ) = {
                 let g = inner.lock();
                 if g.has_staged() || !g.flushing_pages.is_empty() {
-                    return;
+                    return None;
                 }
                 let sa = g.current_txid.checked_sub(1).map(|before| g.ltx_key(before));
                 let force_reload = matches!(g.pending_refresh, Some(PendingRemoteRefresh::NeedsReload));
@@ -12541,7 +12637,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             let mut fetched = Vec::new();
             if !has_gap {
                 let Ok(objects) = list_own_files_after(s3.as_ref(), &ltx_prefix, start_after.as_deref()) else {
-                    return;
+                    return Some(false);
                 };
                 match frames_after(objects, base_txid, pin_txid) {
                     Some(newer) => {
@@ -12556,7 +12652,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     match found {
                         Ok(Some(real)) => fetched = real,
                         Ok(None) => has_gap = true,
-                        Err(_) => return,
+                        Err(_) => return Some(false),
                     }
                 }
             }
@@ -12565,7 +12661,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 if g.has_open_key() {
                     // Only a reload under the lock brings the key too.
                     g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
-                    return;
+                    return Some(true);
                 }
             }
             if has_gap {
@@ -12582,16 +12678,16 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                     encryption_key.as_ref(),
                     allow_plaintext_read,
                 ) else {
-                    return;
+                    return Some(false);
                 };
                 let mut g = inner.lock();
                 if g.has_staged() || !g.flushing_pages.is_empty() {
-                    return;
+                    return None;
                 }
                 if starts_over {
                     // Refused again meanwhile: the next look starts over once more.
                     if !g.starts_over() || g.failed_commits != failed_commits {
-                        return;
+                        return None;
                     }
                     if g.was_deleted(&snap) {
                         let line = format!(
@@ -12606,17 +12702,18 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                         if !said {
                             say_on_stderr(&line, Instant::now());
                         }
-                        return;
+                        return Some(true);
                     }
                     if snap.current_txid == 0 {
                         g.fenced = false; // it was never written
-                        return;
+                        return Some(true);
                     }
                     snap.starts_over = true;
                 }
                 // After a gap, it can't have seen the number. But it also comes here for `NeedsReload`.
                 if g.failed_commits != failed_commits {
-                    return g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
+                    g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
+                    return Some(true);
                 }
                 if g.shared_readers.is_empty() && g.writer_owner.is_none() {
                     g.pending_refresh = None;
@@ -12633,12 +12730,12 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 } else {
                     g.standby_unchanged_polls = g.standby_unchanged_polls.saturating_add(1).min(3);
                 }
-                return;
+                return Some(true);
             }
             if items.is_empty() {
                 let mut g = inner.lock();
                 g.standby_unchanged_polls = g.standby_unchanged_polls.saturating_add(1).min(3);
-                return;
+                return Some(true);
             }
             // Pre-fetch any `LTX_FLAG_CHUNK_COMMIT` manifests OFF-LOCK so we never block readers
             // and never skip applying chunked manifests (>16 MB txns, restores, or rekeys)!
@@ -12647,13 +12744,13 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 let etag = etag.unwrap_or_default();
                 if hdr.is_chunk_commit() {
                     let Ok(body) = read_file(s3.as_ref(), &key, 0, hdr.chunk_commit_len() - 1, Some(FileId::new(&hdr, etag))) else {
-                        return;
+                        return Some(false);
                     };
                     let Ok((_, json_bytes)) = decode_chunk_commit_payload(&body) else {
-                        return;
+                        return Some(false);
                     };
                     let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(json_bytes) else {
-                        return;
+                        return Some(false);
                     };
                     frames.push(FetchedRemoteFrame::ChunkCommit {
                         max_txid: hdr.max_txid,
@@ -12665,10 +12762,11 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             }
             let mut g = inner.lock();
             if g.has_staged() || !g.flushing_pages.is_empty() {
-                return;
+                return None;
             }
             if g.failed_commits != failed_commits {
-                return g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
+                g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
+                return Some(true);
             }
             // Drop any frames already superseded by a local commit that landed while this
             // background refresh was in flight, so we never stash a no-op pending refresh.
@@ -12681,7 +12779,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                 .collect();
             if frames.is_empty() {
                 g.last_refresh = Some(Instant::now());
-                return;
+                return Some(true);
             }
             // CRITICAL SNAPSHOT ISOLATION: never swap `page_index` / evict `cache` while any
             // connection holds `SQLITE_LOCK_SHARED`! Defer until `shared_readers` becomes empty.
@@ -12691,6 +12789,7 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
             } else {
                 g.stash_pending_refresh(PendingRemoteRefresh::Frames(frames));
             }
+            Some(true)
 }
 
 enum LeaseClaim {
@@ -14913,6 +15012,9 @@ impl DbInner {
             auto_refresh_on_lock: opts.auto_refresh_on_lock,
             refresh_interval_ms: opts.refresh_interval_ms,
             last_refresh: None,
+            looked_at: None,
+            look_failed: false,
+            look_began: None,
             standby_unchanged_polls: 0,
             sync_mode: opts.sync_mode,
             flush_interval_ms: opts.flush_interval_ms,
@@ -17030,7 +17132,7 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
 
         if prev == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
             let (bg_refresh_arc, snap_commits, snap_reset_gen, is_empty_db) = {
-                let mut g = state.inner.lock();
+                let mut g = wait_for_a_look(&state.inner, state.inner.lock());
                 // Reject new SHARED locks while another connection holds PENDING (draining
                 // existing readers before EXCLUSIVE) or is in its brief commit-publish window;
                 // allow non-blocking MVCC reads while a writer is inside a slow off-lock S3 PUT!
@@ -17042,10 +17144,7 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     return ffi::SQLITE_BUSY;
                 }
                 g.last_activity_at = Instant::now();
-                let idle_for_swap = g.shared_readers.is_empty()
-                    && g.writer_owner.is_none()
-                    && !g.has_staged()
-                    && g.flushing_pages.is_empty();
+                let idle_for_swap = g.idle_for_swap();
                 let mut needs_reload_sync = false;
                 if idle_for_swap {
                     if g.apply_pending_refresh_if_idle() {
@@ -18158,7 +18257,8 @@ fn resolve_dynamic_knobs(
         .or_else(|| env_parse::<u64>("LITEBUCKET_REFRESH_MS"))
         .unwrap_or(match vfs_defaults.refresh_interval_ms {
             // Otherwise a process that only reads would never see what another one has written.
-            0 if sync_mode == SyncMode::Batched => 500,
+            // But `auto_refresh=1` alone means that every query looks.
+            0 if sync_mode == SyncMode::Batched && !params.contains_key("auto_refresh") => 500,
             u64::MAX => 0,
             ms => ms,
         });
@@ -18700,6 +18800,9 @@ fn open_dynamic_uri_state(
         auto_refresh_on_lock: auto_refresh,
         refresh_interval_ms,
         last_refresh: None,
+        looked_at: None,
+        look_failed: false,
+        look_began: None,
         standby_unchanged_polls: 0,
         sync_mode,
         flush_interval_ms,
@@ -20866,6 +20969,7 @@ mod tests {
         assert_eq!(refresh_ms(&[], nothing), 0, "strict: every query looks");
         assert_eq!(refresh_ms(&[("sync", "batched")], nothing), 500);
         assert_eq!(refresh_ms(&[("sync", "batched"), ("refresh_ms", "0")], nothing), 0);
+        assert_eq!(refresh_ms(&[("sync", "batched"), ("auto_refresh", "1")], nothing), 0, "every query looks");
         assert_eq!(refresh_ms(&[], DefaultVfsDefaults { sync_mode: Some(SyncMode::Batched), ..nothing }), 500);
         let never = DefaultVfsDefaults { refresh_interval_ms: u64::MAX, ..nothing };
         assert_eq!((refresh_ms(&[("sync", "batched")], never), refresh_ms(&[], never)), (0, 0));
@@ -27354,9 +27458,20 @@ mod tests {
         mem: Arc<MemStore>,
         gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
         down: AtomicBool,
+        /// How long each LIST takes, in ms.
+        slow: AtomicU64,
+        lists: AtomicUsize,
     }
 
     impl SlowRefreshStore {
+        fn new(mem: Arc<MemStore>) -> Arc<Self> {
+            Arc::new(Self { mem, gate: Mutex::new(None), down: AtomicBool::new(false), slow: AtomicU64::new(0), lists: AtomicUsize::new(0) })
+        }
+
+        fn takes(&self, ms: u64) {
+            self.slow.store(ms, Ordering::SeqCst);
+        }
+
         fn up(&self, key: &str) -> Result<&MemStore, S3Error> {
             if self.down.load(Ordering::SeqCst) {
                 return Err(S3Error::Status { status: 503, key: key.into(), body: "down".into() });
@@ -27401,12 +27516,18 @@ mod tests {
             prefix: &str,
             start_after: Option<&str>,
         ) -> Result<Vec<ListedObject>, S3Error> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(self.slow.load(Ordering::SeqCst)));
             self.up("")?.list_prefix_after(prefix, start_after)
         }
         fn metrics_snapshot(&self) -> S3MetricsSnapshot {
             self.mem.metrics_snapshot()
         }
         fn reset_metrics(&self) {}
+        /// A bucket of its own: what a query remembers about one mustn't disturb other tests.
+        fn bucket_scope(&self) -> Option<String> {
+            Some(format!("{self:p}"))
+        }
     }
 
     fn open_with_lease(store: Arc<dyn BlockingObjectStore>) -> S3SqliteDb {
@@ -27437,11 +27558,7 @@ mod tests {
         let mem = Arc::new(MemStore::default());
         let (listed, has_listed) = std::sync::mpsc::channel();
         let (go_on, may_go_on) = std::sync::mpsc::channel();
-        let slow = Arc::new(SlowRefreshStore {
-            mem: Arc::clone(&mem),
-            gate: Mutex::new(None),
-            down: AtomicBool::new(false),
-        });
+        let slow = SlowRefreshStore::new(Arc::clone(&mem));
         let a = open_with_lease(mem);
         a.conn().execute_batch("CREATE TABLE t (who TEXT)").unwrap();
         a.flush().unwrap();
@@ -27547,6 +27664,207 @@ mod tests {
         c.flush().unwrap();
         c.release_write_lease();
         writes_and_loses_nothing(&bucket, &b, "a1 a2 c b");
+    }
+
+    /// Without the lease nobody looks in the background, so with `refresh_ms=100` a look is overdue after a second.
+    const A_PAUSE: Duration = Duration::from_millis(1_100);
+    const AT_ONCE: Duration = Duration::from_millis(500);
+
+    /// Reads `a1` in this database. Then somebody else writes `a2`.
+    fn reader(bucket: &Arc<SlowRefreshStore>, name: &str) -> S3SqliteDb {
+        let other = S3SqliteDb::open_with_store(Arc::clone(&bucket.mem) as Arc<dyn BlockingObjectStore>, S3VfsOptions::new(name)).unwrap();
+        other.conn().execute_batch("CREATE TABLE t (who TEXT); INSERT INTO t VALUES ('a1')").unwrap();
+        let mut opts = S3VfsOptions::new(name);
+        (opts.sync_mode, opts.auto_refresh_on_lock, opts.refresh_interval_ms) = (SyncMode::Batched, true, 100);
+        opts.flush_interval_ms = 0;
+        let db = S3SqliteDb::open_with_store(Arc::clone(bucket) as Arc<dyn BlockingObjectStore>, opts).unwrap();
+        assert_eq!(rows(&db).unwrap(), "a1");
+        assert!(insert(&other, "a2"));
+        db
+    }
+
+    /// Several databases that nobody has used for [`A_PAUSE`].
+    fn after_a_pause(databases: usize) -> (Arc<SlowRefreshStore>, Vec<S3SqliteDb>) {
+        let bucket = SlowRefreshStore::new(Arc::new(MemStore::default()));
+        let dbs = (0..databases).map(|i| reader(&bucket, &format!("pause-{i}"))).collect();
+        std::thread::sleep(A_PAUSE);
+        (bucket, dbs)
+    }
+
+    /// What the query says, and how long it took.
+    fn asks(db: &S3SqliteDb) -> (String, Duration) {
+        let began = Instant::now();
+        (rows(db).unwrap(), began.elapsed())
+    }
+
+    fn catches_up(db: &S3SqliteDb) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while rows(db).unwrap() != "a1 a2" {
+            assert!(Instant::now() < until, "it doesn't catch up");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// It got a version as old as the pause, and only the second query saw what others had written meanwhile.
+    #[test]
+    fn the_first_query_after_a_pause_sees_what_others_have_written() {
+        let (bucket, dbs) = after_a_pause(2);
+        assert_eq!(asks(&dbs[0]).0, "a1 a2");
+        // A new connection gets what the open one has.
+        assert_eq!(dbs[1].open_pooled_conn().unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get(0)), Ok(2));
+        // And after the next pause again.
+        let other = S3SqliteDb::open_with_store(Arc::clone(&bucket.mem) as Arc<dyn BlockingObjectStore>, S3VfsOptions::new("pause-1")).unwrap();
+        assert!(insert(&other, "a3"));
+        std::thread::sleep(A_PAUSE);
+        assert_eq!(asks(&dbs[1]).0, "a1 a2 a3");
+        dbs[0].conn().execute_batch("PRAGMA litebucket_catch_up").unwrap();
+        assert!(!dbs[0].state.inner.lock().look_is_overdue(), "that was a look, too");
+    }
+
+    #[test]
+    fn a_look_is_overdue_after_ten_times_refresh_ms_and_a_second_at_least() {
+        let (_bucket, dbs) = after_a_pause(1);
+        let mut g = dbs[0].state.inner.lock();
+        for (refresh_ms, pause) in [(1, 1_000), (100, 1_000), (500, 5_000)] {
+            g.refresh_interval_ms = refresh_ms;
+            for (ago, overdue) in [(pause - 300, false), (pause, true)] {
+                g.looked_at = Instant::now().checked_sub(Duration::from_millis(ago));
+                assert_eq!(g.look_is_overdue(), overdue, "refresh_ms={refresh_ms}, {ago} ms ago");
+            }
+        }
+    }
+
+    /// After a quiet night, all databases can be asked at once. In the queue with its four threads, most would get their look too late.
+    #[test]
+    fn after_a_pause_each_of_many_databases_looks_at_once_and_only_once() {
+        let (bucket, dbs) = after_a_pause(30);
+        let conns: Vec<_> = dbs.iter().flat_map(|db| (0..3).map(|_| db.open_pooled_conn().unwrap())).collect();
+        let pause = || {
+            for db in &dbs {
+                let mut g = db.state.inner.lock();
+                let ago = Instant::now().checked_sub(Duration::from_secs(20));
+                // Longer than the look takes: after it, no query starts another one.
+                (g.refresh_interval_ms, g.looked_at, g.last_refresh) = (1_000, ago, ago);
+            }
+        };
+        pause();
+        bucket.takes(300);
+        let (before, began) = (bucket.lists.load(Ordering::SeqCst), Instant::now());
+        std::thread::scope(|threads| {
+            for conn in conns {
+                threads.spawn(move || assert_eq!(conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)), Ok(2)));
+            }
+        });
+        assert!(began.elapsed() < Duration::from_millis(2_000), "{:?}", began.elapsed());
+        assert_eq!(bucket.lists.load(Ordering::SeqCst), before + 30, "one look for three queries");
+        // Now there is nothing new.
+        bucket.takes(0);
+        pause();
+        dbs.iter().for_each(|db| assert_eq!(asks(db).0, "a1 a2"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(bucket.lists.load(Ordering::SeqCst), before + 60, "and none in the background after it");
+    }
+
+    /// The bucket doesn't answer. Each database used to wait for a second of its own, one after the other. Now it's one second for all.
+    #[test]
+    fn with_a_silent_bucket_one_query_waits_for_a_second_and_no_other_database() {
+        let (bucket, dbs) = after_a_pause(30);
+        bucket.takes(5_000);
+        let (seen, first) = asks(&dbs[0]);
+        assert!(seen == "a1" && (900..4_000).contains(&first.as_millis()), "{seen} after {first:?}");
+        for db in dbs.iter().chain(&dbs[..1]) {
+            let (seen, took) = asks(db);
+            assert!(seen == "a1" && took < AT_ONCE, "{seen} after {took:?}");
+        }
+        // It's back. Until a look has had an answer again, a first query can be old once more, but not for long.
+        bucket.takes(0);
+        dbs.iter().for_each(catches_up);
+    }
+
+    /// The bucket answers, but slowly. A query waited in vain, the answer came, and after the next pause it all began again.
+    #[test]
+    fn a_look_that_takes_too_long_holds_up_only_one_query() {
+        let (bucket, dbs) = after_a_pause(1);
+        bucket.takes(1_300);
+        assert!(asks(&dbs[0]).1 >= Duration::from_millis(900));
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(1_500));
+            let took = asks(&dbs[0]).1;
+            assert!(took < AT_ONCE, "it waited again: {took:?}");
+        }
+        assert_eq!(asks(&dbs[0]).0, "a1 a2");
+        bucket.takes(0);
+        let until = Instant::now() + Duration::from_secs(20);
+        while dbs[0].state.inner.lock().look_failed {
+            assert!(Instant::now() < until, "no quick look");
+            rows(&dbs[0]).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(A_PAUSE);
+        assert!(dbs[0].state.inner.lock().look_is_overdue(), "after a quick one, they wait again");
+    }
+
+    /// One that has been on its way for a while doesn't hold up an app that is in use. One that waits in the queue hasn't begun yet.
+    #[test]
+    fn nobody_waits_for_a_look_that_hangs_already() {
+        let (bucket, dbs) = after_a_pause(1);
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(3));
+        {
+            let mut g = dbs[0].state.inner.lock();
+            g.look_began = long_ago; // that was the one before
+            assert!(g.begins_a_look() && !g.begins_a_look());
+        }
+        assert!(asks(&dbs[0]).1 >= Duration::from_millis(900));
+        looks_fail().lock().remove(&bucket.bucket_scope());
+        dbs[0].state.inner.lock().look_began = long_ago;
+        assert!(asks(&dbs[0]).1 < AT_ONCE);
+    }
+
+    /// In an outage, reading goes on without waiting. The first look that gets an answer again is enough.
+    #[test]
+    fn after_a_look_that_failed_no_query_waits() {
+        let (bucket, dbs) = after_a_pause(2);
+        bucket.down.store(true, Ordering::SeqCst);
+        assert_eq!(asks(&dbs[0]).0, "a1");
+        assert!(dbs[0].state.inner.lock().look_failed);
+        looks_fail().lock().remove(&bucket.bucket_scope());
+        assert!(!dbs[0].state.inner.lock().look_is_overdue(), "this database knows it by itself");
+        assert!(dbs[1].state.inner.lock().look_is_overdue());
+        assert_eq!(asks(&dbs[1]).0, "a1");
+        bucket.down.store(false, Ordering::SeqCst);
+        dbs.iter().for_each(catches_up);
+    }
+
+    /// Another version can't take the place of this one while somebody reads or writes, or while commits wait for their upload.
+    #[test]
+    fn nobody_waits_for_a_look_that_would_change_nothing() {
+        let (bucket, dbs) = after_a_pause(3);
+        bucket.takes(5_000);
+        for (db, begin) in dbs.iter().zip(["BEGIN; SELECT * FROM t", "BEGIN IMMEDIATE", "INSERT INTO t VALUES ('mine')"]) {
+            let conn = db.open_pooled_conn().unwrap();
+            db.state.inner.lock().looked_at = Some(Instant::now());
+            conn.execute_batch(begin).unwrap();
+            db.state.inner.lock().looked_at = Instant::now().checked_sub(A_PAUSE);
+            assert!(!db.state.inner.lock().look_is_overdue(), "{begin}");
+            assert!(asks(db).1 < AT_ONCE, "{begin}");
+        }
+        bucket.takes(0);
+    }
+
+    /// Nobody else has written meanwhile, so an app that is alone with its lease never waits.
+    #[test]
+    fn whoever_has_the_lease_needs_no_look_after_a_pause() {
+        let mut opts = S3VfsOptions::new("mine");
+        (opts.sync_mode, opts.auto_refresh_on_lock, opts.refresh_interval_ms) = (SyncMode::Batched, true, 100);
+        (opts.write_lease, opts.write_lease_ttl_ms) = (true, 60_000);
+        let db = S3SqliteDb::open_with_store(SlowRefreshStore::new(Arc::new(MemStore::default())), opts).unwrap();
+        db.conn().execute_batch("CREATE TABLE t (who TEXT)").unwrap();
+        db.flush().unwrap();
+        std::thread::sleep(A_PAUSE);
+        let mut g = db.state.inner.lock();
+        assert!(g.lease_held_until.is_some() && !g.look_is_overdue());
+        g.lease_held_until = None;
+        assert!(g.look_is_overdue());
     }
 
     /// A forked child gets the parent's lock as it was, and nobody there gives it back. SQLite has such
