@@ -34,6 +34,16 @@ pub trait BlockingObjectStore: Send + Sync {
     ) -> Result<(Bytes, Option<String>), S3Error> {
         Ok((self.get_range(key, start, end_inclusive)?, None))
     }
+    /// `get_range_with_etag` as a single request, which gives up after `timeout`. The default has no limit, for backends in memory.
+    fn get_range_once(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+        _timeout: std::time::Duration,
+    ) -> Result<(Bytes, Option<String>), S3Error> {
+        self.get_range_with_etag(key, start, end_inclusive)
+    }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
     /// `put_if_none_match` bounded by a per-request `timeout` that overrides the client-wide
@@ -115,6 +125,16 @@ impl BlockingObjectStore for BlockingS3Client {
         end_inclusive: u64,
     ) -> Result<(Bytes, Option<String>), S3Error> {
         let (bytes, etag) = BlockingS3Client::get_range_with_etag(self, key, start, end_inclusive)?;
+        Ok((bytes, Some(etag)))
+    }
+    fn get_range_once(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+        timeout: std::time::Duration,
+    ) -> Result<(Bytes, Option<String>), S3Error> {
+        let (bytes, etag) = BlockingS3Client::get_range_once(self, key, start, end_inclusive, timeout)?;
         Ok((bytes, Some(etag)))
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {

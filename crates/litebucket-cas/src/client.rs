@@ -2453,7 +2453,19 @@ impl BlockingS3Client {
         got.map(|got| (got.body, got.etag)).ok_or_else(|| S3Error::NotFound(key.to_string()))
     }
 
-    /// Every download. `None` is the answer "304 Not Modified".
+    /// `get_range_with_etag` as a single request, which gives up after `timeout`.
+    pub fn get_range_once(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+        timeout: Duration,
+    ) -> Result<(Bytes, String), S3Error> {
+        let got = self.get_once(key, Some((start, end_inclusive)), None, Some(timeout), &mut Partial::default())?;
+        got.map(|got| (got.body, got.etag)).ok_or_else(|| S3Error::NotFound(key.to_string()))
+    }
+
+    /// Every download but `get_range_once`. `None` is the answer "304 Not Modified".
     fn get(
         &self,
         key: &str,
@@ -2465,7 +2477,7 @@ impl BlockingS3Client {
         let mut token_refreshed = false;
         loop {
             let before = got.body.len();
-            match self.get_once(key, range, if_none_match, &mut got) {
+            match self.get_once(key, range, if_none_match, None, &mut got) {
                 Ok(data) => return Ok(data),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                     token_refreshed = true;
@@ -2493,6 +2505,7 @@ impl BlockingS3Client {
         key: &str,
         range: Option<(u64, u64)>,
         if_none_match: Option<&str>,
+        timeout: Option<Duration>,
         got: &mut Partial,
     ) -> Result<Option<ObjectData>, S3Error> {
         let creds = self.request_creds()?;
@@ -2536,6 +2549,9 @@ impl BlockingS3Client {
             .header(AUTHORIZATION, signed.authorization);
         for (name, value) in &extra {
             req = req.header(name, value);
+        }
+        if let Some(timeout) = timeout {
+            req = req.timeout(timeout);
         }
         let resp = req.send()?;
         let status = resp.status().as_u16();
@@ -4566,7 +4582,7 @@ mod tests {
     }
 
     #[test]
-    fn put_if_none_match_with_timeout_overrides_client_request_timeout() {
+    fn requests_with_a_timeout_override_the_client_request_timeout() {
         use std::io::Read;
         use std::net::TcpListener;
 
@@ -4576,9 +4592,13 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let srv = std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = sock.read(&mut buf);
+            let mut socks = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                socks.push(sock);
+            }
             let _ = done_rx.recv_timeout(Duration::from_secs(30));
         });
 
@@ -4604,6 +4624,13 @@ mod tests {
         assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
         // Conditional PUTs are never blind-retried by the client.
         assert_eq!(client.metrics().snapshot().put_requests, 1);
+
+        let started = Instant::now();
+        let err = client.get_range_once("db/ltx/1.ltx", 0, 63, Duration::from_millis(300)).expect_err("hung GET must time out");
+        let elapsed = started.elapsed();
+        assert!(err.is_retryable(), "timeout must be retryable: {err:?}");
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+        assert_eq!(client.metrics().snapshot().range_requests, 1, "it is a single request");
         done_tx.send(()).unwrap();
         srv.join().unwrap();
     }

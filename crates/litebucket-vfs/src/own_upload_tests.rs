@@ -1,5 +1,5 @@
 //! A batched upload got no answer. Later the process looks whether it is there after all. Another process may have made
-//! the same change on the same version meanwhile, and SQLite writes the same pages for that. Only the time differs.
+//! the same change on the same version meanwhile, and SQLite writes the same pages for that, even in the same millisecond.
 use super::*;
 use bytes::Bytes;
 use litebucket_cas::{ListedObject, ObjectData, S3MetricsSnapshot};
@@ -155,6 +155,18 @@ fn counter(bucket: &Arc<Bucket>, key: Option<&EncryptionKey>) -> i64 {
     new.conn().query_row("SELECT n FROM c", [], |r| r.get(0)).unwrap()
 }
 
+/// The others' last commit is the same change as ours. Now it was also made in the same millisecond.
+fn in_the_same_millisecond(node: &Node) {
+    let mut objects = node.bucket.objects.lock();
+    let theirs = &mut objects.iter_mut().rfind(|(key, _)| key.contains("/ltx/")).unwrap().1.0;
+    let (hdr, pages) = decode_ltx_pages_with_key(theirs, None).unwrap();
+    let ours = LtxHeader::decode(node.sent.lock().last().unwrap()).unwrap();
+    assert_eq!(hdr.payload_crc64, ours.payload_crc64, "the test needs the same pages");
+    let pages = pages.into_iter().collect();
+    let same = encode_ltx_with_key(hdr.flags, hdr.page_size, hdr.commit_pages, hdr.min_txid, hdr.max_txid, ours.timestamp_ms, &pages, None);
+    *theirs = same.unwrap().into();
+}
+
 /// We said OK, nothing was stored, and another process has made the same change. Ours is lost, and we have to say so.
 fn the_same_change(write_lease: bool, next_write: bool) {
     let (bucket, node, ours) = first_process(write_lease, None);
@@ -163,16 +175,13 @@ fn the_same_change(write_lease: bool, next_write: bool) {
     ours.conn().execute_batch(ADD_ONE).unwrap();
     *node.fault.lock() = Some(Fault::NotStored(Box::new(|| ())));
     ours.flush().unwrap_err();
-    sleep(Duration::from_millis(5)); // the others come later: with the lease by seconds
     if write_lease {
         lease_runs_out(&bucket, &ours);
     }
     theirs.conn().execute_batch(ADD_ONE).unwrap();
     theirs.flush().unwrap();
     theirs.release_write_lease();
-    let last = node.bucket.objects.lock().iter().rfind(|(key, _)| key.contains("/ltx/")).unwrap().1.0.clone();
-    let crc = |ltx: &[u8]| LtxHeader::decode(ltx).unwrap().payload_crc64;
-    assert_eq!(crc(&last), crc(node.sent.lock().last().unwrap()), "the test needs the same pages");
+    in_the_same_millisecond(&node);
 
     let mut expected = 1;
     if next_write {
@@ -220,6 +229,9 @@ fn a_flush_knows_whose_change_it_is_while_the_others_have_the_lease() {
             theirs.conn().execute_batch(ADD_ONE).unwrap();
             theirs.flush().unwrap();
             assert!(theirs.holds_write_lease(), "{case}");
+            if !ours_is_there {
+                in_the_same_millisecond(&node);
+            }
             let told = ours.flush();
             assert_eq!(counter(&bucket, None), 1 + i64::from(ours_is_there), "{case}");
             if ours_is_there {

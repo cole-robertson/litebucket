@@ -2090,8 +2090,8 @@ struct DbInner {
 #[derive(Clone)]
 struct AmbiguousFlush {
     txid: u64,
-    /// [`LtxHeader::tag`]. The pages alone don't prove that it is ours: another process can have made the same change.
-    tag: u64,
+    /// The pages alone don't prove that a file is this one: another process can have made the same change.
+    hdr: LtxHeader,
     ltx: Arc<Vec<u8>>,
 }
 
@@ -2100,13 +2100,47 @@ impl AmbiguousFlush {
     /// No if nobody can tell any more: once a snapshot has passed its txid, a file there proves nothing.
     fn landed(&self, s3: &dyn BlockingObjectStore, manifest_key: &str, key: &str) -> bool {
         // The file first: it only counts with a manifest from after that.
-        let file = fetch_ltx_header_and_index_store(s3, key).is_ok_and(|(hdr, _)| hdr.tag() == self.tag);
+        let file = fetch_ltx_header_and_index_store(s3, key).is_ok_and(|(hdr, _)| hdr == self.hdr);
         let mut seen = None;
         if SeenSnapshot::look(&mut seen, s3, manifest_key).is_err() {
             return false;
         }
-        file && seen.is_none_or(|snapshot| snapshot.txid < self.txid || snapshot.ends_with(self.txid, self.tag))
+        file && seen.is_none_or(|snapshot| snapshot.txid < self.txid || snapshot.ends_with(self.txid, self.hdr.tag()))
     }
+}
+
+/// How long a `COMMIT` looks for its upload that got no answer.
+const LOOK_FOR_OWN_UPLOAD: Duration = Duration::from_secs(2);
+
+/// An upload without an answer can be there all the same. If `COMMIT` said that it has failed, the app would write its rows again. So
+/// look at the file there: its header says whether it is ours. `None`: nobody can tell, or it can still land.
+fn find_own_upload(
+    s3: &dyn BlockingObjectStore,
+    manifest_key: &str,
+    key: &str,
+    ltx: &[u8],
+    seen: &mut Option<SeenSnapshot>,
+) -> Option<ETag> {
+    let until = Instant::now() + LOOK_FOR_OWN_UPLOAD;
+    // Nothing arrives in a simulated bucket while its only thread waits.
+    let mut waits_ms = [50, 150, 300].into_iter().filter(|_| s3.supports_parallel_io());
+    let (header, etag) = loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        if let Ok(found) = s3.get_range_once(key, 0, LTX_HEADER_SIZE as u64 - 1, left) {
+            break found;
+        }
+        std::thread::sleep(Duration::from_millis(waits_ms.next()?).min(until.saturating_duration_since(Instant::now())));
+    };
+    if header != ltx[..LTX_HEADER_SIZE] {
+        return None;
+    }
+    let hdr = LtxHeader::decode(&header).ok()?;
+    SeenSnapshot::look(seen, s3, manifest_key).ok()?;
+    let counts = seen.as_ref().is_none_or(|snapshot| snapshot.txid < hdr.max_txid || snapshot.ends_with(hdr.max_txid, hdr.tag()));
+    counts.then(|| ETag::new(&etag.unwrap_or_default()))
 }
 
 impl DbInner {
@@ -4250,7 +4284,7 @@ impl DbInner {
     /// commit of somebody else: open queries mustn't see it, we may have loaded newer ones, and new commits can wait here
     /// that have nothing to do with it. So whatever the answer was, begin again.
     fn has_given_up(&self, flush: &AmbiguousFlush) -> bool {
-        self.pending_ambiguous_flush.as_ref().is_none_or(|pending| pending.tag != flush.tag)
+        self.pending_ambiguous_flush.as_ref().is_none_or(|pending| pending.hdr != flush.hdr)
     }
 
     /// Drop the pages of an in-doubt flush for good. It can still land, but is no longer ours to adopt.
@@ -11605,7 +11639,7 @@ fn flush_staged_unlocked_impl(
     };
 
     // Phase 0: If the previous Batched flush ended in an ambiguous 503/network error, probe
-    // `ltx/{attempted_txid}` first so we distinguish OUR OWN committed PUT (same tag!)
+    // `ltx/{attempted_txid}` first so we distinguish OUR OWN committed PUT (same header!)
     // from a competing container's 412 fence and never discard newer `staged_pages`!
     let ambig_probe = {
         let g = inner.lock();
@@ -11643,7 +11677,7 @@ fn flush_staged_unlocked_impl(
         }
         match found {
             Ok((hdr_p, pgnos_p, _, etag_p)) => {
-                if hdr_p.tag() == flush_p.tag {
+                if hdr_p == flush_p.hdr {
                     if let Err(e) = DbInner::check_not_behind_compacted_snapshot(
                         s3_p.as_ref(),
                         &mkey_p,
@@ -11734,7 +11768,7 @@ fn flush_staged_unlocked_impl(
                     g.sync_fast_read();
                     // Newer commits arrived after the ambiguous PUT: fall through and flush them as txid+1!
                 } else {
-                    // Another tag at `txid_p`: a competing writer truly beat us -> fence!
+                    // Another header at `txid_p`: a competing writer truly beat us -> fence!
                     let mut g = wait_for_commit_publish_slot(inner);
                     if g.has_given_up(&flush_p) {
                         g.publishing_commit = false;
@@ -11768,7 +11802,7 @@ fn flush_staged_unlocked_impl(
         }
     }
 
-    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, mut seen, unclean_takeover) = {
+    let (s3, key, mkey, ltx_bytes, hdr, next_txid, new_commit_pages, prefix, mut seen, unclean_takeover, commit_waits) = {
         let mut g = inner.lock();
         if !g.has_staged() {
             return Ok(false);
@@ -11815,6 +11849,7 @@ fn flush_staged_unlocked_impl(
             g.prefix.clone(),
             g.seen_snapshot.clone(),
             g.unclean_takeover,
+            g.unsettled_commits.iter().any(|(_, _, fate)| fate.load(Ordering::Acquire) == COMMIT_UPLOADS_ITSELF),
         )
     };
 
@@ -11833,6 +11868,11 @@ fn flush_staged_unlocked_impl(
             )
         }
         Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
+        // Without a `COMMIT` that waits, the next flush looks. At a shutdown, a look for each database would add up.
+        Err(e) if commit_waits && e.is_retryable() => {
+            etag = find_own_upload(s3.as_ref(), &mkey, &key, &ltx, &mut seen).ok_or(VfsError::S3(e))?;
+            Ok(())
+        }
         Err(e) => Err(VfsError::S3(e)),
     });
 
@@ -11949,7 +11989,7 @@ fn flush_staged_unlocked_impl(
                 g.staged_pages.retain(|&pg, _| pg <= cp);
             }
             g.pending_ambiguous_flush =
-                Some(AmbiguousFlush { txid: next_txid, tag: hdr.tag(), ltx });
+                Some(AmbiguousFlush { txid: next_txid, hdr, ltx });
             g.sync_fast_read();
             Err(e)
         }
@@ -21106,6 +21146,7 @@ mod tests {
                     timestamp_ms: 0,
                     page_count: 1,
                     payload_crc64: 0,
+                    mark: 0,
                 };
                 (ltx_rollup_key("ltx/", level, max_txid), hdr)
             });

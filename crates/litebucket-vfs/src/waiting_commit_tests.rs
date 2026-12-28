@@ -75,6 +75,10 @@ impl BlockingObjectStore for Node {
         let end = (end_inclusive as usize + 1).min(body.len());
         Ok(body.slice((start as usize).min(end)..end))
     }
+    /// Whoever asks right after an upload gets no answer either: here, it only turns out later what became of it.
+    fn get_range_once(&self, key: &str, _: u64, _: u64, _: Duration) -> Result<(Bytes, Option<String>), S3Error> {
+        Err(S3Error::Status { status: 503, key: key.into(), body: "no answer".into() })
+    }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         self.put(key, body, |_| true)
     }

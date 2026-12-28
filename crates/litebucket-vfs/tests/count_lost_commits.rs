@@ -24,7 +24,7 @@ enum Line {
     Refuses,
     /// No request gets an answer before the line changes. None of them has done anything then.
     Silent,
-    /// Commits are stored, and their upload gets a 503 all the same.
+    /// Commits are stored, and their upload gets a 503 all the same, as does a `COMMIT` that looks for it right after that.
     LosesAnswers,
     /// Uploads of commits wait until the line changes, and are made then. Everything else works.
     HoldsUploads,
@@ -91,6 +91,12 @@ impl BlockingObjectStore for Link {
     fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes, S3Error> {
         let body = self.get_object(key)?.body;
         Ok(body.slice(start as usize..(end as usize + 1).min(body.len())))
+    }
+    fn get_range_once(&self, key: &str, start: u64, end: u64, _: Duration) -> Result<(Bytes, Option<String>), S3Error> {
+        if *self.line.lock().unwrap() == Line::LosesAnswers {
+            return Err(down(key));
+        }
+        Ok((self.get_range(key, start, end)?, None))
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         self.put(key, body, |_| true)
