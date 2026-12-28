@@ -17754,6 +17754,8 @@ pub struct DefaultVfsDefaults {
     pub sync_mode: Option<SyncMode>,
     pub shared_pool: bool,
     pub write_lease: bool,
+    /// `0` is "not set": then a query with [`SyncMode::Batched`] looks for others' commits every 500 ms, and with `Strict` each one looks.
+    /// `u64::MAX` is what `refresh_ms=0` says: never with `Batched`.
     pub refresh_interval_ms: u64,
     pub ram_cache_mb: usize,
     pub disk_cache_mb: usize,
@@ -18192,7 +18194,12 @@ fn resolve_dynamic_knobs(
         .get("refresh_ms")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .or_else(|| env_parse::<u64>("LITEBUCKET_REFRESH_MS"))
-        .unwrap_or(vfs_defaults.refresh_interval_ms);
+        .unwrap_or(match vfs_defaults.refresh_interval_ms {
+            // Otherwise a process that only reads would never see what another one has written.
+            0 if sync_mode == SyncMode::Batched => 500,
+            u64::MAX => 0,
+            ms => ms,
+        });
     let ram_cache_mb = params
         .get("ram_cache_mb")
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -20886,6 +20893,26 @@ mod tests {
             unsafe {
                 std::env::remove_var(k);
             }
+        }
+
+        // 0. Nobody has said how often to look for others' commits.
+        let refresh_ms = |params: &[(&str, &str)], defaults| {
+            let params = params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            resolve_dynamic_knobs(&params, defaults).refresh_interval_ms
+        };
+        let nothing = DefaultVfsDefaults::default();
+        assert_eq!(refresh_ms(&[], nothing), 0, "strict: every query looks");
+        assert_eq!(refresh_ms(&[("sync", "batched")], nothing), 500);
+        assert_eq!(refresh_ms(&[("sync", "batched"), ("refresh_ms", "0")], nothing), 0);
+        assert_eq!(refresh_ms(&[], DefaultVfsDefaults { sync_mode: Some(SyncMode::Batched), ..nothing }), 500);
+        let never = DefaultVfsDefaults { refresh_interval_ms: u64::MAX, ..nothing };
+        assert_eq!((refresh_ms(&[("sync", "batched")], never), refresh_ms(&[], never)), (0, 0));
+        unsafe { std::env::set_var("LITEBUCKET_SYNC_MODE", "batched") };
+        assert_eq!(refresh_ms(&[], nothing), 500);
+        unsafe { std::env::set_var("LITEBUCKET_REFRESH_MS", "0") };
+        assert_eq!(refresh_ms(&[], nothing), 0);
+        for k in ["LITEBUCKET_SYNC_MODE", "LITEBUCKET_REFRESH_MS"] {
+            unsafe { std::env::remove_var(k) };
         }
 
         // 1. No URI params & no env vars -> uses DefaultVfsDefaults!

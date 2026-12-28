@@ -31,6 +31,8 @@ const db = openDatabase('myapp/primary', { writeLease: true }); // or LITEBUCKET
 db.exec('PRAGMA busy_timeout = 5000'); // wait while another process hands the lease over
 ```
 
+**With `sync: 'batched'`, an answer can be a little older than what another process has just written:** a query starts a look for new commits every 500 ms at most, and the next one has them. Another number goes into `refresh_ms`. With `refresh_ms: 0`, nobody looks, and a process that only reads never sees what the others write. **Up to v0.8.2, that's what `'batched'` does without `refresh_ms`,** so write `refresh_ms: 500` there. With `'strict'`, the default, every query looks first.
+
 **Several connections in one process, strict mode and the write lease:** set `LITEBUCKET_SHARED_POOL=1`, or `shared=1` in the URI. Then they share one lease. Without it, each connection has a lease of its own, and commits nearly stand still or fail with `database is locked`.
 
 **A local file in `ATTACH` or `VACUUM INTO` needs `file:` in front and `?vfs=unix`:** `ATTACH 'file:/data/import.db?vfs=unix' AS x`, `VACUUM INTO 'file:/data/copy.db?vfs=unix'`. Without them, a name that looks like a file is refused. **Up to v0.8.1, it isn't:** it opens a database in the bucket, or even your production database, and a `DELETE` meant for the file empties it. [How to attach files and other databases](https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md).

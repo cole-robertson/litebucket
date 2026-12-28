@@ -96,6 +96,8 @@ The same file works under gunicorn, with uvicorn's worker (`pip install gunicorn
 gunicorn main:app -k uvicorn_worker.UvicornWorker
 ```
 
+**With several workers (`-w 2`), a page can be a little older than what another worker has just saved.** With `sync="batched"`, a query starts a look for new commits every 500 ms at most, and the next one has them. Another number goes into `refresh_ms`. With `refresh_ms=0`, nobody looks, and a worker that only reads never sees what the others save. **Up to v0.8.2, that's what `sync="batched"` does without `refresh_ms`,** so write `refresh_ms=500` there. If each page has to show the newest commit, use `sync="strict"`: then every query looks first.
+
 gunicorn's own workers (`sync`, `gthread`) end normally and don't need the line. `sync="strict"`, the default, doesn't either: there a commit says OK only once it is in the bucket.
 
 ## `gunicorn --preload` and other forks

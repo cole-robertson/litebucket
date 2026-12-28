@@ -172,6 +172,8 @@ With Kamal, add the three names from above under `env: secret:` in `config/deplo
 
 The generated `bin/docker-entrypoint` creates the tables at the first start. If your host starts the app with anything else than `./bin/rails server`, run `bin/rails db:prepare` before it.
 
+**More than one server?** Set `LITEBUCKET_ADVERTISE_ADDR` on each of them, to the address where the others reach it, for example `http://10.0.1.42:3000`. Then writes go to the process that has the write lease, and whoever has just saved something sees it on the next page, whichever server answers. **Without it, that page can come from a server that doesn't know the change yet.**
+
 Both modes read and write the **exact same S3 LTX1 bucket format**, so you can restore, inspect, or move between a VPS and ephemeral cloud with zero migration.
 
 **Only if your app uses SQLite's shared cache (`cache=shared`, the flag `SQLITE_OPEN_SHAREDCACHE` or `sqlite3_enable_shared_cache`) and has several databases under one name in one process:** the name is the part before the `?`, as in `file:main?prefix=tenants/1` and `file:main?prefix=tenants/2`. Write `cache=shared` into every address, or give each database a name of its own (`LiteBucket.database_uri("tenants/1")` does that). A connection that turns the shared cache on in another way, with the flag or the function, can read and write another one's database, and if both ways are mixed, the app can nearly stand still. Otherwise, there's nothing to do. Up to v0.8.1, `cache=shared` in every address doesn't help: give each database a name of its own.

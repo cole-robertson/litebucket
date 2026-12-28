@@ -2872,6 +2872,9 @@ impl LiteBucketBuilder {
         {
             d.retain_hours = h;
         }
+        if d.refresh_interval_ms == 0 {
+            d.refresh_interval_ms = u64::MAX; // somebody has said 0. In these defaults, that would be "not set".
+        }
         d
     }
 
@@ -2935,7 +2938,8 @@ impl LiteBucketBuilder {
         self
     }
 
-    /// Set the background catch-up refresh interval in milliseconds (default `500`).
+    /// Set the background catch-up refresh interval in milliseconds (default `500`). `0`: never with `SyncMode::Batched`, and before each
+    /// query with `SyncMode::Strict`.
     pub fn refresh_interval_ms(&mut self, ms: u64) -> &mut Self {
         self.defaults.refresh_interval_ms = ms;
         self.overrides.refresh_interval_ms = true;
@@ -6030,6 +6034,9 @@ mod tests {
                 .resolve_defaults_with_env(&standard_env)
                 .disk_cache_persistent
         );
+        assert_eq!(standard_builder.resolve_defaults_with_env(&standard_env).refresh_interval_ms, 500);
+        standard_builder.refresh_interval_ms(0);
+        assert_eq!(standard_builder.resolve_defaults_with_env(&standard_env).refresh_interval_ms, u64::MAX, "never, not unset");
 
         // 2. Laravel Cloud (`LARAVEL_CLOUD_DISK_CONFIG` set, no `LITEBUCKET_DISK_CACHE_DIR`):
         //    RAM-first: defaults L2 disk cache to 0 MB (zero `/tmp` usage across multi-process
