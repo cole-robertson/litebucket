@@ -293,6 +293,14 @@ fn read_up_to(path: &Path, limit: u64) -> Result<Vec<u8>, VfsError> {
     }
 }
 
+/// SQLite's page size, from the start of page 1. 0 is not a valid one.
+pub(crate) fn page_size_of(page1: &[u8]) -> u32 {
+    match u16::from_be_bytes([page1[16], page1[17]]) {
+        1 => 65_536,
+        n => u32::from(n),
+    }
+}
+
 fn change_counter_of(page1: &[u8]) -> u32 {
     u32::from_be_bytes([page1[24], page1[25], page1[26], page1[27]])
 }
