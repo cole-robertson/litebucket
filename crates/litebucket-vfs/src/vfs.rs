@@ -10458,7 +10458,7 @@ fn page1_validated_db_size(page1: &[u8]) -> Option<u32> {
 /// Lock-free `xSync` commit: holds `inner.lock()` only for sub-millisecond in-memory encoding
 /// and index updates, releasing the mutex across the blocking S3 `PUT If-None-Match: *` so
 /// concurrent readers in the same process continue reading L1/L2 pages at sub-millisecond speed!
-fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
+fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<(), VfsError> {
     let mut g = inner.lock();
     if g.pin_txid.is_some() {
         return Err(VfsError::Fenced);
@@ -10472,7 +10472,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
         return Ok(());
     }
     // Only here, never in `xWrite`: that can be a rollback, and SQLite would stop halfway through it.
-    if g.sync_mode == SyncMode::Batched && g.fenced {
+    if overtaken || g.sync_mode == SyncMode::Batched && g.fenced {
         g.dirty_pages.clear();
         g.pending_truncate_pages = None;
         g.failed_sync_in_txn = true;
@@ -13365,6 +13365,9 @@ fn ensure_write_lease_unlocked(
                 || (!held_reserved_before && g.pending_refresh.is_some())))
             || last_seen_reset_gen != g.pager_reset_gen;
         if snapshot_stale {
+            if held_reserved_before {
+                return Err(ffi::SQLITE_BUSY_SNAPSHOT); // see `main_lock`
+            }
             release_tentative_writer(&mut g);
             return Err(ffi::SQLITE_BUSY);
         }
@@ -16124,6 +16127,39 @@ struct S3MainFile {
     name: u64,
     /// The next upload is a part of a commit with a super-journal.
     has_super_journal: bool,
+    /// Where SQLite has the connection that uses this file, see [`may_not_use`]. Null if it has never told.
+    user: *const *mut ffi::sqlite3,
+    /// This connection is in [`overtaken_connections`] because of this file.
+    overtaken: Option<usize>,
+}
+
+/// These have a transaction open that others have overtaken: they have written into one of its databases since it began. Nothing of it may be
+/// saved any more, also not in its other databases. Each connection is in here once per such database, by its address.
+fn overtaken_connections() -> &'static Mutex<Vec<usize>> {
+    static ALL: PerProcess<Mutex<Vec<usize>>> = PerProcess::new();
+    ALL.get_or_init(Mutex::default)
+}
+
+impl S3MainFile {
+    /// Only while SQLite takes a lock, reads or writes.
+    unsafe fn connection(&self) -> usize {
+        if self.user.is_null() { 0 } else { unsafe { *self.user as usize } }
+    }
+
+    /// Others have overtaken this transaction, here or in another one of its databases. As above, only while SQLite is at work.
+    unsafe fn may_save_nothing(&self) -> bool {
+        overtaken_connections().lock().contains(&unsafe { self.connection() })
+    }
+
+    /// The transaction is over.
+    fn no_longer_overtaken(&mut self) {
+        if let Some(connection) = self.overtaken.take() {
+            let mut all = overtaken_connections().lock();
+            if let Some(at) = all.iter().position(|&c| c == connection) {
+                all.swap_remove(at);
+            }
+        }
+    }
 }
 
 impl S3MainFile {
@@ -16260,6 +16296,7 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
         if !f.unclear.is_null() {
             drop(unsafe { Box::from_raw(std::mem::replace(&mut f.unclear, ptr::null_mut())) });
         }
+        f.no_longer_overtaken(); // the next connection can get the same address
         if !f.state.is_null() {
             OpenDatabases::closed(f.name);
             let state = unsafe { Box::from_raw(f.state) };
@@ -16814,11 +16851,17 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         // Then it is a commit, see `SQLITE_FCNTL_SYNC`.
         let has_super_journal = std::mem::take(&mut f.has_super_journal);
         let with_others = has_super_journal && ONLY_OURS.get() != Some(true);
+        let overtaken = unsafe { f.may_save_nothing() };
         let (page1, pages, look) = {
             let mut g = state.inner.lock();
             f.synced_after_failure = g.failed_sync_in_txn;
             f.taken_for_rollback = false;
             let same_commit_again = g.failed_sync_in_txn && !rolls_back && !g.lost_pages.is_empty();
+            if same_commit_again && overtaken && !g.mutant_hooks.accept_repeated_commit {
+                // It stays "locked" until the app rolls back. After an I/O error, below, SQLite does that, and one more `RELEASE`, or `commit()` in
+                // Python, says OK without asking us.
+                return ffi::SQLITE_BUSY;
+            }
             f.refused_again = same_commit_again && !f.refused_again && !g.mutant_hooks.accept_repeated_commit;
             if f.refused_again {
                 // Its pages are gone. If this one said OK, SQLite would go on and save the other databases. Now it takes all of them back.
@@ -16871,7 +16914,7 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         if let Some((s3, lock_key)) = look {
             warn_if_others_use_the_lease(s3.as_ref(), &lock_key);
         }
-        let res = sync_commit_unlocked(&state.inner);
+        let res = sync_commit_unlocked(&state.inner, overtaken);
         f.waits_for_phase_two = res.is_ok() && !f.synced_after_failure;
         if res.is_err() {
             let mut g = state.inner.lock();
@@ -16974,7 +17017,7 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 let mut g = state.inner.lock();
                 let _ = g.apply_pending_refresh_if_idle();
             }
-            if let Err(rc) = ensure_write_lease_unlocked(
+            match ensure_write_lease_unlocked(
                 &state.inner,
                 file_id,
                 prev,
@@ -16982,7 +17025,18 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 f.shared_reset_gen,
                 f.last_seen_reset_gen,
             ) {
-                return rc;
+                Ok(()) => {}
+                // It holds the write lock, and has written on top of a version that is gone. After "busy", SQLite would keep that lock and only
+                // ask again until its time is over. The answer would always be the same, and nobody else could use the database. So it gets
+                // the lock, and nothing is uploaded: "database is locked" at once, and the app's ROLLBACK works.
+                Err(ffi::SQLITE_BUSY_SNAPSHOT) => {
+                    if f.overtaken.is_none() {
+                        let connection = unsafe { f.connection() };
+                        f.overtaken = Some(connection);
+                        overtaken_connections().lock().push(connection);
+                    }
+                }
+                Err(rc) => return rc,
             }
             let (final_level, snap_commits, snap_reset_gen, busy_for_readers) = {
                 let mut g = state.inner.lock();
@@ -17130,6 +17184,7 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
             f.committed_since_unlock = false;
         }
         if e_lock <= ffi::SQLITE_LOCK_SHARED && !f.state.is_null() {
+            f.no_longer_overtaken();
             f.synced_after_failure = false;
             f.taken_for_rollback = false;
             f.refused_again = false;
@@ -17221,7 +17276,8 @@ unsafe extern "C" fn main_file_control(
             return ffi::SQLITE_MISUSE;
         }
         if op == ffi::SQLITE_FCNTL_PDB && !p_arg.is_null() {
-            unsafe { opened_by(f, p_arg.cast()) };
+            f.user = p_arg.cast();
+            unsafe { opened_by(f, f.user) };
             // The connection has its file. In a shared cache, another connection can have opened it, which decides how all commit.
             // Whoever wants `sync=strict` must not hear OK before the commit is uploaded. Not in a forked child that gets its
             // parent's file: a thread of the parent may hold the lock. The child hears why at its first statement.
@@ -17243,7 +17299,11 @@ unsafe extern "C" fn main_file_control(
             if failed && PART_IS_SAVED.get() {
                 set_last_vfs_error(HALF_IS_SAVED);
             }
-            return if failed { ffi::SQLITE_IOERR_FSYNC } else { ffi::SQLITE_OK };
+            return match failed {
+                false => ffi::SQLITE_OK,
+                true if ONLY_OURS.get() == Some(true) && unsafe { f.may_save_nothing() } => ffi::SQLITE_BUSY,
+                true => ffi::SQLITE_IOERR_FSYNC,
+            };
         }
         if op == ffi::SQLITE_FCNTL_COMMIT_PHASETWO {
             // (After a commit that makes the database smaller, SQLite has just asked for the size, too.)
@@ -17457,6 +17517,7 @@ unsafe extern "C" fn main_sector_size(file: *mut ffi::sqlite3_file) -> c_int {
         let f = unsafe { &mut *(file as *mut S3MainFile) };
         // (The last one can have been the commit that takes a saved part back.)
         (f.synced_after_failure, f.taken_for_rollback, f.waits_for_phase_two) = (false, false, false);
+        f.no_longer_overtaken();
         PART_IS_SAVED.set(false);
     }
     DEFAULT_PAGE_SIZE as c_int
@@ -19172,6 +19233,7 @@ unsafe extern "C" fn vfs_open(
                 f.base.pMethods = &MAIN_IO_METHODS;
                 f.name = OpenDatabases::opened(z_name);
                 f.has_super_journal = false;
+                (f.user, f.overtaken) = (ptr::null(), None);
                 f.state = Box::into_raw(Box::new(state));
                 f.lock_level = ffi::SQLITE_LOCK_NONE;
                 f.shared_commits = 0;
@@ -19248,6 +19310,7 @@ unsafe extern "C" fn vfs_open(
                     f.base.pMethods = &MAIN_IO_METHODS;
                     f.name = OpenDatabases::opened(z_name);
                     f.has_super_journal = false;
+                    (f.user, f.overtaken) = (ptr::null(), None);
                     f.state = Box::into_raw(Box::new(state));
                     f.lock_level = ffi::SQLITE_LOCK_NONE;
                     f.shared_commits = 0;
@@ -25172,7 +25235,7 @@ mod tests {
             g.dirty_pages.insert(1, p1.clone()).unwrap();
         }
         store.reset_metrics();
-        let res = sync_commit_unlocked(&db.state.inner);
+        let res = sync_commit_unlocked(&db.state.inner, false);
         assert!(
             matches!(res, Err(VfsError::Fenced)),
             "stale Page 1 change_counter must be hard-fenced before S3 PUT, got {res:?}"
@@ -27554,6 +27617,52 @@ mod tests {
         assert_eq!(says(name.as_mut_ptr().cast()), (ffi::SQLITE_IOERR_FSYNC, true));
         db.state.inner.lock().failed_sync_in_txn = false;
         assert_eq!(says(ptr::null_mut()), (ffi::SQLITE_OK, false));
+    }
+
+    /// Closed in the middle of a transaction that others have overtaken: the next connection can get the same address, and has nothing to do with it.
+    /// SQLite gives its locks back before it closes a file, also if a statement was still open. A VFS on top of ours may not.
+    #[test]
+    fn a_closed_connection_leaves_no_mark_behind() {
+        unsafe extern "C" {
+            /// Python and Node close with this one: with an open statement, the connection stays until that is gone, too.
+            fn sqlite3_close_v2(db: *mut ffi::sqlite3) -> c_int;
+        }
+        for without_unlock in [false, true] {
+            let db = open_no_wal(&Arc::new(MemStore::default()), SyncMode::Strict);
+            db.conn().execute_batch("CREATE TABLE t (v); INSERT INTO t VALUES (1), (2)").unwrap();
+            let conn = db.open_pooled_conn().unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (3)").unwrap();
+            {
+                let mut g = db.state.inner.lock();
+                g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1); // as if others had written
+            }
+            conn.execute_batch("COMMIT").unwrap_err();
+            // SAFETY: `conn` is never used again, and nobody else uses its file.
+            let address = unsafe {
+                let raw = conn.handle();
+                assert!(overtaken_connections().lock().contains(&(raw as usize)));
+                let mut statement = ptr::null_mut();
+                assert_eq!(ffi::sqlite3_prepare_v2(raw, c"SELECT v FROM t".as_ptr(), -1, &mut statement, ptr::null_mut()), ffi::SQLITE_OK);
+                assert_eq!(ffi::sqlite3_step(statement), ffi::SQLITE_ROW);
+                if without_unlock {
+                    main_close(main_file(&conn).unwrap().0.cast());
+                    assert!(!overtaken_connections().lock().contains(&(raw as usize)), "nobody comes to take it away any more");
+                }
+                std::mem::forget(conn);
+                assert_eq!(sqlite3_close_v2(raw), ffi::SQLITE_OK);
+                ffi::sqlite3_finalize(statement);
+                raw as usize
+            };
+            assert!(!overtaken_connections().lock().contains(&address), "without unlock: {without_unlock}");
+            // Usually the first one gets the address. All of them stay open, so if it doesn't, a later one can. (Or another test has it.)
+            let mut others = vec![db.open_pooled_conn().unwrap()];
+            while others.len() < 200 && unsafe { others.last().unwrap().handle() } as usize != address {
+                others.push(db.open_pooled_conn().unwrap());
+            }
+            let same = others.last().unwrap();
+            same.execute_batch("INSERT INTO t VALUES (4)").unwrap_or_else(|e| panic!("without unlock: {without_unlock}: {e}"));
+            assert_eq!(same.query_row("SELECT group_concat(v) FROM t", [], |r| r.get::<_, String>(0)).unwrap(), "1,2,4");
+        }
     }
 
     /// Everything is put back after a failed COMMIT, and the next one is right to say OK. The connection still has its lock, and goes on in the state
