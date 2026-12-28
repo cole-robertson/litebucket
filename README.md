@@ -236,7 +236,8 @@ Or build from source: `cargo install litebucket`.
 # Auto-discover storage/production.sqlite3 + storage/tenants/*.sqlite3 and replicate (every 1s)
 # Expose Prometheus /metrics, /healthz, and /ready on :9100. They never wait for an upload.
 # /ready answers 200 once the first pass was good, and 503 if the last good one is more than 30 s ago, also because
-# production.sqlite3 or a --db file was there and is gone. It stays at 200 if only one of several databases keeps failing:
+# production.sqlite3 or a --db file was there and is gone. Don't restart the app only because of it, read the lines on stderr
+# first: the newest rows may only be on this server. It stays at 200 if only one of several databases keeps failing:
 # set an alert for litebucket_wal_prefix_failing, which says 1 for that one, and for litebucket_wal_prefix_broken: nobody can
 # restore that backup any more, although every upload succeeds
 litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs 30
@@ -336,6 +337,48 @@ litebucket shred --prefix app/db --yes
 **In a container without a volume,** don't stop anything yet. Make a fresh copy as in step 2, put its name into your settings instead of the old name, and deploy. The new container fetches the copy, and from then on that name is its live backup. **What the app has written between that command and the stop is lost.**
 
 **Without the `litebucket` program:** the Ruby gem and the Python and Node packages also replicate, but have no command for step 2. Install the program (newer than v0.8.3: up to that version, it ends with "unknown subcommand" and uploads nothing) with the line at the top of this section. It reads the same `LITEBUCKET_*` and `AWS_*` variables. Don't use the gem's `litebucket-replicate --db` for the copy: that always uploads to `<prefix>/production`, so it writes into your main backup.
+
+### A backup that stands still
+
+`replicate` compares every few seconds what SQLite counts in the WAL with what it has uploaded. If something is still missing after three looks in a row, although no pass has failed, it uploads the whole database, and counts that in `litebucket_wal_standstills_total`. Right after a start, one look is enough, also with `--once`.
+
+A whole upload is refused, also the very first one, if SQLite counts frames in the WAL that can't be read. It could mix old and new pages, or replace a better backup. Then, or if a whole upload doesn't help for long, every pass fails: `litebucket_wal_prefix_failing` is 1 for that database, `/ready` says 503, and `--once` ends with exit code 1. A line on stderr says so every five minutes, also from the packages. The app can keep running, but the newest rows are only on this server, and the WAL grows.
+
+**Don't stop or restart anything yet,** also if `/ready` says 503. Don't restart only `replicate` either: that can cost the app rows. **First copy the database** with the command in the line. The copy goes next to the database, and needs clearly more free space than the database has: on a full disk, the app can't write either. If it fails, the command deletes what it has begun. In a container, run the command there, and check that this folder is a volume. **The copy is only good if it has the newest row that the app itself shows.**
+
+Without the `sqlite3` program, let the app's own SQLite make the copy, with a new file name each time. A new process is fine, as long as the app keeps running and nobody has deleted the `-wal` or `-shm` file:
+
+```bash
+bin/rails runner "ActiveRecord::Base.connection.execute(%q(VACUUM INTO 'storage/copy-1'))"
+python3 -c "import sqlite3; sqlite3.connect('production.sqlite3').execute(\"VACUUM INTO 'copy-1'\")"
+```
+
+**If the line says that somebody has deleted or replaced the `-wal` or `-shm` file,** don't open the database with another program, not even to look: it sees too few rows, and leaves a new `-shm` behind. Only the app's running process can make a good copy, with `VACUUM INTO 'copy-1'` on one of its connections. If it can't do that, stop nothing and open an issue.
+
+What comes then depends on how `replicate` runs.
+
+**`replicate` is a program of its own:**
+
+1. Stop `replicate`. It has to go first here, because the WAL can't be read: as long as `replicate` has the database open, SQLite leaves the rows in the WAL.
+2. Stop the app. SQLite puts every row into the file when the app closes it.
+3. Start both again. `replicate` uploads the whole database. The copy was only for safety.
+
+**`replicate` starts the app, or runs in it** (`replicate -- <your app>`, `start_replicator`): after a stop, all rows since the standstill began can be missing from the app's file. The copy has them.
+
+1. Copy once more, as the last thing before the stop. What the app writes after that isn't in the copy.
+2. Stop everything.
+3. Move the database away together with its `-wal` and `-shm`, and put the newest copy in its place, with the names of your files:
+   ```bash
+   mkdir old && mv production.sqlite3* old/ && mv copy-1767000000 production.sqlite3
+   sqlite3 production.sqlite3 "PRAGMA journal_mode = WAL"
+   ```
+4. Start again. `replicate` uploads the whole database.
+
+**Never put the copy next to the old `-wal`.** SQLite would write the old pages from there into it, and nobody would notice the mix.
+
+Please tell us about it, whatever the reason was: https://github.com/cole-robertson/litebucket/issues
+
+If the first upload after a start is refused, `replicate` holds nothing open, and the app is as well off as without it. As soon as SQLite has emptied the WAL, the upload is done.
 
 ## Caching, Warmup, Boot Packs & Verified WAN Performance (`v0.4.9`)
 
