@@ -114,7 +114,7 @@ app = FastAPI()
 app.add_middleware(WriteForwardingMiddleware, prefix="myapp/primary")
 ```
 
-If the other server was reached but its answer is missing, the client gets a 502, or a 504 after `timeout_secs` (15 by default), because the write may already be done. **`timeout_secs` has to be longer than your app's slowest write.** Add this middleware after every other one that reads the body, so that it gets each request first.
+If the other server was reached but its answer is missing, the client gets a 502, or a 504 after `timeout_secs` (15 by default, and longer for a large body), because the write may already be done. **`timeout_secs` has to be longer than your app's slowest write.** Add this middleware after every other one that reads the body, so that it gets each request first.
 
 ## Persistent Disk Mode (Gear 1 WAL Replicator)
 

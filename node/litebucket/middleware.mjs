@@ -198,6 +198,8 @@ const BODY_IS_GONE =
 /** What may be asked of the other server: a path that begins with exactly one slash. */
 const isPath = (path) => /^\/(?![/\\])/.test(path) && !/[\u0000-\u001f\u007f]/.test(path);
 
+const MS_PER_BYTE = 1000 / (128 * 1024);
+
 /**
  * The other server's answer as it is, also if it's a redirect or an error. `null` if there was no connection. Then nobody has asked for
  * the `body`, so the app here can read it itself.
@@ -206,10 +208,20 @@ function ask(origin, path, { method, headers, body }, timeoutMs) {
   return new Promise((done, fail) => {
     const secure = origin.startsWith('https:');
     let isConnected = false;
+    // What the other server may still take: `timeoutMs`, and the time for the body at 128 KB per second. It doesn't run while we wait for
+    // the client. If the other server takes nothing more, `atMost` ends it before that.
+    let left = timeoutMs;
+    let since = null;
     let timer;
-    const wait = () => {
+    const stop = () => {
       clearTimeout(timer);
-      timer = setTimeout(() => request.destroy(Object.assign(new Error('no answer in time'), { isLate: true })), timeoutMs);
+      if (since !== null) left -= performance.now() - since;
+      since = null;
+    };
+    const run = (atMost) => {
+      stop();
+      since = performance.now();
+      timer = setTimeout(() => request.destroy(Object.assign(new Error('no answer in time'), { isLate: true })), Math.max(0, Math.min(left, atMost)));
     };
     const request = (secure ? https : http).request(origin, { path, method, headers, agent: false }, async (res) => {
       try {
@@ -224,20 +236,29 @@ function ask(origin, path, { method, headers, body }, timeoutMs) {
         fail(error);
       }
     });
-    request.on('close', () => clearTimeout(timer));
+    request.on('close', stop);
     request.on('error', (error) => (isConnected ? fail(error) : done(null)));
     request.on('socket', (socket) => socket.once(secure ? 'secureConnect' : 'connect', () => {
       isConnected = true;
-      clearTimeout(timer); // a large upload may take its time
-      request.once('finish', wait);
+      stop();
+      left = timeoutMs;
       const stream = body();
       if (stream === GONE) return request.destroy(Object.assign(new Error('its body was read before'), { isGone: true }));
-      if (!stream) return request.end();
+      if (!stream) {
+        run(timeoutMs);
+        return request.end();
+      }
       stream.once('error', (error) => request.destroy(error));
       stream.once('close', () => stream.readableEnded || request.destroy(new Error('the client is gone')));
       stream.pipe(request);
+      stream.on('data', (piece) => {
+        left += piece.length * MS_PER_BYTE;
+        if (request.writableNeedDrain) run(timeoutMs + piece.length * MS_PER_BYTE);
+      });
+      request.on('drain', () => stream.readableEnded || stop());
+      stream.once('end', () => run(Infinity));
     }));
-    wait();
+    run(timeoutMs);
   });
 }
 

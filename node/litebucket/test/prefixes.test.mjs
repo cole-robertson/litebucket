@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import os from 'node:os';
 import path from 'node:path';
@@ -810,6 +811,61 @@ test('A write is done once', () => withAnother((req, res) => {
     assert.equal(await ask(closed, '/500'), 200, kind);
   }
 }));
+
+test('The time runs while the other server takes no more of the body, and not while the client sends none', async (t) => {
+  const open = [];
+  const deaf = net.createServer({ pauseOnConnect: true }, (socket) => open.push(socket));
+  await new Promise((ready) => { deaf.listen(0, '127.0.0.1', ready); });
+  const middleware = (address) => createWriteForwardingMiddleware({ forwardSecret: 's', timeoutMs: 300, ownerResolver: () => address });
+  const ask = async (address, body) => {
+    const server = http.createServer((req, res) => middleware(address)(req, res, () => res.end('here')));
+    await new Promise((ready) => { server.listen(0, '127.0.0.1', ready); });
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    const answer = await fetch(`http://127.0.0.1:${server.address().port}/`, { method: 'POST', body, duplex: 'half' });
+    return [answer.status, await answer.text()];
+  };
+  const part = 'x'.repeat(1_000_000);
+  try {
+    // More than fits on the way, whether the client has sent all of it or not.
+    const all = Buffer.alloc(40_000_000);
+    const never = new ReadableStream({ start: (to) => { for (let i = 0; i < 40; i++) to.enqueue(Buffer.from(part)); } });
+    for (const body of [all, never]) {
+      const [status, text] = await ask(`http://127.0.0.1:${deaf.address().port}`, body);
+      assert.deepEqual([status, /may have been done or not/.test(text)], [504, true]);
+    }
+    // It takes a piece now and then, for longer than the limit in all.
+    const slow = http.createServer((req, res) => {
+      let length = 0;
+      req.on('error', () => {}); // the other side may give up
+      req.on('data', (piece) => { length += piece.length; req.pause(); setTimeout(() => req.resume(), 10); });
+      req.on('end', () => res.end(String(length)));
+    });
+    await new Promise((ready) => { slow.listen(0, '127.0.0.1', ready); });
+    t.after(() => { slow.closeAllConnections(); slow.close(); });
+    const started = Date.now();
+    assert.deepEqual(await ask(`http://127.0.0.1:${slow.address().port}`, Buffer.alloc(9_000_000)), [200, '9000000']);
+    assert.ok(Date.now() - started > 1000, 'or it says nothing about the limit');
+    // But not without end: as if it took a thousand times as long.
+    const now = performance.now.bind(performance);
+    const faster = t.mock.method(performance, 'now', () => now() * 1000);
+    assert.equal((await ask(`http://127.0.0.1:${slow.address().port}`, Buffer.alloc(9_000_000)))[0], 504);
+    faster.mock.restore();
+    await withAnother((req, res) => res.end('there'), async (other, heard) => {
+      const slowly = Readable.from((async function* () { for (const one of ['a', 'b', part, 'c']) { yield Buffer.from(one); await new Promise((later) => { setTimeout(later, 500); }); } })());
+      assert.deepEqual(await ask(other, Readable.toWeb(slowly)), [200, 'there']);
+      assert.equal(heard[0].body, `ab${part}c`);
+    });
+    // It has everything, which may still be on the way, and gives no answer: 128 KB are one second more.
+    await withAnother(() => {}, async (other) => {
+      const asked = Date.now();
+      assert.equal((await ask(other, Buffer.alloc(128 * 1024)))[0], 504);
+      assert.ok(Date.now() - asked > 1200 && Date.now() - asked < 10_000, `after ${Date.now() - asked} ms`);
+    });
+  } finally {
+    open.forEach((socket) => socket.destroy());
+    deaf.close();
+  }
+});
 
 test("The other server's answer goes to the client as it is", async () => {
   const [heard, cookies] = [[], ['a=1; Path=/', 'b=2; Path=/']];

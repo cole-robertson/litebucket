@@ -112,7 +112,7 @@ Call it first, with the same `dbs` as `startReplicator` gets later. If there is 
 
 ## Multi-Replica Write-Forwarding Middleware (Express / Node `http` & Hono / Fetch)
 
-Serve reads locally from the in-process S3-FIFO L1 cache (~1 µs) on every replica, automatically forward `POST`/`PUT`/`PATCH`/`DELETE` requests to the active lease holder, stamp HMAC-signed `_lb_txid` read-your-writes cookies, and run the write locally if the primary can't be reached. If it was reached but its answer is missing, the client gets a 502, or a 504 after `timeoutMs` (15,000 by default), because the write may already be done. **`timeoutMs` has to be longer than your app's slowest write.** Put this middleware in front of `express.json()` and everything else that reads a body:
+Serve reads locally from the in-process S3-FIFO L1 cache (~1 µs) on every replica, automatically forward `POST`/`PUT`/`PATCH`/`DELETE` requests to the active lease holder, stamp HMAC-signed `_lb_txid` read-your-writes cookies, and run the write locally if the primary can't be reached. If it was reached but its answer is missing, the client gets a 502, or a 504 after `timeoutMs` (15,000 by default, and longer for a large body), because the write may already be done. **`timeoutMs` has to be longer than your app's slowest write.** Put this middleware in front of `express.json()` and everything else that reads a body:
 
 ```js
 import http from 'node:http';

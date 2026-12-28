@@ -12,7 +12,7 @@ import socket
 import string
 import time
 import urllib.parse
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from . import (
     _librarys_name,
@@ -172,6 +172,9 @@ def _request_target(path: str, query: bytes) -> str | None:
     return f"{target}?{urllib.parse.quote(query, safe=string.punctuation)}" if query else target
 
 
+_BYTES_PER_SECOND = 128 * 1024
+
+
 class _NotReached(Exception):
     """There was no connection, so the other server can't have heard the request."""
 
@@ -192,7 +195,17 @@ def _forward_http_sync(
             connection.connect()
         except OSError as error:
             raise _NotReached from error
-        connection.request(method, target, body=body or None, headers=headers)
+        # `timeout`, and the time for the body at 128 KB per second. If the other server takes nothing more, `timeout` ends it before that.
+        until = time.monotonic() + timeout + len(body) / _BYTES_PER_SECOND
+
+        def pieces() -> Iterator[bytes]:
+            for start in range(0, len(body), 65_536):
+                connection.sock.settimeout(max(0.001, min(timeout, until - time.monotonic())))
+                yield body[start : start + 65_536]
+            connection.sock.settimeout(max(0.001, until - time.monotonic()))
+
+        length = {"content-length": str(len(body))} if body else {}
+        connection.request(method, target, body=pieces() if body else None, headers=headers | length)
         resp = connection.getresponse()
         resp_headers = [
             (k.lower().encode("latin-1"), v.encode("latin-1"))

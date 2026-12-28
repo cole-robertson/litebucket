@@ -17,6 +17,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import socket
 import threading
 import time
 import unittest
@@ -612,6 +613,7 @@ class TestPrefixes(unittest.TestCase):
             await send({"type": "http.response.start", "status": 200, "headers": []})
 
         async def receive() -> dict:
+            await asyncio.sleep(more.get("waits", 0))
             return {"type": "http.request", "body": more.get("body", b"")}
 
         async def send(message: dict) -> None:
@@ -724,6 +726,43 @@ class TestPrefixes(unittest.TestCase):
             other.shutdown()
         # Nobody is there any more. It can't have been done, so it's done here.
         self.assertEqual((ask("/500"), heard), (200, []))
+
+    def test_the_time_runs_while_the_other_server_takes_no_more_of_the_body(self) -> None:
+        got = []
+
+        class Slow(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                left = int(self.headers["Content-Length"])
+                while left > 0:
+                    piece = self.rfile.read(min(left, 60_000))
+                    if not piece:
+                        return  # the other side has given up
+                    left -= len(piece)
+                    time.sleep(0.01)
+                got.append((self.headers.get_all("Content-Length"), self.headers.get("Transfer-Encoding")))
+                self.send_response(201)
+                self.end_headers()
+
+            def log_message(self, *_) -> None:
+                pass
+
+        def ask(port: int, body: bytes = b"x" * 9_000_000, **more) -> int:
+            with mock.patch.dict(os.environ, NONE):
+                return self.ask(None, owner=lambda name: f"http://127.0.0.1:{port}", body=body, timeout_secs=0.5, **more)[0][0]
+
+        with socket.create_server(("127.0.0.1", 0)) as deaf:
+            self.assertEqual(ask(deaf.getsockname()[1], bytes(40_000_000)), 504)
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow) as other:
+            threading.Thread(target=other.serve_forever, daemon=True).start()
+            started = time.monotonic()
+            self.assertEqual(ask(other.server_port), 201)
+            self.assertGreater(time.monotonic() - started, 1, "or it says nothing about the limit")
+            self.assertEqual(ask(other.server_port, b"abc", waits=1), 201)
+            self.assertEqual(got, [(["9000000"], None), (["3"], None)])
+            # But not without end.
+            with mock.patch.object(middleware, "_BYTES_PER_SECOND", 100_000_000):
+                self.assertEqual(ask(other.server_port), 504)
+            other.shutdown()
 
     def test_the_whole_body_reaches_whoever_does_the_write(self) -> None:
         def run(messages: list, length: str, reached: bool) -> tuple:
