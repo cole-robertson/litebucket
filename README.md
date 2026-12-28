@@ -396,7 +396,7 @@ With `--tenants-dir`, change `--prefix-root` instead. **It doesn't work for a si
 **3. Change the name everywhere else, too, or a new server comes up without your data.** A backup is only read when something goes wrong, so nobody notices the old name until then. With it, `replicate` ends with an error on an empty disk and fetches nothing, and the app can create an empty database there. Look for the old name in:
 
 - the settings of every server that runs `replicate` for this database, also of one that is only started in an emergency
-- [the lines in `bin/docker-entrypoint`](ruby/litebucket/README.md#moving-to-a-new-server) that fetch the backup on a new server
+- [the lines in `bin/docker-entrypoint`](ruby/litebucket/README.md#moving-to-a-new-server) that fetch the backup on a new server. There, the names stand in the lines themselves, so the variable isn't enough
 - the command that fetches the customers' databases on a new server: `replicate` doesn't fetch those from a folder by itself
 - your restore test, and each script or runbook with `pull`, `verify`, `history`, `sql` or `branch`
 - alerts that name the backup
@@ -408,14 +408,14 @@ litebucket verify --prefix app/db-20261228
 litebucket pull --prefix app/db-20261228 -o /tmp/check.db
 ```
 
-**5. Keep the old name for as long as you may need its older states.** The new name only goes back to the restart. Every state from before the damage can still be fetched under the old name, and `history` lists them. `pull` with a commit from after the damage ends with an error. **But `--at` with a time after the damage gives the last state before it, without an error.**
+**5. Keep the old name for as long as you may need its older states.** The new name only goes back to the restart. Every state from before the damage can still be fetched under the old name, and `history` lists them. `pull` with a commit from after the damage ends with an error. **But `--at` with a time after the damage gives the last state before it, and ends with exit code 0.** A line on stderr says which state that is, so read it.
 
 ```bash
 litebucket history --prefix app/db
 litebucket pull --prefix app/db --txid 12 -o /tmp/older.db
 ```
 
-Nobody cleans up there any more, so these states don't expire, and you pay for the storage until you delete them. **Do that only once step 4 was right, and never with the new name by mistake:**
+Nobody cleans up there any more, so these states don't expire, and you pay for the storage until you delete them. **Do that only once step 4 was right, and after you've looked through step 3 again.** If `bin/docker-entrypoint` still asks for the old names then, it finds no backup on a new server, `db:prepare` creates empty databases, and `replicate` puts them in the place of your new backup.
 
 ```bash
 litebucket shred --prefix app/db --yes
