@@ -2374,8 +2374,11 @@ fn is_unknown(value: &SqlVal) -> bool {
 /// How many of the first columns are still what they were before a migration. `None`: it can't be said, and the table isn't merged.
 ///
 /// Nobody has written down the statements of a migration, and the names alone say little: a column can have got the name of another
-/// one, or can have been dropped and added again. So only two things count as plain: something was added at the end, or one column has a
-/// new name. What stands behind that one can also have been dropped and added again.
+/// one, or can have been dropped and added again. So only this counts as plain:
+/// - The last column is still in its place. Those before it have their old names, or new ones with the old definition: that's a
+///   `RENAME COLUMN`, because `ADD COLUMN` only adds at the end. The other way to get there is to drop all columns from that place on, and to
+///   add each of them again in the same order with the same definition. Nobody can see that in the table.
+/// - One column has a new name, and it's the last one, or it has another definition, too. It can also have been dropped, with all behind it.
 fn known_columns(old_conn: &Connection, new_conn: &Connection, table: &str, key: &[String]) -> Result<Option<usize>, VfsError> {
     type Column = (String, (String, bool, Option<String>));
     let read = |conn: &Connection| -> Result<Vec<Column>, VfsError> {
@@ -2388,9 +2391,10 @@ fn known_columns(old_conn: &Connection, new_conn: &Connection, table: &str, key:
     let names = |columns: &[Column]| columns.iter().skip(same_names + 1).map(|c| c.0.clone()).collect::<Vec<_>>();
     let same_key = old.iter().zip(&new).all(|(old, new)| !key.contains(&old.0) || old == new);
     // The last one can have been dropped and added again with another definition. Behind a new name, that goes for all before it, too.
-    let added = same_names == old.len() && old.last() == new.get(same_names - 1);
+    let is_new = |i: usize| old[i].1 == new[i].1 && !new.iter().any(|c| c.0 == old[i].0);
+    let in_place = new.len() >= old.len() && old.last() == new.get(old.len() - 1) && (0..old.len()).all(|i| old[i].0 == new[i].0 || is_new(i));
     let renamed = old.len() == new.len() && names(&old) == names(&new) && old[..same_names] == new[..same_names];
-    Ok((same_key && (added || renamed)).then_some(same_names))
+    Ok((same_key && (in_place || renamed)).then_some(if in_place { old.len() } else { same_names }))
 }
 
 /// For a table as a whole: nobody knows what its rows had before, and so nothing in it is merged.
@@ -2736,6 +2740,7 @@ pub(crate) fn plan_three_way_merge_inner(
                     let cols_compat = t.pk_columns == b.pk_columns
                         && !t.uses_rowid
                         && !b.uses_rowid
+                        && t.columns.starts_with(&b.columns)
                         && known_columns(base_conn, target_conn, &name, &b.pk_columns)? == Some(b.columns.len());
                     if !cols_compat {
                         has_schema_conflict = true;

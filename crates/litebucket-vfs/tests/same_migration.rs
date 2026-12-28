@@ -319,8 +319,23 @@ fn only_columns_that_are_certainly_the_same_are_merged_as_always() {
         (alter(&["ADD COLUMN x TEXT"]), "name", MERGED),
         (alter(&["ADD COLUMN x TEXT"]), "email", MERGED),
         (alter(&["ADD COLUMN x TEXT"]), "x", ROW),
-        (alter(&["RENAME COLUMN name TO x"]), "x", ROW),
-        (alter(&["RENAME COLUMN name TO x"]), "email", ROW),
+        // The column behind it is still in its place, so it's a new name and nothing else.
+        (alter(&["RENAME COLUMN name TO x"]), "x", MERGED),
+        (alter(&["RENAME COLUMN name TO x"]), "email", MERGED),
+        (alter(&["RENAME COLUMN name TO x", "ADD COLUMN y TEXT"]), "x", MERGED),
+        (alter(&["RENAME COLUMN name TO x", "ADD COLUMN y TEXT"]), "email", MERGED),
+        (alter(&["RENAME COLUMN name TO x", "ADD COLUMN y TEXT"]), "y", ROW),
+        // A rename changes nothing but the name.
+        (anew("id INTEGER PRIMARY KEY, x VARCHAR, email TEXT"), "x", ROW),
+        (anew("id INTEGER PRIMARY KEY, x VARCHAR, email TEXT"), "email", ROW),
+        // Both dropped and added again. It looks like a new name, but the rows that nobody has touched tell.
+        (alter(&["DROP COLUMN name", "DROP COLUMN email", "ADD COLUMN x TEXT", "ADD COLUMN email TEXT"]), "x", ROW),
+        (alter(&["DROP COLUMN name", "DROP COLUMN email", "ADD COLUMN x TEXT", "ADD COLUMN email TEXT"]), "email", ROW),
+        // Nothing says what these have been.
+        (alter(&["RENAME COLUMN name TO x", "ADD COLUMN name TEXT"]), "x", TABLE),
+        (alter(&["RENAME COLUMN name TO x", "RENAME COLUMN email TO name", "RENAME COLUMN x TO email"]), "name", TABLE),
+        (alter(&["RENAME COLUMN email TO x", "RENAME COLUMN name TO email"]), "email", TABLE),
+        (alter(&["DROP COLUMN name", "ADD COLUMN x TEXT"]), "email", TABLE),
         (alter(&["RENAME COLUMN email TO x"]), "name", MERGED),
         (alter(&["RENAME COLUMN email TO x"]), "x", ROW),
         (alter(&["RENAME COLUMN name TO x", "RENAME COLUMN email TO y"]), "y", TABLE),
@@ -463,6 +478,33 @@ fn a_column_that_both_sides_have_filled_is_no_change() {
     assert!(user(&db, 2).contains("new"));
 }
 
+/// The one case that looks like a rename and isn't: everything dropped and added again. One row that nobody has touched is enough to see
+/// it. Without one, nothing in the table tells, and a side that writes the old value back loses that. The README says so.
+#[test]
+fn what_looks_like_a_rename_is_noticed_by_a_row_that_nobody_has_touched() {
+    const AGAIN: &str = "ALTER TABLE users DROP COLUMN name; ALTER TABLE users DROP COLUMN email; ALTER TABLE users ADD COLUMN x TEXT; ALTER TABLE users ADD COLUMN email TEXT";
+    for count in [1, 2] {
+        let (_dir, db, repo) = users(count, AGAIN, "UPDATE users SET email = 'e1' WHERE id = 1", "");
+        let merged = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
+        assert_eq!(merged.applied, count == 1, "{merged:?}");
+        assert_eq!(user(&db, 1), "[Null, Null]");
+    }
+}
+
+/// Both sides have changed the same row after a rename, in different columns: both changes are there. In the same one: a conflict as always.
+#[test]
+fn after_a_rename_a_row_that_both_sides_have_changed_is_merged() {
+    const RENAME: &str = "ALTER TABLE users RENAME COLUMN name TO full_name";
+    let (_dir, db, repo) = users(20, RENAME, "UPDATE users SET full_name = 'branch' WHERE id = 7", "UPDATE users SET email = 'target' WHERE id = 7; DELETE FROM users WHERE id = 8");
+    let merged = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
+    assert!(merged.applied && merged.conflicts.is_empty(), "{merged:?}");
+    assert_eq!((user(&db, 7), user(&db, 8)), (r#"[Text("branch"), Text("target")]"#.into(), "gone".into()));
+    let (_dir, _, repo) = users(20, RENAME, "UPDATE users SET full_name = 'branch' WHERE id = 7", "UPDATE users SET full_name = 'target' WHERE id = 7");
+    let refused = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
+    assert!(!refused.applied && refused.conflicts.len() == 1, "{refused:?}");
+    assert_eq!((refused.conflicts[0].kind.as_str(), refused.conflicts[0].conflicting_columns.as_slice()), ("column_update_update", ["full_name".into()].as_slice()));
+}
+
 /// Only the target has run it. The branch still writes the old columns.
 #[test]
 fn a_column_that_was_replaced_on_the_target_never_gets_the_value_of_the_old_one() {
@@ -474,6 +516,7 @@ fn a_column_that_was_replaced_on_the_target_never_gets_the_value_of_the_old_one(
         ("ALTER TABLE users DROP COLUMN email; ALTER TABLE users ADD COLUMN email TEXT DEFAULT 'none'", false),
         ("ALTER TABLE users DROP COLUMN email; ALTER TABLE users ADD COLUMN email BLOB", false),
         ("ALTER TABLE users DROP COLUMN name", false),
+        ("ALTER TABLE users RENAME COLUMN name TO x", false),
     ] {
         for id in [7, 8] {
             let (_dir, db, repo) = sides(USERS, &format!("UPDATE users SET email = 'new' WHERE id = {id}"), migration);
