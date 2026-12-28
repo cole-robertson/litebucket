@@ -37,6 +37,42 @@ db.exec('PRAGMA busy_timeout = 5000'); // wait while another process hands the l
 
 **A local file in `ATTACH` or `VACUUM INTO` needs `file:` in front and `?vfs=unix`:** `ATTACH 'file:/data/import.db?vfs=unix' AS x`, `VACUUM INTO 'file:/data/copy.db?vfs=unix'`. Without them, a name that looks like a file is refused. **Up to v0.8.1, it isn't:** it opens a database in the bucket, or even your production database, and a `DELETE` meant for the file empties it. [How to attach files and other databases](https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md).
 
+## `disk I/O error` after a `COMMIT`
+
+This is about the bucket, not your disk: it didn't answer, or it said no. SQLite has no text of its own for that. `lastError()` says more.
+
+**The transaction may have been saved all the same.** Its upload can have arrived without an answer, or still arrive. So look whether the rows are there before you write them again, both in one transaction. For that, they need a key that you choose before the first try:
+
+```js
+import { randomUUID } from 'node:crypto';
+import { openDatabase, lastError } from 'litebucket';
+
+const db = openDatabase('myapp/primary', { sync: 'strict' });
+db.exec('CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, total INTEGER)');
+
+function save(id, total) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (!db.prepare('SELECT 1 FROM orders WHERE id = ?').get(id)) {
+      db.prepare('INSERT INTO orders VALUES (?, ?)').run(id, total);
+    }
+    db.exec('COMMIT');
+  } finally {
+    if (db.isTransaction) db.exec('ROLLBACK');
+  }
+}
+
+const id = randomUUID();
+try {
+  save(id, 4200);
+} catch (error) {
+  console.log(error.message, '|', lastError());
+  save(id, 4200); // finds the order if it was saved
+}
+```
+
+As long as the bucket is away, the second try fails as well. In strict mode, a `COMMIT` can take minutes to fail if the bucket doesn't answer at all. It is synchronous in Node, so until then the process answers nobody, not even a health check.
+
 ## Local overlays
 
 Use an existing SQLite file or a `litebucket://prod/main` source with read-only credentials. Close the connection before changing save states or running another process.

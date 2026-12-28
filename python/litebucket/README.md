@@ -25,7 +25,7 @@ conn.commit()
 litebucket.branch("myapp/primary", "myapp/agent-run-42")
 ```
 
-**When `commit()` raises, roll back, then run the whole transaction again.** `with conn:` rolls back by itself. In SQLAlchemy, `with Session(engine) as s, s.begin():` does too, but `with Session(engine) as s: ... s.commit()` does not: call `s.rollback()` there.
+**When `commit()` raises, roll back, and look whether the transaction was saved before you run it again.** After `disk I/O error`, that happens; after `database is locked`, very rarely. [An example](#disk-io-error-after-a-commit). `with conn:` rolls back by itself. In SQLAlchemy, `with Session(engine) as s, s.begin():` does too, but `with Session(engine) as s: ... s.commit()` does not: call `s.rollback()` there.
 
 **Does another process write to the same database?** Then all of them must use the write lease. Ruby and Laravel do by default, Python doesn't: `litebucket.open_database("myapp/primary", write_lease=True)`, or `LITEBUCKET_WRITE_LEASE=1`. This also goes for strict mode, if anything compacts the database (`compact_every`, `litebucket compact`). Otherwise commits can be lost without an error. [What exactly happens](https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease)
 
@@ -34,6 +34,37 @@ litebucket.branch("myapp/primary", "myapp/agent-run-42")
 **Several connections in one process, strict mode and the write lease:** set `LITEBUCKET_SHARED_POOL=1`, or `shared=1` in the URI. Then they share one lease. Without it, each connection has a lease of its own, and commits nearly stand still or fail with `database is locked`.
 
 **A local file in `ATTACH` or `VACUUM INTO` needs `file:` in front and `?vfs=unix`:** `ATTACH 'file:/data/import.db?vfs=unix' AS x`, `VACUUM INTO 'file:/data/copy.db?vfs=unix'`. Without them, a name that looks like a file is refused. **Up to v0.8.1, it isn't:** it opens a database in the bucket, or even your production database, and a `DELETE` meant for the file empties it. [How to attach files and other databases](https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md).
+
+## `disk I/O error` after a `COMMIT`
+
+This is about the bucket, not your disk: it didn't answer, or it said no. SQLite has no text of its own for that. `litebucket.last_error()` says more.
+
+**The transaction may have been saved all the same.** Its upload can have arrived without an answer, or still arrive. So look whether the rows are there before you write them again, both in one transaction. For that, they need a key that you choose before the first try:
+
+```python
+import sqlite3
+import uuid
+
+import litebucket
+
+db = litebucket.open_database("myapp/primary", sync="strict")
+db.execute("CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, total INTEGER)")
+
+def save(order_id, total):
+    with db:  # commits, or rolls back
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM orders WHERE id = ?", (order_id,)).fetchone():
+            db.execute("INSERT INTO orders VALUES (?, ?)", (order_id, total))
+
+order_id = str(uuid.uuid4())
+try:
+    save(order_id, 4200)
+except sqlite3.OperationalError as error:
+    print(error, "|", litebucket.last_error())
+    save(order_id, 4200)  # finds the order if it was saved
+```
+
+As long as the bucket is away, the second try fails as well. In strict mode, a `COMMIT` can take minutes to fail if the bucket doesn't answer at all.
 
 ## Local overlays
 
