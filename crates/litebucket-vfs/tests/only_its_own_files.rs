@@ -597,7 +597,7 @@ fn a_large_one_on_top_of_another_one_stops_too() {
     assert!(asked.is_err_and(|e| e.to_string().contains("no commits for txid 1..=20")));
 }
 
-/// Up to v0.8.2, `replicate` gave the next commit of `a` a number after those of `a/ltx/b`. It still says OK, and nobody can restore
+/// Up to v0.8.3, `replicate` gave the next commit of `a` a number after those of `a/ltx/b`. It still says OK, and nobody can restore
 /// that. But it has the file, so it uploads it once more, as a version that needs no commit before it.
 #[test]
 fn replicate_repairs_its_own_backup() {
@@ -1057,7 +1057,7 @@ fn shred_asks_the_branches_of_every_database_that_goes() {
     }
 }
 
-/// Up to v0.8.2, `branch` put the marker for `db-snapshots/prod` into `db-branches/`, and nowhere else.
+/// Up to v0.8.3, `branch` put the marker for `db-snapshots/prod` into `db-branches/`, and nowhere else.
 #[test]
 fn shred_finds_the_markers_that_v081_put_into_the_wrong_folder() {
     for (name, database_there, folder) in [
@@ -1217,7 +1217,10 @@ fn shred_deletes_what_others_have_put_there() {
 /// A file that could belong to the database above stays. Then it's not all gone, and that has to be said.
 #[test]
 fn shred_says_what_it_is_not_sure_of() {
-    for (name, file) in [("shop/snapshots", "shop/snapshots/acme.ltx"), ("shop/ltx", "shop/ltx/deadbeef.lbp")] {
+    for (name, file) in [
+        ("shop/snapshots", "shop/snapshots/acme.ltx"), ("shop/ltx", "shop/ltx/deadbeef.lbp"), ("shop/ltx", "shop/ltx/base-notes.manifest"),
+        ("shop/snapshots", "shop/snapshots/c00000000-notes.ltx"), ("shop/snapshots", "shop/snapshots/chunk-000001-old.ltx"),
+    ] {
         let b = Arc::new(Bucket::default());
         database(&b, "shop", 3, 1);
         database(&b, name, 1, 1);
@@ -1232,6 +1235,25 @@ fn shred_says_what_it_is_not_sure_of() {
         b.delete_object(file).unwrap();
         assert_eq!(shred_prefix_with_store(b.clone(), name).unwrap().remaining_objects, 0);
         assert_eq!(rows(&b, "shop").len(), 60);
+    }
+}
+
+/// While an overlay is being published, its manifest is `pending overlay ...`. Nobody can tell then what it needs, so nothing goes.
+#[test]
+fn shred_refuses_if_a_branch_has_a_manifest_that_nobody_can_read() {
+    for name in ["prod", "prod/b"] {
+        let b = Arc::new(Bucket::default());
+        database(&b, "prod/b", 1, 1);
+        branch(&b, "prod/b", "kid");
+        b.put("kid/manifest.json", b"pending overlay 0b6c5a52-6d0f-4b0e-9a3e-0d8c1f7a2b11".to_vec());
+        let before = b.objects.lock().clone();
+        let said = said(shred_prefix_with_store(b.clone(), name));
+        assert!(said.contains("nothing was deleted. 1 branch(es) elsewhere still need") && said.contains("'kid' needs 'prod/b'"), "{said}");
+        assert!(*b.objects.lock() == before, "{name}");
+        // It wasn't published in the end.
+        b.objects.lock().retain(|key, _| !key.starts_with("kid/"));
+        shred_prefix_with_store(b.clone(), name).unwrap();
+        assert!(b.objects.lock().is_empty(), "{name}");
     }
 }
 

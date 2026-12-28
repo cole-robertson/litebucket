@@ -302,7 +302,7 @@ impl EncryptionKey {
             Some(k)
         };
         let real = crate::ops::name_in_bucket(prefix);
-        // Up to v0.8.2, a key was bound to the name as somebody typed it, such as `x//y`, and nothing in the bucket says how
+        // Up to v0.8.3, a key was bound to the name as somebody typed it, such as `x//y`, and nothing in the bucket says how
         // that was. All of these are names of the same database, so trying them lets nobody else in.
         let names = std::iter::once(real.clone()).chain([prefix.to_string()]).chain(other_spellings(real.trim_matches('/')));
         for aad in names.map(|name| Self::dek_aad(&name)) {
@@ -792,7 +792,7 @@ mod tests {
         assert_eq!(unwrapped_v2.decrypt_page(1, 1, 1, 4096, false, &ct).unwrap(), page);
     }
 
-    /// Up to v0.8.2, a key was bound to the name as somebody typed it.
+    /// Up to v0.8.3, a key was bound to the name as somebody typed it.
     #[test]
     fn a_key_opens_under_every_spelling_of_its_database() {
         let kek = EncryptionKey::from_bytes([0x11; 32]);

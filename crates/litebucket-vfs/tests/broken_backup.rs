@@ -461,7 +461,7 @@ fn a_backup_that_can_be_restored_gets_no_line() {
     }
 }
 
-/// Up to v0.8.2, the manifest of `app//db` calls its pieces `app//db/...`, and a list has them as `app/db/...`. That is no reason for a line.
+/// Up to v0.8.3, the manifest of `app//db` calls its pieces `app//db/...`, and a list has them as `app/db/...`. That is no reason for a line.
 #[test]
 fn a_name_that_the_bucket_writes_otherwise() {
     let (b, app) = (Arc::<Bucket>::default(), App::new(60));

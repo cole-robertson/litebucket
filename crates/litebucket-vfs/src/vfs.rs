@@ -11506,7 +11506,7 @@ fn say_that_some_are_missing(prefix: &str, first: u64, taken: u64) {
     say_on_stderr(&line, Instant::now() + STDERR_WAIT);
 }
 
-/// A database below `folder`, an `ltx/`, that has come as far as `last`. Up to v0.8.2, the one above has counted its commits, too.
+/// A database below `folder`, an `ltx/`, that has come as far as `last`. Up to v0.8.3, the one above has counted its commits, too.
 pub(crate) fn one_below(s3: &dyn BlockingObjectStore, folder: &str, last: u64) -> Option<String> {
     let own = crate::ops::database_of(folder);
     let files = s3.list_prefix(folder).unwrap_or_default();
@@ -11514,7 +11514,7 @@ pub(crate) fn one_below(s3: &dyn BlockingObjectStore, folder: &str, last: u64) -
     far.find_map(|o| crate::ops::database_of(&o.key).filter(|db| Some(*db) != own)).map(|db| db.trim_end_matches('/').to_string())
 }
 
-/// Up to v0.8.2, a database took the commits of one below its `ltx/` for its own and went on counting after them. Then commits
+/// Up to v0.8.3, a database took the commits of one below its `ltx/` for its own and went on counting after them. Then commits
 /// seem to be missing. SQLite only tells the app that it can't open the file, so stderr says why, once per process.
 ///
 /// That also stops a backup by `replicate`, whose rows are right: in the bucket it looks like a small database that an app has
@@ -11559,7 +11559,7 @@ fn with_the_one_below(s3: &dyn BlockingObjectStore, ltx_prefix: &str, e: VfsErro
     let key = if encrypted { key } else { String::new() };
     // What a command deletes has to stand before that command: people type while they read.
     let why = format!(
-        "{what}. That can come from '{below}', which lies in a folder of '{own}': LiteBucket v0.8.2 or older took the commits of '{below}' \
+        "{what}. That can come from '{below}', which lies in a folder of '{own}': LiteBucket v0.8.3 or older took the commits of '{below}' \
          for some of '{own}', so '{own}' can have the rows of both. The way back: don't push yet. An app on an older version may still show \
          rows that the next commands don't get. v0.8.0 shows the most: https://github.com/cole-robertson/litebucket/releases/tag/v0.8.0. \
          Copy them out there first, and write nothing there. {key}Then, while nothing uses '{own}': {steps} Delete the rows of '{below}' from \

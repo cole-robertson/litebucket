@@ -1,4 +1,4 @@
-//! `x//y` is `x/y` in the bucket: the client leaves out empty parts. Up to v0.8.2, LiteBucket went on with the name as it
+//! `x//y` is `x/y` in the bucket: the client leaves out empty parts. Up to v0.8.3, LiteBucket went on with the name as it
 //! was typed, also in the manifest. The cleanup then took pieces that were still needed for old ones and deleted them.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

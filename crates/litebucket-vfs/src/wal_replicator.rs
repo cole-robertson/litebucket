@@ -2405,7 +2405,7 @@ impl WalReplicator {
         })
     }
 
-    /// Up to v0.8.2, `replicate` took the commits of a database below its `ltx/` for its own and went on counting after them. In the
+    /// Up to v0.8.3, `replicate` took the commits of a database below its `ltx/` for its own and went on counting after them. In the
     /// bucket that looks like a database with the rows of both, so nobody can restore it. We have the right file: it is uploaded
     /// once more, as a version that needs no commit before it. That takes a manifest.
     fn begin_anew(&mut self, unusable: u64) -> Result<WalSyncReport, VfsError> {
