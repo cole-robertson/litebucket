@@ -9841,11 +9841,15 @@ fn let_go_if_saved(inner: &Arc<Mutex<DbInner>>) {
     };
     // Only now that it is off the list: somebody may open it, commit and close it again at any time, and
     // relies on the list if it is on it.
-    let (waiting, lost, place) = {
+    let waiting = {
         let mut g = inner.lock();
         let waiting = !g.unsettled_commits.is_empty();
-        let lost = !waiting && std::mem::take(&mut g.loss_unreported);
-        (waiting, lost, place(&g))
+        if !waiting && g.loss_unreported {
+            // Still with the lock: a flush in between would find the report in neither place, and say OK.
+            lost_while_closed().lock().insert(place(&g));
+            g.loss_unreported = false;
+        }
+        waiting
     };
     if waiting {
         // Nobody has it open, and the upload doesn't need its page cache. A shared cache has one limit for
@@ -9857,9 +9861,6 @@ fn let_go_if_saved(inner: &Arc<Mutex<DbInner>>) {
         }
         hold_unsaved(inner);
         return;
-    }
-    if lost {
-        lost_while_closed().lock().insert(place);
     }
     drop(db);
     if Arc::strong_count(inner) == 1 {
@@ -26002,5 +26003,39 @@ mod tests {
                 unsafe { mem_close(file) };
             }
         }
+    }
+
+    /// When a connection is closed, the report of a lost commit moves from the database to the list of the process. A flush must
+    /// find it in one of the two at any moment.
+    #[test]
+    fn the_report_of_a_loss_is_never_nowhere() {
+        let mut opts = S3VfsOptions::new("report-on-its-way");
+        opts.sync_mode = SyncMode::Batched;
+        let db = S3SqliteDb::open_with_store(Arc::new(MemStore::default()), opts).unwrap();
+        let inner = Arc::clone(&db.state.inner);
+        inner.lock().loss_unreported = true;
+        assert!(hold_unsaved(&inner));
+        // While this test has the list, the report can't get there.
+        let list = lost_while_closed().lock();
+        let (mover, begun) = (Arc::clone(&inner), Arc::new(AtomicBool::new(false)));
+        let says = Arc::clone(&begun);
+        let closes = std::thread::spawn(move || {
+            says.store(true, Ordering::SeqCst);
+            let_go_if_saved(&mover);
+        });
+        while !begun.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < until {
+            if let Some(g) = inner.try_lock_for(Duration::from_millis(5)) {
+                assert!(g.loss_unreported || list.contains(&place(&g)), "a flush would say OK now");
+            }
+        }
+        drop(list);
+        closes.join().unwrap();
+        assert!(!inner.lock().loss_unreported);
+        assert!(matches!(db.flush(), Err(VfsError::Fenced)), "nobody has said it");
+        assert!(db.flush().is_ok(), "it is said once");
     }
 }
