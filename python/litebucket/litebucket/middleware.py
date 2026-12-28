@@ -173,6 +173,8 @@ def _request_target(path: str, query: bytes) -> str | None:
 
 
 _BYTES_PER_SECOND = 128 * 1024
+# Linux only says that there is room again once a third of its buffer is free. Until then, it looks as if nothing was taken.
+_UNTIL_ROOM = 1.5 * 1024 * 1024
 
 
 class _NotReached(Exception):
@@ -184,10 +186,10 @@ def _forward_http_sync(
     target: str,
     method: str,
     headers: dict[str, str],
-    body: bytes,
+    body: bytes | None,
     timeout: float,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
-    """The other server's answer as it is, also if it's a redirect or an error."""
+    """The other server's answer as it is, also if it's a redirect or an error. Without a `body`, it is reached, but not asked."""
     where = urllib.parse.urlsplit(origin)
     connection = (http.client.HTTPSConnection if where.scheme == "https" else http.client.HTTPConnection)(where.netloc, timeout=timeout)
     try:
@@ -195,17 +197,23 @@ def _forward_http_sync(
             connection.connect()
         except OSError as error:
             raise _NotReached from error
-        # `timeout`, and the time for the body at 128 KB per second. If the other server takes nothing more, `timeout` ends it before that.
+        if body is None:
+            return 500, [(b"content-type", b"text/plain")], BODY_IS_GONE
+        # `timeout`, and the time for the body at 128 KB per second. Before that, it ends if nothing moves any more.
         until = time.monotonic() + timeout + len(body) / _BYTES_PER_SECOND
+        at_most = timeout + min(len(body), _UNTIL_ROOM) / _BYTES_PER_SECOND
 
         def pieces() -> Iterator[bytes]:
             for start in range(0, len(body), 65_536):
-                connection.sock.settimeout(max(0.001, min(timeout, until - time.monotonic())))
+                connection.sock.settimeout(max(0.001, min(at_most, until - time.monotonic())))
                 yield body[start : start + 65_536]
             connection.sock.settimeout(max(0.001, until - time.monotonic()))
 
         length = {"content-length": str(len(body))} if body else {}
-        connection.request(method, target, body=pieces() if body else None, headers=headers | length)
+        try:
+            connection.request(method, target, body=pieces() if body else None, headers=headers | length)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # It may have answered before it had everything, such as a 413, and closed.
         resp = connection.getresponse()
         resp_headers = [
             (k.lower().encode("latin-1"), v.encode("latin-1"))
@@ -335,9 +343,10 @@ class WriteForwardingMiddleware:
                 await _send_plain(send, 400, b"Invalid request path")
                 return
             replay_body = await _read_asgi_body(receive)
-            if len(replay_body) < int(headers_map.get("content-length") or 0):
-                await _send_plain(send, 500, BODY_IS_GONE)
+            if replay_body is None:
                 return
+            # Somebody in front of us may have read it. Then less arrives than was sent. In pieces, nothing says how much that was.
+            is_whole = len(replay_body) >= int(headers_map.get("content-length") or 0) and (replay_body or "transfer-encoding" not in headers_map)
             fwd_headers = {k: v for k, v in headers_map.items() if k not in HOP_BY_HOP and not k.startswith("x-litebucket-")}
             if self.secret:
                 fwd_headers["x-litebucket-forwarded"] = _sign_loop_token(self.secret, int(time.time()))
@@ -346,7 +355,7 @@ class WriteForwardingMiddleware:
 
             try:
                 status, resp_headers, resp_body = await asyncio.to_thread(
-                    _forward_http_sync, owner_origin, target, method, fwd_headers, replay_body, self.timeout_secs
+                    _forward_http_sync, owner_origin, target, method, fwd_headers, replay_body if is_whole else None, self.timeout_secs
                 )
             except _NotReached:
                 status = 0  # so the write is done here
@@ -409,10 +418,13 @@ class WriteForwardingMiddleware:
         await self.app(scope, replay_receive, wrapped_send)
 
 
-async def _read_asgi_body(receive: Any) -> bytes:
+async def _read_asgi_body(receive: Any) -> bytes | None:
+    """All of the body. None if the client has gone away in the middle: half a body looks like a whole one if it came in pieces."""
     chunks = []
     while True:
         msg = await receive()
+        if msg["type"] == "http.disconnect":
+            return None
         chunks.append(msg.get("body", b""))
         if not msg.get("more_body", False):
             break

@@ -114,7 +114,7 @@ app = FastAPI()
 app.add_middleware(WriteForwardingMiddleware, prefix="myapp/primary")
 ```
 
-If the other server was reached but its answer is missing, the client gets a 502, or a 504 after `timeout_secs` (15 by default, and longer for a large body), because the write may already be done. **`timeout_secs` has to be longer than your app's slowest write.** Add this middleware after every other one that reads the body, so that it gets each request first.
+If the other server was reached but its answer is missing, the client gets a 502, or a 504 after `timeout_secs` (15 by default, and longer for a large body), because the write may already be done. **`timeout_secs` has to be longer than your app's slowest write.** Add this middleware after every other one that reads the body, so that it gets each request first. Otherwise, such a write ends in an error, or arrives empty if it came over HTTP/2 without a `content-length`. A forwarded body is in memory as a whole, so limit the size of uploads in front of it, for example in your proxy. `LITEBUCKET_ADVERTISE_ADDR` has to be the server's own address: with a load balancer in between, clients get its 503 for a dead server until the lease runs out.
 
 ## Persistent Disk Mode (Gear 1 WAL Replicator)
 

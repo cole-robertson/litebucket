@@ -8,7 +8,7 @@ import net from 'node:net';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import os from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 
 // Instead of the library: it notes what it gets.
 class Reached extends Error {}
@@ -742,7 +742,7 @@ test('The path of a request that is forwarded', () => withAnother((req, res) => 
   assert.equal((await forward({ method: 'POST', url: 'a:b', headers: new Headers() })).status, 400);
 }));
 
-test('The whole body reaches whoever does the write', () => withAnother((req, res) => { res.statusCode = 201; res.end(); }, async (other, heard) => {
+test('The whole body reaches whoever does the write', (t) => withAnother((req, res) => { res.statusCode = 201; res.end(); }, async (other, heard) => {
   const long = 'x'.repeat(300_000);
   const closed = await withAnother(() => {}, async (address) => address);
   // The app reads the body itself, with a body parser behind us. It could do that only if nobody was there and we had not touched it.
@@ -750,7 +750,7 @@ test('The whole body reaches whoever does the write', () => withAnother((req, re
   const ways = {
     http: (owner, before) => {
       const middleware = createWriteForwardingMiddleware({ forwardSecret: 's', ownerResolver: () => owner });
-      return http.createServer(async (req, res) => { req.body = await before?.(req); middleware(req, res, async () => res.end(`here: ${req.body ?? await read(req)}`)); });
+      return http.createServer(async (req, res) => { const made = before?.(req); req.body = made?.then ? await made : undefined; middleware(req, res, async () => res.end(`here: ${req.body ?? await read(req)}`)); });
     },
     fetch: (owner, before) => {
       const handler = createFetchWriteForwarding(async (request) => new Response(`here: ${request.parsed ?? await request.text()}`), { forwardSecret: 's', ownerResolver: () => owner });
@@ -762,10 +762,14 @@ test('The whole body reaches whoever does the write', () => withAnother((req, re
       });
     },
   };
-  const ask = async (server, body, headers) => {
+  const start = async (server) => {
     await new Promise((ready) => { server.listen(0, '127.0.0.1', ready); });
+    t.after(() => { server.closeAllConnections(); server.close(); }); // also after an error, or the file doesn't end
+  };
+  const ask = async (server, body, method = 'POST') => {
+    await start(server);
     heard.length = 0;
-    const answer = await fetch(`http://127.0.0.1:${server.address().port}/`, { method: 'POST', body, headers, duplex: 'half' });
+    const answer = await fetch(`http://127.0.0.1:${server.address().port}/`, { method, body, duplex: 'half' });
     const got = [answer.status, await answer.text(), ...heard.map((one) => one.body)];
     server.closeAllConnections();
     await new Promise((done) => { server.close(done); });
@@ -777,8 +781,14 @@ test('The whole body reaches whoever does the write', () => withAnother((req, re
       assert.equal(heard[0].headers['content-length'], String(body.length), kind);
       assert.deepEqual(await ask(way(closed), body || undefined), [200, `here: ${body}`], kind);
     }
-    const inPieces = Readable.toWeb(Readable.from(['a', 'b', long]));
-    assert.deepEqual(await ask(way(other), inPieces), [201, '', `ab${long}`], `${kind}, without a length`);
+    // Without a length. Node doesn't say by itself that a DELETE has a body, so we count.
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      for (const pieces of [['a', 'b', long], []]) {
+        assert.deepEqual(await ask(way(other), Readable.toWeb(Readable.from(pieces)), method), [201, '', pieces.join('')], `${kind}, ${method}`);
+        assert.deepEqual([Number(heard[0].headers['content-length'] ?? 0), heard[0].headers['transfer-encoding']], [pieces.join('').length, undefined], `${kind}, ${method}`);
+      }
+      assert.deepEqual(await ask(way(other), 'name=ada', method), [201, '', 'name=ada'], `${kind}, ${method}`);
+    }
     // Somebody has read it before us. An error, and not an empty write.
     const [status, text, ...sent] = await ask(way(other, read), 'name=ada');
     assert.deepEqual([status, sent, /its body was read before/.test(text)], [500, [], true], kind);
@@ -788,9 +798,97 @@ test('The whole body reaches whoever does the write', () => withAnother((req, re
   const empty = new Request('http://x/', { method: 'POST', headers: { 'content-length': '8' } });
   assert.equal((await createFetchWriteForwarding(() => assert.fail(), { forwardSecret: 's', ownerResolver: () => other })(empty)).status, 500);
   assert.equal(heard.length, 0);
-  const keepsIt = async (req) => { req.rawBody = Buffer.from(await read(req)); };
-  assert.deepEqual(await ask(ways.http(other, keepsIt), 'name=ada'), [201, '', 'name=ada']);
+  // Somebody has built a new one, with the old length.
+  for (const body of ['name=ada&more=1', 'n=a']) {
+    const old = new Request('http://x/', { method: 'POST', headers: { 'content-length': '8' }, body: 'name=ada' });
+    heard.length = 0;
+    const answer = await createFetchWriteForwarding(() => assert.fail(), { forwardSecret: 's', ownerResolver: () => other })(new Request(old, { body }));
+    assert.deepEqual([answer.status, heard[0].body], [201, body]);
+  }
+  // What stands in front of us in Express: it reads along, has read it, or only prepares a place for it. Pieces end inside a character.
+  const umlauts = Buffer.from('name=Grüße');
+  const inFront = {
+    'rawBody += c': [(req) => { req.rawBody = ''; req.on('data', (c) => { req.rawBody += c; }); }, 201],
+    'the same after setEncoding': [(req) => { req.setEncoding('utf8'); req.rawBody = ''; req.on('data', (c) => { req.rawBody += c; }); }, 201],
+    'setEncoding that loses something': [(req) => { req.setEncoding('ascii'); req.on('data', () => {}); }, 500],
+    'an empty rawBody': [(req) => { req.rawBody = ''; }, 201],
+    'pause': [(req) => { req.pause(); }, 201],
+    'reads it too, and does not wait': [(req) => { (async () => { for await (const part of req) void part; })().catch(() => {}); }], // depends on who is first
+    'has kept a Buffer': [async (req) => { const parts = []; for await (const part of req) parts.push(part); req.rawBody = Buffer.concat(parts); }, 201],
+    'has kept a text': [async (req) => { req.rawBody = ''; for await (const part of req) req.rawBody += part; }, 500],
+    'has kept something else': [async (req) => { for await (const part of req) req.rawBody = part; }, 500],
+  };
+  for (const [name, [before, status]] of Object.entries(inFront)) {
+    for (const length of [umlauts.length, undefined]) {
+      if (name === 'has kept something else' && !length) continue; // nobody can know that
+      const server = ways.http(other, before);
+      await start(server);
+      heard.length = 0;
+      const got = await new Promise((done, fail) => {
+        const request = http.request({ port: server.address().port, host: '127.0.0.1', method: 'DELETE', headers: length ? { 'content-length': length } : { 'transfer-encoding': 'chunked' } }, (res) => { res.resume(); done(res.statusCode); });
+        request.on('error', fail);
+        request.write(umlauts.subarray(0, 8));
+        setTimeout(() => request.end(umlauts.subarray(8)), 20);
+      });
+      const expected = status ?? (got === 500 ? 500 : 201);
+      assert.deepEqual([got, ...heard.map((one) => one.body)], [expected, ...(expected === 201 ? ['name=Grüße'] : [])], `${name}, length: ${length}`);
+      server.closeAllConnections();
+      server.close();
+    }
+  }
+  // Nobody is there: the app here gets all of it, although somebody has begun to read it. Or an error, if they have taken a part meanwhile.
+  assert.deepEqual(await ask(ways.http(closed, inFront['rawBody += c'][0]), 'name=ada'), [200, 'here: name=ada']);
+  const forward = createWriteForwardingMiddleware({ forwardSecret: 's', ownerResolver: () => closed });
+  const waits = http.createServer((req, res) => { inFront['rawBody += c'][0](req); forward(req, res, () => req.on('end', () => res.end(req.rawBody))); });
+  assert.deepEqual(await ask(waits, 'name=ada'), [200, 'name=ada']);
+  assert.deepEqual(await ask(ways.http(closed, inFront['reads it too, and does not wait'][0]), 'name=ada').then(([status]) => status), 500);
+  // Somebody pipes it into something that nobody reads. That mustn't hold us up.
+  assert.deepEqual(await ask(ways.http(other, (req) => { req.pipe(new PassThrough()); }), long), [201, '', long]);
+  // The client goes away in the middle.
+  const server = ways.http(other);
+  await start(server);
+  heard.length = 0;
+  const request = http.request({ port: server.address().port, host: '127.0.0.1', method: 'POST', headers: { 'content-length': 8 } });
+  request.on('error', () => {});
+  request.write('name');
+  await new Promise((later) => { setTimeout(later, 50); });
+  request.destroy();
+  await new Promise((later) => { setTimeout(later, 50); });
+  assert.deepEqual([heard, await new Promise((done) => { server.getConnections((_, n) => done(n)); })], [[], 0]);
+  server.close();
 }));
+
+test('The client is slower than the other server waits', async (t) => {
+  // It closes a connection on which nothing comes. Nothing has been asked there, so a new one is safe.
+  const heard = [];
+  let connections = 0;
+  const other = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const part of req) body += part;
+    heard.push(body);
+    res.end('there');
+  });
+  other.on('connection', (socket) => { if (++connections === 1) setTimeout(() => socket.destroy(), 50); });
+  await new Promise((ready) => { other.listen(0, '127.0.0.1', ready); });
+  const middleware = createWriteForwardingMiddleware({ forwardSecret: 's', ownerResolver: () => `http://127.0.0.1:${other.address().port}` });
+  const server = http.createServer((req, res) => middleware(req, res, () => res.end('here')));
+  await new Promise((ready) => { server.listen(0, '127.0.0.1', ready); });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const ask = (meanwhile) => new Promise((done, fail) => {
+    const request = http.request({ port: server.address().port, host: '127.0.0.1', method: 'POST', headers: { 'content-length': 8 } }, async (res) => {
+      let text = '';
+      for await (const part of res) text += part;
+      done([res.statusCode, text.slice(0, 5)]);
+    });
+    request.on('error', fail);
+    request.write('name');
+    setTimeout(() => { meanwhile?.(); request.end('=ada'); }, 200);
+  });
+  assert.deepEqual([await ask(), heard, connections], [[200, 'there'], ['name=ada'], 2]);
+  // Nobody is there any more. We have read the body, so the app here can't do it, but it surely hasn't been done.
+  connections = 0;
+  assert.deepEqual([await ask(() => other.close()), heard.length], [[503, 'The s'], 1]);
+});
 
 test('A write is done once', () => withAnother((req, res) => {
   if (req.url === '/no-answer') return;
@@ -814,7 +912,7 @@ test('A write is done once', () => withAnother((req, res) => {
 
 test('The time runs while the other server takes no more of the body, and not while the client sends none', async (t) => {
   const open = [];
-  const deaf = net.createServer({ pauseOnConnect: true }, (socket) => open.push(socket));
+  const deaf = net.createServer({ pauseOnConnect: true }, (socket) => open.push(socket.on('error', () => {})));
   await new Promise((ready) => { deaf.listen(0, '127.0.0.1', ready); });
   const middleware = (address) => createWriteForwardingMiddleware({ forwardSecret: 's', timeoutMs: 300, ownerResolver: () => address });
   const ask = async (address, body) => {
@@ -826,13 +924,15 @@ test('The time runs while the other server takes no more of the body, and not wh
   };
   const part = 'x'.repeat(1_000_000);
   try {
-    // More than fits on the way, whether the client has sent all of it or not.
-    const all = Buffer.alloc(40_000_000);
-    const never = new ReadableStream({ start: (to) => { for (let i = 0; i < 40; i++) to.enqueue(Buffer.from(part)); } });
-    for (const body of [all, never]) {
-      const [status, text] = await ask(`http://127.0.0.1:${deaf.address().port}`, body);
-      assert.deepEqual([status, /may have been done or not/.test(text)], [504, true]);
-    }
+    // It takes nothing, and there is more than fits on the way. The limit for that is 12 seconds here, so a tenth is enough.
+    const later = globalThis.setTimeout;
+    const only = (from, to, part) => t.mock.method(globalThis, 'setTimeout', (run, ms, ...more) => later(run, ms > from && ms < to ? ms / part : ms, ...more));
+    const hurries = only(12_000, 13_000, 10);
+    const asked = Date.now();
+    const [status, text] = await ask(`http://127.0.0.1:${deaf.address().port}`, Buffer.alloc(40_000_000));
+    assert.deepEqual([status, /may have been done or not/.test(text)], [504, true]);
+    assert.ok(Date.now() - asked < 8000, `not only once the time for the whole body is over: ${Date.now() - asked} ms`);
+    hurries.mock.restore();
     // It takes a piece now and then, for longer than the limit in all.
     const slow = http.createServer((req, res) => {
       let length = 0;
@@ -845,11 +945,17 @@ test('The time runs while the other server takes no more of the body, and not wh
     const started = Date.now();
     assert.deepEqual(await ask(`http://127.0.0.1:${slow.address().port}`, Buffer.alloc(9_000_000)), [200, '9000000']);
     assert.ok(Date.now() - started > 1000, 'or it says nothing about the limit');
-    // But not without end: as if it took a thousand times as long.
-    const now = performance.now.bind(performance);
-    const faster = t.mock.method(performance, 'now', () => now() * 1000);
+    // But not without end: a hundredth of the time in all, which is 69 seconds.
+    const sooner = only(60_000, 80_000, 100);
     assert.equal((await ask(`http://127.0.0.1:${slow.address().port}`, Buffer.alloc(9_000_000)))[0], 504);
-    faster.mock.restore();
+    sooner.mock.restore();
+    // It refuses a large body before it has read it.
+    const refuses = http.createServer((req, res) => { res.statusCode = 413; res.end('too large'); });
+    await new Promise((ready) => { refuses.listen(0, '127.0.0.1', ready); });
+    t.after(() => { refuses.closeAllConnections(); refuses.close(); });
+    const large = Buffer.alloc(9_000_000);
+    const answers = await Promise.all(Array.from({ length: 16 }, () => ask(`http://127.0.0.1:${refuses.address().port}`, large))); // rarely lost if it's only one
+    assert.deepEqual(new Set(answers.map(String)), new Set(['413,too large']));
     await withAnother((req, res) => res.end('there'), async (other, heard) => {
       const slowly = Readable.from((async function* () { for (const one of ['a', 'b', part, 'c']) { yield Buffer.from(one); await new Promise((later) => { setTimeout(later, 500); }); } })());
       assert.deepEqual(await ask(other, Readable.toWeb(slowly)), [200, 'there']);
