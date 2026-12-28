@@ -80,6 +80,7 @@ jobs:
           --test envelope_key
           --test envelope_killed
           --test failed_commit
+          --test open_write_transaction
           --test failed_reload
           --test fork
           --test gc_spares_new_database
