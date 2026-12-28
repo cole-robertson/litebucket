@@ -1329,6 +1329,10 @@ fn rekey_prefix_wrapped(
     // A `rekey --envelope` that was killed can have left it in a commit only.
     takes_own_key(db.has_own_key())?;
     let what = format!("'{prefix}'");
+    if db.current_txid() == 0 {
+        // Or we would make the first commit, and what an app or a replicator begins there later couldn't be restored.
+        return Err(VfsError::S3(S3Error::Config(format!("there is no database at {what}. Nothing was changed"))));
+    }
     let (prev_txid, check) = check_integrity_at_one_txid(&db, &what)?;
     if check != "ok" {
         return Err(VfsError::S3(S3Error::Config(format!(

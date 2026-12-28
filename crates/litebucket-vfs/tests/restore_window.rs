@@ -1199,6 +1199,27 @@ fn what_it_says_gives(s: &Arc<Bucket>, message: &str) -> u64 {
     digest(S3SqliteDb::open_with_store(s.clone(), new).unwrap().conn())
 }
 
+/// A wrong name, or none at all. It said OK, and nobody could restore the backup that began there later.
+#[test]
+fn rekey_refuses_a_name_without_a_database() {
+    let s = Bucket::new();
+    let refused = |done: Result<(), litebucket_vfs::VfsError>| {
+        let e = done.unwrap_err().to_string();
+        assert!(e.contains("there is no database at 'app'. Nothing was changed"), "{e}");
+        assert!(s.objects.lock().is_empty());
+    };
+    refused(rekey_prefix_with_store(s.clone(), "app", key(2), None).map(drop));
+    refused(rekey_prefix_with_store(s.clone(), "app", key(2), Some(key(1))).map(drop));
+    refused(rekey_envelope_with_store(s.clone(), "app", key(1), key(2), None).map(drop));
+    // Two databases next to it are none.
+    for name in ["app/customer", "app2"] {
+        S3SqliteDb::open_with_store(s.clone(), S3VfsOptions::new(name)).unwrap().conn().execute_batch("CREATE TABLE t(v)").unwrap();
+    }
+    let before = s.objects.lock().clone();
+    assert!(rekey_prefix_with_store(s.clone(), "app", key(2), None).is_err());
+    assert!(*s.objects.lock() == before);
+}
+
 /// After `rekey --envelope`, a replicator up to v0.8.1 went on with the main key: it didn't know the database's own key.
 /// Now it refuses, so its commits come from a copy of the bucket without that own key.
 #[test]

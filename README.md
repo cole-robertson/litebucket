@@ -333,7 +333,7 @@ litebucket shred --prefix app/db --yes
 
 **In a container without a volume,** don't stop anything yet. Make a fresh copy as in step 2, put its name into your settings instead of the old name, and deploy. The new container fetches the copy, and from then on that name is its live backup. **What the app has written between that command and the stop is lost.**
 
-**Without the `litebucket` program:** the Ruby gem and the Python and Node packages also replicate, but have no command for step 2. Install the program (v0.8.3 or newer: older ones end with "unknown subcommand" and upload nothing) with the line at the top of this section. It reads the same `LITEBUCKET_*` and `AWS_*` variables. Don't use the gem's `litebucket-replicate --db` for the copy: that always uploads to `<prefix>/production`, so it writes into your main backup.
+**Without the `litebucket` program:** the Ruby gem and the Python and Node packages also replicate, but have no command for step 2. Install the program (newer than v0.8.3: up to that version, it ends with "unknown subcommand" and uploads nothing) with the line at the top of this section. It reads the same `LITEBUCKET_*` and `AWS_*` variables. Don't use the gem's `litebucket-replicate --db` for the copy: that always uploads to `<prefix>/production`, so it writes into your main backup.
 
 ## Caching, Warmup, Boot Packs & Verified WAN Performance (`v0.4.9`)
 

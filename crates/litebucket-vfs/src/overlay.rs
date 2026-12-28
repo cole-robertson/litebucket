@@ -564,6 +564,16 @@ fn from_params(
     Mounted::new(path, Request::Open(Box::new(store)), None, key)
 }
 
+/// An overlay is its file, whatever else the address says about it.
+pub(super) fn which_file(path: &str, p: &HashMap<String, String>) -> Result<String, VfsError> {
+    let prefix = resolve_dynamic_prefix_from(path.trim_start_matches("litebucket://"), p, |_| None)?;
+    let file = Path::new(p.get("overlay").ok_or_else(|| invalid("missing overlay path"))?);
+    // The file may not be there yet, but its folder is.
+    let folder = file.parent().and_then(|folder| folder.canonicalize().ok());
+    let file = folder.zip(file.file_name()).map_or(file.into(), |(folder, name)| folder.join(name));
+    Ok(format!("{prefix}\0{}", file.display()))
+}
+
 pub(super) fn uri_state(path: &str, p: &HashMap<String, String>) -> Result<S3DbState, VfsError> {
     let prefix =
         resolve_dynamic_prefix_from(path.trim_start_matches("litebucket://"), p, |_| None)?;

@@ -1192,6 +1192,8 @@ pub struct VfsMutantHooks {
     pub accept_repeated_commit: bool,
     pub skip_rekey_hotlist_clamp: bool,
     pub disable_branch_pin_protection: bool,
+    /// Take the `xSync` at the end of a rollback for a commit.
+    pub take_rollback_for_commit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -15088,6 +15090,17 @@ struct S3MainFile {
     /// SQLite synced again after a failed commit: to roll back, or because COMMIT was run again.
     /// Only a commit goes on to `SQLITE_FCNTL_COMMIT_PHASETWO`, which refuses it.
     synced_after_failure: bool,
+    /// The last `xSync` was taken for the end of a rollback, and dropped pages. If it was a commit after all, phase two refuses it, too.
+    taken_for_rollback: bool,
+    /// Change counter of the page 1 that SQLite works from: the last one it read or committed here.
+    /// A commit writes page 1 with a higher one, and a rollback puts this one back.
+    page1_counter: Option<u32>,
+    /// That page 1 says that the database is in WAL mode. Then the counter stays the same from commit to commit, and what SQLite
+    /// writes here is always a checkpoint: a rollback only drops its part of the WAL.
+    page1_wal: bool,
+    /// This connection has committed since it last unlocked: `locking_mode = EXCLUSIVE`. Only then
+    /// does SQLite commit without writing page 1.
+    committed_since_unlock: bool,
 }
 
 impl S3MainFile {
@@ -15154,7 +15167,7 @@ static MEM_IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
     xUnlock: Some(mem_noop_lock),
     xCheckReservedLock: Some(mem_check_reserved),
     xFileControl: Some(mem_file_control),
-    xSectorSize: Some(main_sector_size),
+    xSectorSize: Some(mem_sector_size),
     xDeviceCharacteristics: Some(main_device_characteristics),
     xShmMap: None,
     xShmLock: None,
@@ -15457,6 +15470,10 @@ unsafe extern "C" fn main_read(
             ]);
             let prev_cc_missing = g.last_committed_change_counter.is_none();
             g.last_committed_change_counter = Some(real_cc);
+            if i_ofst == 0 {
+                f.page1_counter = Some(real_cc);
+                f.page1_wal = out[18..20].contains(&2);
+            }
             if prev_cc_missing {
                 g.sync_fast_read();
             }
@@ -15676,11 +15693,42 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         if state.is_inherited() {
             return ffi::SQLITE_IOERR_FSYNC;
         }
-        let (pages, look) = {
+        let (page1, pages, look) = {
             let mut g = state.inner.lock();
             f.synced_after_failure = g.failed_sync_in_txn;
+            f.taken_for_rollback = false;
+            // The journal mode, for writing and for reading, and from byte 24 on the change counter.
+            let mut bytes = [0; 10];
+            let page1 = match g.dirty_pages.copy_slice_into(1, 18, &mut bytes) {
+                Ok(true) => {
+                    let [write, read, .., a, b, c, d] = bytes;
+                    Some((u32::from_be_bytes([a, b, c, d]), write == 2 || read == 2))
+                }
+                Ok(false) => None,
+                Err(e) => {
+                    set_last_vfs_error(format!("dirty spill read failed for pgno 1: {e}"));
+                    return ffi::SQLITE_IOERR_FSYNC;
+                }
+            };
+            // (After a failed commit nothing is buffered, so nothing can be told from it.)
+            let rollback = !g.failed_sync_in_txn
+                && !f.page1_wal
+                && match page1 {
+                    Some((counter, _)) => Some(counter) == f.page1_counter,
+                    None => !f.committed_since_unlock,
+                };
+            if rollback && !g.mutant_hooks.take_rollback_for_commit {
+                // The end of a rollback: SQLite had written pages out and has put the old ones back.
+                // Nothing to commit. (A stale commit does not get here, its counter is higher.) If it was
+                // a commit after all, SQLite goes on to phase two, and it fails there.
+                g.lost_pages = g.dirty_pages.dirty_pgnos().into_iter().collect();
+                f.taken_for_rollback = !g.lost_pages.is_empty();
+                g.dirty_pages.clear();
+                g.pending_truncate_pages = None;
+                return ffi::SQLITE_OK;
+            }
             let look = std::mem::take(&mut g.look_for_lease).then(|| (Arc::clone(&g.s3), g.write_lock_key()));
-            (g.dirty_pages.dirty_pgnos(), look)
+            (page1, g.dirty_pages.dirty_pgnos(), look)
         };
         if let Some((s3, lock_key)) = look {
             warn_if_others_use_the_lease(s3.as_ref(), &lock_key);
@@ -15692,7 +15740,15 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
             g.lost_pages = pages.into_iter().filter(|p| *p <= old_size).collect();
         }
         match res {
-            Ok(()) => ffi::SQLITE_OK,
+            Ok(()) => {
+                if !f.synced_after_failure {
+                    if let Some((counter, wal)) = page1 {
+                        (f.page1_counter, f.page1_wal) = (Some(counter), wal);
+                    }
+                    f.committed_since_unlock = true;
+                }
+                ffi::SQLITE_OK
+            }
             Err(VfsError::Fenced | VfsError::Backpressure) => ffi::SQLITE_BUSY,
             Err(_) => ffi::SQLITE_IOERR_FSYNC,
         }
@@ -15915,8 +15971,12 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
         if e_lock == ffi::SQLITE_LOCK_NONE {
             f.recorded_data_read = false;
         }
+        if e_lock <= ffi::SQLITE_LOCK_SHARED {
+            f.committed_since_unlock = false;
+        }
         if e_lock <= ffi::SQLITE_LOCK_SHARED && !f.state.is_null() {
             f.synced_after_failure = false;
+            f.taken_for_rollback = false;
             let state = unsafe { &*f.state };
             if !state.made_in.is_this_process() {
                 return ffi::SQLITE_OK;
@@ -15998,12 +16058,23 @@ unsafe extern "C" fn main_file_control(
         {
             return ffi::SQLITE_MISUSE;
         }
+        // The connection has its file. In a shared cache, another connection can have opened it, which decides how all commit.
+        // Whoever wants `sync=strict` must not hear OK before the commit is uploaded. Not in a forked child that gets its
+        // parent's file: a thread of the parent may hold the lock. The child hears why at its first statement.
+        if op == ffi::SQLITE_FCNTL_PDB && SHARED_AND_STRICT.try_with(std::cell::Cell::take).unwrap_or(false) && !f.state.is_null() {
+            let state = unsafe { &*f.state };
+            if state.made_in.is_this_process() {
+                state.inner.lock().flush_max_pages = 1;
+            }
+        }
         if op == ffi::SQLITE_FCNTL_SYNC && !p_arg.is_null() && !f.state.is_null() {
             // With a super-journal it is a commit, and SQLite ignores what phase two says.
             let failed = unsafe { &*f.state }.inner.lock().failed_sync_in_txn;
             return if failed { ffi::SQLITE_IOERR_FSYNC } else { ffi::SQLITE_OK };
         }
-        if op == ffi::SQLITE_FCNTL_COMMIT_PHASETWO && std::mem::take(&mut f.synced_after_failure) {
+        if op == ffi::SQLITE_FCNTL_COMMIT_PHASETWO
+            && std::mem::take(&mut f.synced_after_failure) | std::mem::take(&mut f.taken_for_rollback)
+        {
             let mut g = unsafe { &*f.state }.inner.lock();
             if !g.lost_pages.is_empty() && !g.mutant_hooks.accept_repeated_commit {
                 // After SQLITE_BUSY the transaction would stay open, and the next COMMIT would say OK.
@@ -16119,7 +16190,20 @@ fn turns_sync_off(value: &str) -> bool {
     (n as u8).wrapping_add(1) & 7 <= 1
 }
 
-unsafe extern "C" fn main_sector_size(_file: *mut ffi::sqlite3_file) -> c_int {
+/// SQLite asks for this when it opens the database, and at the very end of each rollback that has written pages back. With
+/// `locking_mode = EXCLUSIVE`, nothing else tells us that the rollback is over. If an empty transaction came next, its second commit
+/// phase would fail. A commit never asks between its `xSync` and that phase.
+///
+/// Only for a rollback that we have recognized. After a `COMMIT` that has failed, SQLite may not have put everything back, and there the
+/// next commit has to fail.
+unsafe extern "C" fn main_sector_size(file: *mut ffi::sqlite3_file) -> c_int {
+    if !file.is_null() {
+        unsafe { (*(file as *mut S3MainFile)).taken_for_rollback = false };
+    }
+    DEFAULT_PAGE_SIZE as c_int
+}
+
+unsafe extern "C" fn mem_sector_size(_file: *mut ffi::sqlite3_file) -> c_int {
     DEFAULT_PAGE_SIZE as c_int
 }
 
@@ -16913,19 +16997,20 @@ fn say_if_nobody_has_the_lease(open: &Mutex<DbInner>, asked: &ResolvedDynamicKno
     }
 }
 
-fn open_dynamic_uri_state(
-    path: &str,
-    params: &HashMap<String, String>,
-) -> Result<S3DbState, VfsError> {
-    if params
-        .keys()
-        .any(|k| k.to_ascii_lowercase().starts_with("overlay"))
-        || params.contains_key("base")
-        || params.contains_key("txid")
-        || params.contains_key("at")
-    {
-        return overlay::uri_state(path, params);
-    }
+fn is_overlay(params: &HashMap<String, String>) -> bool {
+    let pins = ["base", "txid", "at"].iter().any(|key| params.contains_key(*key));
+    pins || params.keys().any(|key| key.to_ascii_lowercase().starts_with("overlay"))
+}
+
+/// Which database an address means, after the variables have had their say.
+struct Place {
+    s3: S3Config,
+    prefix: String,
+    pin_txid: Option<u64>,
+    tenant_key_id: Option<String>,
+}
+
+fn which_database(path: &str, params: &HashMap<String, String>) -> Result<Place, VfsError> {
     if env_non_empty("LITEBUCKET_SPECULATIVE").is_some_and(|v| is_truthy_flag(&v)) {
         return Err(VfsError::S3(S3Error::Config(
             "speculation requires an overlay URI".into(),
@@ -16957,6 +17042,30 @@ fn open_dynamic_uri_state(
         })?),
         None => None,
     };
+    let tenant_key_id = match params
+        .get("tenant_key_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_non_empty("LITEBUCKET_TENANT_KEY_ID"))
+    {
+        Some(raw) => Some(
+            crate::crypto::sanitize_tenant_id(&raw)
+                .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?,
+        ),
+        None => None,
+    };
+    Ok(Place { s3: s3_cfg, prefix, pin_txid, tenant_key_id })
+}
+
+fn open_dynamic_uri_state(
+    path: &str,
+    params: &HashMap<String, String>,
+) -> Result<S3DbState, VfsError> {
+    if is_overlay(params) {
+        return overlay::uri_state(path, params);
+    }
+    let Place { s3: s3_cfg, prefix, pin_txid, tenant_key_id } = which_database(path, params)?;
+    let allow_override = uri_config_override_allowed();
     let explicit_cache_pages = params
         .get("cache_pages")
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -16984,19 +17093,6 @@ fn open_dynamic_uri_state(
             t != "0" && !t.eq_ignore_ascii_case("false")
         })
         .unwrap_or_else(|| sync_mode == SyncMode::Strict || refresh_interval_ms > 0);
-
-    let tenant_key_id = match params
-        .get("tenant_key_id")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| env_non_empty("LITEBUCKET_TENANT_KEY_ID"))
-    {
-        Some(raw) => Some(
-            crate::crypto::sanitize_tenant_id(&raw)
-                .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?,
-        ),
-        None => None,
-    };
 
     let shared_key = serde_json::to_string(&(
         &s3_cfg.endpoint,
@@ -17447,7 +17543,7 @@ unsafe extern "C" fn vfs_open(
         let is_main = (flags & ffi::SQLITE_OPEN_MAIN_DB) != 0;
         if is_main && !z_name.is_null() {
             let name = unsafe { CStr::from_ptr(z_name) }.to_string_lossy();
-            if let Some(state) = registry().read().get(name.as_ref()).cloned() {
+            if let Some(state) = registry().read().get(without_mark(&name)).cloned() {
                 let init_gen = {
                     let g = state.inner.lock();
                     keep_temp_files_in_memory(&g);
@@ -17466,6 +17562,10 @@ unsafe extern "C" fn vfs_open(
                 f.tables = None;
                 f.sqlite_text = sqlite_text_for(vfs);
                 f.synced_after_failure = false;
+                f.taken_for_rollback = false;
+                f.page1_counter = None;
+                f.page1_wal = false;
+                f.committed_since_unlock = false;
                 return ffi::SQLITE_OK;
             }
             // Dynamic URI open (used by sqlx / Laravel Rust / Rails / Python / Ruby / sqlite3 CLI!)
@@ -17512,6 +17612,10 @@ unsafe extern "C" fn vfs_open(
                     f.tables = None;
                     f.sqlite_text = sqlite_text_for(vfs);
                     f.synced_after_failure = false;
+                    f.taken_for_rollback = false;
+                    f.page1_counter = None;
+                    f.page1_wal = false;
+                    f.committed_since_unlock = false;
                     return ffi::SQLITE_OK;
                 }
                 Err(e) => {
@@ -17564,6 +17668,79 @@ unsafe extern "C" fn vfs_access(
     .unwrap_or(ffi::SQLITE_IOERR_ACCESS)
 }
 
+/// The whole address, copied, if it says `cache=shared`. For each parameter, SQLite puts a key, a zero byte, its value and
+/// another zero byte behind the name, and an empty key at the end.
+///
+/// SQLite's documentation promises that for `xOpen`, not here, and a VFS on top of ours can hand us a copy of the name with
+/// anything behind it. So this looks at one byte after the other, and stops at the first one that can't be there: behind a copy,
+/// that's nearly always the first one. By the letter, even that byte isn't ours.
+unsafe fn address_with_shared_cache(z_name: *const c_char) -> Option<Vec<u8>> {
+    let mut address = unsafe { CStr::from_ptr(z_name) }.to_bytes_with_nul().to_vec();
+    let (name, mut in_value) = (address.len(), false);
+    while address.len() < name + 4096 {
+        let at = unsafe { z_name.add(address.len()) };
+        if at.addr().is_multiple_of(4096) && !can_be_read(at) {
+            return None;
+        }
+        let (byte, key_starts) = (unsafe { *at.cast::<u8>() }, !in_value && address.ends_with(&[0]));
+        if byte == 0 && key_starts {
+            let all: Vec<_> = address[name..].split(|byte| *byte == 0).collect();
+            let shared = all.chunks(2).any(|parameter| parameter == [&b"cache"[..], b"shared"]);
+            address.push(0);
+            return shared.then_some(address);
+        }
+        if byte == 0 {
+            in_value = !in_value;
+        } else if byte.is_ascii_control() || address.len() == name && !(byte.is_ascii_alphabetic() || byte == b'_') {
+            return None;
+        }
+        address.push(byte);
+    }
+    None
+}
+
+/// The page we've just read is there, but the next one may not be. The kernel says so, where we'd crash.
+fn can_be_read(text: *const c_char) -> bool {
+    unsafe { libc::access(text, 0) == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EFAULT) }
+}
+
+/// The first database that is opened under a name keeps the name as it is (`None`), until the process ends. So all of its connections
+/// share it, also those that turn the shared cache on with a flag, which we don't hear about. Each other database under this name
+/// gets a mark, also if the first one is closed by then, and so does an old state.
+///
+/// The mark is the same for all addresses of one database, and different in each process: a forked child must not get a file that
+/// its parent has open, and nobody can choose a name that gets the mark of another one. The key's variables don't count: with a
+/// shared cache, SQLite doesn't ask us before it reads, so whoever has a wrong key can still join a database that is open.
+fn mark_of(name: &str, path: &str, params: &HashMap<String, String>) -> Result<Option<String>, VfsError> {
+    static HASH: OnceLock<std::hash::RandomState> = OnceLock::new();
+    static FIRST: PerProcess<Mutex<HashMap<String, u64>>> = PerProcess::new();
+    use std::hash::BuildHasher;
+    let (which, live) = if is_overlay(params) {
+        (overlay::which_file(path, params)?, true)
+    } else {
+        let Place { s3, prefix, pin_txid, tenant_key_id } = which_database(path, params)?;
+        (format!("{}\0{}\0{prefix}\0{pin_txid:?}\0{tenant_key_id:?}", s3.endpoint, s3.bucket), pin_txid.is_none())
+    };
+    let mark = HASH.get_or_init(Default::default).hash_one((std::process::id(), which));
+    let first = live && *FIRST.get_or_init(Mutex::default).lock().entry(name.to_string()).or_insert(mark) == mark;
+    Ok((!first).then(|| format!("{mark:016x}")))
+}
+
+const MARK: &str = ";open=";
+
+fn without_mark(name: &str) -> &str {
+    name.rsplit_once(MARK).map_or(name, |(name, _)| name)
+}
+
+thread_local! {
+    /// Whether the connection that is being opened says `cache=shared` and `sync=strict`.
+    static SHARED_AND_STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// With a shared cache, SQLite gives two connections the same open file if we give both the same full name, and doesn't ask us
+/// to open anything for the second one. So `file:main?prefix=a` and `file:main?prefix=b` were one database, and so were an old
+/// state (`pin_txid`) and the live one. If the address says `cache=shared`, the second database under a name now has a mark at the
+/// end of its name, see [`mark_of`]. SQLite doesn't tell us if the shared cache is turned on in another way.
 unsafe extern "C" fn vfs_full_pathname(
     _vfs: *mut ffi::sqlite3_vfs,
     z_name: *const c_char,
@@ -17573,15 +17750,38 @@ unsafe extern "C" fn vfs_full_pathname(
     if z_name.is_null() || z_out.is_null() || n_out <= 0 {
         return ffi::SQLITE_CANTOPEN;
     }
-    let name = unsafe { CStr::from_ptr(z_name) }.to_bytes_with_nul();
-    if name.len() > n_out as usize {
-        // Fail closed instead of silently truncating a tenant prefix/URI!
-        return ffi::SQLITE_CANTOPEN;
-    }
-    unsafe {
-        ptr::copy_nonoverlapping(name.as_ptr().cast::<c_char>(), z_out, name.len());
-    }
-    ffi::SQLITE_OK
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut name = unsafe { CStr::from_ptr(z_name) }.to_bytes().to_vec();
+        let mut strict = false;
+        if let Some(address) = unsafe { address_with_shared_cache(z_name) } {
+            let read = unsafe { parse_uri_params(address.as_ptr().cast(), ffi::SQLITE_OPEN_URI) };
+            strict = read.as_ref().is_ok_and(|(_, params)| wants_strict(params));
+            // If the address can't be opened, `xOpen` has to say why.
+            static NUMBER: AtomicU64 = AtomicU64::new(0);
+            let bare = without_mark(&String::from_utf8_lossy(&name)).to_string();
+            let mark = read.and_then(|(path, params)| mark_of(&bare, &path, &params));
+            let mark = mark.unwrap_or_else(|_| Some(NUMBER.fetch_add(1, Ordering::Relaxed).to_string()));
+            name = mark.map_or(bare.clone(), |mark| format!("{bare}{MARK}{mark}")).into_bytes();
+        }
+        let _ = SHARED_AND_STRICT.try_with(|cell| cell.set(strict));
+        name.push(0);
+        if name.len() > n_out as usize {
+            // Fail closed instead of silently truncating a tenant prefix/URI!
+            return ffi::SQLITE_CANTOPEN;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(name.as_ptr().cast::<c_char>(), z_out, name.len());
+        }
+        ffi::SQLITE_OK
+    }))
+    .unwrap_or(ffi::SQLITE_CANTOPEN)
+}
+
+/// Not if nobody says anything about it.
+fn wants_strict(params: &HashMap<String, String>) -> bool {
+    let in_address = params.get("sync").or_else(|| params.get("sync_mode")).filter(|sync| !sync.trim().is_empty());
+    let says = in_address.cloned().or_else(|| env_non_empty("LITEBUCKET_SYNC_MODE"));
+    says.is_some_and(|sync| SyncMode::parse(&sync) == SyncMode::Strict)
 }
 
 unsafe extern "C" fn vfs_randomness(
@@ -18170,43 +18370,33 @@ mod tests {
             .unwrap();
         db.flush().unwrap();
 
-        // Single write: must flush immediately via Condvar within ~40 ms (NOT 60 seconds!)
+        let until = |what: &str, so: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !so() {
+                assert!(started.elapsed() < Duration::from_secs(30), "not in 30 s: {what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // A single write goes up at once, and not when the timer says so.
         store.reset_metrics();
         db.conn().execute("INSERT INTO ev VALUES (1, 'instant')", []).unwrap();
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while store.metrics_snapshot().put_requests == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(
-            store.metrics_snapshot().put_requests,
-            1,
-            "Condvar pipelined flusher must upload immediately without waiting for 60s timer"
-        );
+        until("the upload begins", &|| store.metrics_snapshot().put_requests > 0);
+        until("it is done", &|| db.stats().staged_commits == 0 && !db.state.inner.lock().flush_gate.is_active());
 
-        // Burst of 10 writes while a 120 ms PUT is in flight: all 10 commit at sub-ms speed and
-        // coalesce into at most 2 pipelined PUTs (1st wakes immediately, remaining 9 coalesce into 2nd)!
+        // The upload of the first one is held back until the nine others have said OK, and then they go up together. A COMMIT that
+        // waits for it takes 20 seconds. So much time is no question of how busy the machine is.
         store.reset_metrics();
-        store.put_delay_ms.store(120, Ordering::Relaxed);
-        let t0 = Instant::now();
+        store.put_delay_ms.store(20_000, Ordering::Relaxed);
+        let started = Instant::now();
         for i in 2..=11i64 {
-            db.conn()
-                .execute("INSERT INTO ev VALUES (?1, ?2)", (i, format!("burst-{i}")))
-                .unwrap();
+            db.conn().execute("INSERT INTO ev VALUES (?1, ?2)", (i, format!("burst-{i}"))).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(15), "commit {i} waited for an upload");
+            until("the upload begins", &|| store.metrics_snapshot().put_requests > 0);
         }
-        let local_commit_ms = t0.elapsed().as_millis();
-        assert!(
-            local_commit_ms < 50,
-            "10 batched commits blocked on 120ms background PUT! elapsed={local_commit_ms}ms"
-        );
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while (db.stats().staged_commits > 0 || db.state.inner.lock().flush_gate.is_active())
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let puts = store.metrics_snapshot().put_requests;
-        assert!((1..=3).contains(&puts), "expected 10 burst writes to coalesce into 1..=3 PUTs, got {puts}");
+        store.put_delay_ms.store(0, Ordering::Relaxed);
+        until("everything is uploaded", &|| db.stats().staged_commits == 0 && !db.state.inner.lock().flush_gate.is_active());
+        assert_eq!(store.metrics_snapshot().put_requests, 2, "the nine others didn't go up together");
 
         let cold = S3SqliteDb::open_with_store(store.clone(), S3VfsOptions::new("pipelined-flush")).unwrap();
         let cnt: i64 = cold.conn().query_row("SELECT COUNT(*) FROM ev", [], |r| r.get(0)).unwrap();
@@ -22361,13 +22551,16 @@ mod tests {
         r_opts.warmup_mode = WarmupMode::Off;
         r_opts.readahead_pages = 1;
         let r = S3SqliteDb::open_with_store(store.clone(), r_opts).unwrap();
-        // Issue 60 non-contiguous random point lookups in <1 second
-        for step in 0..60i64 {
-            let id = ((step * 37) % 199) + 1;
-            let _: i64 = r
-                .conn()
-                .query_row("SELECT LENGTH(pad) FROM big WHERE id = ?1", [id], |row| row.get(0))
-                .unwrap();
+        // Non-contiguous point lookups, 60 in a row. It takes 50 misses within one second, and a busy machine needs more than one try.
+        let started = Instant::now();
+        while r.stats().cold_scatter_warnings == 0 && started.elapsed() < Duration::from_secs(30) {
+            for step in 0..60i64 {
+                let id = ((step * 37) % 199) + 1;
+                let _: i64 = r
+                    .conn()
+                    .query_row("SELECT LENGTH(pad) FROM big WHERE id = ?1", [id], |row| row.get(0))
+                    .unwrap();
+            }
         }
         let st = r.stats();
         assert!(
