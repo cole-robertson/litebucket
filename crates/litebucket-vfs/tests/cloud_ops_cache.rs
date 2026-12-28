@@ -3,7 +3,7 @@
 //! read the database a few times over, not dozens of times.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
@@ -97,8 +97,7 @@ impl BlockingObjectStore for Bucket {
 
 /// Rows in one order, two indexes and a foreign key in another.
 fn seed(store: &Arc<dyn BlockingObjectStore>, mb: u64) -> u64 {
-    let file = std::env::temp_dir().join(format!("cloud-ops-cache-{}.db", std::process::id()));
-    let _ = std::fs::remove_file(&file);
+    let file = std::env::temp_dir().join(format!("cloud-ops-cache-{}.db", uuid::Uuid::new_v4()));
     let c = litebucket_vfs::rusqlite::Connection::open(&file).unwrap();
     let rows = mb * 2_600;
     c.execute_batch(&format!(
@@ -157,4 +156,47 @@ fn whole_database_operations_download_each_page_a_few_times_at_most() {
             .unwrap();
     });
     assert!(too_much.is_empty(), "more than 4 times the database: {too_much:#?}");
+}
+
+/// Two customers in one process: the same name, the same commit numbers and the same pages, but other rows and another key. Both use
+/// the same cache, one after the other and at the same moment.
+#[test]
+fn two_databases_with_the_same_name_keep_their_own_pages() {
+    let key = |i: usize| EncryptionKey::from_bytes([i as u8 + 1; 32]);
+    let rows = |store: &Arc<dyn BlockingObjectStore>, key: Option<EncryptionKey>| -> Result<String, String> {
+        let mut opts = S3VfsOptions::new("t/main");
+        opts.encryption_key = key;
+        let db = S3SqliteDb::open_with_store(Arc::clone(store), opts).map_err(|e| e.to_string())?;
+        let all = "SELECT group_concat(id || a || b || body) FROM (SELECT * FROM child ORDER BY id)";
+        db.conn().query_row(all, [], |r| r.get(0)).map_err(|e| e.to_string())
+    };
+    for at_once in [false, true] {
+        let stores = [0, 1].map(|_| {
+            let store: Arc<dyn BlockingObjectStore> = Arc::new(Bucket::default());
+            seed(&store, 1);
+            store
+        });
+        let before = stores.each_ref().map(|store| rows(store, None).unwrap());
+        assert_ne!(before[0], before[1]);
+        let ready = Barrier::new(if at_once { 2 } else { 1 });
+        let work = |i: usize| {
+            ready.wait();
+            restore_in_place_with_store(Arc::clone(&stores[i]), "t/main", 1, None).unwrap();
+            ready.wait();
+            rekey_prefix_with_store(Arc::clone(&stores[i]), "t/main", key(i), None).unwrap();
+        };
+        if at_once {
+            std::thread::scope(|s| {
+                let work = &work;
+                [0, 1].map(|i| s.spawn(move || work(i))).map(|w| w.join().unwrap())
+            });
+        } else {
+            work(0);
+            work(1);
+        }
+        for i in [0, 1] {
+            assert_eq!(rows(&stores[i], Some(key(i))).as_ref(), Ok(&before[i]), "customer {i}, at once: {at_once}");
+            assert!(rows(&stores[i], Some(key(1 - i))).is_err(), "customer {i} can be read with the other key");
+        }
+    }
 }
