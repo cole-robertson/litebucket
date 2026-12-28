@@ -5716,9 +5716,10 @@ mod tests {
         assert!(is_safe_cookie_prefix("tenants/acme_1/main"));
     }
 
-    /// An empty bucket that accepts every upload until another writer has taken over.
+    /// An empty bucket that accepts every upload until another writer has taken over. It keeps the commits, because each upload asks
+    /// whether the one before it is still there.
     #[derive(Default)]
-    struct TakenOverStore(std::sync::atomic::AtomicBool);
+    struct TakenOverStore(std::sync::atomic::AtomicBool, std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>);
 
     impl BlockingObjectStore for TakenOverStore {
         fn ensure_bucket(&self) -> Result<(), litebucket_cas::S3Error> {
@@ -5727,8 +5728,10 @@ mod tests {
         fn get_object(&self, key: &str) -> Result<litebucket_cas::ObjectData, litebucket_cas::S3Error> {
             Err(litebucket_cas::S3Error::NotFound(key.to_string()))
         }
-        fn get_range(&self, key: &str, _: u64, _: u64) -> Result<laravel::storage::Bytes, litebucket_cas::S3Error> {
-            Err(litebucket_cas::S3Error::NotFound(key.to_string()))
+        fn get_range(&self, key: &str, start: u64, end: u64) -> Result<laravel::storage::Bytes, litebucket_cas::S3Error> {
+            let kept = self.1.lock().unwrap();
+            let body = kept.get(key).ok_or_else(|| litebucket_cas::S3Error::NotFound(key.to_string()))?;
+            Ok(body[start as usize..body.len().min(end as usize + 1)].to_vec().into())
         }
         fn list_prefix(&self, _: &str) -> Result<Vec<litebucket_cas::ListedObject>, litebucket_cas::S3Error> {
             Ok(Vec::new())
@@ -5736,11 +5739,14 @@ mod tests {
         fn put_object(&self, _: &str, _: Vec<u8>) -> Result<String, litebucket_cas::S3Error> {
             Ok("\"e\"".into())
         }
-        fn put_if_none_match(&self, key: &str, _: Vec<u8>) -> Result<String, litebucket_cas::S3Error> {
+        fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, litebucket_cas::S3Error> {
             if self.0.load(std::sync::atomic::Ordering::SeqCst) && key.contains("/ltx/") {
                 // Long enough for the second request to commit while the first one's upload runs.
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 return Err(litebucket_cas::S3Error::PreconditionFailed(key.to_string()));
+            }
+            if key.contains("/ltx/") {
+                self.1.lock().unwrap().insert(key.to_string(), body);
             }
             Ok("\"e\"".into())
         }

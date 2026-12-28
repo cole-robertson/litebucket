@@ -264,6 +264,158 @@ pub struct SnapshotManifest {
     pub life: Option<u64>,
 }
 
+/// What the bucket says about a commit of ours.
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    There,
+    /// Neither there nor in a snapshot, and two different questions agree on that.
+    Gone,
+    /// No answer, or answers that don't fit together. That's never a reason to stop.
+    Unclear,
+}
+
+/// The commit before an upload, with our own mark.
+#[derive(Clone)]
+struct CommitBefore {
+    txid: u64,
+    /// The folder of the commits.
+    folder: String,
+    /// `None`: we don't know it any more, because the commit was in a snapshot.
+    tag: Option<u64>,
+}
+
+impl CommitBefore {
+    fn key(&self) -> String {
+        format!("{}{:016x}.ltx", self.folder, self.txid)
+    }
+
+    /// Everything from this commit on.
+    fn list(&self, s3: &dyn BlockingObjectStore) -> Result<Vec<litebucket_cas::ListedObject>, S3Error> {
+        crate::ops::list_own_files_after(s3, &self.folder, Some(&format!("{}{:016x}.ltx", self.folder, self.txid - 1)))
+    }
+
+    /// Not by its ETag: a copy by the provider can have another one. `Err`: the ETag of what is there instead, `None` if nothing is.
+    /// Asked only once, because a COMMIT waits for it.
+    fn is_there(&self, s3: &dyn BlockingObjectStore) -> Option<Result<(), Option<ETag>>> {
+        match s3.get_range_once(&self.key(), 0, LTX_HEADER_SIZE as u64 - 1) {
+            Ok((header, etag)) => {
+                let tag = LtxHeader::decode(&header).ok()?.tag();
+                Some(if self.tag.is_none_or(|ours| ours == tag) { Ok(()) } else { Err(Some(ETag::new(&etag.unwrap_or_default()))) })
+            }
+            Err(S3Error::NotFound(_)) => Some(Err(None)),
+            Err(_) => None,
+        }
+    }
+
+    /// If a snapshot ends with this commit, it says which one that is. It can be somebody else's, for example of a new database with this name.
+    fn is_in(&self, seen: &Option<SeenSnapshot>) -> bool {
+        let is_another = |snapshot: &SeenSnapshot| snapshot.txid == self.txid && snapshot.last_ltx.zip(self.tag).is_some_and(|(last, ours)| last != ours);
+        seen.as_ref().is_some_and(|snapshot| snapshot.txid >= self.txid && !is_another(snapshot))
+    }
+
+    /// `is_there`: if that has been asked already.
+    fn look(
+        &self,
+        s3: &dyn BlockingObjectStore,
+        manifest_key: &str,
+        seen: &mut Option<SeenSnapshot>,
+        is_there: Option<Option<Result<(), Option<ETag>>>>,
+    ) -> Look {
+        if self.is_in(seen) {
+            return Look::There;
+        }
+        let instead = match is_there.unwrap_or_else(|| self.is_there(s3)) {
+            Some(Ok(())) => return Look::There,
+            Some(Err(instead)) => instead,
+            None => return Look::Unclear,
+        };
+        // A cleanup deletes only what is in a snapshot, and the manifest with that one comes first. So it's looked at after the commit.
+        if SeenSnapshot::look(seen, s3, manifest_key).is_err() {
+            return Look::Unclear;
+        }
+        if self.is_in(seen) {
+            return Look::There;
+        }
+        // One wrong answer, for example from a cache in front of the bucket, must not stop a healthy app. So the list has to agree.
+        let Ok(files) = self.list(s3) else { return Look::Unclear };
+        let listed = files.iter().find(|file| parse_txid_from_key(&file.key) == Some(self.txid)).map(|file| ETag::new(&file.etag));
+        match (instead, listed) {
+            (None, None) => Look::Gone,
+            (Some(other), Some(listed)) if other.proves(listed) => Look::Gone,
+            _ => Look::Unclear,
+        }
+    }
+}
+
+/// A look at the commit before an upload was unclear. The upload counts all the same, and the look is made up for later.
+#[derive(Clone)]
+struct Unclear {
+    commit: CommitBefore,
+    /// What we have uploaded on top of it since, with our marks.
+    uploads: Vec<(String, u64)>,
+    asked: Instant,
+}
+
+impl Unclear {
+    /// While the bucket doesn't answer, not every COMMIT has to wait for that.
+    const AGAIN: Duration = Duration::from_secs(5);
+
+    /// Is everything there from that commit to `last`? If not: the first one that isn't.
+    fn look(&self, s3: &dyn BlockingObjectStore, manifest_key: &str, seen: &mut Option<SeenSnapshot>, last: u64) -> (Look, u64) {
+        // First the short question that isn't repeated.
+        match self.commit.look(s3, manifest_key, seen, None) {
+            Look::There => {}
+            look => return (look, self.commit.txid),
+        }
+        let Ok(files) = self.commit.list(s3) else { return (Look::Unclear, 0) };
+        let there: HashSet<u64> = files.iter().filter_map(|file| parse_txid_from_key(&file.key)).collect();
+        loop {
+            let from = self.commit.txid.max(seen.as_ref().map_or(0, |snapshot| snapshot.txid)) + 1;
+            let Some(txid) = (from..=last).find(|txid| !there.contains(txid)) else { return (Look::There, 0) };
+            let missing = CommitBefore { txid, tag: None, ..self.commit.clone() };
+            match missing.look(s3, manifest_key, seen, None) {
+                Look::There if missing.is_in(seen) => {} // a cleanup came in between
+                Look::There => return (Look::Unclear, 0),
+                look => return (look, txid),
+            }
+        }
+    }
+}
+
+/// The app can only read, since [`DbInner::keep_what_we_have`].
+struct OnlyReads {
+    why: String,
+    /// The last commit that it has.
+    last: CommitBefore,
+}
+
+/// Takes an upload of ours back. `false`: it may still be there. Right after it's gone, somebody else can use its number, so each try looks
+/// first whether it's still our own file.
+fn take_back(s3: &dyn BlockingObjectStore, key: &str, tag: u64) -> bool {
+    for _ in 0..2 {
+        match s3.get_range_with_etag(key, 0, LTX_HEADER_SIZE as u64 - 1) {
+            Ok((header, etag)) if LtxHeader::decode(&header).is_ok_and(|header| header.tag() == tag) => {
+                if matches!(s3.delete_once(key, etag.as_deref().filter(|etag| !etag.is_empty())), Ok(()) | Err(S3Error::PreconditionFailed(_))) {
+                    return true;
+                }
+            }
+            Ok(_) | Err(S3Error::NotFound(_)) => return true,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// First what to do, and then what comes after it: people type while they read.
+fn put_back_line(name: &str) -> String {
+    format!(
+        "{name}: this app can't write any more. Its last commit is gone from the bucket, so somebody has put the bucket back to an older \
+         state. The newest state is only in this app now. First save it, from inside of this app: VACUUM INTO \
+         'file:/a/new/file.sqlite3?vfs=unix'. If that works, the copy is complete. If something is missing, it ends with an error. Then \
+         restart the app: it goes on with the older state that is in the bucket."
+    )
+}
+
 /// The snapshot in the manifest, as somebody has seen it. The next look costs only a `304` if it's still the same one.
 #[derive(Clone)]
 struct SeenSnapshot {
@@ -1231,6 +1383,9 @@ pub struct VfsMutantHooks {
     pub skip_spill_overwrite_update: bool,
     pub skip_cache_update_when_staged: bool,
     pub skip_batched_should_flush_rollback_suppression: bool,
+    /// For tests that let time pass by changing the times in the bucket. A commit's mark is made of its time, too, so an app only asks
+    /// whether the commit before its upload is there, and not whether it's still the same one.
+    pub times_in_the_bucket_change: bool,
     pub forget_lost_commits: bool,
     pub later_commit_hides_lost_one: bool,
     pub catch_up_under_staged: bool,
@@ -1874,6 +2029,10 @@ struct DbInner {
     prefix: String,
     page_size: usize,
     pin_txid: Option<u64>,
+    only_reads: Option<OnlyReads>,
+    unclear: Option<Unclear>,
+    /// Since then, each look for news has found an older state in the bucket.
+    gone_since: Option<Instant>,
     base_manifest_override: Option<SnapshotManifest>,
     behind_a_gap: bool,
     auto_refresh_on_lock: bool,
@@ -2399,6 +2558,7 @@ impl DbInner {
         self.commit_pages = snap.commit_pages;
         self.current_txid = snap.current_txid;
         self.last_compacted_txid = self.last_compacted_txid.max(snap.last_compacted_txid);
+        self.unclear = None;
         self.object_tags = snap.object_tags;
         self.had_manifest = snap.has_manifest;
         self.shift_schema();
@@ -2563,8 +2723,8 @@ impl DbInner {
         }));
         self.looked(began, matches!(res, Ok(Ok(()))));
         if matches!(res, Ok(Ok(()))) {
-            // Anything fetched before this reload is older than it.
-            self.pending_refresh = None;
+            // Anything fetched before this reload is older than it. And it has just read everything that there is.
+            (self.pending_refresh, self.unclear) = (None, None);
             if had_prior_state {
                 self.shift_schema();
             }
@@ -4333,14 +4493,20 @@ impl DbInner {
         }
     }
 
-    /// After an upload to `key`: is it part of the history? Others may have used that txid,
-    /// compacted and cleaned up without us, even while we hold the write lease. Then S3 took our upload
-    /// under a txid that is in the past, and nobody would ever read it: remove it and fence.
-    ///
-    /// `pieces`: for a commit in pieces, its own manifest, and the chunks that were uploaded for it.
-    ///
-    /// `seen`: the manifest of the last look, so that an unchanged one costs no download. `None` with `pieces`.
-    fn check_not_behind_compacted_snapshot(
+    /// The commit that the next upload goes on top of.
+    fn commit_before(&self) -> Option<CommitBefore> {
+        let txid = self.current_txid;
+        let tag = self.object_tags.get(self.ltx_key(txid).as_str()).copied();
+        (txid > 0).then(|| CommitBefore {
+            txid,
+            folder: self.ltx_prefix(),
+            tag: tag.filter(|_| !self.mutant_hooks.times_in_the_bucket_change),
+        })
+    }
+
+    /// [`Self::check_not_behind_compacted_snapshot`] for an upload of an app.
+    fn check_own_upload(
+        inner: &Arc<Mutex<Self>>,
         s3: &dyn BlockingObjectStore,
         manifest_key: &str,
         key: &str,
@@ -4348,8 +4514,126 @@ impl DbInner {
         pieces: Option<(&SnapshotManifest, &[String])>,
         seen: &mut Option<SeenSnapshot>,
     ) -> Result<(), VfsError> {
+        let (before, unclear) = {
+            let mut g = inner.lock();
+            (g.commit_before(), g.unclear.take())
+        };
+        let ours = (key.to_string(), tag);
+        let Some(mut since) = unclear else {
+            let mut look = Look::There;
+            let res = Self::check_not_behind_compacted_snapshot(s3, manifest_key, key, tag, pieces, seen, before.as_ref().map(|b| (b, &mut look)));
+            if let Some(commit) = before {
+                match look {
+                    Look::There => {}
+                    Look::Unclear => inner.lock().unclear = Some(Unclear { commit, uploads: vec![ours], asked: Instant::now() }),
+                    Look::Gone => Self::keep_what_we_have(inner, s3, commit.txid, &[ours]),
+                }
+            }
+            return res;
+        };
+        let res = Self::check_not_behind_compacted_snapshot(s3, manifest_key, key, tag, pieces, seen, None);
+        since.uploads.push(ours);
+        if res.is_ok() && since.asked.elapsed() >= Unclear::AGAIN {
+            match since.look(s3, manifest_key, seen, before.map_or(0, |before| before.txid)) {
+                (Look::There, _) => return res,
+                (Look::Unclear, _) => since.asked = Instant::now(),
+                (Look::Gone, missing) => {
+                    Self::keep_what_we_have(inner, s3, missing, &since.uploads);
+                    return Err(VfsError::Fenced);
+                }
+            }
+        }
+        inner.lock().unclear = Some(since);
+        res
+    }
+
+    /// Somebody has put the bucket back to an older state, and `missing` is the first commit that isn't there any more. What we have
+    /// uploaded after it has to go, or nobody could open the older state. The newest one is only here now. So this is like a database that
+    /// was opened at a point in time: it can be read, nothing is loaded anew, and nobody can write.
+    fn keep_what_we_have(inner: &Arc<Mutex<Self>>, s3: &dyn BlockingObjectStore, missing: u64, uploads: &[(String, u64)]) {
+        let after = uploads.iter().rev().filter(|(key, _)| parse_txid_from_key(key).is_some_and(|txid| txid > missing));
+        let left: Vec<_> = after.filter(|(key, tag)| !take_back(s3, key, *tag)).map(|(key, _)| format!("'{key}'")).collect();
+        let line = {
+            let mut g = inner.lock();
+            let Some(last) = g.commit_before().filter(|_| g.pin_txid.is_none()) else { return };
+            g.pin_txid = Some(last.txid);
+            (g.lease_held_until, g.lease_etag, g.pending_refresh, g.unclear) = (None, None, None, None);
+            let mut line = put_back_line(g.prefix.trim_matches('/'));
+            if !left.is_empty() {
+                line += &format!(" Before the restart, delete these files in the bucket: {}. Until then, nobody can open the database.", left.join(", "));
+            }
+            g.only_reads = Some(OnlyReads { why: line.clone(), last });
+            line
+        };
+        set_last_vfs_error(line.clone());
+        say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+    }
+
+    /// If the app can only read since [`Self::keep_what_we_have`]: is its last commit there again? Then all of the answers were wrong, or
+    /// somebody has put the newest state back, and it goes on. `Err` says why it can't.
+    fn may_write_again(inner: &Arc<Mutex<Self>>) -> Result<(), String> {
+        let (s3, manifest_key, why, last) = {
+            let g = inner.lock();
+            let Some(stopped) = &g.only_reads else { return Ok(()) };
+            (Arc::clone(&g.s3), g.manifest_key(), stopped.why.clone(), stopped.last.clone())
+        };
+        // Without its mark, it could be a commit that somebody else has made on top of the older state.
+        let Some(tag) = last.tag else { return Err(why) };
+        let in_a_snapshot = || {
+            let mut seen = None;
+            SeenSnapshot::look(&mut seen, s3.as_ref(), &manifest_key).is_ok() && seen.is_some_and(|seen| seen.ends_with(last.txid, tag))
+        };
+        if last.is_there(s3.as_ref()) != Some(Ok(())) && !in_a_snapshot() {
+            return Err(why);
+        }
+        let mut g = inner.lock();
+        if g.only_reads.take().is_some() {
+            // What it has is what the bucket has, so nothing has to be loaded again.
+            (g.pin_txid, g.fenced) = (None, false);
+            let line = format!("{}: the last commit of this app is in the bucket again. So it can write again.", g.prefix.trim_matches('/'));
+            drop(g);
+            say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+        }
+        Ok(())
+    }
+
+    /// After an upload to `key`: is it part of the history? Others may have used that txid,
+    /// compacted and cleaned up without us, even while we hold the write lease. Then S3 took our upload
+    /// under a txid that is in the past, and nobody would ever read it: remove it and fence.
+    ///
+    /// `pieces`: for a commit in pieces, its own manifest, and the chunks that were uploaded for it.
+    ///
+    /// `seen`: the manifest of the last look, so that an unchanged one costs no download. `None` with `pieces`.
+    ///
+    /// `before`: is the commit that ours goes on top of still there? If somebody has put the bucket back to an older state, there would
+    /// be a hole before ours, and nobody could open the database any more. If it's gone, ours fails, and the caller has to take it back.
+    fn check_not_behind_compacted_snapshot(
+        s3: &dyn BlockingObjectStore,
+        manifest_key: &str,
+        key: &str,
+        tag: u64,
+        pieces: Option<(&SnapshotManifest, &[String])>,
+        seen: &mut Option<SeenSnapshot>,
+        before: Option<(&CommitBefore, &mut Look)>,
+    ) -> Result<(), VfsError> {
         let next_txid = parse_txid_from_key(key).unwrap_or(0);
-        let whole = match SeenSnapshot::look(seen, s3, manifest_key) {
+        // If it's in the snapshot that we know, the manifest is enough. Otherwise both are asked at the same moment.
+        let (whole, is_there) = match before.as_ref().filter(|(before, _)| !before.is_in(seen)) {
+            Some((before, _)) if s3.supports_parallel_io() => std::thread::scope(|s| {
+                let is_there = s.spawn(|| before.is_there(s3));
+                (SeenSnapshot::look(seen, s3, manifest_key), Some(is_there.join().expect("the look at the commit before panicked")))
+            }),
+            _ => (SeenSnapshot::look(seen, s3, manifest_key), None),
+        };
+        if let Some((before, look)) = before
+            && whole.is_ok()
+        {
+            *look = before.look(s3, manifest_key, seen, is_there);
+            if *look == Look::Gone {
+                return Err(VfsError::Fenced);
+            }
+        }
+        let whole = match whole {
             Err(VfsError::S3(S3Error::Json(_))) => return Ok(()),
             whole => whole?,
         };
@@ -10510,7 +10794,11 @@ fn page1_validated_db_size(page1: &[u8]) -> Option<u32> {
 /// concurrent readers in the same process continue reading L1/L2 pages at sub-millisecond speed!
 fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<(), VfsError> {
     let mut g = inner.lock();
-    if g.pin_txid.is_some() {
+    if g.pin_txid.is_some() && !g.failed_sync_in_txn {
+        // Only with exclusive locking: the others don't get the lock any more. Refused here and nowhere before, SQLite can take it back.
+        g.dirty_pages.clear();
+        g.pending_truncate_pages = None;
+        g.failed_sync_in_txn = true;
         return Err(VfsError::Fenced);
     }
     if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
@@ -10740,7 +11028,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
         let mut seen = None;
         let verified_res: Result<(), VfsError> = settle_first_key(inner, Some(own_key)).and_then(|()| {
             match put_commit_ltx_resolving_ambiguity(s3.as_ref(), &prefix, &ltx_key, ltx_bytes) {
-                Ok(_) => DbInner::check_not_behind_compacted_snapshot(
+                Ok(_) => DbInner::check_own_upload(
+                    inner,
                     s3.as_ref(),
                     &mkey,
                     &ltx_key,
@@ -11156,7 +11445,8 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
             ) {
                 Ok(uploaded) => {
                     etag = uploaded;
-                    DbInner::check_not_behind_compacted_snapshot(
+                    DbInner::check_own_upload(
+                        inner,
                         s3.as_ref(),
                         &mkey,
                         &key,
@@ -11424,7 +11714,7 @@ pub(crate) fn commit_version(
     }
     let pieces = commit.map(|commit| (commit, uploaded));
     put.map_err(VfsError::S3)
-        .and_then(|_| DbInner::check_not_behind_compacted_snapshot(s3, &mkey, &key, tag, pieces, &mut None))
+        .and_then(|_| DbInner::check_not_behind_compacted_snapshot(s3, &mkey, &key, tag, pieces, &mut None, None))
         .map_err(|e| {
             VfsError::S3(S3Error::Config(format!(
                 "it is not clear whether '{prefix}' has changed ({e}). Stop the app's writes and look before you run it again{if_unclear}"
@@ -11644,7 +11934,8 @@ fn flush_staged_unlocked_impl(
         match found {
             Ok((hdr_p, pgnos_p, _, etag_p)) => {
                 if hdr_p.tag() == flush_p.tag {
-                    if let Err(e) = DbInner::check_not_behind_compacted_snapshot(
+                    if let Err(e) = DbInner::check_own_upload(
+                        inner,
                         s3_p.as_ref(),
                         &mkey_p,
                         &key_p,
@@ -11823,7 +12114,8 @@ fn flush_staged_unlocked_impl(
     let verified_res: Result<(), VfsError> = key_saved.and_then(|()| match s3.put_if_none_match(&key, ltx.to_vec()) {
         Ok(uploaded) => {
             etag = ETag::new(&uploaded);
-            DbInner::check_not_behind_compacted_snapshot(
+            DbInner::check_own_upload(
+                inner,
                 s3.as_ref(),
                 &mkey,
                 &key,
@@ -12607,7 +12899,12 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
                 force_full_reload,
                 failed_commits,
                 starts_over,
+                ours,
+                unclear,
             ) = {
+                if DbInner::may_write_again(inner).is_err() {
+                    return None;
+                }
                 let g = inner.lock();
                 if g.has_staged() || !g.flushing_pages.is_empty() {
                     return None;
@@ -12629,8 +12926,23 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
                     force_reload,
                     g.failed_commits,
                     g.starts_over(),
+                    g.commit_before().filter(|_| g.pin_txid.is_none()),
+                    g.unclear.clone(),
                 )
             };
+            if let Some(since) = unclear.filter(|since| since.asked.elapsed() >= Unclear::AGAIN) {
+                let (look, missing) = since.look(s3.as_ref(), &manifest_key, &mut seen, base_txid);
+                if look == Look::Gone {
+                    DbInner::keep_what_we_have(inner, s3.as_ref(), missing, &since.uploads);
+                    return Some(true);
+                }
+                let mut g = inner.lock();
+                match &mut g.unclear {
+                    Some(now) if look == Look::Unclear => now.asked = Instant::now(),
+                    now if now.as_ref().is_some_and(|now| now.uploads.len() == since.uploads.len()) => *now = None,
+                    _ => {}
+                }
+            }
             let mut has_gap = force_full_reload || starts_over;
             let mut items = Vec::new();
             let mut listed = Vec::new();
@@ -12639,6 +12951,30 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
                 let Ok(objects) = list_own_files_after(s3.as_ref(), &ltx_prefix, start_after.as_deref()) else {
                     return Some(false);
                 };
+                // The list begins with the commit that we have. Without it, and with nothing after it, somebody may have put the bucket back.
+                if let Some(ours) = ours.filter(|_| objects.is_empty()) {
+                    match ours.look(s3.as_ref(), &manifest_key, &mut seen, None) {
+                        Look::Gone => {
+                            // Without the first commit and a manifest, somebody is deleting the database, and that's no older state. And a new one
+                            // doesn't arrive at once: for a while, it's shorter than ours. If it's longer in the end, the app goes on with it.
+                            // Until then, our next commit asks for itself.
+                            let begins = |file: &litebucket_cas::ListedObject| parse_txid_from_key(&file.key) == Some(1);
+                            if seen.is_some() || list_own_files_after(s3.as_ref(), &ltx_prefix, None).is_ok_and(|files| files.iter().any(begins)) {
+                                let mut g = inner.lock();
+                                let a_minute = Duration::from_millis(g.refresh_interval_ms).saturating_mul(120).max(Duration::from_secs(1));
+                                let since = *g.gone_since.get_or_insert_with(Instant::now);
+                                drop(g);
+                                if since.elapsed() >= a_minute {
+                                    DbInner::keep_what_we_have(inner, s3.as_ref(), ours.txid, &[]);
+                                }
+                            }
+                            return Some(true);
+                        }
+                        Look::There => inner.lock().seen_snapshot = seen.clone(),
+                        Look::Unclear => return Some(false),
+                    }
+                }
+                inner.lock().gone_since = None;
                 match frames_after(objects, base_txid, pin_txid) {
                     Some(newer) => {
                         listed.extend(newer.iter().map(|obj| ETag::new(&obj.etag)));
@@ -15007,6 +15343,9 @@ impl DbInner {
             prefix: crate::ops::real_prefix(&opts.prefix),
             page_size: DEFAULT_PAGE_SIZE,
             pin_txid: opts.pin_txid,
+            only_reads: None,
+            unclear: None,
+            gone_since: None,
             base_manifest_override: opts.base_manifest_override.clone(),
             behind_a_gap: opts.behind_a_gap,
             auto_refresh_on_lock: opts.auto_refresh_on_lock,
@@ -16779,7 +17118,7 @@ unsafe extern "C" fn main_write(
             normalize_page1_for_vfs(1, src.to_mut());
         }
         let mut g = state.inner.lock();
-        if g.pin_txid.is_some() {
+        if g.pin_txid.is_some() && g.only_reads.is_none() {
             return ffi::SQLITE_READONLY;
         }
         f.since_the_size.write((i_ofst as u64) >= u64::from(g.effective_pages_for(false)) * g.page_size as u64);
@@ -16869,7 +17208,7 @@ unsafe extern "C" fn main_truncate(
         }
         {
             let mut g = state.inner.lock();
-            if g.pin_txid.is_some() {
+            if g.pin_txid.is_some() && g.only_reads.is_none() {
                 return ffi::SQLITE_READONLY;
             }
             if g.failed_sync_in_txn && !g.mutant_hooks.disable_rollback_sync_suppression {
@@ -16997,12 +17336,15 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
                 ffi::SQLITE_OK
             }
             Err(e) => {
-                set_last_vfs_error(if half_is_saved { format!("{HALF_IS_SAVED} ({e})") } else { e.to_string() });
+                let only_reads = state.inner.lock().only_reads.as_ref().map(|stopped| stopped.why.clone());
+                let for_good = only_reads.is_some();
+                let why = only_reads.unwrap_or_else(|| e.to_string());
+                set_last_vfs_error(if half_is_saved { format!("{HALF_IS_SAVED} ({why})") } else { why });
                 match e {
                     // If a part is saved, the transaction must not stay open: the app would go on with that part, and save it again.
                     // Neither if a local file can be a part of it. The name of the super-journal is in its journal by now, and what the app
-                    // changes there after that is never rolled back.
-                    VfsError::Fenced | VfsError::Backpressure if !half_is_saved && !with_others => ffi::SQLITE_BUSY,
+                    // changes there after that is never rolled back. And not if the app can't write any more: it would try again and again.
+                    VfsError::Fenced | VfsError::Backpressure if !half_is_saved && !with_others && !for_good => ffi::SQLITE_BUSY,
                     _ => ffi::SQLITE_IOERR_FSYNC,
                 }
             }
@@ -17077,6 +17419,11 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
         }
 
         if e_lock >= ffi::SQLITE_LOCK_RESERVED {
+            let rolls_back = state.inner.lock().failed_sync_in_txn;
+            if !rolls_back && let Err(why) = DbInner::may_write_again(&state.inner) {
+                set_last_vfs_error(why);
+                return ffi::SQLITE_READONLY;
+            }
             if prev == ffi::SQLITE_LOCK_NONE {
                 let mut g = state.inner.lock();
                 let _ = g.apply_pending_refresh_if_idle();
@@ -17168,7 +17515,15 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                         || g.write_lease_enabled);
                 // Without the lease, batched mode looks in the background: during an outage, reads must not wait for an answer.
                 let start_over = g.may_start_over_now();
-                let bg = if (g.auto_refresh_on_lock || force_fence_catchup || start_over)
+                let bg = if g.only_reads.is_some() {
+                    // The look for news asks whether it can go on.
+                    let every = Duration::from_millis(g.refresh_interval_ms.max(1_000));
+                    let due = g.auto_refresh_on_lock && g.last_refresh.is_none_or(|t| t.elapsed() >= every);
+                    due.then(|| {
+                        g.last_refresh = Some(Instant::now());
+                        Arc::clone(&state.inner)
+                    })
+                } else if (g.auto_refresh_on_lock || force_fence_catchup || start_over)
                     && g.pin_txid.is_none()
                     && !g.has_staged()
                     && g.flushing_pages.is_empty()
@@ -18795,6 +19150,9 @@ fn open_dynamic_uri_state(
         prefix,
         page_size: DEFAULT_PAGE_SIZE,
         pin_txid,
+        only_reads: None,
+        unclear: None,
+        gone_since: None,
         base_manifest_override: None,
         behind_a_gap: false,
         auto_refresh_on_lock: auto_refresh,
@@ -23471,10 +23829,11 @@ mod tests {
             drop(st);
             tx.commit().unwrap();
         }
-        // It replaces a snapshot, and reads the time of that one's last commit for the list that it keeps.
+        // Two times 64 bytes: is the commit before still there? And it replaces a snapshot, and reads the time of that one's last commit for the
+        // list that it keeps.
         assert_eq!(
             db.stats().s3.range_requests,
-            1,
+            2,
             "Transaction 2 upsert after huge_chunk_commit must NOT re-download pages from S3"
         );
 

@@ -2465,7 +2465,7 @@ impl BlockingS3Client {
         let mut token_refreshed = false;
         loop {
             let before = got.body.len();
-            match self.get_once(key, range, if_none_match, &mut got) {
+            match self.get_once(key, range, if_none_match, &mut got, None) {
                 Ok(data) => return Ok(data),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                     token_refreshed = true;
@@ -2487,6 +2487,12 @@ impl BlockingS3Client {
         }
     }
 
+    /// [`Self::get_range_with_etag`] with one request, and at most 2 s: for whoever can do without an answer, but can't wait.
+    pub(crate) fn get_range_once(&self, key: &str, start: u64, end_inclusive: u64) -> Result<(Bytes, String), S3Error> {
+        let got = self.get_once(key, Some((start, end_inclusive)), None, &mut Partial::default(), Some(Duration::from_secs(2)))?;
+        got.map(|got| (got.body, got.etag)).ok_or_else(|| S3Error::NotFound(key.to_string()))
+    }
+
     /// One request of a download. It only asks for what isn't in `got` yet, and leaves there what has arrived if it fails.
     fn get_once(
         &self,
@@ -2494,6 +2500,7 @@ impl BlockingS3Client {
         range: Option<(u64, u64)>,
         if_none_match: Option<&str>,
         got: &mut Partial,
+        timeout: Option<Duration>,
     ) -> Result<Option<ObjectData>, S3Error> {
         let creds = self.request_creds()?;
         let path = self.config.object_path(key)?;
@@ -2536,6 +2543,9 @@ impl BlockingS3Client {
             .header(AUTHORIZATION, signed.authorization);
         for (name, value) in &extra {
             req = req.header(name, value);
+        }
+        if let Some(timeout) = timeout {
+            req = req.timeout(timeout);
         }
         let resp = req.send()?;
         let status = resp.status().as_u16();
@@ -2868,7 +2878,7 @@ impl BlockingS3Client {
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
-            match self.delete_object_once(key) {
+            match self.delete_object_once(key, None) {
                 Ok(()) => return Ok(()),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                     token_refreshed = true;
@@ -2885,12 +2895,15 @@ impl BlockingS3Client {
         }
     }
 
-    fn delete_object_once(&self, key: &str) -> Result<(), S3Error> {
+    pub(crate) fn delete_object_once(&self, key: &str, if_match: Option<&str>) -> Result<(), S3Error> {
         let creds = self.request_creds()?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
         let mut extra = Vec::new();
         creds.append_session_header(&mut extra);
+        if let Some(etag) = if_match {
+            extra.push(("if-match".to_string(), etag.to_string()));
+        }
         let signed = sign_request(
             "DELETE",
             &host,
@@ -2914,10 +2927,15 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
+        if let Some(etag) = if_match {
+            req = req.header(IF_MATCH, etag);
+        }
         let resp = req.send()?;
         let status = resp.status().as_u16();
         if status == 204 || status == 200 || status == 404 {
             Ok(())
+        } else if status == 412 {
+            Err(S3Error::PreconditionFailed(key.to_string()))
         } else {
             let headers = resp.headers().clone();
             let body = resp.text().unwrap_or_default();
@@ -4606,6 +4624,33 @@ mod tests {
         assert_eq!(client.metrics().snapshot().put_requests, 1);
         done_tx.send(()).unwrap();
         srv.join().unwrap();
+    }
+
+    /// A COMMIT waits for this answer, and can do without it.
+    #[test]
+    fn a_range_that_is_asked_for_once_is_not_repeated_and_not_waited_for() {
+        for silent in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut config = cfg(&format!("http://{}", listener.local_addr().unwrap()), true);
+            (config.request_timeout_ms, config.max_retries) = (30_000, 3);
+            std::thread::spawn(move || {
+                let mut open = Vec::new();
+                for sock in listener.incoming() {
+                    let mut sock = sock.unwrap();
+                    let _ = std::io::Read::read(&mut sock, &mut [0u8; 4096]);
+                    if !silent {
+                        let _ = std::io::Write::write_all(&mut sock, b"HTTP/1.1 503 Slow Down\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                    }
+                    open.push(sock);
+                }
+            });
+            let client = BlockingS3Client::new(config).unwrap();
+            let since = Instant::now();
+            client.get_range_once("db/ltx/1.ltx", 0, 63).unwrap_err();
+            let ms = since.elapsed().as_millis();
+            assert_eq!((client.metrics().snapshot().range_requests, silent), (1, ms >= 2_000), "{ms} ms");
+            assert!(ms < 4_000, "{ms} ms");
+        }
     }
 
     type Conn = std::io::BufReader<std::net::TcpStream>;

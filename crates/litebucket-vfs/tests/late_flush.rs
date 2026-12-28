@@ -504,8 +504,11 @@ fn second_upload_that_was_confirmed_is_not_in_doubt() {
     commit(&db, "a");
     db.flush().unwrap_err();
     bucket.silent.store(false, SeqCst);
+    // It looks once whether the commit before is still there. A second look would be the one at its own upload.
     *bucket.before_put.lock().unwrap() = Some(Box::new(|b| {
-        *b.before_look.lock().unwrap() = Some(Box::new(|b| b.outage.store(true, SeqCst)));
+        *b.before_look.lock().unwrap() = Some(Box::new(|b| {
+            *b.before_look.lock().unwrap() = Some(Box::new(|b| b.outage.store(true, SeqCst)));
+        }));
     }));
     db.flush().expect("S3 has confirmed the upload");
     assert!(!bucket.outage.load(SeqCst), "read its own upload back");

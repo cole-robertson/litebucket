@@ -438,19 +438,24 @@ fn new_database_under_an_old_name(app: App, gone_by: &str, before: i64, others: 
         sql(&b, BR, None, "INSERT INTO t (v) VALUES ('other')");
     }
     assert_eq!(snapshot(&b), 0, "{case}: there is a manifest");
-    goes_on(&b, app, &db, 30).unwrap_or_else(|e| panic!("{case}: {e}"));
+    if others > before {
+        goes_on(&b, app, &db, 30).unwrap_or_else(|e| panic!("{case}: {e}"));
+    } else {
+        // The new one doesn't have the app's last commit, and nothing that comes after it. So the app stops.
+        goes_on(&b, app, &db, 1).unwrap_err();
+    }
     // It says so if the first commit after the change was refused.
     let _ = db.flush();
     drop(db);
+    let q = "SELECT count(*) FROM t WHERE v IN ('new', 'other')";
+    let found: i64 = open(&b, BR, None).conn().query_row(q, [], |r| r.get(0)).unwrap();
+    assert_eq!(found, 3 + others, "{case}");
+    if others <= before {
+        return;
+    }
     let m = manifest(&b);
     assert_eq!((m.expires_at_ms, m.fork_parent_prefix, m.fork_txid), (None, None, None), "{case}");
     assert!(gc(&b, Some(24 * 3_600)).is_empty(), "{case}");
-    // If the new database has no more commits than its own, the app doesn't notice and puts the old one back.
-    if others > before {
-        let q = "SELECT count(*) FROM t WHERE v IN ('new', 'other')";
-        let found: i64 = open(&b, BR, None).conn().query_row(q, [], |r| r.get(0)).unwrap();
-        assert_eq!(found, 3 + others, "{case}");
-    }
 }
 
 /// The same for commands that take a while: the TTL changes after they have read the manifest and before

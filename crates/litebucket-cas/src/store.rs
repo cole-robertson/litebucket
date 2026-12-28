@@ -34,6 +34,10 @@ pub trait BlockingObjectStore: Send + Sync {
     ) -> Result<(Bytes, Option<String>), S3Error> {
         Ok((self.get_range(key, start, end_inclusive)?, None))
     }
+    /// `get_range_with_etag`, sent once and never repeated, and not for longer than 2 s. Defaults to `get_range_with_etag`.
+    fn get_range_once(&self, key: &str, start: u64, end_inclusive: u64) -> Result<(Bytes, Option<String>), S3Error> {
+        self.get_range_with_etag(key, start, end_inclusive)
+    }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
     /// `put_if_none_match` bounded by a per-request `timeout` that overrides the client-wide
@@ -48,6 +52,11 @@ pub trait BlockingObjectStore: Send + Sync {
     }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error>;
     fn delete_object(&self, key: &str) -> Result<(), S3Error>;
+    /// Sent once and never repeated, and only for the file with this ETag: somebody else can use the name right after it is gone, and a
+    /// late DELETE would hit their file. S3 checks the ETag. R2 and MinIO don't, as far as is known. Defaults to `delete_object`.
+    fn delete_once(&self, key: &str, _etag: Option<&str>) -> Result<(), S3Error> {
+        self.delete_object(key)
+    }
     /// Delete multiple keys in batches (up to 1,000 per S3 `POST /?delete` request on real S3/R2).
     /// Defaults to sequential `delete_object` calls so deterministic simulators preserve exact
     /// per-key fault injection and ordering.
@@ -117,6 +126,10 @@ impl BlockingObjectStore for BlockingS3Client {
         let (bytes, etag) = BlockingS3Client::get_range_with_etag(self, key, start, end_inclusive)?;
         Ok((bytes, Some(etag)))
     }
+    fn get_range_once(&self, key: &str, start: u64, end_inclusive: u64) -> Result<(Bytes, Option<String>), S3Error> {
+        let (bytes, etag) = BlockingS3Client::get_range_once(self, key, start, end_inclusive)?;
+        Ok((bytes, Some(etag)))
+    }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         BlockingS3Client::put_object(self, key, body)
     }
@@ -136,6 +149,9 @@ impl BlockingObjectStore for BlockingS3Client {
     }
     fn delete_object(&self, key: &str) -> Result<(), S3Error> {
         BlockingS3Client::delete_object(self, key)
+    }
+    fn delete_once(&self, key: &str, etag: Option<&str>) -> Result<(), S3Error> {
+        self.delete_object_once(key, etag)
     }
     fn delete_objects(&self, keys: &[String]) -> Result<(), S3Error> {
         BlockingS3Client::delete_objects(self, keys)

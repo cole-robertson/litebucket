@@ -924,7 +924,7 @@ fn a_new_ttl_or_key_hides_no_time_of_a_branch() {
             "ttl" => drop(litebucket_vfs::set_branch_ttl_with_store(s.clone(), "pr", Some(7 * 86_400)).unwrap()),
             "key" => {
                 rekey_envelope_with_store(s.clone(), "pr", keys[0].clone(), keys[1].clone(), None).unwrap();
-                x.w.db = S3SqliteDb::open_with_store(s.clone(), set("pr", &keys[1])).unwrap();
+                x.w.db = Writer::open(&s, set("pr", &keys[1])).db;
             }
             "first envelope key" => {
                 // The bucket fails once after the commit and the look that follows it, so that the key gets into the manifest
@@ -946,7 +946,7 @@ fn a_new_ttl_or_key_hides_no_time_of_a_branch() {
                 assert_eq!((done.mode.as_str(), step.load(Relaxed)), ("migrated_to_envelope", 3));
                 let now: serde_json::Value = serde_json::from_slice(&manifest()).unwrap();
                 assert_eq!((now["snapshot_txid"].as_u64(), now["wrapped_dek"].is_null()), (Some(fork), false));
-                x.w.db = S3SqliteDb::open_with_store(s.clone(), set("pr", &keys[1])).unwrap();
+                x.w.db = Writer::open(&s, set("pr", &keys[1])).db;
             }
             _ => {}
         }
@@ -1632,7 +1632,7 @@ fn every_way_to_restore_reads_an_old_point() {
     let before = w.db.current_txid();
     let rep = restore_in_place_with_store(s.clone(), "app", old, None).unwrap();
     assert_eq!(rep.dest_txid, before + 1);
-    let mut w = Writer { db: S3SqliteDb::open_with_store(s.clone(), one_day("app")).unwrap(), ..w };
+    let mut w = Writer { db: Writer::open(&s, one_day("app")).db, ..w };
     w.note();
     assert_eq!(w.wrote[&rep.dest_txid], w.wrote[&old]);
     assert_restores(&s, "app", None, &w.wrote, [before]);
@@ -1684,7 +1684,7 @@ fn points_from_before_a_rekey_still_restore_with_the_old_key_attached() {
     rekey_prefix_with_store(s.clone(), "app", key(2), Some(key(1))).unwrap();
     let both = key(2).with_previous(key(1));
     opts.encryption_key = Some(both.clone());
-    let mut w = Writer { db: S3SqliteDb::open_with_store(s.clone(), opts).unwrap(), ..w };
+    let mut w = Writer { db: Writer::open(&s, opts).db, ..w };
     w.note();
     for _ in 0..3 {
         w.commits(16, 10 * MINUTE);
@@ -1703,7 +1703,7 @@ fn points_from_before_the_move_to_an_envelope_key_still_restore() {
     rekey_envelope_with_store(s.clone(), "app", key(1), key(2), None).unwrap();
     let both = key(2).with_previous(key(1));
     opts.encryption_key = Some(both.clone());
-    let mut w = Writer { db: S3SqliteDb::open_with_store(s.clone(), opts).unwrap(), ..w };
+    let mut w = Writer { db: Writer::open(&s, opts).db, ..w };
     w.note();
     w.commits(20, 10 * MINUTE);
     assert_restores(&s, "app", Some(&both), &w.wrote, points(&s, "app"));
@@ -1945,7 +1945,7 @@ fn rotating_an_envelope_key_covers_old_points() {
     w.commits(200, 10 * MINUTE);
     rekey_envelope_with_store(s.clone(), "app", key(1), key(2), None).unwrap();
     opts.encryption_key = Some(key(2));
-    let mut w = Writer { db: S3SqliteDb::open_with_store(s.clone(), opts).unwrap(), ..w };
+    let mut w = Writer { db: Writer::open(&s, opts).db, ..w };
     w.commits(40, 10 * MINUTE);
     assert_restores(&s, "app", Some(&key(2)), &w.wrote, points(&s, "app"));
     let old = *s.frames("app").first().unwrap();

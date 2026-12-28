@@ -303,7 +303,8 @@ pub struct Writer {
 }
 
 impl Writer {
-    pub fn open(s: &Arc<Bucket>, opts: S3VfsOptions) -> Self {
+    pub fn open(s: &Arc<Bucket>, mut opts: S3VfsOptions) -> Self {
+        opts.mutant_hooks.times_in_the_bucket_change = true; // see `Bucket::age`
         let db = S3SqliteDb::open_with_store(s.clone(), opts).unwrap();
         let mut w = Self { s: s.clone(), db, wrote: BTreeMap::new(), step: 0 };
         if w.db.current_txid() == 0 {
