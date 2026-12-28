@@ -3833,6 +3833,13 @@ impl DbInner {
         }
     }
 
+    /// While we asked the bucket about this upload, its `COMMIT` has given up, and its pages are gone. Now it is like a
+    /// commit of somebody else: open queries mustn't see it, we may have loaded newer ones, and new commits can wait here
+    /// that have nothing to do with it. So whatever the answer was, begin again.
+    fn has_given_up(&self, flush: &AmbiguousFlush) -> bool {
+        self.pending_ambiguous_flush.as_ref().is_none_or(|pending| pending.tag != flush.tag)
+    }
+
     /// Drop the pages of an in-doubt flush for good. It can still land, but is no longer ours to adopt.
     fn disown_ambiguous_flush(&mut self) {
         if let Some(flush) = self.pending_ambiguous_flush.take() {
@@ -10954,12 +10961,12 @@ fn flush_staged_unlocked_impl(
         if g.write_lease_enabled && (lapsed || g.fenced || g.look_again) {
             let next_txid = g.current_txid + 1;
             let key = g.ltx_key(next_txid);
-            Some((Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone(), g.manifest_key(), key, next_txid))
+            Some((Arc::clone(&g.s3), g.write_lock_key(), g.node_id.clone(), g.manifest_key(), key, next_txid, g.failed_commits))
         } else {
             None
         }
     };
-    if let Some((s3_l, lock_key, my_node_id, mkey, key, next_txid)) = verify_lease {
+    if let Some((s3_l, lock_key, my_node_id, mkey, key, next_txid, failed_commits)) = verify_lease {
         match s3_l.get_object(&lock_key) {
             Ok(obj) => {
                 let stolen = serde_json::from_slice::<WriteLockRecord>(&obj.body)
@@ -10969,6 +10976,14 @@ fn flush_staged_unlocked_impl(
                     let in_doubt = inner.lock().pending_ambiguous_flush.clone();
                     let landed = in_doubt.is_some_and(|flush| flush.landed(s3_l.as_ref(), &mkey, &key));
                     let mut g = wait_for_commit_publish_slot(inner);
+                    if g.failed_commits != failed_commits {
+                        // A `COMMIT` has given up meanwhile, and what waits here now is newer than the answer.
+                        g.publishing_commit = false;
+                        g.sync_fast_read();
+                        drop(g);
+                        drop(_guard);
+                        return flush_staged_unlocked_impl(inner, lease_already_verified);
+                    }
                     let lost = !landed || g.staged_commits > 0;
                     if lost {
                         warn!(next_txid, "others wrote while the write lease was away: dropping the commits that wait here");
@@ -11056,6 +11071,13 @@ fn flush_staged_unlocked_impl(
                     ) {
                         if matches!(e, VfsError::Fenced) {
                             let mut g = wait_for_commit_publish_slot(inner);
+                            if g.has_given_up(&flush_p) {
+                                g.publishing_commit = false;
+                                g.sync_fast_read();
+                                drop(g);
+                                drop(_guard);
+                                return flush_staged_unlocked_impl(inner, lease_already_verified);
+                            }
                             g.pending_ambiguous_flush = None;
                             if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
                                 g.settle_lost_commits(0);
@@ -11079,6 +11101,11 @@ fn flush_staged_unlocked_impl(
                     // As after any upload that worked, open queries can go on: every page they can
                     // read keeps its bytes, and only the place it is read from changes.
                     let mut g = inner.lock();
+                    if g.has_given_up(&flush_p) {
+                        drop(g);
+                        drop(_guard);
+                        return flush_staged_unlocked_impl(inner, lease_already_verified);
+                    }
                     g.pending_ambiguous_flush = None;
                     let tag = hdr_p.payload_crc64 ^ (hdr_p.timestamp_ms as u64);
                     g.object_tags.insert(Arc::from(key_p.as_str()), tag);
@@ -11125,6 +11152,13 @@ fn flush_staged_unlocked_impl(
                 } else {
                     // Another tag at `txid_p`: a competing writer truly beat us -> fence!
                     let mut g = wait_for_commit_publish_slot(inner);
+                    if g.has_given_up(&flush_p) {
+                        g.publishing_commit = false;
+                        g.sync_fast_read();
+                        drop(g);
+                        drop(_guard);
+                        return flush_staged_unlocked_impl(inner, lease_already_verified);
+                    }
                     g.pending_ambiguous_flush = None;
                     if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
                         g.settle_lost_commits(0);
