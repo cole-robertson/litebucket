@@ -9,6 +9,8 @@ pub mod local_branch;
 mod local_snapshot;
 pub mod logical;
 pub mod ltx;
+#[doc(hidden)]
+pub mod open_files;
 pub mod ops;
 pub mod overlay_logic;
 pub mod overlay_store;

@@ -5,7 +5,40 @@ module LiteBucket
     end
   end
 
+  # `activerecord-tenanted` puts the customer's name into our address. Names that would change the address are refused here,
+  # as its own version 0.9 does. `*` and `(.+)` come from the gem itself, when it lists the customers.
+  module TenantNames
+    def database_for(name)
+      if database.to_s.include?("vfs=litebucket") && LiteBucket.changes_the_address?(database.to_s, name.to_s)
+        raise ActiveRecord::Tenanted::BadTenantNameError,
+              "invalid tenant name #{name.to_s.inspect}: it can't be empty, `.` or `..`, begin or end with `/`, contain " \
+              "; % ? # & or a control character, or end like a file (.db, .sqlite, .sqlite3) at the end of the address"
+      end
+      super
+    end
+  end
+
+  def self.changes_the_address?(address, name)
+    return true if name.match?(%r{\A\.{0,2}\z|\A/|/\z|[;%?#&[:cntrl:]]})
+
+    # With one of these variables, a name that looks like a file means the database that the variable names.
+    variable = env_present("LITEBUCKET_PREFIX") || env_present("S3_PREFIX")
+    !variable.nil? && address.include?("%{tenant}?") && name.match?(/\.(db|sqlite3?)\z/i)
+  end
+
+  def self.check_tenant_names!
+    return unless defined?(ActiveRecord::Tenanted::DatabaseConfigurations::BaseConfig)
+
+    ActiveRecord::Tenanted::DatabaseConfigurations::BaseConfig.prepend(TenantNames)
+  end
+
   class Railtie < Rails::Railtie
+    config.before_configuration do
+      ActiveSupport.on_load(:active_record_database_configurations) { LiteBucket.check_tenant_names! }
+    end
+    # Again, for an app that loads the tenant gem late: then its class isn't there yet when the first one runs.
+    config.before_initialize { LiteBucket.check_tenant_names! }
+
     # Intercept `DATABASE_URL=litebucket://...` before Rails parses `config/database.yml` or
     # merges `ENV["DATABASE_URL"]` via `ConnectionUrlResolver` (which would otherwise raise
     # `ActiveRecord::AdapterNotFound`), and register the `litebucket` SQLite VFS early.

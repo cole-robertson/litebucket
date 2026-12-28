@@ -309,6 +309,7 @@ pub(crate) fn create_overlay(path: &Path, o: &OverlayOptions) -> Result<(), Stri
 /// Call it once, from the main thread of a process that does nothing else.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn litebucket_worker_main() -> c_int {
+    litebucket_vfs::open_files::allow_many_open_files();
     let mut request = String::new();
     let _ = std::io::stdin().read_line(&mut request);
     let request: Value = serde_json::from_str(&request).unwrap_or_default();

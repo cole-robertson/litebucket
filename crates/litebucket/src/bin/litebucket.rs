@@ -2597,6 +2597,19 @@ async fn cmd_rekey(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
         let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
                 Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+            // A replicator doesn't know the own key that a database gets here, and goes on with the main one.
+            let manifest = client.get_object(&format!("{}/manifest.json", prefix.trim_matches('/')));
+            let has_own_key = manifest.is_ok_and(|m| {
+                serde_json::from_slice::<litebucket_vfs::SnapshotManifest>(&m.body).is_ok_and(|m| m.wrapped_dek.is_some())
+            });
+            if !has_own_key {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "If `litebucket replicate` or another replicator writes '{prefix}', stop it now, and start it under a new \
+                     name. Once it goes on here, a new server may not be able to restore this backup any more."
+                );
+            }
             litebucket_vfs::rekey_envelope_with_store(client, &prefix, current_kek, new_key, kek_id)
                 .map_err(|e| e.to_string())
         })
@@ -3223,6 +3236,11 @@ fn spawn_replicate_child(
             .stderr(Stdio::inherit());
         #[cfg(unix)]
         cmd.process_group(0);
+        // SAFETY: it only calls `setrlimit`.
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(litebucket_vfs::open_files::go_back_to_the_given_limit);
+        }
         return Ok(Some(cmd.spawn()?));
     }
     if let Some(shell_cmd) = exec_cmd {
@@ -3234,6 +3252,11 @@ fn spawn_replicate_child(
             .stderr(Stdio::inherit());
         #[cfg(unix)]
         cmd.process_group(0);
+        // SAFETY: it only calls `setrlimit`.
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(litebucket_vfs::open_files::go_back_to_the_given_limit);
+        }
         return Ok(Some(cmd.spawn()?));
     }
     Ok(None)
@@ -3403,6 +3426,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         return Ok(0);
     }
 
+    litebucket_vfs::open_files::allow_many_open_files();
     let s3_cfg = S3Config::from_env()?;
     let interval_ms: u64 = flag_val(flag_args, "--interval-ms")
         .or_else(|| env_non_empty("LITEBUCKET_REPLICATE_INTERVAL_MS"))
