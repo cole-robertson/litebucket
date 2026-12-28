@@ -206,6 +206,37 @@ fn writes_after_a_big_rollback_are_kept() {
     assert!(wrong.is_empty(), "{} problems:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// One page, and not page 1. With `EXCLUSIVE`, a batched one said OK and was lost.
+#[test]
+fn a_small_write_after_a_big_rollback_is_kept() {
+    let mut wrong = Vec::new();
+    for setup in SETUPS {
+        for (locking, (undone, _)) in LOCKING.into_iter().flat_map(|locking| UNDONE.map(|undone| (locking, undone))) {
+            let what = format!("{setup:?}, {locking:?}, {undone:?}");
+            let store = Arc::new(MemStore::default());
+            let db = open(&store, setup);
+            db.conn().execute_batch(locking).unwrap();
+            db.conn().execute_batch(SEED).unwrap();
+            let _ = db.conn().execute_batch(undone);
+            let mut said_ok = 0;
+            for id in [7, 9] {
+                match db.conn().execute("UPDATE same_size SET v = replace(v, '0', '2') WHERE rowid = ?1", [id]) {
+                    Ok(_) => said_ok += 1,
+                    Err(e) => wrong.push(format!("REFUSED {what}: {e}")),
+                }
+            }
+            db.flush().unwrap();
+            drop(db);
+            let count = "SELECT count(*) FROM same_size WHERE instr(v, '2222') > 0";
+            let kept: i64 = open(&store, setup).conn().query_row(count, [], |r| r.get(0)).unwrap();
+            if kept != said_ok {
+                wrong.push(format!("LOST {what}: {said_ok} said OK, {kept} are there"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} problems:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// It used to upload the old pages as a new commit. Pages that were free before the transaction even
 /// kept what it had written to them.
 #[test]
