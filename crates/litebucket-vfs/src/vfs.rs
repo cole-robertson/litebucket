@@ -15955,6 +15955,15 @@ unsafe extern "C" fn main_file_control(
         {
             return ffi::SQLITE_MISUSE;
         }
+        // The connection has its file. In a shared cache, another connection can have opened it, which decides how all commit.
+        // Whoever wants `sync=strict` must not hear OK before the commit is uploaded. Not in a forked child that gets its
+        // parent's file: a thread of the parent may hold the lock. The child hears why at its first statement.
+        if op == ffi::SQLITE_FCNTL_PDB && SHARED_AND_STRICT.try_with(std::cell::Cell::take).unwrap_or(false) && !f.state.is_null() {
+            let state = unsafe { &*f.state };
+            if state.made_in.is_this_process() {
+                state.inner.lock().flush_max_pages = 1;
+            }
+        }
         if op == ffi::SQLITE_FCNTL_SYNC && !p_arg.is_null() && !f.state.is_null() {
             // With a super-journal it is a commit, and SQLite ignores what phase two says.
             let failed = unsafe { &*f.state }.inner.lock().failed_sync_in_txn;
@@ -16885,19 +16894,20 @@ fn say_if_nobody_has_the_lease(open: &Mutex<DbInner>, asked: &ResolvedDynamicKno
     }
 }
 
-fn open_dynamic_uri_state(
-    path: &str,
-    params: &HashMap<String, String>,
-) -> Result<S3DbState, VfsError> {
-    if params
-        .keys()
-        .any(|k| k.to_ascii_lowercase().starts_with("overlay"))
-        || params.contains_key("base")
-        || params.contains_key("txid")
-        || params.contains_key("at")
-    {
-        return overlay::uri_state(path, params);
-    }
+fn is_overlay(params: &HashMap<String, String>) -> bool {
+    let pins = ["base", "txid", "at"].iter().any(|key| params.contains_key(*key));
+    pins || params.keys().any(|key| key.to_ascii_lowercase().starts_with("overlay"))
+}
+
+/// Which database an address means, after the variables have had their say.
+struct Place {
+    s3: S3Config,
+    prefix: String,
+    pin_txid: Option<u64>,
+    tenant_key_id: Option<String>,
+}
+
+fn which_database(path: &str, params: &HashMap<String, String>) -> Result<Place, VfsError> {
     if env_non_empty("LITEBUCKET_SPECULATIVE").is_some_and(|v| is_truthy_flag(&v)) {
         return Err(VfsError::S3(S3Error::Config(
             "speculation requires an overlay URI".into(),
@@ -16929,6 +16939,30 @@ fn open_dynamic_uri_state(
         })?),
         None => None,
     };
+    let tenant_key_id = match params
+        .get("tenant_key_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_non_empty("LITEBUCKET_TENANT_KEY_ID"))
+    {
+        Some(raw) => Some(
+            crate::crypto::sanitize_tenant_id(&raw)
+                .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?,
+        ),
+        None => None,
+    };
+    Ok(Place { s3: s3_cfg, prefix, pin_txid, tenant_key_id })
+}
+
+fn open_dynamic_uri_state(
+    path: &str,
+    params: &HashMap<String, String>,
+) -> Result<S3DbState, VfsError> {
+    if is_overlay(params) {
+        return overlay::uri_state(path, params);
+    }
+    let Place { s3: s3_cfg, prefix, pin_txid, tenant_key_id } = which_database(path, params)?;
+    let allow_override = uri_config_override_allowed();
     let explicit_cache_pages = params
         .get("cache_pages")
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -16956,19 +16990,6 @@ fn open_dynamic_uri_state(
             t != "0" && !t.eq_ignore_ascii_case("false")
         })
         .unwrap_or_else(|| sync_mode == SyncMode::Strict || refresh_interval_ms > 0);
-
-    let tenant_key_id = match params
-        .get("tenant_key_id")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| env_non_empty("LITEBUCKET_TENANT_KEY_ID"))
-    {
-        Some(raw) => Some(
-            crate::crypto::sanitize_tenant_id(&raw)
-                .map_err(|e| VfsError::Ltx(LtxError::Crypto(e)))?,
-        ),
-        None => None,
-    };
 
     let shared_key = serde_json::to_string(&(
         &s3_cfg.endpoint,
@@ -17418,7 +17439,7 @@ unsafe extern "C" fn vfs_open(
         let is_main = (flags & ffi::SQLITE_OPEN_MAIN_DB) != 0;
         if is_main && !z_name.is_null() {
             let name = unsafe { CStr::from_ptr(z_name) }.to_string_lossy();
-            if let Some(state) = registry().read().get(name.as_ref()).cloned() {
+            if let Some(state) = registry().read().get(without_mark(&name)).cloned() {
                 let init_gen = {
                     let g = state.inner.lock();
                     keep_temp_files_in_memory(&g);
@@ -17543,6 +17564,79 @@ unsafe extern "C" fn vfs_access(
     .unwrap_or(ffi::SQLITE_IOERR_ACCESS)
 }
 
+/// The whole address, copied, if it says `cache=shared`. For each parameter, SQLite puts a key, a zero byte, its value and
+/// another zero byte behind the name, and an empty key at the end.
+///
+/// SQLite's documentation promises that for `xOpen`, not here, and a VFS on top of ours can hand us a copy of the name with
+/// anything behind it. So this looks at one byte after the other, and stops at the first one that can't be there: behind a copy,
+/// that's nearly always the first one. By the letter, even that byte isn't ours.
+unsafe fn address_with_shared_cache(z_name: *const c_char) -> Option<Vec<u8>> {
+    let mut address = unsafe { CStr::from_ptr(z_name) }.to_bytes_with_nul().to_vec();
+    let (name, mut in_value) = (address.len(), false);
+    while address.len() < name + 4096 {
+        let at = unsafe { z_name.add(address.len()) };
+        if at.addr().is_multiple_of(4096) && !can_be_read(at) {
+            return None;
+        }
+        let (byte, key_starts) = (unsafe { *at } as u8, !in_value && address.ends_with(&[0]));
+        if byte == 0 && key_starts {
+            let all: Vec<_> = address[name..].split(|byte| *byte == 0).collect();
+            let shared = all.chunks(2).any(|parameter| parameter == [&b"cache"[..], b"shared"]);
+            address.push(0);
+            return shared.then_some(address);
+        }
+        if byte == 0 {
+            in_value = !in_value;
+        } else if byte.is_ascii_control() || address.len() == name && !(byte.is_ascii_alphabetic() || byte == b'_') {
+            return None;
+        }
+        address.push(byte);
+    }
+    None
+}
+
+/// The page we've just read is there, but the next one may not be. The kernel says so, where we'd crash.
+fn can_be_read(text: *const c_char) -> bool {
+    unsafe { libc::access(text, 0) == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EFAULT) }
+}
+
+/// The first database that is opened under a name keeps the name as it is (`None`), until the process ends. So all of its connections
+/// share it, also those that turn the shared cache on with a flag, which we don't hear about. Each other database under this name
+/// gets a mark, also if the first one is closed by then, and so does an old state.
+///
+/// The mark is the same for all addresses of one database, and different in each process: a forked child must not get a file that
+/// its parent has open, and nobody can choose a name that gets the mark of another one. The key's variables don't count: with a
+/// shared cache, SQLite doesn't ask us before it reads, so whoever has a wrong key can still join a database that is open.
+fn mark_of(name: &str, path: &str, params: &HashMap<String, String>) -> Result<Option<String>, VfsError> {
+    static HASH: OnceLock<std::hash::RandomState> = OnceLock::new();
+    static FIRST: PerProcess<Mutex<HashMap<String, u64>>> = PerProcess::new();
+    use std::hash::BuildHasher;
+    let (which, live) = if is_overlay(params) {
+        (overlay::which_file(path, params)?, true)
+    } else {
+        let Place { s3, prefix, pin_txid, tenant_key_id } = which_database(path, params)?;
+        (format!("{}\0{}\0{prefix}\0{pin_txid:?}\0{tenant_key_id:?}", s3.endpoint, s3.bucket), pin_txid.is_none())
+    };
+    let mark = HASH.get_or_init(Default::default).hash_one((std::process::id(), which));
+    let first = live && *FIRST.get_or_init(Mutex::default).lock().entry(name.to_string()).or_insert(mark) == mark;
+    Ok((!first).then(|| format!("{mark:016x}")))
+}
+
+const MARK: &str = ";open=";
+
+fn without_mark(name: &str) -> &str {
+    name.rsplit_once(MARK).map_or(name, |(name, _)| name)
+}
+
+thread_local! {
+    /// Whether the connection that is being opened says `cache=shared` and `sync=strict`.
+    static SHARED_AND_STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// With a shared cache, SQLite gives two connections the same open file if we give both the same full name, and doesn't ask us
+/// to open anything for the second one. So `file:main?prefix=a` and `file:main?prefix=b` were one database, and so were an old
+/// state (`pin_txid`) and the live one. If the address says `cache=shared`, the second database under a name now has a mark at the
+/// end of its name, see [`mark_of`]. SQLite doesn't tell us if the shared cache is turned on in another way.
 unsafe extern "C" fn vfs_full_pathname(
     _vfs: *mut ffi::sqlite3_vfs,
     z_name: *const c_char,
@@ -17552,15 +17646,38 @@ unsafe extern "C" fn vfs_full_pathname(
     if z_name.is_null() || z_out.is_null() || n_out <= 0 {
         return ffi::SQLITE_CANTOPEN;
     }
-    let name = unsafe { CStr::from_ptr(z_name) }.to_bytes_with_nul();
-    if name.len() > n_out as usize {
-        // Fail closed instead of silently truncating a tenant prefix/URI!
-        return ffi::SQLITE_CANTOPEN;
-    }
-    unsafe {
-        ptr::copy_nonoverlapping(name.as_ptr().cast::<c_char>(), z_out, name.len());
-    }
-    ffi::SQLITE_OK
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut name = unsafe { CStr::from_ptr(z_name) }.to_bytes().to_vec();
+        let mut strict = false;
+        if let Some(address) = unsafe { address_with_shared_cache(z_name) } {
+            let read = unsafe { parse_uri_params(address.as_ptr().cast(), ffi::SQLITE_OPEN_URI) };
+            strict = read.as_ref().is_ok_and(|(_, params)| wants_strict(params));
+            // If the address can't be opened, `xOpen` has to say why.
+            static NUMBER: AtomicU64 = AtomicU64::new(0);
+            let bare = without_mark(&String::from_utf8_lossy(&name)).to_string();
+            let mark = read.and_then(|(path, params)| mark_of(&bare, &path, &params));
+            let mark = mark.unwrap_or_else(|_| Some(NUMBER.fetch_add(1, Ordering::Relaxed).to_string()));
+            name = mark.map_or(bare.clone(), |mark| format!("{bare}{MARK}{mark}")).into_bytes();
+        }
+        let _ = SHARED_AND_STRICT.try_with(|cell| cell.set(strict));
+        name.push(0);
+        if name.len() > n_out as usize {
+            // Fail closed instead of silently truncating a tenant prefix/URI!
+            return ffi::SQLITE_CANTOPEN;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(name.as_ptr().cast::<c_char>(), z_out, name.len());
+        }
+        ffi::SQLITE_OK
+    }))
+    .unwrap_or(ffi::SQLITE_CANTOPEN)
+}
+
+/// Not if nobody says anything about it.
+fn wants_strict(params: &HashMap<String, String>) -> bool {
+    let in_address = params.get("sync").or_else(|| params.get("sync_mode")).filter(|sync| !sync.trim().is_empty());
+    let says = in_address.cloned().or_else(|| env_non_empty("LITEBUCKET_SYNC_MODE"));
+    says.is_some_and(|sync| SyncMode::parse(&sync) == SyncMode::Strict)
 }
 
 unsafe extern "C" fn vfs_randomness(

@@ -365,6 +365,27 @@ test('In-process Gear 1 WAL replicator from Node: zero-sidecar replication, rest
   }
 });
 
+test('A shared cache never mixes up databases', () => {
+  const run = crypto.randomUUID();
+  const connect = (tenant, more = '') =>
+    new DatabaseSync(`file:main?vfs=litebucket&cache=shared&sync=strict&prefix=node-shared/${run}/${tenant}${more}`);
+  const names = (db) => db.prepare('SELECT name FROM t ORDER BY 1').all().map((row) => row.name);
+  const [a, b] = ['a', 'b'].map((tenant) => connect(tenant));
+  a.exec("CREATE TABLE t (name); INSERT INTO t VALUES ('a')");
+  b.exec("CREATE TABLE t (name); INSERT INTO t VALUES ('b')");
+  assert.deepEqual([names(a), names(b)], [['a'], ['b']]);
+  const old = connect('a', '&pin_txid=1');
+  assert.throws(() => old.exec("INSERT INTO t VALUES ('into an old state')"));
+  assert.deepEqual(names(a), ['a']);
+  // With the same address, the cache is shared: this one sees a row that isn't committed.
+  const same = connect('b');
+  same.exec('PRAGMA read_uncommitted = 1');
+  b.exec("BEGIN; INSERT INTO t VALUES ('open')");
+  assert.deepEqual(names(same), ['b', 'open']);
+  b.exec('ROLLBACK');
+  for (const db of [a, b, old, same]) db.close();
+});
+
 // The replicator is a process of its own, and Node closes its stderr for every program that it doesn't start itself.
 test('What the replicator says on stderr arrives in Node, and an app without one goes on', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lb-node-stderr-'));

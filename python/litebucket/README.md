@@ -29,6 +29,8 @@ litebucket.branch("myapp/primary", "myapp/agent-run-42")
 
 **Does another process write to the same database?** Then all of them must use the write lease. Ruby and Laravel do by default, Python doesn't: `litebucket.open_database("myapp/primary", write_lease=True)`, or `LITEBUCKET_WRITE_LEASE=1`. This also goes for strict mode, if anything compacts the database (`compact_every`, `litebucket compact`). Otherwise commits can be lost without an error. [What exactly happens](https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease)
 
+**Only if your app uses SQLite's shared cache (`cache=shared`, the flag `SQLITE_OPEN_SHAREDCACHE` or `sqlite3_enable_shared_cache`) and has several databases under one name in one process:** the name is the part before the `?`, as in `file:main?prefix=tenants/1` and `file:main?prefix=tenants/2`. Write `cache=shared` into every address, or give each database a name of its own (`open_database("tenants/1")` does that). A connection that turns the shared cache on in another way, with the flag or the function, can read and write another one's database, and if both ways are mixed, the app can nearly stand still. Otherwise, there's nothing to do. Up to v0.8.2, `cache=shared` in every address doesn't help: give each database a name of its own.
+
 **Several connections in one process, strict mode and the write lease:** set `LITEBUCKET_SHARED_POOL=1`, or `shared=1` in the URI. Then they share one lease. Without it, each connection has a lease of its own, and commits nearly stand still or fail with `database is locked`.
 
 ## Local overlays
