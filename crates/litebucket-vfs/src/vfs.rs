@@ -14697,20 +14697,8 @@ pub fn all_open_dbs_prometheus_metrics() -> String {
 /// live replica currently holds `write_lock.json` and advertises an `owner_addr`, or `None` if
 /// this process is the active writer (or no peer owner is known).
 pub fn current_write_owner_addr(prefix_filter: Option<&str>) -> Option<String> {
-    let clean = prefix_filter.map(name_in_bucket);
-    let clean = clean.as_deref().map(|p| p.trim_matches('/'));
-    let arcs: Vec<Arc<Mutex<DbInner>>> = {
-        let mut list = open_dbs().lock();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter().filter_map(|w| w.upgrade()).collect()
-    };
-    for arc in arcs {
+    for arc in open_dbs_with(prefix_filter) {
         let g = arc.lock();
-        if let Some(p) = clean
-            && g.prefix.trim_matches('/') != p
-        {
-            continue;
-        }
         if g.lease_held_until
             .map(|t| t > Instant::now())
             .unwrap_or(false)
@@ -14758,34 +14746,8 @@ pub fn current_write_owner_addr_or_probe(prefix: &str) -> Option<String> {
         return None;
     }
     // 1. Fast ~50 ns check if `prefix` is already open locally in this process.
-    let mut found_open = false;
-    {
-        let arcs: Vec<Arc<Mutex<DbInner>>> = {
-            let mut list = open_dbs().lock();
-            list.retain(|w| w.strong_count() > 0);
-            list.iter().filter_map(|w| w.upgrade()).collect()
-        };
-        for arc in arcs {
-            let g = arc.lock();
-            if g.prefix.trim_matches('/') != clean {
-                continue;
-            }
-            found_open = true;
-            if g.lease_held_until
-                .map(|t| t > Instant::now())
-                .unwrap_or(false)
-            {
-                return None;
-            }
-            if let Some(ref addr) = g.known_owner_addr
-                && g.advertise_addr.as_deref() != Some(addr.as_str())
-            {
-                return Some(addr.clone());
-            }
-        }
-    }
-    if found_open {
-        return None;
+    if !open_dbs_with(Some(clean)).is_empty() {
+        return current_write_owner_addr(Some(clean));
     }
 
     // 2. Single-replica setups (no LITEBUCKET_ADVERTISE_ADDR) never probe S3.
