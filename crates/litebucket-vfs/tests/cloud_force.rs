@@ -154,6 +154,49 @@ fn old_commits_that_cannot_be_deleted_are_an_error() {
     assert_eq!(state(&b, DEV, None), NEW);
 }
 
+/// An app still has the old database open, and goes on with its next number. That one has to be taken in the new database, or the
+/// app's commit lands in there, among rows that it has never seen.
+#[test]
+fn an_app_with_the_old_database_open_does_no_harm_to_the_new_one() {
+    let mut wrong = Vec::new();
+    for (what, copy) in [("clone", clone as Copy), ("branch", branch)] {
+        for commits in [3, 9, 10, 11, 25] {
+            for compacted in [false, true] {
+                for (sync_mode, write_lease) in [(SyncMode::Strict, false), (SyncMode::Strict, true), (SyncMode::Batched, false), (SyncMode::Batched, true)] {
+                    let b = Arc::new(Bucket::default());
+                    let mut o = S3VfsOptions::new(DEV);
+                    (o.disk_cache_bytes, o.sync_mode, o.write_lease) = (0, sync_mode, write_lease);
+                    let app = S3SqliteDb::open_with_store(b.clone(), o).unwrap();
+                    let main = open(&b, MAIN, None).unwrap();
+                    for (db, name, commits) in [(&app, "old", 10), (&main, "new", commits)] {
+                        db.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)").unwrap();
+                        for _ in 1..commits {
+                            db.conn().execute("INSERT INTO t (a) VALUES (?1)", [name]).unwrap();
+                            db.flush().unwrap();
+                        }
+                    }
+                    if compacted {
+                        main.compact_and_gc().unwrap();
+                    }
+                    copy(&b, true, None).unwrap();
+                    let new = state(&b, DEV, None);
+                    assert_eq!(new, state(&b, MAIN, None));
+                    // Most of them are refused. After that, the app may go on with the new one.
+                    for _ in 0..3 {
+                        let _ = app.conn().execute("INSERT INTO t (a) VALUES ('late')", []);
+                        let _ = app.flush();
+                    }
+                    let now = state(&b, DEV, None);
+                    if !now.starts_with(&new) || now.contains("old") {
+                        wrong.push(format!("{what}, {commits} commits, compacted {compacted}, {sync_mode:?}, lease {write_lease}: {now}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 80 are damaged:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// The process dies, or the bucket fails, at each request that changes something.
 #[test]
 fn a_forced_copy_that_dies() {
