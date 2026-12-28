@@ -922,7 +922,9 @@ pub fn restore_in_place_with_store(
                         manifest.wrapped_dek = cur.wrapped_dek;
                     }
                     let manifest_json = serde_json::to_vec(&manifest).unwrap();
-                    if store.put_if_match(&mkey, manifest_json, &existing.etag).is_ok() {
+                    if restore_base::keep(store.as_ref(), &mkey, &existing).is_ok()
+                        && store.put_if_match(&mkey, manifest_json, &existing.etag).is_ok()
+                    {
                         break;
                     }
                 }
@@ -1087,7 +1089,8 @@ pub(crate) fn written_for(manifest: &SnapshotManifest) -> Vec<String> {
 /// `previous_key` fallback if provided), verifies `PRAGMA integrity_check == ok`, streams ALL
 /// chunks re-encrypted under `new_key` at `head + 1`, commits atomically via
 /// `LTX_FLAG_CHUNK_COMMIT` + `manifest.json`, and returns a `RekeyReport`.
-/// Points in time from before it still need the old key.
+/// Points in time from before it still need the old key. Refuses a database that has a key of its own: see
+/// [`rekey_envelope_with_store`].
 pub fn rekey_prefix_with_store(
     store: Arc<dyn BlockingObjectStore>,
     prefix: &str,
@@ -1130,12 +1133,17 @@ fn rekey_prefix_wrapped(
         None => new_key.clone(),
     };
     let ps = canonical_prefix_slash(prefix, true)?;
-    let existing_chunk_pages = store
-        .get_object(&format!("{ps}manifest.json"))
-        .ok()
-        .and_then(|o| serde_json::from_slice::<SnapshotManifest>(&o.body).ok())
-        .map(|m| m.chunk_pages)
-        .filter(|&cp| cp > 0);
+    let before = read_manifest(store.as_ref(), &ps)?;
+    let takes_own_key = |own: bool| match own && wrapped_dek.is_none() {
+        true => Err(VfsError::S3(S3Error::Config(format!(
+            "'{prefix}' has a key of its own, and `rekey` without --envelope can't replace that yet. Nothing was changed. \
+             To change the main key, use `litebucket rekey --envelope` with the same two keys. But not if this is a \
+             backup that a replicator writes (`litebucket replicate`): start that one under a new name, with the new key"
+        )))),
+        false => Ok(()),
+    };
+    takes_own_key(before.as_ref().is_some_and(|m| m.wrapped_dek.is_some()))?;
+    let existing_chunk_pages = before.map(|m| m.chunk_pages).filter(|&cp| cp > 0);
     let mut opts = S3VfsOptions::new(prefix);
     opts.encryption_key = Some(reader_key);
     opts.allow_plaintext_read = migrating_from_plaintext;
@@ -1144,6 +1152,8 @@ fn rekey_prefix_wrapped(
         opts.snapshot_chunk_pages = cp;
     }
     let db = S3SqliteDb::open_with_store(Arc::clone(&store), opts)?;
+    // A `rekey --envelope` that was killed can have left it in a commit only.
+    takes_own_key(db.has_own_key())?;
     let what = format!("'{prefix}'");
     let (prev_txid, check) = check_integrity_at_one_txid(&db, &what)?;
     if check != "ok" {
@@ -1184,7 +1194,9 @@ fn rekey_prefix_wrapped(
                     manifest.keep_from(&cur);
                 }
                 let body = serde_json::to_vec(&manifest).unwrap();
-                if store.put_if_match(&mkey, body, &existing.etag).is_ok() {
+                if restore_base::keep(store.as_ref(), &mkey, &existing).is_ok()
+                    && store.put_if_match(&mkey, body, &existing.etag).is_ok()
+                {
                     if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
                         release_retired_branch_pins(
                             store.as_ref(),
@@ -2470,6 +2482,7 @@ pub fn rekey_envelope_with_store(
                     let dek = current_kek
                         .unwrap_dek(cur_wd, prefix)
                         .map_err(|e| VfsError::Ltx(crate::ltx::LtxError::Crypto(e)))?;
+                    can_be_read(&store, prefix, &current_kek)?;
                     let next_wd = new_kek
                         .wrap_dek(&dek, prefix, new_kek_id.clone())
                         .map_err(|e| VfsError::Ltx(crate::ltx::LtxError::Crypto(e)))?;
@@ -2545,6 +2558,28 @@ pub fn rekey_envelope_with_store(
         }
     }
     Err(VfsError::Fenced)
+}
+
+/// Whether the newest state is under the database's own key. It isn't after an interrupted `rekey` without `--envelope` by an
+/// older version, or if a replicator has gone on after `rekey --envelope`. To wrap only the own key anew would then lock out
+/// everybody.
+fn can_be_read(store: &Arc<dyn BlockingObjectStore>, prefix: &str, kek: &EncryptionKey) -> Result<(), VfsError> {
+    let mut opts = S3VfsOptions::new(prefix);
+    opts.encryption_key = Some(kek.clone());
+    let read = S3SqliteDb::open_with_store(Arc::clone(store), opts)
+        .and_then(|db| Ok(db.conn().query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?));
+    let Err(e) = read else { return Ok(()) };
+    if matches!(&e, VfsError::S3(e) if e.is_retryable()) {
+        return Err(e);
+    }
+    let commits = store.list_prefix(&format!("{}ltx/", canonical_prefix_slash(prefix, true)?))?;
+    let newest = commits.iter().filter_map(|commit| parse_txid_from_key_pub(&commit.key)).max().unwrap_or(0);
+    Err(VfsError::S3(S3Error::Config(format!(
+        "'{prefix}' can't be read with its own key ({e}), so nothing was changed. That happens if a `rekey` without \
+         --envelope was interrupted, or if a replicator (`litebucket replicate`) went on after `rekey --envelope`. This \
+         gets everything back, with both keys set: `litebucket pull --prefix {prefix} --txid {newest} -o <file>`. Then \
+         use that file under a new name: `litebucket push` it, or start the replicator with it"
+    ))))
 }
 
 /// Update or clear (`ttl_secs = None`) the wall-clock TTL on a branch's `manifest.json` via
