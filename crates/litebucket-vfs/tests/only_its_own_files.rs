@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use litebucket_cas::*;
-use litebucket_vfs::ltx::{LTX_HEADER_SIZE, LtxHeader};
+use litebucket_vfs::ltx::{LTX_FLAG_INCREMENTAL, LTX_HEADER_SIZE, LtxHeader, decode_ltx_pages_with_key, encode_ltx};
 use litebucket_vfs::{
     EncryptionKey, LogicalMergeOptions, OverlayOptions, OverlaySession, S3SqliteDb, ShredReport, S3VfsOptions, SnapshotManifest, VfsError, WalReplicator, WalReplicatorConfig,
     branch_sqlite_prefix_with_store_ttl, clone_sqlite_prefix_with_store, diff_prefixes_with_store,
@@ -487,6 +487,105 @@ fn an_app_that_began_on_top_of_another_one_stops() {
     }
     missing(open_error(&b, |o| o.pin_txid = Some(10)));
     assert!(*b.objects.lock() == before);
+}
+
+/// The same commit, as v0.8.3 or older would have written it: without the flag that says that `a` was read without the ones below.
+fn as_an_older_version_writes(commit: &[u8]) -> Vec<u8> {
+    let mut commit = commit.to_vec();
+    let flags = u32::from_be_bytes(commit[4..8].try_into().unwrap()) & 0b1111;
+    commit[4..8].copy_from_slice(&flags.to_be_bytes());
+    let checksum = crc::Crc::<u64>::new(&crc::CRC_64_XZ).checksum(&commit[..56]);
+    commit[56..64].copy_from_slice(&checksum.to_be_bytes());
+    commit
+}
+
+/// As if v0.8.3 or older had written everything that is there.
+fn all_from_an_older_version(b: &Arc<Bucket>) {
+    for (key, (body, _)) in b.objects.lock().iter_mut().filter(|(key, _)| key.ends_with(".ltx")) {
+        assert!(key.contains("/ltx/") || key.contains("/snapshots/"));
+        *body = as_an_older_version_writes(body).into();
+    }
+}
+
+/// Up to v0.8.3, an app that opened `a` saw the pages of `a/ltx/b` on top of its own. This is what it wrote then.
+fn an_older_version_writes(b: &Arc<Bucket>, sql: &str) {
+    let what_it_saw = Arc::new(Bucket::default());
+    let (mut pages, mut size, mut last) = (BTreeMap::new(), 0, 0);
+    for folder in ["a/ltx/", "a/ltx/b/ltx/"] {
+        for file in b.list_prefix(folder).unwrap().iter().filter(|o| !o.key[folder.len()..].contains('/')) {
+            let (header, of_this_one) = decode_ltx_pages_with_key(&b.get_object(&file.key).unwrap().body, None).unwrap();
+            pages.extend(of_this_one);
+            (size, last) = (header.commit_pages, last.max(header.max_txid));
+        }
+    }
+    pages.retain(|page, _| *page <= size);
+    what_it_saw.put(&format!("a/ltx/{last:016x}.ltx"), encode_ltx(LTX_FLAG_INCREMENTAL, 4096, size, 1, last, 0, &pages).unwrap());
+    open(&what_it_saw, "a").conn().execute_batch(sql).unwrap();
+    let key = format!("a/ltx/{:016x}.ltx", last + 1);
+    let commit = what_it_saw.get_object(&key).unwrap().body;
+    b.put_if_none_match(&key, as_an_older_version_writes(&commit)).unwrap();
+}
+
+fn insert(who: &str, from: u32, count: u32) -> String {
+    format!(
+        "WITH RECURSIVE n(x) AS (VALUES({from}) UNION ALL SELECT x + 1 FROM n WHERE x < {}) \
+         INSERT INTO t SELECT printf('{who} %04d', x), hex(zeroblob(150)) FROM n;",
+        from + count - 1
+    )
+}
+
+/// `a` and `a/ltx/b` with one commit each, and then one more in `a`. No number is missing, so the commits don't tell.
+fn two_that_an_older_version_has_mixed(index: &str) -> Arc<Bucket> {
+    let b = Arc::new(Bucket::default());
+    let tables = format!("CREATE TABLE t (id TEXT, v TEXT); {index}");
+    for (name, count) in [("a", 40), ("a/ltx/b", 200)] {
+        open(&b, name).conn().execute_batch(&format!("BEGIN; {tables} {} COMMIT;", insert(name, 1, count))).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    all_from_an_older_version(&b);
+    an_older_version_writes(&b, &insert("a", 41, 20));
+    b
+}
+
+const INDEX: &str = "CREATE INDEX i ON t(id);";
+
+fn names_in(conn: &rusqlite::Connection) -> Vec<String> {
+    conn.prepare("SELECT id FROM t ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// Both have as many commits. Up to v0.8.3, the rows of the wrong one were in `a`, and it still was a sound database. Read without the
+/// other one's pages, it is damaged, and an app must not go on writing to that.
+#[test]
+fn a_mix_without_a_gap_stops() {
+    let b = two_that_an_older_version_has_mixed(INDEX);
+    let before = b.objects.lock().clone();
+    let way_back = [
+        "'a/ltx/b', which lies in a folder of 'a'",
+        "https://github.com/cole-robertson/litebucket/releases/tag/v0.8.0",
+        "`litebucket pull --prefix 'a' --txid 1 -o before.sqlite3`",
+        "Delete the rows of 'a/ltx/b' from before.sqlite3",
+        "`litebucket push --prefix 'a' --force before.sqlite3`",
+    ];
+    let file = local_file();
+    let newest = |txid| pull_sqlite_file_with_store_opts(b.clone(), "a", &file, txid, None);
+    says(&refused(&b, "a"), &way_back);
+    says(&refused(&b, "a"), &way_back);
+    says(&verify_prefix_streaming_with_store(b.clone(), "a", None, None).expect_err("damaged").to_string(), &way_back);
+    says(&newest(None).expect_err("damaged").to_string(), &way_back);
+    says(&newest(Some(2)).unwrap().integrity_check, &way_back);
+    let copy = branch_sqlite_prefix_with_store_ttl(b.clone(), "a", "copy", None, false, None, None, true, None);
+    says(&copy.expect_err("a branch of a damaged one").to_string(), &way_back);
+    says(&clone_sqlite_prefix_with_store(b.clone(), "a", "copy", None, None, false, None).expect_err("a clone of a damaged one").to_string(), &way_back);
+    assert!(*b.objects.lock() == before);
+
+    // What it says works, and then nobody asks again.
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(newest(Some(1)).unwrap().integrity_check, "ok");
+    assert_eq!(names_in(&rusqlite::Connection::open(&file).unwrap()).len(), 40);
+    push_sqlite_file_with_store(b.clone(), "a", &file, true).unwrap();
+    assert_eq!(names_in(open(&b, "a").conn()).len(), 40);
+    assert_eq!(names_in(open(&b, "a/ltx/b").conn()).len(), 200);
+    std::fs::remove_file(file).unwrap();
 }
 
 fn open_error(b: &Arc<Bucket>, change: impl Fn(&mut S3VfsOptions)) -> VfsError {
