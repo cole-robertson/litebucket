@@ -4233,8 +4233,11 @@ impl DbInner {
             rollup_cfg,
         )?;
 
+        // Not if others were faster and it is a newer version: the pages in our memory are still of ours. If a page is gone, we
+        // load the newer one.
         if (gc.deleted_ltx_files > 0 || gc.rolled_up_ltx_files > 0)
             && !manifest.chunks.is_empty()
+            && snap_txid == self.current_txid
             && snap_txid > self.page_index.base_snapshot_txid()
         {
             let cp = if manifest.chunk_pages > 0 {
