@@ -248,7 +248,7 @@ litebucket replicate /data -- ./your-app
 
 # Run an app in Cloud VFS mode with fenced lease handoff (sets DATABASE_URL=litebucket://<prefix>)
 # A local file next to it needs file: and ?vfs=unix: ATTACH 'file:/data/import.db?vfs=unix' AS x, VACUUM INTO 'file:/data/copy.db?vfs=unix'.
-# With v0.8.3 and older, never leave them out: ATTACH '/data/import.db' opens your production database there, and a DELETE empties it.
+# With v0.8.1 and older, never leave them out: ATTACH '/data/import.db' opens your production database there, and a DELETE empties it.
 # More: https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md
 litebucket run -- ./your-app
 
@@ -348,7 +348,7 @@ litebucket shred --prefix app/db --yes
 
 **In a container without a volume,** don't stop anything yet. Make a fresh copy as in step 2, put its name into your settings instead of the old name, and deploy. The new container fetches the copy, and from then on that name is its live backup. **What the app has written between that command and the stop is lost.**
 
-**Without the `litebucket` program:** the Ruby gem and the Python and Node packages also replicate, but have no command for step 2. Install the program (newer than v0.8.3: up to that version, it ends with "unknown subcommand" and uploads nothing) with the line at the top of this section. It reads the same `LITEBUCKET_*` and `AWS_*` variables. Don't use the gem's `litebucket-replicate --db` for the copy: that always uploads to `<prefix>/production`, so it writes into your main backup.
+**Without the `litebucket` program:** the Ruby gem and the Python and Node packages also replicate, but have no command for step 2. Install the program (newer than v0.8.1: up to that version, it ends with "unknown subcommand" and uploads nothing) with the line at the top of this section. It reads the same `LITEBUCKET_*` and `AWS_*` variables. Don't use the gem's `litebucket-replicate --db` for the copy: that always uploads to `<prefix>/production`, so it writes into your main backup.
 
 ### A backup that stands still
 

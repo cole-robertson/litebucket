@@ -143,7 +143,7 @@ fn app() {
                 }
             }
         }
-        // Whoever wrote rows that way up to v0.8.3 has to find them again.
+        // Whoever wrote rows that way up to v0.8.1 has to find them again.
         "where the rows are" => {
             let db = open("file:app/own?vfs=litebucket&prefix=app/own");
             db.execute_batch(five).unwrap();
@@ -160,7 +160,7 @@ fn app() {
                 there.execute_batch("CREATE TABLE IF NOT EXISTS theirs (id)").unwrap();
                 refuses(&db, &format!("ATTACH '{name}' AS x"));
                 let why = last_error();
-                assert!(why.contains(&format!("Up to v0.8.3, that was the database {named:?} in the bucket.")), "{name}: {why}");
+                assert!(why.contains(&format!("Up to v0.8.1, that was the database {named:?} in the bucket.")), "{name}: {why}");
                 assert!(why.ends_with("/docs/ATTACH.md") && !why.contains("file:"), "no address that is put together: {why}");
             }
         }

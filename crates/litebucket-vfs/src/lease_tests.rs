@@ -151,7 +151,7 @@ fn a_renewal_begins_early_and_keeps_the_wish() {
     assert!(poll_write_lease(&inner).is_some(), "the next check has forgotten who waits");
 }
 
-/// Up to v0.8.3, each one that waits writes over the wishes of the others, so the file changes between any two requests.
+/// Up to v0.8.1, each one that waits writes over the wishes of the others, so the file changes between any two requests.
 #[test]
 fn a_renewal_gets_through_between_many_wishes() {
     let (store, _db, inner) = owner_with_a_waiting_commit();
@@ -352,7 +352,7 @@ fn a_wish_for_the_lease() {
         ("nobody has asked yet", lease(None, false, false), false, Some("me")),
         ("somebody has, so one wish is enough", lease(Some("other"), false, true), false, Some("other")),
         ("but they can be gone, so ours now and then", lease(Some("other"), false, true), true, Some("me")),
-        // Up to v0.8.3, nobody takes a lease that somebody wants back already.
+        // Up to v0.8.1, nobody takes a lease that somebody wants back already.
         ("an older version was just given it", lease(None, true, false), true, None),
         ("a newer version was, and takes its turn", lease(None, true, true), false, Some("me")),
     ];

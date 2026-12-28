@@ -495,7 +495,7 @@ fn an_app_that_began_on_top_of_another_one_stops() {
     assert!(*b.objects.lock() == before);
 }
 
-/// The same commit, as v0.8.3 or older would have written it: without the flag that says that `a` was read without the ones below.
+/// The same commit, as v0.8.1 or older would have written it: without the flag that says that `a` was read without the ones below.
 fn as_an_older_version_writes(commit: &[u8]) -> Vec<u8> {
     let mut commit = commit.to_vec();
     let flags = u32::from_be_bytes(commit[4..8].try_into().unwrap()) & 0b1111;
@@ -505,14 +505,14 @@ fn as_an_older_version_writes(commit: &[u8]) -> Vec<u8> {
     commit
 }
 
-/// As if v0.8.3 or older had written everything that is there.
+/// As if v0.8.1 or older had written everything that is there.
 fn all_from_an_older_version(b: &Arc<Bucket>) {
     for (body, _) in b.objects.lock().iter_mut().filter(|(key, _)| key.ends_with(".ltx")).map(|(_, object)| object) {
         *body = as_an_older_version_writes(body).into();
     }
 }
 
-/// Up to v0.8.3, an app that opened `a` also had the commits of `a/ltx/b` that came after its last compaction. This is what it wrote then.
+/// Up to v0.8.1, an app that opened `a` also had the commits of `a/ltx/b` that came after its last compaction. This is what it wrote then.
 fn an_older_version_writes(b: &Arc<Bucket>, sql: &str) {
     let file = local_file();
     std::fs::remove_file(&file).unwrap();
@@ -571,7 +571,7 @@ fn names_in(conn: &rusqlite::Connection) -> Vec<String> {
     conn.prepare("SELECT id FROM t ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
 }
 
-/// Both have as many commits. Up to v0.8.3, the rows of the wrong one were in `a`, and it still was a sound database. Read without the
+/// Both have as many commits. Up to v0.8.1, the rows of the wrong one were in `a`, and it still was a sound database. Read without the
 /// other one's pages, it is damaged, and an app must not go on writing to that.
 #[test]
 fn a_mix_without_a_gap_stops() {
@@ -966,7 +966,7 @@ fn a_large_one_on_top_of_another_one_stops_too() {
     assert!(asked.is_err_and(|e| e.to_string().contains("no commits for txid 1..=20")));
 }
 
-/// Up to v0.8.3, `replicate` gave the next commit of `a` a number after those of `a/ltx/b`. It still says OK, and nobody can restore
+/// Up to v0.8.1, `replicate` gave the next commit of `a` a number after those of `a/ltx/b`. It still says OK, and nobody can restore
 /// that. But it has the file, so it uploads it once more, as a version that needs no commit before it.
 #[test]
 fn replicate_repairs_its_own_backup() {
@@ -1486,7 +1486,7 @@ fn a_branch_knows_its_parent_by_any_name() {
     }
 }
 
-/// Up to v0.8.3, `branch` put the marker for `db-snapshots/prod` into `db-branches/`.
+/// Up to v0.8.1, `branch` put the marker for `db-snapshots/prod` into `db-branches/`.
 #[test]
 fn shred_finds_the_markers_that_v081_put_into_the_wrong_folder() {
     for (name, database_there, folder) in [

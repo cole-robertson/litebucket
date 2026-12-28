@@ -24,7 +24,7 @@ for (const [db, name] of [[local, 'local'], [app, 'the app']]) {
 for (const name of ['import.db', path.resolve('import.db'), 'file:import.db?vfs=litebucket']) {
   assert.throws(() => app.exec(\`ATTACH '\${name}' AS x\`), /unable to open database/, name);
 }
-assert.match(litebucket.lastError(), /Up to v0\\.8\\.3, that was the database "shop\\/primary"/);
+assert.match(litebucket.lastError(), /Up to v0\\.8\\.1, that was the database "shop\\/primary"/);
 app.exec(\`ATTACH 'file:\${path.resolve('import.db')}?vfs=unix' AS x; DELETE FROM x.t\`);
 assert.deepEqual([rows(app), rows(local)], [['the app'], []]);
 // The app's own database opens by any name.

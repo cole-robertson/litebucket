@@ -15,7 +15,7 @@ pub const LTX_FLAG_ENCRYPTED: u32 = 1 << 2;
 /// `SnapshotManifest` directly after the 64-byte header (protected by `payload_crc64`).
 pub const LTX_FLAG_CHUNK_COMMIT: u32 = 1 << 3;
 
-/// Whoever wrote this had read the database without those below its `ltx/`. Up to v0.8.3, nobody did that, and nobody looks at this.
+/// Whoever wrote this had read the database without those below its `ltx/`. Up to v0.8.1, nobody did that, and nobody looks at this.
 const LTX_FLAG_READ_APART: u32 = 1 << 4;
 
 const CRC64: Crc<u64> = Crc::<u64>::new(&CRC_64_XZ);
@@ -67,7 +67,7 @@ impl LtxHeader {
         self.commit_pages > 0 && self.page_count >= self.commit_pages
     }
 
-    /// v0.8.3 or older wrote this: pages of a database below can have been mixed in.
+    /// v0.8.1 or older wrote this: pages of a database below can have been mixed in.
     pub(crate) fn can_be_mixed(&self) -> bool {
         (self.flags & LTX_FLAG_READ_APART) == 0
     }

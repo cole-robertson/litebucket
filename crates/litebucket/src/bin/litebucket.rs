@@ -2338,7 +2338,7 @@ fn default_prefix(args: &[String]) -> Result<String, String> {
     resolve_prefix_from(args, |k| std::env::var(k).ok()).map_err(litebucket_vfs::nothing_was_done)
 }
 
-/// For `run` and `replicate`, which start an app, and for `forward` and `serve-metrics`, which stand in front of one. Up to v0.8.3, they
+/// For `run` and `replicate`, which start an app, and for `forward` and `serve-metrics`, which stand in front of one. Up to v0.8.1, they
 /// took the next name if `DATABASE_URL` couldn't be used. They still start, with exactly the same name: under another one there is no
 /// backup and no lease.
 fn prefix_for_an_app(args: &[String]) -> String {

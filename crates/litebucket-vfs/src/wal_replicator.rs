@@ -92,7 +92,7 @@ struct PersistedWalPosition {
     /// Older releases went on with SQLite's page numbers after a restore, also where the bucket counts in other pages.
     #[serde(default)]
     counts_our_pages: bool,
-    /// Which file this is about, see [`which_file`]. Up to v0.8.3, a position didn't say that. Then it counts as the same one.
+    /// Which file this is about, see [`which_file`]. Up to v0.8.1, a position didn't say that. Then it counts as the same one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file: Option<(u64, u64)>,
     /// The same for its `-wal`, if there was one.
@@ -2690,7 +2690,7 @@ impl WalReplicator {
         })
     }
 
-    /// Up to v0.8.3, `replicate` took the commits of a database below its `ltx/` for its own and went on counting after them. In the
+    /// Up to v0.8.1, `replicate` took the commits of a database below its `ltx/` for its own and went on counting after them. In the
     /// bucket that looks like a database with the rows of both, so nobody can restore it. We have the right file: it is uploaded
     /// once more, as a version that needs no commit before it. That takes a manifest.
     fn begin_anew(&mut self, unusable: u64) -> Result<WalSyncReport, VfsError> {

@@ -1090,7 +1090,7 @@ fn an_upload_that_outlasts_the_lease_while_four_processes_wait() {
     an_upload_hangs_while("an upload that outlasts the lease while four processes wait", &world, old, waiting);
 }
 
-/// Up to v0.8.3, each one that waits writes over the others' wishes every time.
+/// Up to v0.8.1, each one that waits writes over the others' wishes every time.
 #[test]
 fn a_wish_comes_in_between_at_every_renewal() {
     let (world, old, new) = deploy(slow_lease());
