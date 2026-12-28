@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
-# `shred_tenant!` and `tenant_exists?` mean the customer whose database `tenanted_database_uri` opens, and nobody else. Each
-# test opens the databases by that address first. Needs `node`, for the in-memory S3 server.
+# `shred_tenant!`, `tenant_exists?` and the middleware that forwards writes mean the customer whose database
+# `tenanted_database_uri` opens, and nobody else. Most tests open the databases by that address first. Needs `node`, for the in-memory S3 server.
 
 require "minitest/autorun"
 require "net/http"
@@ -173,6 +173,51 @@ class TenantsTest < Minitest::Test
     assert_raises(LiteBucket::TenantNotFoundError) { LiteBucket.shred_tenant!("Acme") }
     LiteBucket.shred_tenant!("Acme", template: template)
     assert_equal [false, true], %w[Acme acme].map { |name| LiteBucket.tenant_exists?(name, template: "app/{tenant}/db") }
+  end
+
+  # `WriteForwardingMiddleware`: a server that gets a write from another one uploads the customer's commit before it answers.
+  def test_a_forwarded_write_is_uploaded_before_the_answer
+    names = ["Acme", "acme", "shop.example.com"]
+    names.each { |name| create(name) }
+    uri = LiteBucket.tenanted_database_uri(per_tenant_key: false, flush_ms: 0) # nothing is uploaded by itself
+    open = names.to_h { |name| [name, SQLite3::Database.new(format(uri, tenant: name), flags: FLAGS)] }
+    commits = -> { names.to_h { |name| [name, files("tenants/#{name}/main/").grep(%r{/ltx/})] } }
+    app = lambda do |env|
+      before = commits.call
+      open.fetch(env["tenant"]).execute("INSERT INTO who VALUES ('new')")
+      assert_equal before, commits.call, "it was uploaded by itself"
+      [200, {}, []]
+    end
+    middleware = LiteBucket::WriteForwardingMiddleware.new(app, tenant_resolver: ->(env) { env["tenant"] }, forward_secret: "secret")
+    forwarded = middleware.send(:forward_loop_token)
+    names.each do |name|
+      before = commits.call
+      middleware.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/", "tenant" => name, "HTTP_X_LITEBUCKET_FORWARDED" => forwarded)
+      after = commits.call
+      assert_equal [name], names.reject { |other| before[other] == after[other] }
+    end
+  ensure
+    open&.each_value(&:close)
+  end
+
+  def test_a_write_goes_to_the_server_that_writes_this_customers_database
+    asked = []
+    replaced = %i[write_owner_addr effective_txid].to_h { |name| [name, LiteBucket.method(name)] }
+    LiteBucket.define_singleton_method(:write_owner_addr) { |prefix = nil| asked << prefix && nil }
+    LiteBucket.define_singleton_method(:effective_txid) { |_ = nil| 42 }
+    middleware = LiteBucket::WriteForwardingMiddleware.new(
+      ->(_) { [200, {}, []] }, prefix: "central", tenant_resolver: ->(env) { env["tenant"] }, forward_secret: "secret", ryw_cookie: true
+    )
+    cookies = ["Acme", "acme", "shop.example.com", "Müller", nil, ""].map do |name|
+      _, headers, = middleware.call("REQUEST_METHOD" => "POST", "PATH_INFO" => "/", "tenant" => name)
+      headers["set-cookie"]&.[](/@([^;]+)/, 1)
+    end
+    databases = ["tenants/Acme/main", "tenants/acme/main", "tenants/shop.example.com/main", "tenants/Müller/main", "central", "central"]
+    assert_equal databases, asked
+    # A cookie can't have every name. Then there is none, and the next page may show the write half a second later.
+    assert_equal databases.map { |name| name if name.ascii_only? }, cookies
+  ensure
+    replaced&.each { |name, original| LiteBucket.define_singleton_method(name, original) }
   end
 
   private

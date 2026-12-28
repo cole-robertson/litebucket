@@ -166,15 +166,12 @@ module LiteBucket
 
     private
 
+    # The customer's name goes in as it is, as in `tenanted_database_uri`: `Acme` and `acme` are two customers.
     def resolve_target_prefix(env)
-      if @tenant_resolver
-        raw_tid = @tenant_resolver.call(env)
-        if raw_tid && !raw_tid.to_s.empty?
-          clean = LiteBucket.sanitize_tenant_id(raw_tid)
-          return @prefix_template.gsub("%{tenant}", clean)
-        end
-      end
-      @prefix
+      tenant = @tenant_resolver&.call(env)
+      return @prefix if tenant.to_s.empty?
+
+      LiteBucket.send(:render_tenant_prefix, @prefix_template, tenant)
     end
 
     def resolve_owner_url(env, target_prefix)
@@ -320,6 +317,8 @@ module LiteBucket
     def append_txid_cookie(headers, txid, prefix, secure: false)
       return if txid.nil? || txid <= 0
       return if txid_cookie_key.nil? && !allow_unsigned_cluster_tokens?
+      # Without its database, the cookie would make pages of others wait.
+      return unless prefix.to_s.empty? || safe_cookie_prefix?(prefix.to_s.gsub(%r{\A/+|/+\z}, ""))
 
       cookie_str = sign_txid_cookie(txid, prefix, secure: secure)
       existing_key = headers.keys.find { |k| k.to_s.downcase == "set-cookie" } || "set-cookie"
