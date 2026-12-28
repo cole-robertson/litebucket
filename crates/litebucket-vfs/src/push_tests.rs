@@ -1105,7 +1105,8 @@ fn a_running_app_goes_on_with_what_somebody_else_has_put_there() {
         ("an app with the main key", &|b| {
             let db = app(&Client::new(b), App { own_key: false, ..STRICT }).unwrap();
             db.conn().execute_batch(&format!("{TABLE}; INSERT INTO t VALUES (1, 'theirs', x'00')")).unwrap();
-            assert!(b.keys("p/manifest.json").is_empty());
+            // Up to v0.8.2, it left none.
+            dy(b).delete_object("p/manifest.json").unwrap();
             vec![(1, "theirs".into(), vec![0])]
         }),
     ];
@@ -1160,14 +1161,59 @@ fn leave_an_empty_manifest(b: &Arc<Bucket>, f: &Files) {
     assert_eq!(b.keys("p/"), ["p/manifest.json"]);
 }
 
-/// A commit is encrypted before the key is saved. In between, another connection of the app can read again and give the
-/// key up. Then the commit must not go up any more. `false` if that moment was over too soon, and nothing was tested.
-fn the_key_goes_during_a_commit(f: &Files, large: bool) -> bool {
+/// What an app with a key of its own leaves when it dies between its two requests.
+fn leave_an_own_key(b: &Arc<Bucket>) {
+    let db = app(&Client::new(b), STRICT).unwrap();
+    first_write(&db).unwrap();
+    drop(db);
+    for commit in b.keys("p/ltx/") {
+        dy(b).delete_object(&commit).unwrap();
+    }
+}
+
+/// A running app with the main key looks for news. Whether it finds a commit or only a first step: another app's own key comes along.
+#[test]
+fn a_look_for_news_brings_the_key() {
+    for with_commit in [true, false] {
+        let b = Arc::new(Bucket::default());
+        let db = app(&Client::new(&b), App { own_key: false, ..STRICT }).unwrap();
+        if with_commit {
+            first_write(&app(&Client::new(&b), STRICT).unwrap()).unwrap();
+        } else {
+            leave_an_own_key(&b);
+        }
+        let mut g = db.state.inner.lock();
+        g.catch_up_inner_opts(true).unwrap();
+        assert!(g.manifest_wrapped_dek.is_some() && !g.has_open_key(), "with a commit: {with_commit}");
+    }
+}
+
+/// `rekey` wraps the key of a database anew, and another connection of the app loads that while a commit is on its way. It goes on.
+#[test]
+fn a_commit_goes_on_after_the_key_was_wrapped_anew() {
+    let own_key = || {
+        let db = app(&Client::new(&Arc::new(Bucket::default())), STRICT).unwrap();
+        first_write(&db).unwrap();
+        db
+    };
+    let (db, another) = (own_key(), own_key());
+    let used = db.state.inner.lock().manifest_wrapped_dek.clone();
+    db.state.inner.lock().manifest_wrapped_dek = another.state.inner.lock().manifest_wrapped_dek.clone();
+    settle_first_key(&db.state.inner, Some(used)).unwrap();
+}
+
+/// A commit is encrypted before the bucket says which key the database has. In between, another connection of the app can read
+/// again and take the key that is there. Then the commit must not go up any more. `false` if that moment was over too soon, and
+/// nothing was tested.
+fn the_key_goes_during_a_commit(f: &Files, own_key: bool, large: bool) -> bool {
     let b = Arc::new(Bucket::default());
     let who = Client::new(&b);
-    let db = app(&who, STRICT).unwrap();
+    let db = app(&who, App { own_key, ..STRICT }).unwrap();
     let writer = db.open_pooled_conn().unwrap();
-    leave_an_empty_manifest(&b, f);
+    match own_key {
+        true => leave_an_empty_manifest(&b, f),
+        false => leave_an_own_key(&b),
+    }
     let inner = Arc::clone(&db.state.inner);
     let mut has_written = false;
     let mut load_it_again = || {
@@ -1178,10 +1224,10 @@ fn the_key_goes_during_a_commit(f: &Files, large: bool) -> bool {
             true => who.asked.lock().iter().any(|a| a.contains("/snapshots/")),
             false => has_written && g.dirty_pages.is_empty(),
         };
-        let in_time = encrypted && g.has_unsaved_key();
+        let in_time = encrypted && g.has_open_key();
         if in_time {
             g.load_initial_index().unwrap();
-            assert!(!g.has_unsaved_key());
+            assert!(!g.has_open_key());
         }
         in_time
     };
@@ -1196,7 +1242,7 @@ fn the_key_goes_during_a_commit(f: &Files, large: bool) -> bool {
         in_time.then(|| commit.join().unwrap())
     });
     let Some(first) = first else { return false };
-    let when = format!("large {large}, the commit {first:?}");
+    let when = format!("own key {own_key}, large {large}, the commit {first:?}");
     let there = found(&b, &when);
     assert_eq!(there.is_some_and(|t| t.1), first.is_ok(), "{when}");
     first.expect_err(&when);
@@ -1208,9 +1254,9 @@ fn the_key_goes_during_a_commit(f: &Files, large: bool) -> bool {
 #[test]
 fn a_commit_with_a_key_that_was_given_up_is_refused() {
     let f = Files::new();
-    for large in [false, true] {
-        let in_time = (0..100).any(|_| the_key_goes_during_a_commit(&f, large));
-        assert!(in_time, "large {large}: never in time");
+    for (own_key, large) in [(true, false), (true, true), (false, false), (false, true)] {
+        let in_time = (0..5_000).any(|_| the_key_goes_during_a_commit(&f, own_key, large));
+        assert!(in_time, "own key {own_key}, large {large}: never in time");
     }
 }
 
