@@ -12003,6 +12003,14 @@ fn run_background_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
                         Ok(None) => has_gap = true,
                         Err(_) => return,
                     }
+                } else if !has_gap && inner.lock().fenced {
+                    // A snapshot can still be newer: a slow writer deletes its own file if it finds no proof in there that it
+                    // counts, and v0.8.0 writes none.
+                    match s3.get_object(&manifest_key).map(|obj| serde_json::from_slice::<SnapshotManifest>(&obj.body)) {
+                        Ok(Ok(manifest)) => has_gap = manifest.snapshot_txid > base_txid,
+                        Err(S3Error::NotFound(_)) => {}
+                        Ok(Err(_)) | Err(_) => return,
+                    }
                 }
             }
             if has_gap || !items.is_empty() {

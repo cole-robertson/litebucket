@@ -694,15 +694,52 @@ fn reads_go_on_while_it_looks() {
     }
 }
 
-/// A new branch has no commits of its own, so its list is empty. That is no sign that somebody has written and cleaned up:
-/// a cleanup always leaves the last commit there.
+/// Somebody else's commit is only in the snapshot, because its file is gone: v0.8.0 compacts it, and its writer, which has
+/// got no answer yet, finds no proof in there and deletes it. The list then looks as if nobody had written. Whoever
+/// believed it would say OK to each small commit, and lose it.
+#[test]
+fn a_snapshot_can_be_newer_than_the_list() {
+    for (auto, interval) in [(true, Some(0)), (true, Some(20)), (true, Some(1_000)), (false, None)] {
+        let what = format!("automatic refresh {auto}, every {interval:?} ms");
+        let case = Case::with(Cause::Outage, without_the_lease(auto, interval));
+        let c = case.db.open_pooled_conn().unwrap();
+        c.busy_timeout(Duration::ZERO).unwrap();
+        case.spoil();
+        c.execute_batch("INSERT INTO t VALUES (2, 'refused')").unwrap_err();
+        case.bucket.down.store(false, SeqCst);
+        let rival = S3SqliteDb::open_with_store(case.bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+        rival.conn().execute_batch("INSERT INTO t VALUES (9, 'theirs')").unwrap();
+        rival.compact().unwrap();
+        let file = case.bucket.list_prefix(&format!("{PREFIX}/ltx/")).unwrap().pop().unwrap().key;
+        assert!(file.ends_with(&format!("{:016x}.ltx", rival.current_txid())), "{file}");
+        case.bucket.delete_object(&file).unwrap();
+        drop(rival);
+        let mut said_ok = Vec::new();
+        let since = std::time::Instant::now();
+        while said_ok.len() < 5 {
+            assert!(since.elapsed() < Duration::from_secs(5), "{what}: OK only for {said_ok:?}");
+            let id = 10 + said_ok.len() as i64;
+            if c.execute("INSERT OR REPLACE INTO t VALUES (?1, 'small')", [id]).is_ok() {
+                said_ok.push(id);
+                case.db.flush().unwrap_or_else(|e| panic!("{what}: row {id} had said OK: {e}"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // (`verify_ltx_chain` complains about the file that is gone.)
+        let cold = S3SqliteDb::open_with_store(case.bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+        assert_eq!(ids(cold.conn()), [1, 9, 10, 11, 12, 13, 14], "{what}");
+        let check: String = cold.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(check, "ok", "{what}");
+    }
+}
+
+/// A new branch has no commits of its own, so its list is empty, and its snapshot isn't newer than what the app has.
 #[test]
 fn a_new_branch_writes_again_too() {
     for interval in [0, 100] {
         let case = Case::with(Cause::Outage, |o| o.retain_txids = 0);
         case.db.compact_and_gc().unwrap();
         let commits = |prefix: &str| case.bucket.list_prefix(&format!("{prefix}/ltx/")).unwrap().len();
-        assert_ne!(commits(PREFIX), 0, "after a cleanup that keeps as little as it can");
         let name = format!("{PREFIX}-branch");
         branch_sqlite_prefix_with_store_keys(case.bucket.clone(), PREFIX, &name, None, false, None, None, true).unwrap();
         assert_eq!(commits(&name), 0);
