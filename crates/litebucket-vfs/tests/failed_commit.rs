@@ -638,6 +638,171 @@ fn an_autocommit_statement_can_simply_run_again() {
     }
 }
 
+const ALL_PAGE_SIZES: [u32; 8] = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
+
+/// SQLite's cache lets go of a page that is lost, and reads the old one again. If `ROLLBACK TO` writes that one back, it's the same as in the
+/// database, but the change from before the savepoint is gone. The app reads the whole table in between, or changes all of it.
+#[test]
+fn a_lost_page_that_is_read_again_does_not_count_as_put_back() {
+    let one = |page_size: u32, cause: Cause, cache: i32, between: [&str; 2]| {
+        let case = Case::new(cause).with_pages_of(page_size);
+        let c = case.db.conn();
+        // SQLite's own cache has 2 MB. The table is larger than that, or than the small one.
+        let rows = if cache == -2000 { 3_500 } else { 900 };
+        let fill = format!("WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) INSERT INTO t SELECT i, printf('%01000d', i) FROM n");
+        c.execute_batch(&fill).unwrap();
+        case.db.flush().unwrap();
+        c.execute_batch(&format!("PRAGMA cache_size = {cache}")).unwrap();
+        if cause == Cause::Backpressure {
+            c.execute_batch("INSERT INTO u VALUES (99)").unwrap(); // staged, and not flushed
+        }
+        c.execute_batch("BEGIN; UPDATE t SET v = 'mine' WHERE id = 700; SAVEPOINT a").unwrap();
+        case.spoil();
+        c.execute_batch("COMMIT").unwrap_err();
+        let _ = between.map(|sql| c.execute_batch(sql));
+        let _ = c.execute_batch("ROLLBACK TO a");
+        let said_ok = c.execute_batch("COMMIT").is_ok();
+        if !c.is_autocommit() {
+            c.execute_batch("ROLLBACK").unwrap();
+        }
+        case.recover();
+        let cold = S3SqliteDb::open_with_store(case.bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+        let there: String = cold.conn().query_row("SELECT v FROM t WHERE id = 700", [], |r| r.get(0)).unwrap();
+        (said_ok && there != "mine").then(|| format!("{cause:?}, pages of {page_size}, cache_size {cache}, {:.6}", between[0]))
+    };
+    let reads = ["SELECT sum(length(v)) FROM t", "UPDATE t SET v = 'later' WHERE id = 701"];
+    let changes = ["UPDATE t SET v = v || 'later' WHERE id <> 700", "SELECT 1"];
+    let wrong: Vec<String> = std::thread::scope(|scope| {
+        let runs = ALL_PAGE_SIZES.map(|page_size| {
+            scope.spawn(move || {
+                let cases = CAUSES.into_iter().flat_map(|c| [8, -64, -2000].map(|n| (c, n)));
+                cases.flat_map(|(cause, cache)| [reads, changes].map(|between| one(page_size, cause, cache, between))).flatten().collect::<Vec<_>>()
+            })
+        });
+        runs.into_iter().flat_map(|run| run.join().unwrap()).collect()
+    });
+    assert!(wrong.is_empty(), "said OK, and the first change is lost:\n{}", wrong.join("\n"));
+}
+
+/// SQLite's page is larger than ours. After `ROLLBACK TO`, everything is put back, and then the app changes something in the second half of a page.
+/// SQLite writes the page again, and its first half is as in the database. That proves nothing about the rest, and this change can't be saved.
+#[test]
+fn a_larger_page_is_only_put_back_if_all_of_it_is() {
+    let mut wrong = Vec::new();
+    for (cause, page_size) in CAUSES.into_iter().flat_map(|c| [8192, 16384, 32768, 65536].map(|p| (c, p))) {
+        let case = Case::new(cause).with_pages_of(page_size);
+        let c = case.db.conn();
+        // The first rows of a page are at its end. With the same length, nothing else on it changes.
+        c.execute_batch("INSERT INTO t VALUES (2, 'aaaa'), (3, 'aaaa')").unwrap();
+        case.db.flush().unwrap();
+        case.begin(c, "BEGIN; SAVEPOINT a; CREATE TABLE lost (x)");
+        case.spoil();
+        c.execute_batch("COMMIT").unwrap_err();
+        c.execute_batch("ROLLBACK TO a; UPDATE t SET v = 'more' WHERE id = 3").unwrap();
+        let said_ok = c.execute_batch("COMMIT").is_ok();
+        if !c.is_autocommit() {
+            c.execute_batch("ROLLBACK").unwrap();
+        }
+        case.recover();
+        let cold = S3SqliteDb::open_with_store(case.bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+        let there: String = cold.conn().query_row("SELECT v FROM t WHERE id = 3", [], |r| r.get(0)).unwrap();
+        if said_ok && there != "more" {
+            wrong.push(format!("{cause:?}, pages of {page_size}"));
+        }
+    }
+    assert!(wrong.is_empty(), "said OK, and the change is lost:\n{}", wrong.join("\n"));
+}
+
+/// The upload buffer is full, and the app takes everything back with `ROLLBACK TO`. Its COMMIT is right to say OK. With exclusive locking, the
+/// connection keeps its lock after that, and has to be able to write once there is room again.
+#[test]
+fn after_rolling_back_to_the_first_savepoint_the_connection_writes_again() {
+    let mut wrong = Vec::new();
+    for (locking, page_size) in ["NORMAL", "EXCLUSIVE"].into_iter().flat_map(|l| ALL_PAGE_SIZES.map(|p| (l, p))) {
+        let what = format!("{locking}, pages of {page_size}");
+        let case = Case::new(Cause::Backpressure).with_pages_of(page_size);
+        let c = case.db.conn();
+        pragma(c, "locking_mode", locking);
+        case.begin(c, "BEGIN; SAVEPOINT a; INSERT INTO u VALUES (5)");
+        c.execute_batch("COMMIT").unwrap_err();
+        c.execute_batch("ROLLBACK TO a; COMMIT").unwrap_or_else(|e| panic!("{what}: {e}"));
+        case.recover();
+        for id in 10..13 {
+            let said_ok = c.execute("INSERT INTO t VALUES (?1, 'later')", [id]);
+            case.db.flush().unwrap();
+            if said_ok.is_err() || !case.in_bucket().contains(&id) {
+                wrong.push(format!("{what}: row {id} {said_ok:?}, in the bucket {:?}", case.in_bucket()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same, but another server has committed, and that version is loaded while the connection keeps its lock. What it has in its cache is the old
+/// state. So its next COMMIT has to be refused, or it would take the other server's commit back.
+#[test]
+fn after_rolling_back_over_a_newer_version_the_next_commit_is_refused() {
+    let mut wrong = Vec::new();
+    for (batched, page_size) in [false, true].into_iter().flat_map(|b| ALL_PAGE_SIZES.map(|p| (b, p))) {
+        for loads in ["nothing", "PRAGMA litebucket_catch_up", "another connection"] {
+            let what = format!("batched {batched}, pages of {page_size}, {loads}");
+            let case = Case::with(Cause::Rival, |o| if batched { uploads_itself(o) }).with_pages_of(page_size);
+            let (c, second) = (case.db.open_pooled_conn().unwrap(), case.db.open_pooled_conn().unwrap());
+            c.busy_timeout(Duration::from_millis(50)).unwrap();
+            second.busy_timeout(Duration::from_millis(50)).unwrap();
+            pragma(&c, "locking_mode", "EXCLUSIVE");
+            c.execute_batch("BEGIN; SAVEPOINT a; INSERT INTO u VALUES (5)").unwrap();
+            case.spoil();
+            c.execute_batch("COMMIT").unwrap_err();
+            let _ = match loads {
+                "nothing" => Ok(()),
+                "another connection" => second.execute_batch("PRAGMA litebucket_catch_up"),
+                catch_up => c.execute_batch(catch_up),
+            };
+            let _ = c.execute_batch("ROLLBACK TO a; COMMIT");
+            if !c.is_autocommit() {
+                c.execute_batch("ROLLBACK").unwrap();
+            }
+            let next = c.execute_batch("INSERT INTO t VALUES (3, 'on the old state')");
+            let cold = S3SqliteDb::open_with_store(case.bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+            let rival: i64 = cold.conn().query_row("SELECT count(*) FROM sqlite_schema WHERE name = 'rival'", [], |r| r.get(0)).unwrap();
+            if next.is_ok() || rival != 1 || case.in_bucket() != [1] {
+                wrong.push(format!("{what}: {next:?}, the other server's table is there: {}, rows {:?}", rival == 1, case.in_bucket()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Nothing fails here. VACUUM has made pages of another size, and with exclusive locking the connection never reads page 1 again. Its next COMMIT
+/// is over two databases, so it is one, whatever the counter in page 1 says.
+#[test]
+fn a_commit_over_two_databases_after_a_vacuum_to_another_page_size() {
+    let mut wrong = Vec::new();
+    for (mode, locking) in [SyncMode::Strict, SyncMode::Batched].into_iter().flat_map(|m| ["NORMAL", "EXCLUSIVE"].map(|l| (m, l))) {
+        for (from, to) in ALL_PAGE_SIZES.into_iter().flat_map(|a| [512, 4096, 8192, 65536].map(|b| (a, b))).filter(|(a, b)| a != b) {
+            let what = format!("{mode:?} {locking}, from {from} to {to}");
+            let new = |size| Case::with(Cause::Outage, |o| if mode == SyncMode::Batched { uploads_itself(o) }).with_pages_of(size);
+            let (main, other) = (new(from), new(4096));
+            let c = main.db.conn();
+            c.execute("ATTACH ?1 AS other", [other.db.conn().path().unwrap()]).unwrap();
+            pragma(c, "locking_mode", locking);
+            c.execute_batch(&format!("PRAGMA main.page_size = {to}; VACUUM")).unwrap();
+            for id in 2..5 {
+                let said_ok = c.execute_batch(&format!("BEGIN; INSERT INTO main.t VALUES ({id}, 'x'); INSERT INTO other.t VALUES ({id}, 'x'); COMMIT")).is_ok();
+                if !c.is_autocommit() {
+                    c.execute_batch("ROLLBACK").unwrap();
+                }
+                let there = [&main, &other].map(|case| case.in_bucket().contains(&id));
+                if there != [said_ok; 2] {
+                    wrong.push(format!("{what}: row {id} said OK {said_ok}, in the bucket {there:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// SQLite uses a super-journal here, and its rollback takes another path through the pager.
 #[test]
 fn a_retried_commit_across_databases_fails_too() {

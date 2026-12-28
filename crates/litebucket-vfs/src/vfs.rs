@@ -16349,6 +16349,13 @@ unsafe extern "C" fn main_read(
         let mut g = state.inner.lock();
         g.last_activity_at = Instant::now();
         let is_writer = g.writer_owner == Some(file_id);
+        // SQLite's own copy of a lost page is gone, and it goes on with the old one. If it writes that one back, it proves nothing.
+        if g.failed_sync_in_txn && is_writer && !is_header_version_probe {
+            let read = i_ofst as u64..i_ofst as u64 + i_amt as u64;
+            if g.lost_pages.range(read).next().is_some() {
+                g.lost_pages.insert(u64::MAX); // nobody writes there, so it stays until the transaction ends
+            }
+        }
         // SQLite begins with the version, or with all of page 1 if its cache is empty, and doesn't read them again later.
         if i_ofst != 0 && !is_header_version_probe && g.left_behind.contains(&file_id) {
             set_last_vfs_error("a newer version was loaded in the middle of this transaction: run it again");
@@ -16776,7 +16783,9 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         }
         // They only say something about this `xSync`.
         let (rolls_back, takes_back_what_is_saved) = (std::mem::take(&mut f.since_the_size).is_a_rollback(), std::mem::take(&mut f.waits_for_phase_two));
-        let with_others = std::mem::take(&mut f.has_super_journal) && ONLY_OURS.get() != Some(true);
+        // Then it is a commit, see `SQLITE_FCNTL_SYNC`.
+        let has_super_journal = std::mem::take(&mut f.has_super_journal);
+        let with_others = has_super_journal && ONLY_OURS.get() != Some(true);
         let (page1, pages, look) = {
             let mut g = state.inner.lock();
             f.synced_after_failure = g.failed_sync_in_txn;
@@ -16810,6 +16819,7 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
             }
             // (After a failed commit nothing is buffered, so nothing can be told from it.)
             let rollback = !g.failed_sync_in_txn
+                && !has_super_journal
                 && !f.page1_wal
                 && match page1 {
                     // Or the page 1 from before the last commit: SQLite can take back a saved part once more before it reads. Its cache is empty
@@ -17195,9 +17205,12 @@ unsafe extern "C" fn main_file_control(
             }
             return ffi::SQLITE_OK;
         }
+        if op == ffi::SQLITE_FCNTL_SYNC {
+            // With a super-journal it is a commit, and SQLite ignores what phase two says. It names it only there, not in a rollback. If the name
+            // is refused, below, no `xSync` follows, so this counts anew each time.
+            f.has_super_journal = !p_arg.is_null();
+        }
         if op == ffi::SQLITE_FCNTL_SYNC && !p_arg.is_null() && !f.state.is_null() {
-            // With a super-journal it is a commit, and SQLite ignores what phase two says.
-            f.has_super_journal = true;
             let failed = unsafe { &*f.state }.inner.lock().failed_sync_in_txn;
             if failed && PART_IS_SAVED.get() {
                 set_last_vfs_error(HALF_IS_SAVED);
@@ -17218,7 +17231,13 @@ unsafe extern "C" fn main_file_control(
                 return ffi::SQLITE_IOERR_FSYNC;
             }
             // `ROLLBACK TO` the first savepoint, and then its RELEASE. SQLite's page 1 has a new counter.
+            let was_current = g.writer_base_reset_gen == Some(g.pager_reset_gen);
             g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
+            if was_current && g.writer_owner == Some(file as usize) {
+                // With exclusive locking, it keeps its lock and never reads page 1 again. Everything else is as in the database, unless a newer
+                // version has been loaded meanwhile.
+                g.writer_base_reset_gen = Some(g.pager_reset_gen);
+            }
         }
         if op == ffi::SQLITE_FCNTL_SIZE_HINT || op == ffi::SQLITE_FCNTL_SYNC {
             return ffi::SQLITE_OK;
@@ -27461,6 +27480,22 @@ mod tests {
         drop(held);
         assert!(!libc::WIFSIGNALED(status), "the child waited for the parent's lock");
         assert_eq!(libc::WEXITSTATUS(status), 0, "the child was not refused");
+    }
+
+    /// SQLite names a super-journal only in the first phase of a COMMIT. If we refuse it there, no `xSync` follows, and the next one can be the end
+    /// of a rollback.
+    #[test]
+    fn a_super_journal_that_was_refused_does_not_count_for_the_next_sync() {
+        let db = open_no_wal(&Arc::new(MemStore::default()), SyncMode::Strict);
+        db.conn().execute_batch("CREATE TABLE t (v)").unwrap();
+        let file = main_file(db.conn()).unwrap().0 as *mut S3MainFile;
+        let mut name = *b"super-journal\0";
+        // SAFETY: the connection is open, and nobody else uses its file.
+        let says = |name: *mut c_void| unsafe { (main_file_control(file.cast(), ffi::SQLITE_FCNTL_SYNC, name), (*file).has_super_journal) };
+        db.state.inner.lock().failed_sync_in_txn = true;
+        assert_eq!(says(name.as_mut_ptr().cast()), (ffi::SQLITE_IOERR_FSYNC, true));
+        db.state.inner.lock().failed_sync_in_txn = false;
+        assert_eq!(says(ptr::null_mut()), (ffi::SQLITE_OK, false));
     }
 
     const WAL: &str = "PRAGMA journal_mode = WAL";
