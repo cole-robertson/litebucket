@@ -307,7 +307,9 @@ enum InBranches {
     Nothing,
     /// The pin of a branch that is gone.
     DeadPin,
-    /// The pin of a branch that isn't.
+    /// The same, and by now somebody has a small database with its name.
+    PinOfAnother,
+    /// The pin of a branch that still reads pieces.
     Pin,
     /// A pin that nobody can read.
     UnreadablePin,
@@ -324,7 +326,7 @@ fn a_branch_that_fails_spares_the_databases_below_its_name() {
     use InBranches::*;
     // Copies: of a small database, and of a point in time. The last one copies nothing.
     for (compacted, at) in [(false, None), (false, Some(2)), (true, Some(2)), (true, None)] {
-        for in_branches in [Nothing, DeadPin, Pin, UnreadablePin, Database, SmallDatabase] {
+        for in_branches in [Nothing, DeadPin, PinOfAnother, Pin, UnreadablePin, Database, SmallDatabase] {
             let what = format!("compacted {compacted}, at {at:?}, {in_branches:?}");
             let b = small_db(None);
             if compacted {
@@ -339,23 +341,27 @@ fn a_branch_that_fails_spares_the_databases_below_its_name() {
                         try_open(&b, "app/preview/branches/pr-3", None).unwrap().compact_and_gc().unwrap();
                     }
                 }
-                DeadPin | Pin => {
-                    let pin = br#"{"branch_prefix":"app/child","manifest_txid":1,"pinned_keys":[],"created_at_ms":0}"#;
-                    b.put(PIN, Bytes::from_static(pin));
+                DeadPin | PinOfAnother | Pin => {
+                    let piece = format!("{BR}/snapshots/c00000000-0000000000000001-0123456789ab.ltx");
+                    b.put(PIN, format!(r#"{{"branch_prefix":"app/child","manifest_txid":1,"pinned_keys":["{piece}"],"created_at_ms":0}}"#).into());
                 }
                 UnreadablePin => {
                     b.put(PIN, Bytes::from_static(b"half a pin"));
                 }
             }
-            if in_branches == Pin {
+            if matches!(in_branches, PinOfAnother | Pin) {
                 b.put("app/child/ltx/0000000000000001.ltx", Bytes::from_static(b"a commit"));
+            }
+            if in_branches == Pin {
+                let manifest = format!(r#"{{"snapshot_txid":1,"page_size":4096,"commit_pages":1,"updated_at_ms":0,"parent_prefixes":["{BR}"]}}"#);
+                b.put("app/child/manifest.json", manifest.into());
             }
             let mut had = others(&b);
             *b.refuse.lock() = Some(format!("{BR}/manifest.json"));
             branch_sqlite_prefix_with_store_ttl(b.clone(), MAIN, BR, at, false, None, None, true, Some(60))
                 .expect_err("the manifest can't be written");
             let copies = !compacted || at.is_some();
-            if copies && in_branches == DeadPin {
+            if copies && matches!(in_branches, DeadPin | PinOfAnother) {
                 had.remove(PIN);
             }
             let now = others(&b);

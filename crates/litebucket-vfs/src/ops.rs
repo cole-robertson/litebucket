@@ -796,7 +796,11 @@ pub fn clone_sqlite_prefix_with_store_keys(
         let mut tail_objs: Vec<(u64, String)> = Vec::new();
         let mut tail_compatible = !src_manifest.chunks.is_empty() && uniform_encryption;
         if tail_compatible {
-            let src_ltx = list_own_files(store.as_ref(), &format!("{src_ps}ltx/"))?;
+            let folder = format!("{src_ps}ltx/");
+            let (src_ltx, others) = own_files_and_others(&folder, store.list_prefix(&folder)?)?;
+            if !others.is_empty() {
+                refuse_a_mix(&store, from_prefix, &src_encryption_key)?;
+            }
             for obj in src_ltx {
                 if let Some(t) = parse_txid_from_key_pub(&obj.key)
                     && t >= src_manifest.snapshot_txid
@@ -1800,19 +1804,19 @@ pub(crate) fn escape_prom_label(s: &str) -> String {
 }
 
 /// The branch behind a marker, and the database it still needs. `chunk` and `parent` say which chunks and which parents count.
-/// `None`: nothing reads this marker any more. Whatever can't be read counts as needed, without a name if it is the marker.
+/// `None`: nothing reads this marker any more. Whatever can't be read counts as needed: without a name if it is the marker, and
+/// without a database if it is the manifest of whoever has that name now.
 fn who_needs(
     store: &Arc<dyn BlockingObjectStore>,
     marker: &str,
     chunk: impl Fn(&str) -> bool,
     parent: impl Fn(&str) -> bool,
-) -> Option<(String, String)> {
+) -> Option<(String, Option<String>)> {
     let pin = store.get_object(marker).ok().and_then(|o| serde_json::from_slice::<BranchPinRecord>(&o.body).ok());
     let Some(pin) = pin.filter(|pin| !pin.branch_prefix.trim_matches('/').is_empty()) else {
         return Some(Default::default());
     };
     let name = name_in_bucket(&pin.branch_prefix).trim_matches('/').to_string();
-    let owner = marker.rsplit_once("/branches/").map_or("", |(owner, _)| owner);
     let needs = match store.get_object(&format!("{name}/manifest.json")) {
         Ok(manifest) => match serde_json::from_slice::<SnapshotManifest>(&manifest.body) {
             Ok(m) => {
@@ -1820,15 +1824,17 @@ fn who_needs(
                 let read = m.chunks.iter().map(|c| &c.key).find(|key| chunk(key));
                 // A marker without chunks only helps to merge the child. Nothing it reads is here.
                 let parents = m.parent_prefixes.iter().filter(|_| !pin.pinned_keys.is_empty());
-                read.and_then(|key| database_of(key)).or(parents.map(String::as_str).find(|p| parent(p.trim_matches('/')))).map(str::to_string)
+                let needs = read.and_then(|key| database_of(key)).or(parents.map(String::as_str).find(|p| parent(p.trim_matches('/'))))?;
+                Some(needs.trim_matches('/').to_string())
             }
-            Err(_) => Some(owner.into()),
+            Err(_) => None,
         },
-        // Without a manifest, there must be nothing else either.
-        Err(S3Error::NotFound(_)) if store.list_prefix(&format!("{name}/")).is_ok_and(|files| files.is_empty()) => None,
-        Err(_) => Some(owner.into()),
+        // Only a manifest can say that a database reads pieces of another one. Without it, the branch is gone, and files under its
+        // name belong to a small new database, or to one below.
+        Err(S3Error::NotFound(_)) => return None,
+        Err(_) => None,
     };
-    needs.map(|needs| (name, needs.trim_matches('/').to_string()))
+    Some((name, needs))
 }
 
 /// The markers directly in this folder. It can be called `db-branches/`, too.
@@ -1838,7 +1844,8 @@ fn markers_in(folder: &str, files: Vec<ListedObject>) -> Result<Vec<ListedObject
 
 /// The branches that still read pieces of `ps`, and which pieces, if an older version has put their marker into a wrong folder:
 /// see [`misplaced_folder`](crate::vfs::overlay::publish::misplaced_folder). Nobody may delete one there. The folder can belong
-/// to another database, as `prod/branches/` does for `prod/snapshots/x`, and the marker can hold pieces of more than one.
+/// to another database, as `prod/branches/` does for `prod/snapshots/x`, and the marker can hold pieces of more than one. Without a
+/// name: a branch that is just being made.
 pub(crate) fn held_from_elsewhere(store: &Arc<dyn BlockingObjectStore>, ps: &str) -> Result<BTreeMap<String, Vec<String>>, VfsError> {
     let mut held: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let Some(folder) = crate::vfs::overlay::publish::misplaced_folder(ps) else { return Ok(held) };
@@ -1850,10 +1857,14 @@ pub(crate) fn held_from_elsewhere(store: &Arc<dyn BlockingObjectStore>, ps: &str
             Err(S3Error::NotFound(_)) => continue,
             Err(e) => return Err(e.into()),
         };
+        // `branch` writes the marker before the manifest, and an older version may be just between the two.
+        let is_new = pin.created_at_ms > Utc::now().timestamp_millis() - 3_600_000;
         let keys: Vec<_> = pin.pinned_keys.into_iter().filter(|key| ours(key)).collect();
-        if !keys.is_empty()
-            && let Some((branch, _)) = who_needs(store, &marker.key, &BTreeMap::new(), ours, |parent| parent == ps.trim_end_matches('/'))
-        {
+        if keys.is_empty() {
+            continue;
+        }
+        let branch = who_needs(store, &marker.key, ours, |parent| parent == ps.trim_end_matches('/')).map(|(branch, _)| branch);
+        if let Some(branch) = branch.or(is_new.then(String::new)) {
             held.entry(branch).or_default().extend(keys);
         }
     }
@@ -1888,9 +1899,11 @@ fn ensure_no_active_child_branch_pins(
             }
         }
     }
-    for branch in held_from_elsewhere(store, ps)?.into_keys().filter(|branch| !names.contains(branch)).collect::<Vec<_>>() {
-        alive += 1;
-        names.push(branch);
+    for branch in held_from_elsewhere(store, ps)?.into_keys() {
+        if !branch.is_empty() && !names.contains(&branch) {
+            alive += 1;
+            names.push(branch);
+        }
     }
     if alive > 0 {
         let detail = if names.is_empty() {
@@ -1942,30 +1955,38 @@ fn ensure_no_branch_elsewhere_needs(
     let goes = |name: &str| format!("{name}/").starts_with(ps);
     let chunk_goes = |key: &str| database_of(key).is_some_and(|owner| owner.starts_with(ps));
     // A branch can have more than one marker.
-    let (mut needed, mut retired) = (BTreeSet::new(), Vec::new());
+    let (mut needed, mut unclear, mut retired) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
     for marker in markers.union(&misplaced) {
-        let needs = match who_needs(store, marker, chunk_goes, goes) {
-            Some((name, _)) if name.is_empty() => Some(format!("nobody can read whose '{marker}' is")),
-            Some((name, needs)) if !goes(&name) => Some(format!("'{name}' needs '{needs}'")),
-            _ => None,
-        };
-        match needs {
-            Some(needs) => {
-                needed.insert(needs);
+        match who_needs(store, marker, chunk_goes, goes) {
+            Some((name, _)) if name.is_empty() => unclear.insert(format!("'{marker}'")),
+            Some((name, Some(needs))) if !goes(&name) => needed.insert(format!("'{name}' needs '{needs}'")),
+            Some((name, None)) if !goes(&name) => unclear.insert(format!("'{name}/manifest.json'")),
+            _ if misplaced.contains(marker) || marker.starts_with(ps) => continue,
+            _ => {
+                retired.push(marker.clone());
+                continue;
             }
-            None if misplaced.contains(marker) || marker.starts_with(ps) => {}
-            None => retired.push(marker.clone()),
-        }
+        };
     }
-    if needed.is_empty() {
+    if needed.is_empty() && unclear.is_empty() {
         return Ok(retired);
     }
-    let (count, some) = (needed.len(), needed.into_iter().take(4).collect::<Vec<_>>().join(", "));
-    let more = if count > 4 { format!(", and {} more", count - 4) } else { String::new() };
-    Err(VfsError::S3(S3Error::Config(format!(
-        "nothing was deleted. {count} branch(es) elsewhere still need what is in '{display_prefix}': {some}{more}. To keep a \
-         branch, copy it first: `litebucket clone --from <branch> --to <new name>`. Then shred the branch, and after that '{display_prefix}'"
-    ))))
+    let first = |found: BTreeSet<String>| {
+        let more = if found.len() > 4 { format!(", and {} more", found.len() - 4) } else { String::new() };
+        (found.len(), found.into_iter().take(4).collect::<Vec<_>>().join(", ") + &more)
+    };
+    let mut why = "nothing was deleted".to_string();
+    if let (count @ 1.., some) = first(needed) {
+        why += &format!(
+            ". {count} branch(es) elsewhere still need what is in '{display_prefix}': {some}. To keep a branch, copy it first: \
+             `litebucket clone --from <branch> --to <new name>`. Then shred the branch, and after that '{display_prefix}'"
+        );
+    }
+    // The name of a branch that is gone can belong to somebody else by now. So here, nobody is told to shred anything.
+    if let (1.., some) = first(unclear) {
+        why += &format!(". Nobody can say whether a branch still needs what is in '{display_prefix}', because these can't be read: {some}");
+    }
+    Err(VfsError::S3(S3Error::Config(why)))
 }
 
 /// Release any parent `branches/{hash}.json` pin markers held by `branch_ps` before overwriting
@@ -2187,7 +2208,11 @@ fn try_branch(
             && uniform_encryption
             && parent_prefixes.len() <= MAX_VIRTUAL_BRANCH_ANCESTORS;
         if can_virtual {
-            let src_ltx = list_own_files(store.as_ref(), &format!("{src_ps}ltx/"))?;
+            let folder = format!("{src_ps}ltx/");
+            let (src_ltx, others) = own_files_and_others(&folder, store.list_prefix(&folder)?)?;
+            if !others.is_empty() {
+                refuse_a_mix(store, from_prefix, &src_encryption_key)?;
+            }
             for obj in src_ltx {
                 if let Some(t) = parse_txid_from_key_pub(&obj.key)
                     && t > src_manifest.snapshot_txid
@@ -2565,9 +2590,21 @@ pub(crate) fn list_own_files_after(
 }
 
 fn own_files(folder: &str, files: Vec<ListedObject>) -> Result<Vec<ListedObject>, S3Error> {
+    own_files_and_others(folder, files).map(|(own, _)| own)
+}
+
+pub(crate) fn own_files_and_others(folder: &str, files: Vec<ListedObject>) -> Result<(Vec<ListedObject>, Vec<ListedObject>), S3Error> {
     let folder = name_in_bucket(folder);
     let owner = database_of(&folder);
-    keep_files(&folder, files, |name| database_of(name) == owner)
+    let files = keep_files(&folder, files, |_| true)?;
+    Ok(files.into_iter().partition(|file| database_of(&name_in_bucket(&file.key)) == owner))
+}
+
+/// For whoever copies `prefix` without opening it: opening refuses what v0.8.3 or older has mixed with a database below.
+fn refuse_a_mix(store: &Arc<dyn BlockingObjectStore>, prefix: &str, key: &Option<EncryptionKey>) -> Result<(), VfsError> {
+    let mut opts = S3VfsOptions::new(prefix);
+    opts.encryption_key = key.clone();
+    S3SqliteDb::open_with_store(Arc::clone(store), opts).map(drop)
 }
 
 /// The files in a listing of `folder` whose name `wanted` takes. A file from somewhere else is an error: otherwise a listing

@@ -30,6 +30,8 @@ struct Bucket {
     unlistable: Mutex<Option<String>>,
     /// The next write to this gets no answer and doesn't arrive.
     lost: Mutex<Option<String>>,
+    /// What the bucket has right after the next listing of `a/ltx/`.
+    after_list: Mutex<Option<BTreeMap<String, (Bytes, String)>>>,
 }
 
 impl Bucket {
@@ -88,9 +90,13 @@ impl BlockingObjectStore for Bucket {
         if self.unlistable.lock().as_deref() == Some(prefix) {
             return Err(S3Error::Status { status: 403, key: prefix.into(), body: "AccessDenied".into() });
         }
-        let objects = self.objects.lock();
+        let mut objects = self.objects.lock();
         let found = objects.iter().filter(|(k, _)| k.starts_with(prefix));
-        Ok(found.map(|(k, (b, e))| ListedObject { key: k.clone(), size: b.len() as u64, etag: e.clone() }).collect())
+        let found = found.map(|(k, (b, e))| ListedObject { key: k.clone(), size: b.len() as u64, etag: e.clone() }).collect();
+        if let Some(later) = self.after_list.lock().take_if(|_| prefix == "a/ltx/") {
+            *objects = later;
+        }
+        Ok(found)
     }
     fn metrics_snapshot(&self) -> S3MetricsSnapshot {
         S3Metrics::default().snapshot()
@@ -501,26 +507,33 @@ fn as_an_older_version_writes(commit: &[u8]) -> Vec<u8> {
 
 /// As if v0.8.3 or older had written everything that is there.
 fn all_from_an_older_version(b: &Arc<Bucket>) {
-    for (key, (body, _)) in b.objects.lock().iter_mut().filter(|(key, _)| key.ends_with(".ltx")) {
-        assert!(key.contains("/ltx/") || key.contains("/snapshots/"));
+    for (body, _) in b.objects.lock().iter_mut().filter(|(key, _)| key.ends_with(".ltx")).map(|(_, object)| object) {
         *body = as_an_older_version_writes(body).into();
     }
 }
 
-/// Up to v0.8.3, an app that opened `a` saw the pages of `a/ltx/b` on top of its own. This is what it wrote then.
+/// Up to v0.8.3, an app that opened `a` also had the commits of `a/ltx/b` that came after its last compaction. This is what it wrote then.
 fn an_older_version_writes(b: &Arc<Bucket>, sql: &str) {
-    let what_it_saw = Arc::new(Bucket::default());
-    let (mut pages, mut size, mut last) = (BTreeMap::new(), 0, 0);
-    for folder in ["a/ltx/", "a/ltx/b/ltx/"] {
-        for file in b.list_prefix(folder).unwrap().iter().filter(|o| !o.key[folder.len()..].contains('/')) {
-            let (header, of_this_one) = decode_ltx_pages_with_key(&b.get_object(&file.key).unwrap().body, None).unwrap();
-            pages.extend(of_this_one);
+    let file = local_file();
+    std::fs::remove_file(&file).unwrap();
+    let head = inspect_prefix_with_store(b.clone(), "a").unwrap().head_txid;
+    let own = pull_sqlite_file_with_store_opts(b.clone(), "a", &file, Some(head), None).unwrap();
+    let mut pages: BTreeMap<u32, Vec<u8>> = (1..).zip(std::fs::read(&file).unwrap().chunks(4096).map(<[u8]>::to_vec)).collect();
+    std::fs::remove_file(&file).unwrap();
+    let compacted = b.get_object("a/manifest.json").map_or(0, |m| serde_json::from_slice::<SnapshotManifest>(&m.body).unwrap().snapshot_txid);
+    let (mut size, mut last) = (own.commit_pages, own.txid);
+    for file in b.list_prefix("a/ltx/b/ltx/").unwrap() {
+        let (header, theirs) = decode_ltx_pages_with_key(&b.get_object(&file.key).unwrap().body, None).unwrap();
+        assert!(!theirs.is_empty(), "a commit in pieces, and no older version takes those for its own");
+        if header.max_txid > compacted {
+            pages.extend(theirs);
             (size, last) = (header.commit_pages, last.max(header.max_txid));
         }
     }
     pages.retain(|page, _| *page <= size);
+    let what_it_saw = Arc::new(Bucket::default());
     what_it_saw.put(&format!("a/ltx/{last:016x}.ltx"), encode_ltx(LTX_FLAG_INCREMENTAL, 4096, size, 1, last, 0, &pages).unwrap());
-    open(&what_it_saw, "a").conn().execute_batch(sql).unwrap();
+    in_one_piece(&what_it_saw, "a").conn().execute_batch(sql).unwrap();
     let key = format!("a/ltx/{:016x}.ltx", last + 1);
     let commit = what_it_saw.get_object(&key).unwrap().body;
     b.put_if_none_match(&key, as_an_older_version_writes(&commit)).unwrap();
@@ -534,16 +547,21 @@ fn insert(who: &str, from: u32, count: u32) -> String {
     )
 }
 
+/// A commit that is larger than a piece brings pieces and a manifest of its own.
+fn in_one_piece(b: &Arc<Bucket>, prefix: &str) -> S3SqliteDb {
+    open_with(b, prefix, |o| o.snapshot_chunk_pages = 4096)
+}
+
 /// `a` and `a/ltx/b` with one commit each, and then one more in `a`. No number is missing, so the commits don't tell.
-fn two_that_an_older_version_has_mixed(index: &str) -> Arc<Bucket> {
+fn two_that_an_older_version_has_mixed(index: &str, rows: [u32; 3]) -> Arc<Bucket> {
     let b = Arc::new(Bucket::default());
     let tables = format!("CREATE TABLE t (id TEXT, v TEXT); {index}");
-    for (name, count) in [("a", 40), ("a/ltx/b", 200)] {
-        open(&b, name).conn().execute_batch(&format!("BEGIN; {tables} {} COMMIT;", insert(name, 1, count))).unwrap();
+    for (name, count) in [("a", rows[0]), ("a/ltx/b", rows[1])] {
+        in_one_piece(&b, name).conn().execute_batch(&format!("BEGIN; {tables} {} COMMIT;", insert(name, 1, count))).unwrap();
         std::thread::sleep(Duration::from_millis(5));
     }
     all_from_an_older_version(&b);
-    an_older_version_writes(&b, &insert("a", 41, 20));
+    an_older_version_writes(&b, &insert("a", rows[0] + 1, rows[2]));
     b
 }
 
@@ -557,7 +575,7 @@ fn names_in(conn: &rusqlite::Connection) -> Vec<String> {
 /// other one's pages, it is damaged, and an app must not go on writing to that.
 #[test]
 fn a_mix_without_a_gap_stops() {
-    let b = two_that_an_older_version_has_mixed(INDEX);
+    let b = two_that_an_older_version_has_mixed(INDEX, [40, 200, 20]);
     let before = b.objects.lock().clone();
     let way_back = [
         "'a/ltx/b', which lies in a folder of 'a'",
@@ -586,6 +604,258 @@ fn a_mix_without_a_gap_stops() {
     assert_eq!(names_in(open(&b, "a").conn()).len(), 40);
     assert_eq!(names_in(open(&b, "a/ltx/b").conn()).len(), 200);
     std::fs::remove_file(file).unwrap();
+}
+
+/// `branch` and `clone` copy most databases without opening them. The copy has nothing below it any more, so nobody could tell.
+#[test]
+fn a_mix_is_not_copied_without_a_word() {
+    let b = Arc::new(Bucket::default());
+    database(&b, "a", 3, 1);
+    std::thread::sleep(Duration::from_millis(5));
+    let head = inspect_prefix_with_store(b.clone(), "a").unwrap().head_txid;
+    let other = in_one_piece(&b, "a/ltx/b");
+    other.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+    while other.current_txid() < head {
+        let more = "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 100) INSERT INTO t(v) SELECT hex(randomblob(1500)) FROM n";
+        other.conn().execute(more, []).unwrap();
+    }
+    drop(other);
+    all_from_an_older_version(&b);
+    let copies: [Does<Result<(), VfsError>>; 2] = [
+        ("branch", &|b| branch_sqlite_prefix_with_store_ttl(b.clone(), "a", "copy", None, false, None, None, true, None).map(|r| assert!(r.virtual_branch))),
+        ("clone", &|b| clone_sqlite_prefix_with_store(b.clone(), "a", "copy", None, None, false, None).map(|r| assert!(r.zero_copy))),
+    ];
+    for (how, copy) in copies {
+        copy(&fork(&b)).unwrap_or_else(|e| panic!("{how} of a healthy one: {e}"));
+    }
+    an_older_version_writes(&b, "INSERT INTO t VALUES ((SELECT max(id) + 1 FROM t), 'mine')");
+    let before = b.objects.lock().clone();
+    for (how, copy) in copies {
+        let why = copy(&b).expect_err(how).to_string();
+        says(&why, &["'a/ltx/b', which lies in a folder of 'a'", &format!("`litebucket pull --prefix 'a' --txid {head} -o before.sqlite3`")]);
+        assert!(*b.objects.lock() == before, "{how}");
+    }
+}
+
+/// The same commit, written at another time.
+fn move_in_time(b: &Arc<Bucket>, folder: &str, ms: i64) {
+    for (_, (body, _)) in b.objects.lock().iter_mut().filter(|(key, _)| key.starts_with(folder) && !key[folder.len()..].contains('/')) {
+        let when = LtxHeader::decode(body).unwrap().timestamp_ms + ms;
+        let mut moved = body.to_vec();
+        moved[32..40].copy_from_slice(&when.to_be_bytes());
+        *body = as_an_older_version_writes(&moved).into();
+    }
+}
+
+/// Whoever wasn't there yet hasn't been mixed in. The clocks of two servers differ, so an hour doesn't count.
+#[test]
+fn only_what_was_there_before_can_be_mixed_in() {
+    const HOUR: i64 = 3_600_000;
+    let b = two_that_an_older_version_has_mixed(INDEX, [40, 200, 20]);
+    for (later_by, blamed) in [(HOUR / 2, true), (2 * HOUR, false)] {
+        let b = fork(&b);
+        move_in_time(&b, "a/ltx/b/ltx/", later_by);
+        assert_eq!(S3SqliteDb::open_with_store(b.clone(), S3VfsOptions::new("a")).is_err(), blamed, "{later_by} ms");
+        // Its first commits are gone, so nobody knows since when it has been there.
+        let first = b.objects.lock().remove("a/ltx/b/ltx/0000000000000001.ltx").unwrap().0;
+        let (header, pages) = decode_ltx_pages_with_key(&first, None).unwrap();
+        let commit = encode_ltx(LTX_FLAG_INCREMENTAL, 4096, header.commit_pages, 7, 7, header.timestamp_ms, &pages.into_iter().collect()).unwrap();
+        b.put("a/ltx/b/ltx/0000000000000007.ltx", commit);
+        assert!(S3SqliteDb::open_with_store(b.clone(), S3VfsOptions::new("a")).is_err(), "{later_by} ms");
+    }
+}
+
+/// Whatever lies below: it must not keep `a` from being opened. After a compaction, all that is left of `a/ltx/b` can be pieces and what
+/// an app reads first when it starts. A file can be damaged, or a cleanup deletes it at that moment.
+#[test]
+fn what_lies_below_never_keeps_a_from_being_opened() {
+    let whole = Arc::new(Bucket::default());
+    database(&whole, "a", 3, 1);
+    database(&whole, "a/ltx/b", 3, 1);
+    whole.put("a/ltx/b/snapshots/boot-0000000000000004.lbp", b"no commit".to_vec());
+    all_from_an_older_version(&whole);
+    let mine = rows(&whole, "a");
+    let first = |b: &Arc<Bucket>| b.objects.lock().keys().find(|key| key.starts_with("a/ltx/b/ltx/")).unwrap().clone();
+    let states: [Does<()>; 5] = [
+        ("everything", &|_| ()),
+        ("only pieces", &|b| b.objects.lock().retain(|key, _| !key.starts_with("a/ltx/b/ltx/"))),
+        ("only a pack", &|b| b.objects.lock().retain(|key, _| !key.starts_with("a/ltx/b/") || key.ends_with(".lbp"))),
+        ("a damaged commit", &|b| drop(b.put(&first(b), b"half a commit".to_vec()))),
+        ("one that is just being deleted", &|b| {
+            let mut without = b.objects.lock().clone();
+            without.remove(&first(b));
+            *b.after_list.lock() = Some(without);
+        }),
+    ];
+    for (what, change) in states {
+        for one_by_one in [false, true] {
+            let b = Arc::new(Bucket { objects: Mutex::new(whole.objects.lock().clone()), one_by_one, ..Default::default() });
+            change(&b);
+            assert!(rows(&b, "a") == mine, "{what}");
+        }
+    }
+}
+
+/// The last commit from before the other one was there, not only the first one.
+#[test]
+fn the_way_back_is_as_short_as_it_can_be() {
+    let b = Arc::new(Bucket::default());
+    let write = |name: &str, sql: &str| {
+        in_one_piece(&b, name).conn().execute_batch(&format!("BEGIN; {sql} COMMIT;")).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let table = format!("CREATE TABLE t (id TEXT, v TEXT); {INDEX}");
+    write("a", &(table.clone() + &insert("a", 1, 40)));
+    write("a", &insert("a", 41, 10));
+    write("a", &insert("a", 51, 10));
+    write("a/ltx/b", &(table + &insert("b", 1, 200)));
+    write("a/ltx/b", &insert("b", 201, 10));
+    all_from_an_older_version(&b);
+    an_older_version_writes(&b, &insert("a", 61, 20));
+    says(&refused(&b, "a"), &["`litebucket pull --prefix 'a' --txid 3 -o before.sqlite3`"]);
+    // The clock of the other server was behind, so the text names a commit that is mixed, too. Then `pull` names one before that.
+    let late = fork(&b);
+    move_in_time(&late, "a/ltx/b/ltx/", 60_000);
+    an_older_version_writes(&late, &insert("a", 81, 1));
+    says(&refused(&late, "a"), &["`litebucket pull --prefix 'a' --txid 4 -o before.sqlite3`"]);
+    let file = local_file();
+    std::fs::remove_file(&file).unwrap();
+    let mixed = pull_sqlite_file_with_store_opts(late, "a", &file, Some(4), None).unwrap().integrity_check;
+    says(&mixed, &["`litebucket pull --prefix 'a' --txid 3 -o before.sqlite3`"]);
+    std::fs::remove_file(file).unwrap();
+    let file = local_file();
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(pull_sqlite_file_with_store_opts(b.clone(), "a", &file, Some(3), None).unwrap().integrity_check, "ok");
+    assert_eq!(names_in(&rusqlite::Connection::open(&file).unwrap()).len(), 60);
+    std::fs::remove_file(file).unwrap();
+}
+
+/// If there is more than one below, the first one of them counts. And before a gap, there can be a mix, too: 1 is the last commit from
+/// before `a/ltx/b`, 2 is mixed, and then the older version has gone on counting after the others.
+#[test]
+fn the_state_from_before_the_gap_can_be_a_mix() {
+    let b = two_that_an_older_version_has_mixed(INDEX, [40, 200, 20]);
+    let one_more = format!("CREATE TABLE t (id TEXT, v TEXT); {INDEX} {}", insert("c", 1, 3));
+    in_one_piece(&b, "a/ltx/a").conn().execute_batch(&one_more).unwrap();
+    all_from_an_older_version(&b);
+    says(&refused(&b, "a"), &["'a/ltx/b', which lies in a folder of 'a'", "`litebucket pull --prefix 'a' --txid 1 -o before.sqlite3`"]);
+    let far = in_one_piece(&b, "a/ltx/c");
+    far.conn().execute_batch("CREATE TABLE t (id)").unwrap();
+    while far.current_txid() < 6 {
+        far.conn().execute("INSERT INTO t VALUES (1)", []).unwrap();
+    }
+    let commit = b.get_object("a/ltx/0000000000000002.ltx").unwrap().body;
+    let (header, pages) = decode_ltx_pages_with_key(&commit, None).unwrap();
+    let after_the_gap = encode_ltx(LTX_FLAG_INCREMENTAL, 4096, header.commit_pages, 7, 7, header.timestamp_ms, &pages.into_iter().collect()).unwrap();
+    b.put("a/ltx/0000000000000007.ltx", as_an_older_version_writes(&after_the_gap));
+    let said = refused(&b, "a");
+    says(&said, &["no commits for txid 3..=6", "`litebucket pull --prefix 'a' --txid 1 -o before.sqlite3`"]);
+    assert!(!said.contains("--txid 2 "), "that one is mixed: {said}");
+}
+
+/// The check needs the key of the app.
+#[test]
+fn an_encrypted_one_is_checked_with_its_key() {
+    for envelope in [false, true] {
+        let b = Arc::new(Bucket::default());
+        let with_key = |o: &mut S3VfsOptions| {
+            o.encryption_key = Some(EncryptionKey::from_bytes([7; 32]));
+            o.envelope_encryption = envelope;
+        };
+        for name in ["a", "a/ltx/b"] {
+            open_with(&b, name, with_key).conn().execute_batch("CREATE TABLE t (id TEXT); INSERT INTO t VALUES ('mine')").unwrap();
+        }
+        all_from_an_older_version(&b);
+        assert_eq!(names_in(open_with(&b, "a", with_key).conn()), ["mine"], "envelope: {envelope}");
+    }
+}
+
+/// A healthy one that an older version has written is looked at until this version writes to it. One without others below never is.
+#[test]
+fn nobody_looks_below_once_this_version_has_written() {
+    for (commits, compact) in [(0, false), (3, false), (3, true)] {
+        let what = format!("{commits} commits, compacted: {compact}");
+        let b = Arc::new(Bucket::default());
+        for name in ["a", "a/ltx/b", "alone"] {
+            if commits == 0 {
+                drop(new_database(&b, name));
+            } else {
+                database(&b, name, commits, 1);
+            }
+        }
+        all_from_an_older_version(&b);
+        let below = || *b.unreadable.lock() = Some("a/ltx/b/ltx/0".into());
+        below();
+        assert!(S3SqliteDb::open_with_store(b.clone(), S3VfsOptions::new("a")).is_err(), "{what}: nobody has looked");
+        *b.unreadable.lock() = Some("/ltx/b".into());
+        open(&b, "alone");
+        *b.unreadable.lock() = None;
+        let mut mine = rows(&b, "a");
+        let app = open(&b, "a");
+        let before = app.current_txid();
+        app.conn().execute("UPDATE t SET v = 'new' WHERE id = 1", []).unwrap();
+        assert_eq!(app.current_txid(), before + 1, "{what}: nobody asks twice about the same state");
+        if compact {
+            app.compact_and_gc().unwrap();
+        }
+        drop(app);
+        mine[0] = "1new".into();
+        below();
+        assert!(rows(&b, "a") == mine, "{what}");
+        assert_eq!(verify_prefix_streaming_with_store(b.clone(), "a", None, None).unwrap().integrity_check, "ok", "{what}");
+    }
+}
+
+/// While it is opened, a compaction comes in between. Then it goes on with the newer manifest and what it has listed before.
+#[test]
+fn others_below_are_seen_although_a_compaction_comes_in_between() {
+    let b = Arc::new(Bucket { one_by_one: true, ..Default::default() });
+    database(&b, "a", 3, 3);
+    database(&b, "a/ltx/b", 1, 1);
+    let compacted = fork(&b);
+    open(&compacted, "a").compact_and_gc().unwrap();
+    for state in [&b, &compacted] {
+        all_from_an_older_version(state);
+    }
+    *b.after_list.lock() = Some(compacted.objects.lock().clone());
+    *b.unreadable.lock() = Some("a/ltx/b/ltx/0".into());
+    let said = S3SqliteDb::open_with_store(b.clone(), S3VfsOptions::new("a")).err().expect("nobody has looked").to_string();
+    assert!(b.after_list.lock().is_none() && said.contains("a/ltx/b/ltx/0"), "{said}");
+}
+
+/// If the pages of both fit together, SQLite finds nothing. Then a line has to say what may have happened, once per process.
+#[test]
+fn a_mix_that_nobody_can_find_gets_a_line() {
+    let name = "a_mix_that_nobody_can_find_gets_a_line";
+    if std::env::var_os("LITEBUCKET_TEST_LINE").is_some() {
+        let b = two_that_an_older_version_has_mixed("", [3, 5, 1]);
+        if std::env::var("LITEBUCKET_TEST_LINE").unwrap() == "only a manifest" {
+            // The older version's cleanup of `a` has deleted the rest.
+            b.objects.lock().retain(|key, _| !key.starts_with("a/ltx/b/"));
+            b.put("a/ltx/b/manifest.json", b"{}".to_vec());
+        }
+        for _ in 0..3 {
+            // Only one of its four rows is left, next to the five of the other one.
+            let mine = names_in(open(&b, "a").conn()).iter().filter(|name| name.starts_with("a 0")).count();
+            assert_eq!(mine, 1);
+        }
+        return;
+    }
+    let before = "`litebucket pull --prefix 'a' --txid 1 -o before.sqlite3`";
+    for (what, knows_since_when) in [("everything", true), ("only a manifest", false)] {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture"])
+            .env("LITEBUCKET_TEST_LINE", what)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stderr).into_owned();
+        assert!(child.status.success(), "{said}");
+        let about_the_mix = said.lines().filter(|line| line.contains("SQLite finds nothing wrong in 'a', but look at its rows.")).collect::<Vec<_>>();
+        assert_eq!(about_the_mix.len(), 1, "{what}: {said}");
+        // The newest state is sound, so it is the one to go on with.
+        says(about_the_mix[0], &["'a/ltx/b', which lies in a folder of 'a'", "`litebucket pull --prefix 'a' --txid 2 -o newest.sqlite3`", "--force newest.sqlite3`"]);
+        assert_eq!(about_the_mix[0].contains(before), knows_since_when, "{what}: {said}");
+    }
 }
 
 fn open_error(b: &Arc<Bucket>, change: impl Fn(&mut S3VfsOptions)) -> VfsError {
@@ -686,7 +956,7 @@ fn a_large_one_on_top_of_another_one_stops_too() {
         &refused(&b, "a"),
         &[
             "no commits for txid 1..=20, before a/ltx/0000000000000015.ltx",
-            "There is no state from before the missing commits, so make new.sqlite3 yourself",
+            "There is no state from before that, so make new.sqlite3 yourself",
             "`litebucket push --prefix 'a' --force new.sqlite3`",
         ],
     );
@@ -1403,7 +1673,8 @@ fn shred_refuses_if_a_branch_has_a_manifest_that_nobody_can_read() {
         b.put("kid/manifest.json", b"pending overlay 0b6c5a52-6d0f-4b0e-9a3e-0d8c1f7a2b11".to_vec());
         let before = b.objects.lock().clone();
         let said = said(shred_prefix_with_store(b.clone(), name));
-        assert!(said.contains("nothing was deleted. 1 branch(es) elsewhere still need") && said.contains("'kid' needs 'prod/b'"), "{said}");
+        assert!(said.contains("nothing was deleted. Nobody can say whether a branch still needs") && said.contains("read: 'kid/manifest.json'"), "{said}");
+        assert!(!said.contains("shred the branch"), "nobody knows whose 'kid' is: {said}");
         assert!(*b.objects.lock() == before, "{name}");
         // It wasn't published in the end.
         b.objects.lock().retain(|key, _| !key.starts_with("kid/"));
@@ -1475,6 +1746,7 @@ fn put_the_marker_where_v081_did(b: &Arc<Bucket>, parent: &str, folder: &str) ->
     let (body, _) = b.objects.lock().remove(marker).unwrap();
     let mut pin: serde_json::Value = serde_json::from_slice(&body).unwrap();
     pin.as_object_mut().unwrap().remove("fork_manifest");
+    pin["created_at_ms"] = 1.into();
     assert!(!pin["pinned_keys"].as_array().unwrap().is_empty());
     let there = format!("{folder}{}", marker.rsplit_once('/').unwrap().1);
     b.put(&there, serde_json::to_vec(&pin).unwrap());
@@ -1539,6 +1811,63 @@ fn a_branch_of_an_older_version_keeps_its_data() {
         }
     }
     std::fs::remove_file(file).unwrap();
+}
+
+/// `branch` writes the marker first, and v0.8.1 may be doing that while this version cleans up. That holds back nobody who replaces the
+/// parent, since the branch may as well be gone.
+#[test]
+fn a_cleanup_waits_for_a_branch_that_is_just_being_made() {
+    let file = local_file();
+    for (age_ms, stay) in [(60_000, true), (2 * 3_600_000, false)] {
+        let b = Arc::new(Bucket::default());
+        database(&b, "db-snapshots", 3, 1);
+        branch(&b, "db-snapshots", "kid");
+        let marker = put_the_marker_where_v081_did(&b, "db-snapshots", "db-branches/");
+        let mut pin: serde_json::Value = serde_json::from_slice(&b.get_object(&marker).unwrap().body).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        pin["created_at_ms"] = (now - age_ms).into();
+        b.put(&marker, serde_json::to_vec(&pin).unwrap());
+        b.objects.lock().retain(|key, _| !key.starts_with("kid/"));
+        for _ in 0..4 {
+            work(&b, "db-snapshots", 12);
+        }
+        let there = pin["pinned_keys"].as_array().unwrap().iter().filter(|key| b.objects.lock().contains_key(key.as_str().unwrap())).count();
+        assert_eq!(there > 0, stay, "{age_ms} ms: {there} pieces");
+        push_sqlite_file_with_store(b.clone(), "db-snapshots", &file, true).unwrap();
+        clone_sqlite_prefix_with_store(b.clone(), "db-snapshots", "copy", None, None, false, None).unwrap();
+        clone_sqlite_prefix_with_store(b.clone(), "copy", "db-snapshots", None, None, true, None).unwrap();
+    }
+    std::fs::remove_file(file).unwrap();
+}
+
+/// A marker of v0.8.1 stays when its branch goes. By now, the name of the branch, or one below it, can belong to somebody else.
+#[test]
+fn shred_is_not_held_back_by_a_branch_that_is_gone() {
+    for (parent, folder) in [("db-snapshots", "db-branches/"), ("prod", "prod/branches/"), ("prod/snapshots/x", "prod/branches/")] {
+        for (theirs, commits) in [("kid", 0), ("kid", 3), ("kid/2026", 0), ("kid/2026", 3)] {
+            for replaced in [false, true] {
+                let what = format!("{parent}, {theirs}, {commits} commits, replaced: {replaced}");
+                let b = Arc::new(Bucket::default());
+                database(&b, parent, 3, 1);
+                branch(&b, parent, "kid");
+                let marker = b.objects.lock().iter().find(|(key, _)| key.contains("branches/")).map(|(key, (body, _))| (key.clone(), body.clone())).unwrap();
+                shred_prefix_with_store(b.clone(), "kid").unwrap();
+                b.put(&format!("{folder}{}", marker.0.rsplit_once('/').unwrap().1), marker.1.to_vec());
+                if commits == 0 {
+                    drop(new_database(&b, theirs));
+                } else {
+                    database(&b, theirs, commits, 1);
+                }
+                let before = rows(&b, theirs);
+                if replaced {
+                    clone_sqlite_prefix_with_store(b.clone(), theirs, parent, None, None, true, None).unwrap_or_else(|e| panic!("{what}: {e}"));
+                } else {
+                    shred_prefix_with_store(b.clone(), parent).unwrap_or_else(|e| panic!("{what}: {e}"));
+                }
+                assert!(rows(&b, theirs) == before, "{what}");
+            }
+        }
+    }
 }
 
 /// If nobody can say what is in that folder, the cleanup deletes nothing.

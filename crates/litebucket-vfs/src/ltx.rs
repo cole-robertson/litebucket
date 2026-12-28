@@ -15,6 +15,9 @@ pub const LTX_FLAG_ENCRYPTED: u32 = 1 << 2;
 /// `SnapshotManifest` directly after the 64-byte header (protected by `payload_crc64`).
 pub const LTX_FLAG_CHUNK_COMMIT: u32 = 1 << 3;
 
+/// Whoever wrote this had read the database without those below its `ltx/`. Up to v0.8.3, nobody did that, and nobody looks at this.
+const LTX_FLAG_READ_APART: u32 = 1 << 4;
+
 const CRC64: Crc<u64> = Crc::<u64>::new(&CRC_64_XZ);
 
 pub(crate) fn checksum(bytes: &[u8]) -> u64 {
@@ -62,6 +65,11 @@ impl LtxHeader {
     /// Then it needs no commit before it.
     pub(crate) fn holds_every_page(&self) -> bool {
         self.commit_pages > 0 && self.page_count >= self.commit_pages
+    }
+
+    /// v0.8.3 or older wrote this: pages of a database below can have been mixed in.
+    pub(crate) fn can_be_mixed(&self) -> bool {
+        (self.flags & LTX_FLAG_READ_APART) == 0
     }
 
     pub fn is_encrypted(&self) -> bool {
@@ -116,7 +124,7 @@ impl LtxHeader {
     pub fn encode(&self) -> [u8; LTX_HEADER_SIZE] {
         let mut buf = [0u8; LTX_HEADER_SIZE];
         buf[0..4].copy_from_slice(LTX_MAGIC);
-        buf[4..8].copy_from_slice(&self.flags.to_be_bytes());
+        buf[4..8].copy_from_slice(&(self.flags | LTX_FLAG_READ_APART).to_be_bytes());
         buf[8..12].copy_from_slice(&self.page_size.to_be_bytes());
         buf[12..16].copy_from_slice(&self.commit_pages.to_be_bytes());
         buf[16..24].copy_from_slice(&self.min_txid.to_be_bytes());
