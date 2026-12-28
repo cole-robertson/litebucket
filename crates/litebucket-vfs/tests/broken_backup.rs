@@ -1,5 +1,6 @@
 //! A part of a backup is missing in the bucket, so nobody can restore it any more. The replicator goes on as before, but it says so,
-//! names a command for a safe copy, and has it as a number for the metrics. A backup that can be restored never gets such a line.
+//! names a command for a safe copy and one for the repair, and has it as a number for the metrics. A backup that can be restored never gets
+//! such a line.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -320,6 +321,180 @@ fn said_and_printed_by(test: &str, child: &str) -> (Vec<String>, String) {
     (lines, String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// In a process of its own: whatever it says on stderr can be read here, and goes on to the test.
+struct Said(std::fs::File, PathBuf);
+
+impl Said {
+    fn listen() -> Self {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let path = std::env::temp_dir().join(format!("broken-backup-{}.log", uuid::Uuid::new_v4().simple()));
+        let real = unsafe { std::fs::File::from_raw_fd(libc::dup(2)) };
+        assert!(unsafe { libc::dup2(std::fs::File::create(&path).unwrap().as_raw_fd(), 2) } == 2);
+        Self(real, path)
+    }
+    fn lines(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.1).unwrap().lines().filter(|l| l.starts_with("[litebucket] ")).map(String::from).collect()
+    }
+    /// The newest command for a repair.
+    fn command(&self) -> Option<String> {
+        self.lines().iter().rev().find_map(|l| Some(format!("echo {}", l.split_once(" don't run it: echo ")?.1)))
+    }
+}
+
+impl Drop for Said {
+    fn drop(&mut self) {
+        let _ = std::io::Write::write_all(&mut self.0, &std::fs::read(&self.1).unwrap_or_default());
+        let _ = std::fs::remove_file(&self.1);
+    }
+}
+
+fn paste(command: &str) {
+    assert!(std::process::Command::new("sh").args(["-c", command]).status().unwrap().success(), "{command}");
+}
+
+/// Somebody runs the command from the line, while the app and the replicator go on. Then the whole database goes up once more, and everybody
+/// can restore it again. The same command once more does nothing.
+#[test]
+fn the_command_in_the_line_repairs_it() {
+    if let Ok(case) = std::env::var("CHILD") {
+        let (how, rows) = case.split_once('/').unwrap();
+        let said = Said::listen();
+        let (b, app) = (Arc::<Bucket>::default(), App::new(rows.parse().unwrap()));
+        let mut r = app.replicator(&Node::new(&b), &eager(4));
+        upload(&app, &mut r);
+        commit_1_is_gone(&b, &app, &mut r);
+        break_it(&b, &app, &mut r, how);
+        (0..4).for_each(|_| drop(upload(&app, &mut r)));
+        let command = said.command().unwrap_or_else(|| panic!("{:#?}", said.lines()));
+        // It can take a while until somebody reads it.
+        (0..3).for_each(|_| drop(upload(&app, &mut r)));
+        paste(&command);
+        let first = upload(&app, &mut r);
+        assert_eq!((first.as_str(), r.is_broken()), ("bootstrap", false), "the metrics say so at once");
+        let modes: Vec<String> = (0..3).map(|_| upload(&app, &mut r)).collect();
+        assert_eq!(modes, ["incremental_wal"; 3]);
+        assert_eq!((r.is_broken(), restored(&b)), (false, Ok(app.rows())));
+        assert!(said.lines().last().unwrap().contains("the backup is repaired"), "{:#?}", said.lines());
+        paste(&command);
+        assert_eq!((upload(&app, &mut r).as_str(), restored(&b)), ("incremental_wal", Ok(app.rows())));
+        assert!(said.lines().last().unwrap().contains("nothing was uploaded: "), "{:#?}", said.lines());
+        assert_eq!((upload(&app, &mut r).as_str(), said.lines().len()), ("incremental_wal", 5), "the note is gone");
+        return;
+    }
+    for how in HOW {
+        for rows in ["12", "60"] {
+            said_by("the_command_in_the_line_repairs_it", &format!("{how}/{rows}"));
+        }
+    }
+}
+
+/// Somebody has deleted the database, and there is a new one with this name, from another server. The old one still runs. It must never get
+/// into the way of the new one: not by a command that was printed before, not by one that is run while that happens, and it says nothing
+/// wrong about it.
+#[test]
+fn a_command_never_replaces_another_database() {
+    if let Ok(case) = std::env::var("CHILD") {
+        let [when, old_rows, new_rows, commits] = case.split('/').collect::<Vec<_>>()[..] else { unreachable!() };
+        let said = Said::listen();
+        let (b, old, new) = (Arc::<Bucket>::default(), App::new(old_rows.parse().unwrap()), App::new(new_rows.parse().unwrap()));
+        let node = Node::new(&b);
+        let mut r = old.replicator(&node, &eager(4));
+        (0..6).for_each(|_| drop(upload(&old, &mut r)));
+        b.delete("app/db/ltx/0000000000000004.ltx");
+        (0..3).for_each(|_| drop(upload(&old, &mut r)));
+        let command = said.command().unwrap();
+        let path = new.path.clone();
+        let commits: usize = commits.parse().unwrap();
+        let bucket = Arc::clone(&b);
+        let anew = move || {
+            shred_prefix_with_store(Node::new(&bucket), DB).unwrap();
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let mut other = WalReplicator::with_config(Node::new(&bucket), &path, DB, None, eager(4));
+            for _ in 0..commits {
+                conn.execute("INSERT INTO t (pad) VALUES (randomblob(300))", []).unwrap();
+                other.sync_once().unwrap();
+            }
+        };
+        if when == "during the upload" {
+            *node.before.lock().unwrap() = Some(("PUT app/db/snapshots/c", Box::new(anew)));
+            paste(&command);
+        } else {
+            anew();
+            paste(&command);
+        }
+        let before = said.lines().len();
+        (0..6).for_each(|_| drop(r.sync_once()));
+        assert_eq!(restored(&b), Ok(new.rows()), "{case}: {:#?}", said.lines());
+        assert!(!said.lines()[before..].iter().any(|l| l.contains("nobody can restore this backup") || l.contains(" echo ")), "{:#?}", said.lines());
+        return;
+    }
+    for when in ["before it's run", "during the upload"] {
+        for (old, new) in [(12, 12), (12, 60), (60, 12), (60, 60)] {
+            for commits in [1, 3, 5, 9, 14] {
+                said_by("a_command_never_replaces_another_database", &format!("{when}/{old}/{new}/{commits}"));
+            }
+        }
+    }
+}
+
+/// Until its first cleanup, a small backup has no manifest. Whoever has put the bucket back to get at an older state still finds it after the
+/// repair, and all others from before the hole. Also if the replicator has started again in between.
+#[test]
+fn the_states_before_the_hole_stay() {
+    if let Ok(case) = std::env::var("CHILD") {
+        let [how, last, rows, restart] = case.split('/').collect::<Vec<_>>()[..] else { unreachable!() };
+        let said = Said::listen();
+        let last: usize = last.parse().unwrap();
+        let (b, app) = (Arc::<Bucket>::default(), App::new(rows.parse().unwrap()));
+        let mut r = app.replicator(&Node::new(&b), &eager(0));
+        let (mut wrote, mut old) = (Vec::new(), Objects::new());
+        for n in 1..=10 {
+            upload(&app, &mut r);
+            wrote.push((r.current_txid(), app.rows()));
+            if n == last {
+                old = b.objects.lock().unwrap().clone();
+            }
+        }
+        assert!(!b.has(MANIFEST));
+        if how == "put back" {
+            *b.objects.lock().unwrap() = old;
+        } else {
+            b.delete(&format!("app/db/ltx/{:016x}.ltx", wrote[last - 1].0 + 1));
+        }
+        (0..4).for_each(|_| drop(upload(&app, &mut r)));
+        if restart == "true" {
+            r = app.replicator(&Node::new(&b), &eager(0));
+        }
+        paste(&said.command().unwrap());
+        assert_eq!(upload(&app, &mut r), "bootstrap", "{:#?}", said.lines());
+        assert_eq!(restored(&b), Ok(app.rows()));
+        for cleaned in [false, true] {
+            if cleaned {
+                (0..3).for_each(|_| drop(upload(&app, &mut r)));
+                compact_and_keep(&b, 1, 7 * 24 * 3_600);
+            }
+            for (txid, rows) in &wrote[..last] {
+                let out = std::env::temp_dir().join(format!("broken-backup-{}.db", uuid::Uuid::new_v4().simple()));
+                pull_sqlite_file_with_store(Node::new(&b), DB, &out, Some(*txid)).unwrap_or_else(|e| panic!("{case}, txid {txid}, cleaned up {cleaned}: {e}"));
+                assert_eq!(&crate::rows(&rusqlite::Connection::open(&out).unwrap()), rows, "{case}, txid {txid}, cleaned up {cleaned}");
+                std::fs::remove_file(&out).unwrap();
+            }
+        }
+        return;
+    }
+    std::thread::scope(|s| {
+        for how in ["put back", "one commit is gone"] {
+            for last in [1, 2, 5, 9] {
+                for rows in [12, 60] {
+                    for restart in [false, true] {
+                        s.spawn(move || said_by("the_states_before_the_hole_stay", &format!("{how}/{last}/{rows}/{restart}")));
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// It takes two looks. Then come three lines, and nothing else changes: each commit is uploaded as before, and nothing as a whole.
 #[test]
 fn it_says_so_and_goes_on() {
@@ -501,7 +676,8 @@ fn a_wrong_answer_costs_a_line_at_most() {
                 assert!(!r.is_broken(), "{how:?} after {good}");
             }
         }
-        node.fail_after("app/db/snapshots/c", 0, 2, Fault::NotThere);
+        // Each look asks twice.
+        node.fail_after("app/db/snapshots/c", 0, 4, Fault::NotThere);
         let broken: Vec<bool> = (0..5).map(|_| (upload(&app, &mut r), r.is_broken()).1).collect();
         assert_eq!(broken, [false, false, true, false, false]);
         assert_eq!((r.full_sync_count(), restored(&b)), (whole, Ok(app.rows())));
