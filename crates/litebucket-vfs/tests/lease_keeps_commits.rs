@@ -411,3 +411,19 @@ fn a_locked_database_does_not_hold_up_the_leases_of_others() {
         });
     }
 }
+
+/// A lease lasts four seconds. If a look at the leases of all databases takes longer than that, they run out.
+#[test]
+fn the_leases_of_many_databases_are_renewed_in_time() {
+    let _alone = alone();
+    let bucket = Arc::new(Bucket::default());
+    let name = |i: usize| format!("customer-{i}");
+    let dbs = parallel(300, 16, |i| Mutex::new(leased(&bucket, leased_opts(&name(i)))));
+    bucket.request_ms.store(40, SeqCst);
+    for _ in 0..16 {
+        std::thread::sleep(Duration::from_millis(500));
+        let ended = (0..dbs.len()).filter(|i| !bucket.leased(&name(*i))).count();
+        assert_eq!(ended, 0, "leases that nobody renewed");
+    }
+    bucket.request_ms.store(0, SeqCst);
+}
