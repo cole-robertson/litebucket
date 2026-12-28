@@ -819,6 +819,37 @@ fn whoever_has_waited_for_the_lease_shares_it() {
     assert_eq!(stored(&store), [1, 3], "it said OK from memory");
 }
 
+/// Somebody else waits, and an upload hangs. The lease goes on for commits that said OK. A `COMMIT` that uploads itself hasn't, and
+/// its app hears what became of it. So nobody has to wait for that.
+#[test]
+fn only_commits_that_said_ok_keep_the_lease_from_others() {
+    for said_ok in [true, false] {
+        let (store, db, inner) = owner_with_a_waiting_commit();
+        if !said_ok {
+            db.flush().unwrap();
+            inner.lock().lease_shared_at = Some(Instant::now());
+        }
+        let renewed = Arc::new(Mutex::new(None));
+        let (bucket, owner, result, mut first) = (Arc::clone(&store), Arc::clone(&inner), Arc::clone(&renewed), true);
+        *store.hook.lock() = Some(("put app/ltx/", Box::new(move |_| {
+            if std::mem::take(&mut first) {
+                let end = now() + TTL / 10;
+                bucket.change(|lease| (lease.expires_at_ms, lease.yield_to) = (end, Some("other".into())));
+                owner.lock().lease_etag = None;
+                let _handover = poll_write_lease(&owner);
+                *result.lock() = Some(bucket.lease().expires_at_ms > end);
+            }
+        })));
+        if said_ok {
+            db.flush().unwrap();
+        } else {
+            assert!(insert(&db, 2));
+        }
+        *store.hook.lock() = None;
+        assert_eq!(*renewed.lock(), Some(said_ok), "said OK: {said_ok}. Is the lease renewed?");
+    }
+}
+
 /// How long an app hears OK from memory while nothing gets through. It doesn't matter whether an upload has failed or has no answer yet.
 #[test]
 fn how_long_commits_say_ok_without_uploads() {

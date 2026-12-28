@@ -12864,8 +12864,8 @@ fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
         let now = Utc::now().timestamp_millis();
         let (unsaved, tell, stuck) = {
             let mut g = arc.lock();
-            let waits = g.has_staged() || !g.flushing_pages.is_empty();
-            let unsaved = if waits { g.commits_that_wait().max(1) } else { 0 };
+            // One that uploads itself hasn't said OK. Its app hears whether it got through, so nobody has to wait for that.
+            let unsaved = g.commits_that_wait();
             let long = asked.is_some() && Wait::goes_on(&mut g.lease_wanted, ttl_ms);
             if asked.is_some() {
                 g.lease_shared_at = Some(Instant::now());
