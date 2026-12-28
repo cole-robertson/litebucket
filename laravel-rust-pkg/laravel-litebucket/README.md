@@ -64,7 +64,7 @@ laravel::Application::configure()
     .run();
 ```
 
-`t.litebucket()` automatically wires the `sqlx-sqlite`-compatible LiteBucket URL (`tenants/{tenant}/main`), per-tenant HKDF AES-256-GCM encryption (`tenant_key_id`), `check_exists`, `discover_tenants`, and GDPR `on_delete` shred hooks.
+`t.litebucket()` automatically wires the `sqlx-sqlite`-compatible LiteBucket URL (`tenants/{tenant}/main`), per-tenant HKDF AES-256-GCM encryption (`tenant_key_id`), `check_exists`, `discover_tenants`, and an `on_delete` hook that deletes the tenant's database. [What to do first, and what stays](https://github.com/cole-robertson/litebucket#delete-a-database-for-good).
 
 Need local SQLite in dev/tests and R2 in production? Use `t.litebucket_from_env()` (activates Cloud VFS when `DATABASE_URL=litebucket://...` or `DB_CONNECTION=litebucket` is set). Need a custom prefix? Use `t.litebucket_prefix("orgs")`.
 
@@ -83,7 +83,7 @@ Need local SQLite in dev/tests and R2 in production? Use `t.litebucket_from_env(
 - `sqlite:rekey` — Re-encrypts under a new key. With both keys set, the app reads old and new pages, but stop its writes while this runs, and check with `sqlite:verify` and only the new key before you remove the old one (also takes `--tenant-key-id`)
 - `sqlite:clone` — zero-download S3 `CopyObject` or redacted SQL clone
 - `sqlite:branch` — instant 1-PUT virtual CoW database branch (0 chunk copies, fail-closed parent GC pins; `--copy` to materialize via `CopyObject`, `--at`/`--txid` for PITR)
-- `sqlite:shred` — permanently delete a prefix (GDPR offboarding). The prefix has to be exactly one database: everything below it is deleted, other databases too.
+- `sqlite:shred` — delete a database from the bucket, with its older states. The prefix has to be exactly one database: everything below it is deleted, other databases too. Close the database in every process first, or it can come back with all of its rows. Old versions that the bucket keeps, and copies, stay: [more](https://github.com/cole-robertson/litebucket#delete-a-database-for-good).
 
 ## Agent Skill & LLM Docs
 

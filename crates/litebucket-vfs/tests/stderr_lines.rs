@@ -173,6 +173,7 @@ fn child() {
     match what.as_str() {
         "loses commits while it runs" => loses_commits_while_it_runs(&bucket),
         "a commit is still running" => ends_during_a_commit(&bucket),
+        "a commit gets no answer" => a_commit_gives_up(&bucket),
         "commits stay" => compacts(&bucket, COMMITS_STAY, 60),
         "commits stay for a moment" => compacts(&bucket, COMMITS_STAY, 20),
         "no old lists" => compacts(&bucket, NO_OLD_LISTS, 60),
@@ -229,6 +230,20 @@ fn loses_commits_while_it_runs(bucket: &Arc<Folder>) {
     tell("goes on");
     db.conn().execute_batch("INSERT INTO t VALUES(3)").unwrap();
     db.flush().unwrap();
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// A `COMMIT` that uploads itself fails, and the app says nothing about it. Then it goes on.
+fn a_commit_gives_up(bucket: &Arc<Folder>) {
+    let db = open(bucket, "app", 0);
+    begin_shutdown_drain(); // from now on every COMMIT uploads itself
+    bucket.state.store(UPLOADS_FAIL, SeqCst);
+    let failed = db.conn().execute_batch("INSERT INTO t VALUES(1)").is_err();
+    bucket.state.store(WORKS, SeqCst);
+    tell(if failed { "failed" } else { "said OK" });
+    db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+    db.conn().execute_batch("INSERT INTO t VALUES(2)").unwrap();
     tell("ends");
     std::process::exit(ITS_OWN_CODE);
 }
@@ -458,6 +473,23 @@ fn a_process_that_loses_commits_goes_on() {
             let lost = "[litebucket] app: commits that had not reached the bucket yet are lost. Look for their rows before you \
                         write them again.\n";
             assert_eq!(process.said(), lost);
+        }
+    }
+}
+
+/// It only failed for the app: the upload can still arrive. So the line says so, once, also while nobody reads stderr.
+#[test]
+fn a_commit_without_an_answer_is_reported() {
+    for stderr in [Pipe::IsRead, Pipe::Full, Pipe::HasNoReader] {
+        let mut process = Process::start("a commit gets no answer", stderr);
+        let stdout = process.is_about_to_end();
+        assert!(stdout.iter().any(|line| line == "failed"), "{stderr:?}: {stdout:?}");
+        process.ends();
+        assert_eq!(process.rows("app"), [2], "{stderr:?}");
+        if stderr == Pipe::IsRead {
+            let line = "[litebucket] app: a COMMIT has failed (txid 2), but its upload may have arrived, or still arrive. Look \
+                        for its rows before you write them again, both in one transaction.\n";
+            assert_eq!(process.said(), line);
         }
     }
 }

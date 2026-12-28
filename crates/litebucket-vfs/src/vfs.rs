@@ -9982,7 +9982,8 @@ fn page1_change_counter(page1: &[u8]) -> Option<u32> {
     }
 }
 
-/// Extract SQLite's validated in-header database size in pages from Page 1 (bytes `28..32`).
+/// Extract SQLite's validated in-header database size from Page 1 (bytes `28..32`), in *our* pages. SQLite counts in its
+/// own, and an app can choose another size for those: with `PRAGMA page_size`, or by copying such a file into the bucket.
 /// Per SQLite file format spec §1.3.4, this field is valid iff it is non-zero AND the 4-byte
 /// File Change Counter (bytes `24..28`) equals the 4-byte version-valid-for number (bytes `92..96`).
 /// Allows `VACUUM` shrinks to commit their final `commit_pages` atomically inside `xSync`
@@ -9993,7 +9994,8 @@ fn page1_validated_db_size(page1: &[u8]) -> Option<u32> {
         return None;
     }
     let db_size = u32::from_be_bytes([page1[28], page1[29], page1[30], page1[31]]);
-    (db_size > 0).then_some(db_size)
+    let bytes = u64::from(db_size) * u64::from(crate::local_snapshot::page_size_of(page1));
+    u32::try_from(bytes.div_ceil(page1.len() as u64)).ok().filter(|&pages| pages > 0)
 }
 
 /// Lock-free `xSync` commit: holds `inner.lock()` only for sub-millisecond in-memory encoding
@@ -10537,7 +10539,15 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<(), VfsError> {
                 // rollback pages can never overwrite `staged_pages` or commit rolled-back state!
                 let mut g = wait_for_commit_publish_slot(inner);
                 if !g.mutant_hooks.skip_batched_should_flush_rollback_suppression {
-                    if g.pending_ambiguous_flush.is_some() {
+                    if let Some(txid) = g.pending_ambiguous_flush.as_ref().map(|flush| flush.txid) {
+                        // An app that swallows the error leaves no other trace. In an outage, there can be many of these, and
+                        // the database is locked. So don't wait for a reader.
+                        let line = format!(
+                            "{}: a COMMIT has failed (txid {txid}), but its upload may have arrived, or still arrive. Look \
+                             for its rows before you write them again, both in one transaction.",
+                            g.prefix.trim_matches('/')
+                        );
+                        say_on_stderr(&line, Instant::now());
                         // PUT may have landed in S3 before the transient error: NEVER leave
                         // `pending_ambiguous_flush` or restore `prev_staged` while SQLite rolls
                         // back this transaction — fence so the next op catches up cleanly from S3!
@@ -14352,6 +14362,10 @@ impl S3SqliteDb {
         Ok(manifest)
     }
 
+    pub(crate) fn has_own_key(&self) -> bool {
+        self.state.inner.lock().manifest_wrapped_dek.is_some()
+    }
+
     /// Stream ALL chunks of this database re-encrypted with `new_key` at `next_txid`
     /// (used for the AES-256-GCM key rotation `litebucket rekey`).
     pub(crate) fn stream_rekey_all_chunks_to_txid(
@@ -16818,6 +16832,29 @@ where
     }
 }
 
+/// The first connection to a database in a process decides about the lease, also for all others that share its state. Said
+/// once for each database.
+fn say_if_nobody_has_the_lease(open: &Mutex<DbInner>, asked: &ResolvedDynamicKnobs) {
+    static SAID: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
+    let (prefix, database) = {
+        let g = open.lock();
+        if !asked.write_lease_enabled || g.write_lease_enabled || g.pin_txid.is_some() {
+            return;
+        }
+        let prefix = g.prefix.trim_matches('/').to_string();
+        let database = format!("{}/{prefix}", g.s3_bucket);
+        (prefix, database)
+    };
+    if SAID.get_or_init(Mutex::default).lock().insert(database) {
+        let line = format!(
+            "{prefix}: a connection asks for the write lease and doesn't get it, because this process has the database open \
+             without it. If another process writes there, commits can get lost. Write write_lease=1 in all addresses, or set \
+             LITEBUCKET_WRITE_LEASE=1."
+        );
+        say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+    }
+}
+
 fn open_dynamic_uri_state(
     path: &str,
     params: &HashMap<String, String>,
@@ -16934,6 +16971,7 @@ fn open_dynamic_uri_state(
                 .get(&shared_key)
                 .and_then(|w| w.upgrade())
             {
+                say_if_nobody_has_the_lease(&existing, &resolved);
                 return Ok(S3DbState::from_inner(existing));
             }
             let maybe_wait = {
@@ -16945,6 +16983,8 @@ fn open_dynamic_uri_state(
                     .get(&shared_key)
                     .and_then(|w| w.upgrade())
                 {
+                    drop(map); // others open databases, too, and stderr may be slow
+                    say_if_nobody_has_the_lease(&existing, &resolved);
                     return Ok(S3DbState::from_inner(existing));
                 }
                 if let Some(existing_flight) = map.get(&shared_key).cloned() {

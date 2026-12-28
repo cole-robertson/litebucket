@@ -126,6 +126,11 @@ export function writeOwnerAddrOrProbe(prefix: string): string | null;
 export function invalidateCachedOwner(prefix: string): void;
 export function notifyRemoteCommit(prefix: string, minTxid: number): boolean;
 export function prefixExists(prefix: string): boolean;
+/**
+ * Delete the database at `prefix` from the bucket, and every other one below it. Close it in every process first: an app
+ * that still has it open can write all of the old rows into the bucket again, without a message. Old versions that the
+ * bucket keeps, and copies, stay.
+ */
 export function shredPrefix(prefix: string): Record<string, unknown>;
 export function branch(
   fromPrefix: string,

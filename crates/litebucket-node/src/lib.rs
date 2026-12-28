@@ -178,7 +178,9 @@ pub fn prefix_exists(prefix: String) -> Result<bool> {
     Ok(rc == 1)
 }
 
-/// Permanently delete all S3/R2 objects under `prefix` (GDPR tenant offboarding). Returns JSON.
+/// Delete all S3/R2 objects under `prefix`. Returns JSON.
+/// Close the database in every process first: an app that still has it open can write all of
+/// the old rows into the bucket again, without a message. Old versions that the bucket keeps, and copies, stay.
 #[napi]
 pub fn shred_prefix(prefix: String) -> Result<String> {
     let c_prefix = to_cstring(&prefix, "prefix")?;

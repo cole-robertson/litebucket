@@ -353,8 +353,9 @@ pub unsafe extern "C" fn litebucket_prefix_exists(prefix: *const c_char) -> c_in
     })
 }
 
-/// C-ABI export permanently shredding every LTX, snapshot, manifest, and lease object under
-/// `prefix` in S3/R2 (GDPR tenant offboarding).
+/// C-ABI export that deletes every LTX, snapshot, manifest, and lease object under `prefix` in S3/R2.
+/// Close the database in every process first: an app that still has it open can write all of
+/// the old rows into the bucket again, without a message. Old versions that the bucket keeps, and copies, stay.
 ///
 /// Returns the number of deleted objects (`>= 0`) when all objects are removed, or `-1` on
 /// invalid input / S3 error / incomplete deletion.
@@ -961,8 +962,9 @@ unsafe fn replicate_start_here(
                 for out in outcomes {
                     if let Err((pfx, e)) = out {
                         let line = format!("{pfx}: {e}");
-                        // Once per database and start. The others go on, also if nobody reads stderr.
-                        if line.contains("refusing to overwrite populated remote DB") && refused.insert(pfx.clone()) {
+                        // Each one once per start. The others go on, also if nobody reads stderr.
+                        let says_why = ["refusing to overwrite populated remote DB", "NOTHING IS UPLOADED"].iter().any(|why| line.contains(why));
+                        if says_why && refused.insert(line.clone()) {
                             litebucket_vfs::vfs::say_on_stderr(&line, until);
                         }
                         last_err = Some(line);
