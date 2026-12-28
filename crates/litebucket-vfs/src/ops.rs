@@ -845,6 +845,23 @@ pub fn clone_sqlite_prefix_with_store_keys(
                 "destination prefix '{to_prefix}' already exists (pass --force to overwrite)"
             ))));
         }
+        // The commits after the snapshot come first. Once a cleanup has deleted one, a commit that was refused can have its name. Not
+        // while the snapshot is still the same one, and that is asked now: the pieces can take long, and their names are never used twice.
+        let mut copied = Vec::new();
+        let mut head_txid = src_manifest.snapshot_txid;
+        if tail_compatible && !dst_exists {
+            for (t, key) in &tail_objs {
+                let dst_ltx_key = format!("{dst_ps}ltx/{}", key.rsplit('/').next().unwrap_or("frame.ltx"));
+                store.copy_object(key, &dst_ltx_key)?;
+                copied.push(dst_ltx_key);
+                head_txid = head_txid.max(*t);
+            }
+            let now = read_manifest(store.as_ref(), &src_ps)?;
+            if !copied.is_empty() && now.is_none_or(|now| now.snapshot_txid != src_manifest.snapshot_txid) {
+                store.delete_objects(&copied)?;
+                tail_compatible = false; // the streaming clone reads both anew
+            }
+        }
         // Only use server-side CopyObject when source and destination use the same
         // uniform encryption state (same key), no tail frame is a CHUNK_COMMIT, and every
         // chunk is strictly validated inside `{src_ps}snapshots/`. A database that is there is
@@ -860,16 +877,6 @@ pub fn clone_sqlite_prefix_with_store_keys(
                 let mut nc = c.clone();
                 nc.key = dst_chunk_key;
                 new_chunks.push(nc);
-            }
-            // Copy the snapshot watermark LTX + any uncompacted tail LTX frames server-side!
-            let mut head_txid = src_manifest.snapshot_txid;
-            for (t, key) in tail_objs {
-                let fname = key.rsplit('/').next().unwrap_or("frame.ltx");
-                let dst_ltx_key = format!("{dst_ps}ltx/{fname}");
-                store.copy_object(&key, &dst_ltx_key)?;
-                if t > head_txid {
-                    head_txid = t;
-                }
             }
             if !same_life(Some(&src_manifest), read_manifest(store.as_ref(), &src_ps)?.as_ref()) {
                 return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
@@ -4124,6 +4131,7 @@ mod tests {
             ("release_retired_branch_pins", marker),
             ("gc_expired_branches_with_store", marker),
             ("check_not_behind_compacted_snapshot", mine),
+            ("clone_sqlite_prefix_with_store_keys", mine),
             ("commit_version", mine),
             ("promote_branch_at", mine),
             ("drop", mine),

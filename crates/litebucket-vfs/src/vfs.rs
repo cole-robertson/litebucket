@@ -2465,8 +2465,8 @@ impl DbInner {
     /// Pages in L1 belong to the version before until the new index is complete.
     ///
     /// The manifest and the listing are fetched at the same time, so the manifest can be the older one. Then a cleanup may
-    /// have freed numbers in between, and the listing has a rejected upload under one of them. Whoever deletes commits has
-    /// published a manifest with them first: so one from after the listing tells which of the listed ones still count.
+    /// have freed numbers in between, and the listing has a rejected upload under one of them. A cleanup publishes a manifest
+    /// with the commits before it deletes them: so one from after the listing tells which of the listed ones still count.
     /// If there is a newer one, this fails and leaves it in `newer`, with the listing. That is all the next try needs.
     ///
     /// `true`: this is the first load, v0.8.3 or older has written the newest commit, and others lie below. See [`Self::stop_if_mixed`].
@@ -9342,7 +9342,7 @@ fn pull_file(
     let out_file = Mutex::new(out_file);
 
     let process_span = |span: &PullSpan| -> Result<u64, VfsError> {
-        let raw_bytes = s3.get_range(&span.key, span.fetch_start, span.fetch_end)?;
+        let raw_bytes = span.fetch(s3.as_ref())?;
         let mut span_cs = 0u64;
         // Coalesce contiguous page writes into ~1 MB positional write buffers so a 16 MB chunk
         // completes in ~16 pwrite syscalls instead of 4,096.
@@ -11716,9 +11716,11 @@ fn frames_after(
 /// Fetches the commits that a refresh has listed. `None`: not all of them are surely the ones of the history, so load it all again.
 ///
 /// Once a cleanup has deleted a commit, its number is free, and an upload that was refused can land there. In which order the files of a
-/// delete request go is up to the server, and some can stay. So which others are there proves nothing. But whoever deletes commits has
-/// published a manifest with a snapshot of them first, whichever version they have. So with a manifest from after the listing: a
-/// commit beyond its snapshot was never free. The snapshot's own last commit is known by its tag, and nothing else about those in it.
+/// delete request go is up to the server, and some can stay. So which others are there proves nothing. But a cleanup first publishes a
+/// manifest with a snapshot of the commits, whichever version it is. So with a manifest from after the listing: a commit beyond its
+/// snapshot was never free. The snapshot's own last commit is known by its tag, and nothing else about those in it.
+///
+/// That doesn't go for commands that take a whole database away, like `shred`: apps have to be stopped before those.
 ///
 /// The manifest is asked for at the same time as the files. It costs a request, mostly a `304`, but no time.
 fn fetch_the_real_ones(

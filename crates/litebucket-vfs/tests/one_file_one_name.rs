@@ -15,7 +15,10 @@ use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::disk_cache::DiskPageCache;
 use litebucket_vfs::ltx::LtxHeader;
-use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, WarmupMode};
+use litebucket_vfs::{
+    OverlayOptions, OverlaySession, S3SqliteDb, S3VfsOptions, SyncMode, VfsError, WarmupMode, branch_sqlite_prefix_with_store_ttl,
+    clone_sqlite_prefix_with_store, pull_sqlite_file_with_store,
+};
 
 /// What servers and proxies do with ETags. A healthy app must work with each of them, and none may bring S's page back.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,11 +40,13 @@ struct Bucket {
     objects: Mutex<BTreeMap<String, (Bytes, String)>>,
     count: AtomicUsize,
     etags: ETags,
+    /// An overlay wants to know which bucket it's from.
+    name: String,
 }
 
 impl Bucket {
     fn new(etags: ETags) -> Arc<Self> {
-        Arc::new(Bucket { objects: Mutex::default(), count: AtomicUsize::new(1), etags })
+        Arc::new(Bucket { objects: Mutex::default(), count: AtomicUsize::new(1), etags, name: uuid::Uuid::new_v4().to_string() })
     }
     fn put(&self, key: &str, body: Vec<u8>, ok: impl Fn(Option<&str>) -> bool) -> Result<String, S3Error> {
         let mut objects = self.objects.lock().unwrap();
@@ -118,23 +123,39 @@ struct Node {
     asked: Mutex<Vec<String>>,
     /// The next upload with this name arrives, but not its answer.
     no_answer: Mutex<Option<String>>,
-    /// The bucket can't delete this one. In a request for several, the others go all the same.
+    /// The bucket can't delete a file with this in its name. In a request for several, the others go all the same.
     stays: Mutex<Option<String>>,
     /// It asks for several things at the same time, as a real client does.
     side_by_side: AtomicBool,
+    /// Its request with this number waits, whatever it is.
+    step: Mutex<Option<(usize, Hold)>>,
 }
 
 impl Node {
     fn new(bucket: &Arc<Bucket>) -> Arc<Self> {
-        Arc::new(Node { bucket: Arc::clone(bucket), holds: Mutex::default(), asked: Mutex::default(), no_answer: Mutex::default(), stays: Mutex::default(), side_by_side: AtomicBool::new(false) })
+        Arc::new(Node { bucket: Arc::clone(bucket), holds: Mutex::default(), asked: Mutex::default(), no_answer: Mutex::default(), stays: Mutex::default(), side_by_side: AtomicBool::new(false), step: Mutex::default() })
     }
     fn hold(&self, op: &'static str, key: impl Into<String>, served: bool) -> Gate {
         let ((there, is_there), (open, go_on)) = (channel(), channel());
         self.holds.lock().unwrap().push(Hold { op, key: key.into(), served, there, go_on });
         Gate { is_there, open }
     }
+    /// Its request number `step` waits until the gate is open.
+    fn hold_step(&self, step: usize) -> Gate {
+        let ((there, is_there), (open, go_on)) = (channel(), channel());
+        *self.step.lock().unwrap() = Some((step, Hold { op: "", key: String::new(), served: false, there, go_on }));
+        Gate { is_there, open }
+    }
     fn perform<T>(&self, op: &str, key: &str, act: impl FnOnce() -> Result<T, S3Error>) -> Result<T, S3Error> {
-        self.asked.lock().unwrap().push(format!("{op} {key}"));
+        let number = {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(format!("{op} {key}"));
+            asked.len() - 1
+        };
+        if let Some((_, hold)) = self.step.lock().unwrap().take_if(|(step, _)| *step == number) {
+            let _ = hold.there.send(());
+            let _ = hold.go_on.recv_timeout(LONG);
+        }
         let held = {
             let mut holds = self.holds.lock().unwrap();
             holds.iter().position(|h| h.op == op && key.contains(&h.key)).map(|at| holds.remove(at))
@@ -204,7 +225,7 @@ impl BlockingObjectStore for Node {
     }
     fn delete_object(&self, key: &str) -> Result<(), S3Error> {
         self.perform("delete", key, || {
-            if self.stays.lock().unwrap().as_deref() == Some(key) {
+            if self.stays.lock().unwrap().as_deref().is_some_and(|stays| key.contains(stays)) {
                 return Err(S3Error::Status { status: 503, key: key.into(), body: "InternalError".into() });
             }
             self.bucket.objects.lock().unwrap().remove(key);
@@ -232,6 +253,9 @@ impl BlockingObjectStore for Node {
         litebucket_cas::S3Metrics::default().snapshot()
     }
     fn reset_metrics(&self) {}
+    fn bucket_scope(&self) -> Option<String> {
+        Some(self.bucket.name.clone())
+    }
     fn supports_parallel_io(&self) -> bool {
         self.side_by_side.load(SeqCst)
     }
@@ -959,4 +983,92 @@ fn an_old_disk_cache_brings_no_wrong_page() {
     drop(r);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(seen.unwrap(), (100, 350_000));
+}
+
+type Copy = (&'static str, fn(Arc<Node>, u64, &std::path::Path) -> Result<(), VfsError>);
+
+/// Everything that makes a copy. `pull` writes it to the file, and the others to the database `copy`.
+const COPIES: [Copy; 8] = [
+    ("pull", |node, _, file| pull_sqlite_file_with_store(node, "app", file, None).map(drop)),
+    ("pull --txid", |node, n, file| pull_sqlite_file_with_store(node, "app", file, Some(n)).map(drop)),
+    ("clone", |node, _, _| clone_sqlite_prefix_with_store(node, "app", "copy", None, None, false, None).map(drop)),
+    ("clone --at", |node, n, _| clone_sqlite_prefix_with_store(node, "app", "copy", Some(n), None, false, None).map(drop)),
+    ("clone --redact", |node, _, _| clone_sqlite_prefix_with_store(node, "app", "copy", None, Some("DELETE FROM big"), false, None).map(drop)),
+    ("branch", |node, _, _| branch_sqlite_prefix_with_store_ttl(node, "app", "copy", None, false, None, None, true, None).map(drop)),
+    ("branch --at", |node, n, _| branch_sqlite_prefix_with_store_ttl(node, "app", "copy", Some(n), false, None, None, true, None).map(drop)),
+    ("push of an overlay", |node, _, file| {
+        let source = OverlayOptions { source: "litebucket://app".into(), ..Default::default() };
+        let overlay = OverlaySession::create_with_store(file.with_extension("lbo"), source, node.clone(), None)?;
+        overlay.push_with_store(node, "copy", 3_600)
+    }),
+];
+
+/// S's upload lands right before the first request of such a command, or before the second one, and so on until it needs no more. The copy
+/// has one version of the database, or there is none. Nothing would show afterwards that it has the commit that was refused. If the bucket
+/// can't delete the pieces of the old snapshot, a copy can still be made from them.
+#[test]
+fn no_copy_has_the_commit_that_was_refused() {
+    let one = |name: &str, copy: fn(Arc<Node>, u64, &std::path::Path) -> Result<(), VfsError>, step: usize, (side_by_side, pieces_stay): (bool, bool)| {
+        let (mut scene, ()) = scene(Normal, 0, |_| ());
+        let node = Node::new(&scene.bucket);
+        node.side_by_side.store(side_by_side, SeqCst);
+        let gate = node.hold_step(step);
+        let file = std::env::temp_dir().join(format!("litebucket-copy-{}", uuid::Uuid::new_v4()));
+        let (n, to) = (scene.n, file.clone());
+        let copies = std::thread::spawn(move || copy(node, n, &to));
+        let waits = loop {
+            if gate.is_there.recv_timeout(Duration::from_millis(1)).is_ok() {
+                break true;
+            } else if copies.is_finished() {
+                break false;
+            }
+        };
+        if waits {
+            scene.w.compact_and_gc().unwrap();
+            scene.commits(32);
+            let cleans = Node::new(&scene.bucket);
+            *cleans.stays.lock().unwrap() = pieces_stay.then(|| "app/snapshots/c".into());
+            open(&cleans, options()).compact_and_gc().unwrap();
+            if !scene.bucket.has(n) {
+                scene.lands(); // a branch or an overlay's push has held the cleanup back otherwise
+            }
+            gate.open();
+        }
+        let what = format!("{name}, step {step}, side by side {side_by_side}, old pieces can't be deleted {pieces_stay}");
+        if copies.join().unwrap().is_ok() {
+            let look = |conn: &rusqlite::Connection| -> (Vec<String>, i64, i64, String) {
+                let t = conn.prepare("SELECT v FROM t").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+                let number = |sql: &str| conn.query_row(sql, [], |r| r.get(0)).unwrap();
+                let later = number("SELECT (SELECT count(*) FROM o) + (SELECT count(*) FROM p)");
+                (t, later, number("SELECT count(*) FROM s"), conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap())
+            };
+            let (t, later, refused, whole) = if name.starts_with("pull") {
+                look(&rusqlite::Connection::open(&file).unwrap())
+            } else {
+                let mut o = options();
+                o.prefix = "copy".into();
+                look(open(&Node::new(&scene.bucket), o).conn())
+            };
+            assert_eq!((t, refused, whole.as_str()), (vec!["one".to_string(), "N".into()], 0, "ok"), "{what}");
+            assert!(later <= 32, "{what}: {later}");
+        }
+        scene.upload.open();
+        scene.delete.open();
+        drop(scene.s.take().unwrap().join().unwrap());
+        for name in [file.clone(), file.with_extension("lbo")] {
+            let _ = std::fs::remove_file(name);
+        }
+        waits
+    };
+    std::thread::scope(|scope| {
+        for (name, copy) in COPIES {
+            scope.spawn(move || {
+                for how in [(false, false), (true, false), (false, true)] {
+                    let steps = (0..).take_while(|step| one(name, copy, *step, how)).count();
+                    assert!(steps > 5, "{name}: only {steps} steps");
+                    println!("{name}, {how:?}: {steps} steps");
+                }
+            });
+        }
+    });
 }
