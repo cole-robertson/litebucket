@@ -915,6 +915,16 @@ impl CheckpointFixture {
 
     fn hold(&self, command: &str, rev: &str, at: Hold) -> (std::process::Child, String) {
         let changesets = "SELECT COUNT(*) FROM changesets";
+        // `None`: locked. A process that is stopped while it closes the catalog keeps its lock on it.
+        let made = || {
+            let catalog = self.catalog();
+            catalog.busy_timeout(std::time::Duration::ZERO).unwrap();
+            catalog.query_row(changesets, [], |r| r.get::<_, i64>(0)).ok()
+        };
+        if at == Hold::Comparing {
+            // Only rows on changed pages are compared. That has to take a while, or it's over before the process is stopped.
+            self.repo.open_branch_conn("b").unwrap().execute("UPDATE t SET body = randomblob(4000) WHERE id % 2 = 0", []).unwrap();
+        }
         let mut before = self.count(changesets);
         let mut hashed = false;
         self.stop_when(command, rev, || {
@@ -925,7 +935,7 @@ impl CheckpointFixture {
                 }
                 Hold::HashingTarget => hashing,
                 Hold::Comparing => {
-                    let now = self.count(changesets);
+                    let Some(now) = made() else { return false };
                     if now != before {
                         (before, hashed) = (now, false); // missed it, this is the next attempt
                     }

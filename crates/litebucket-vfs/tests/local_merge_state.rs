@@ -1,13 +1,14 @@
 //! A local `merge` works out which rows the branch changed, and then reads those rows. Both have to be
 //! about the same state of the branch, and the rows have to be looked up the way the target stores them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use litebucket_vfs::rusqlite::types::{FromSql, Value};
 use litebucket_vfs::rusqlite::{Connection, Row};
 use litebucket_vfs::{
-    LocalBranchRepo, LogicalMergeOptions, MergeBarrierHooks, MergeConflictPolicy, apply_merge_plan_atomic, plan_three_way_merge,
+    LocalBranchRepo, LogicalMergeOptions, MergeBarrierHooks, MergeConflictPolicy, apply_merge_plan_atomic, build_logical_changeset,
+    plan_three_way_merge,
 };
 
 struct Dir(PathBuf);
@@ -125,6 +126,29 @@ fn an_insert_into_an_autoincrement_table_reads_no_other_table() {
     let merged = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
     assert_eq!((merged.rows_inserted, merged.tables_skipped), (1, 2), "{merged:?}");
     assert_eq!(one::<String>(&db, "SELECT group_concat(name || seq) FROM (SELECT * FROM sqlite_sequence ORDER BY name)"), "comments2,posts3,users3");
+}
+
+/// One row of a large table has changed. Whoever reads all the others comes across a text that isn't one.
+#[test]
+fn a_changeset_and_revert_read_only_what_has_changed() {
+    let dir = Dir::new();
+    let db = dir.0.join("app.sqlite3");
+    exec(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT);
+               WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 2000) INSERT INTO t SELECT i, hex(zeroblob(100)) FROM s;
+               UPDATE t SET a = CAST(x'ff' AS TEXT) WHERE id = 1000");
+    let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+    let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
+    exec(&work, "UPDATE t SET a = 'new' WHERE id = 5");
+    let changeset = repo.create_changeset("work", "main", None).unwrap();
+    assert_eq!((changeset.rows_inserted, changeset.rows_updated, changeset.rows_deleted), (0, 1, 0));
+    assert!(repo.apply_changeset(&changeset.id, &LogicalMergeOptions::default()).unwrap().applied);
+    let length = || one::<i64>(&db, "SELECT length(a) FROM t WHERE id = 5");
+    assert_eq!(length(), 3);
+    assert!(repo.revert_revisions(&changeset.base_rev_id, &changeset.source_rev_id, "main", &LogicalMergeOptions::default()).unwrap().applied);
+    assert_eq!(length(), 200);
+    // The control.
+    let everything = std::panic::catch_unwind(|| build_logical_changeset(&Connection::open(&db).unwrap(), &Connection::open(&work).unwrap(), "", "", "", None));
+    assert!(!matches!(everything, Ok(Ok(_))), "{everything:?}");
 }
 
 /// Everything but the rows, and the table in which LiteBucket writes down what it has applied.
@@ -328,6 +352,31 @@ fn a_part_of_the_schema_that_both_sides_have_changed_is_a_conflict() {
     }
 }
 
+/// `revert` takes back rows and new tables. It names what stays beside them, and its statements undo that.
+#[test]
+fn revert_names_what_it_leaves() {
+    for (kind, change) in CHANGES {
+        let (_dir, _, repo, work) = app("", "");
+        let before = repo.checkpoint("work", None).unwrap().rev_id;
+        let schema_before = schema(&work);
+        exec(&work, &format!("{change}; UPDATE users SET n = 9 WHERE id = 1"));
+        let after = repo.checkpoint("work", None).unwrap().rev_id;
+        let reverted = repo.revert_revisions(&before, &after, "work", &LogicalMergeOptions::default());
+        if change.contains("RENAME") || change.contains("DROP TABLE") {
+            assert!(reverted.is_err(), "{change}: {reverted:?}");
+            continue;
+        }
+        let reverted = reverted.unwrap();
+        assert!(reverted.applied && reverted.schema_changes.is_empty(), "{change}: {reverted:?}");
+        assert_eq!(one::<i64>(&work, "SELECT n FROM users WHERE id = 1"), 1, "{change}");
+        // An index goes with its new table.
+        let left = reverted.schema_not_reverted;
+        assert_eq!(left.iter().any(|sql| sql.to_lowercase().contains(kind)), !change.contains("tags_v"), "{change}: {left:?}");
+        exec(&work, &left.join(" "));
+        assert_eq!(schema(&work), schema_before, "{change}: {left:?}");
+    }
+}
+
 /// A trigger that only the target has on a view stays there if the branch makes the view anew.
 #[test]
 fn a_view_that_is_made_anew_keeps_its_triggers() {
@@ -522,10 +571,10 @@ fn a_merge_is_not_refused_for_a_schema_that_needs_nothing() {
     }
 }
 
-/// The numbers of `AUTOINCREMENT`.
+/// The numbers of `AUTOINCREMENT`. 0 is the same as none.
 fn numbers(path: &Path) -> BTreeMap<String, i64> {
     let c = Connection::open(path).unwrap();
-    let mut all = c.prepare("SELECT name, seq FROM sqlite_sequence WHERE typeof(seq) = 'integer'").unwrap();
+    let mut all = c.prepare("SELECT name, seq FROM sqlite_sequence WHERE typeof(seq) = 'integer' AND seq <> 0").unwrap();
     all.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
 }
 
@@ -600,7 +649,7 @@ fn change(path: &Path, rng: &mut Rng, side: &str) {
     for _ in 0..1 + rng.below(12) {
         let auto = ["auto_a".to_string(), "auto_b".to_string(), format!("one_of_many_tables_with_ids_of_its_own_{}", rng.below(60))][rng.below(3)].clone();
         let (n, id) = (rng.below(1_000), 1 + rng.below(330));
-        exec(path, &match rng.below(17) {
+        exec(path, &match rng.below(24) {
             0..=3 => format!("INSERT INTO {auto} (a) VALUES ('{side}{n}')"),
             4 => format!("DELETE FROM {auto} WHERE id = (SELECT max(id) FROM {auto})"),
             5 => format!("INSERT OR IGNORE INTO {auto} (id, a) VALUES ({}, '{side}')", id * 7),
@@ -614,6 +663,18 @@ fn change(path: &Path, rng: &mut Rng, side: &str) {
             13 => format!("DELETE FROM without_rowid WHERE k = '{id}'; UPDATE by_text SET a = '{side}{n}' WHERE k = '{id}'"),
             14 => format!("CREATE TABLE IF NOT EXISTS new_{} (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); INSERT INTO new_{0} (a) VALUES ('{side}')", if n % 2 == 0 { side } else { "both" }),
             15 => format!("DROP TABLE IF EXISTS one_to_drop_{}", n % 9),
+            16 => format!("DELETE FROM {} WHERE rowid BETWEEN {id} AND {}", ["auto_a", "auto_b", "no_key", "by_text"][n % 4], id + n / 5),
+            // Made again, often with the same root page.
+            18 => "DROP TABLE auto_b; CREATE TABLE auto_b (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); INSERT INTO auto_b (a) SELECT a FROM auto_a LIMIT 250".into(),
+            19 | 20 => {
+                let t = ["two_keys", "two_keys_without_rowid"][n % 2];
+                format!("UPDATE {t} SET v = '{side}{n}' WHERE a = '{}' AND b = {id}; DELETE FROM {t} WHERE b = {}; INSERT OR REPLACE INTO {t} VALUES ('{side}', {n}, 'new')", id % 7, id / 2)
+            }
+            // Pages that belong only to an index, and pages that move.
+            21 => "REINDEX".into(),
+            22 => "PRAGMA incremental_vacuum".into(),
+            // Changed, and changed back.
+            17 => format!("UPDATE auto_b SET a = 'x' || a WHERE id = {id}; UPDATE auto_b SET a = substr(a, 2) WHERE id = {id}"),
             _ => format!("UPDATE auto_a SET a = '{}' WHERE id = {id}", side.repeat(n * 5)),
         });
     }
@@ -625,7 +686,12 @@ fn rows(path: &Path) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     let mut names = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").unwrap();
     for t in names.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap) {
-        let id = if t == "without_rowid" { "k" } else { "rowid" };
+        // A row with a key of its own gets another rowid if it's deleted and inserted again.
+        let id = match t.as_str() {
+            "without_rowid" | "by_text" => "k",
+            "two_keys" | "two_keys_without_rowid" => "a || b",
+            _ => "rowid",
+        };
         let mut all = c.prepare(&format!("SELECT {id}, * FROM {t} ORDER BY 1, 2")).unwrap();
         let columns = all.column_count();
         let row = |r: &Row| Ok(format!("{t} {:?}", (0..columns).map(|i| r.get(i)).collect::<Result<Vec<Value>, _>>()?));
@@ -657,10 +723,13 @@ fn a_merge_misses_nothing_next_to_sqlite_sequence() {
              CREATE TABLE no_key (a TEXT);
              CREATE TABLE without_rowid (k TEXT PRIMARY KEY, a TEXT) WITHOUT ROWID;
              CREATE TABLE by_text (k TEXT PRIMARY KEY, a TEXT);
+             CREATE TABLE two_keys (a TEXT, b INTEGER, v TEXT, PRIMARY KEY (a, b)); CREATE INDEX two_keys_v ON two_keys (v);
+             CREATE TABLE two_keys_without_rowid (a TEXT, b INTEGER, v TEXT, PRIMARY KEY (b, a)) WITHOUT ROWID;
              WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 300) INSERT INTO auto_a (a) SELECT 'a' || i FROM s;
              INSERT INTO auto_b (a) SELECT a FROM auto_a; INSERT INTO no_key SELECT a FROM auto_a;
-             INSERT INTO without_rowid SELECT id, a FROM auto_a; INSERT INTO by_text SELECT id, a FROM auto_a; COMMIT;",
-            rng.below(2)
+             INSERT INTO without_rowid SELECT id, a FROM auto_a; INSERT INTO by_text SELECT id, a FROM auto_a;
+             INSERT INTO two_keys SELECT id % 7, id, a FROM auto_a; INSERT INTO two_keys_without_rowid SELECT * FROM two_keys; COMMIT;",
+            rng.below(3)
         ));
         let (repo, init) = LocalBranchRepo::init(&db).unwrap();
         let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
@@ -701,6 +770,22 @@ fn a_merge_misses_nothing_next_to_sqlite_sequence() {
             let right = if conflicts || right.is_err() { before.get(name) } else { both.filter(|_| there(name)) };
             let new_rows_may_raise_it = right.is_some() && !conflicts;
             assert!(after.get(name) == right || new_rows_may_raise_it && after.get(name) > right, "{what}: {name} {before:?} {on_branch:?} {after:?}");
+        }
+        // A changeset has exactly what one has that reads both completely, and `revert` takes all of it back.
+        let changeset = repo.create_changeset("work", "main", None).unwrap().changeset;
+        let source = PathBuf::from(repo.get_revision(&changeset.source_rev_id).unwrap().snapshot_path);
+        let (from, to, sha) = (&changeset.base_rev_id, &changeset.source_rev_id, &changeset.source_sha256);
+        let mut all = build_logical_changeset(&open(&base), &open(&source), from, to, sha, None).unwrap();
+        all.binding = changeset.binding.clone();
+        assert_eq!(changeset.changeset_sha256, all.compute_digest(), "{what}");
+        let reverted = repo.revert_revisions(from, to, "work", &LogicalMergeOptions::default());
+        assert_eq!(reverted.as_ref().is_ok_and(|r| r.applied || r.mode == "noop"), changeset.invertible, "{what}: {reverted:?}");
+        if changeset.invertible {
+            // `rows` gives those of `sqlite_sequence` without its name.
+            let without_numbers = |path: &Path| rows(path).into_iter().filter(|r| !r.starts_with("Text(")).collect::<BTreeSet<_>>();
+            let (now, before) = (without_numbers(&work), without_numbers(&base));
+            let other: Vec<_> = now.symmetric_difference(&before).collect();
+            assert!(other.is_empty(), "{what}: {other:?} {reverted:?}");
         }
         // No id is given twice.
         for t in ["auto_a", "auto_b"] {
