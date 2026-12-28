@@ -19,6 +19,8 @@ Part of [LiteBucket](https://litebucket.dev).
 
 **Turn on the write lease (`opts.write_lease = true`) in every process that writes,** if any of them uses it, or if anything compacts the database (`compact_every_txids`, `litebucket compact`, a Ruby or Laravel process). It's off by default in Rust. Otherwise commits can be lost, or a process can very rarely read a wrong page, without an error. [What exactly happens](https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease)
 
+**`SyncMode::Batched` says OK from memory** and uploads a moment later. **If the process dies during a fault of the bucket, commits that said OK can be lost: with the write lease, up to about 10 seconds of them, and without it, everything since the fault began.** If you can't accept that, use `SyncMode::Strict`.
+
 ## License
 
 MIT

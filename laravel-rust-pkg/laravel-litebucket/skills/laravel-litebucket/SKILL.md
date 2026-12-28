@@ -41,6 +41,7 @@ If the crate is not yet in `Cargo.toml`, fetch `https://litebucket.dev/llms.txt`
    - Relative offsets use `-10m`, `-2h`, `-7d` (NOT `"10m ago"`).
    - With clap CLI/Artisan flags, always write `--at=-10m` (with `=`) so clap does not parse `-10m` as a short flag.
 6. **Critical writes in Batched mode:**
+   - Up to about 10 seconds of confirmed commits can be lost if the process dies during a fault of the bucket. Where that can't be accepted, use `SyncMode::Strict`.
    - Call `laravel_litebucket::with_durable_commit("prefix", || async { ... }).await?;` (or `flush_prefix("prefix")`) after high-value writes (e.g., payments/signups) to flush to S3/R2 while keeping the active write lease hot in RAM. Never call `flush_all_open_dbs()` inside HTTP handlers (it releases leases for `SIGTERM` shutdown).
 7. **Strict multi-writer retries:**
    - Wrap contended writes that may run twice (never `n = n + 1`: in rare cases the first try was saved all the same) in `laravel_litebucket::with_retry(3, || async { ... }).await?` to retry transient `SQLITE_BUSY` / HTTP `412` lease/CAS conflicts (non-transient errors like `UNIQUE constraint failed` are never retried).

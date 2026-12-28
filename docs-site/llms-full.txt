@@ -81,7 +81,7 @@ LiteBucket uses zero custom mode flags and never guesses between persistent disk
 
 | Method | Default | Purpose |
 |---|---|---|
-| `sync_mode(SyncMode)` | `Batched` | `Batched` (~1 ms local commits, immediate Condvar flush) or `Strict` (durable in bucket before `COMMIT` returns). Env: `LITEBUCKET_SYNC_MODE`. |
+| `sync_mode(SyncMode)` | `Batched` | `Batched` (~1 ms local commits, immediate Condvar flush) or `Strict` (durable in bucket before `COMMIT` returns). With `Batched`, up to about 10 seconds of confirmed commits can be lost if the process dies during a fault of the bucket. Env: `LITEBUCKET_SYNC_MODE`. |
 | `write_lease(bool)` | `true` | Fenced single-writer lease in `write_lock.json`. Env: `LITEBUCKET_WRITE_LEASE`. |
 | `ram_cache_mb(usize)` | `64` | Process-wide shared L1 RAM page cache budget across all open DBs/tenants (`0` disables). Env: `LITEBUCKET_RAM_CACHE_MB`. |
 | `disk_cache_mb(usize)` | `0` (cloud) / `64` (VPS) | Process-wide shared L2 NVMe CRC32C-verified page cache budget across all open DBs, auto-clamped by `statvfs` free-space headroom (`0` disables). Env: `LITEBUCKET_DISK_CACHE_MB`. |

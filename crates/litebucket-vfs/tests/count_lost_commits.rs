@@ -249,25 +249,36 @@ fn outage(server: &mut Server, line: Line) {
     server.until_nothing_waits();
 }
 
-/// The other process has the write lease, and has not written anything yet.
-fn outage_and_only_the_lease_is_gone(server: &mut Server, line: Line) {
-    server.link.set(line);
-    server.insert(1..=7);
-    let rival = server.another();
-    rival.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
-    server.link.set(Line::Up);
-    server.until_nothing_waits();
+/// The other process has the write lease, and has not written anything yet: our commits still have their place.
+#[test]
+fn a_takeover_of_the_lease_alone_costs_no_commits() {
+    fn outage(server: &mut Server, line: Line) {
+        server.link.set(line);
+        server.insert(1..=7);
+        let rival = server.another();
+        rival.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+        server.link.set(Line::Up);
+        server.until_nothing_waits();
+    }
+    let cases: [Case; 3] = [
+        ("the bucket refused", true, UPLOADS_AT_ONCE, |s| outage(s, Line::Refuses)),
+        ("the bucket said nothing", true, UPLOADS_AT_ONCE, |s| outage(s, Line::Silent)),
+        ("the first commit landed without an answer", true, NEVER_UPLOADS_BY_ITSELF, |s| {
+            first_one_lands(s);
+            let rival = s.another();
+            rival.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+            s.link.set(Line::Up);
+            s.db.flush().unwrap();
+        }),
+    ];
+    for (name, numbers, missing) in run(&cases) {
+        assert_eq!((numbers, missing), ((0, Some(0)), 0), "{name}");
+    }
 }
 
 #[test]
 fn a_takeover_counts_each_lost_commit() {
-    let cases: [Case; 11] = [
-        ("only the lease is gone, the bucket refused", true, UPLOADS_AT_ONCE, |s| {
-            outage_and_only_the_lease_is_gone(s, Line::Refuses)
-        }),
-        ("only the lease is gone, the bucket said nothing", true, UPLOADS_AT_ONCE, |s| {
-            outage_and_only_the_lease_is_gone(s, Line::Silent)
-        }),
+    let cases: [Case; 9] = [
         ("the lease ends while the bucket refuses", true, UPLOADS_AT_ONCE, |s| outage(s, Line::Refuses)),
         ("the lease ends while the bucket says nothing", true, UPLOADS_AT_ONCE, |s| outage(s, Line::Silent)),
         ("no lease, the bucket refuses", false, UPLOADS_AT_ONCE, |s| outage(s, Line::Refuses)),
@@ -333,14 +344,7 @@ fn first_one_lands(server: &mut Server) {
 
 #[test]
 fn a_commit_that_landed_without_an_answer_is_not_lost() {
-    let cases: [Case; 3] = [
-        ("only the lease is gone", true, NEVER_UPLOADS_BY_ITSELF, |s| {
-            first_one_lands(s);
-            let rival = s.another();
-            rival.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
-            s.link.set(Line::Up);
-            s.db.flush().expect_err("lost");
-        }),
+    let cases: [Case; 2] = [
         ("under a lease", true, NEVER_UPLOADS_BY_ITSELF, |s| {
             first_one_lands(s);
             s.another_takes_over(false);
