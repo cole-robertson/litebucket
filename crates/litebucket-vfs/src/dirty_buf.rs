@@ -40,6 +40,8 @@ pub(crate) struct DirtyPageBuffer {
     encryption_key: Option<EncryptionKey>,
     ram: BTreeMap<u32, Vec<u8>>,
     spill: Option<SpillFile>,
+    /// Where SQLite has written, if its pages are smaller than ours.
+    small_pages: BTreeSet<u64>,
     spill_events: u64,
     spill_skipped_low_disk: bool,
     /// Mutation-testing hook (always `false` in production): drops overwrites to already-spilled pages.
@@ -105,6 +107,7 @@ impl DirtyPageBuffer {
             encryption_key,
             ram: BTreeMap::new(),
             spill: None,
+            small_pages: BTreeSet::new(),
             spill_events: 0,
             spill_skipped_low_disk: false,
             skip_spill_overwrite_update: false,
@@ -214,6 +217,18 @@ impl DirtyPageBuffer {
         }
     }
 
+    pub fn note_small_page(&mut self, offset: u64) {
+        self.small_pages.insert(offset);
+    }
+
+    /// Where the pages begin that SQLite has written: its own ones or ours, whichever are smaller.
+    pub fn written(&self) -> BTreeSet<u64> {
+        if !self.small_pages.is_empty() {
+            return self.small_pages.clone();
+        }
+        self.dirty_pgnos().into_iter().map(|pgno| u64::from(pgno - 1) * self.page_size as u64).collect()
+    }
+
     fn trigger_spill(&mut self) -> std::io::Result<()> {
         if self.spill.is_some() {
             return Ok(());
@@ -307,6 +322,8 @@ impl DirtyPageBuffer {
     }
 
     pub fn retain_up_to(&mut self, max_pages: u32) {
+        let end = u64::from(max_pages) * self.page_size as u64;
+        self.small_pages.retain(|&offset| offset < end);
         if let Some(ref mut s) = self.spill {
             s.offsets.retain(|&pg, _| pg <= max_pages);
         } else {
@@ -315,6 +332,7 @@ impl DirtyPageBuffer {
     }
 
     pub fn clear(&mut self) {
+        self.small_pages.clear();
         self.ram.clear();
         // Dropping `SpillFile` automatically unlinks the temporary spill file!
         self.spill = None;
@@ -346,6 +364,7 @@ impl DirtyPageBuffer {
     /// Take all dirty pages as a `BTreeMap` (O(1) zero-copy move when in RAM; streams from
     /// spill file only if small enough to fit into a normal single LTX frame).
     pub fn take_all_to_map(&mut self) -> std::io::Result<BTreeMap<u32, Vec<u8>>> {
+        self.small_pages.clear();
         let stored_len = self.stored_page_len();
         if let Some(mut s) = self.spill.take() {
             let mut map = BTreeMap::new();
