@@ -28,7 +28,7 @@ use litebucket_cas::{BlockingS3Client, FencedLease, LeaseSnapshot, LeaseState, S
 use litebucket_vfs::{
     EncryptionKey, LocalBranchRepo, LogicalMergeOptions, MergeConflictPolicy, MergeGranularity,
     PushIntegrityCheck, PushOptions, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb,
-    S3VfsOptions, SyncMode, VfsError, VolumeLock, WalReplicatorConfig, WalReplicatorPool,
+    S3VfsOptions, SyncMode, VfsError, VolumeLock, WalReplicator, WalReplicatorConfig, WalReplicatorPool,
     clone_sqlite_prefix_with_store_keys, import_litestream_dir_with_store,
     import_litestream_s3_with_store, inspect_prefix_with_store, list_ltx_history,
     parse_litebucket_url, parse_pitr_timestamp, poll_cdc_events_with_store,
@@ -90,6 +90,7 @@ SCOPED MCP SERVER (stdio JSON-RPC 2.0, least-privilege profiles, SQLite C author
 
 CLOUD OBJECT STORAGE & OPTIONAL S3/R2 DURABILITY:
   litebucket replicate [storage_dir] [--db <path>[=<prefix>]]... [--tenants-dir <dir>] [--lock-file <path>] [--passive] [--state-dir <dir>] [--force-overwrite] [-- <cmd...>]
+  litebucket safe-copy --db <file>=<new name> [--db ...] [--encrypted] [--tenant-key-id <id>]
   litebucket run       [--no-lease] -- <cmd...>
   litebucket init      [--write]
   litebucket doctor
@@ -224,6 +225,7 @@ async fn main() -> ExitCode {
         "compare" => cmd_compare(&args[1..]),
         "sync-local" => cmd_sync_local(&args[1..]).await,
         "replicate" => cmd_replicate(&args[1..]).await,
+        "safe-copy" => cmd_safe_copy(&args[1..]).await,
         "shred" => cmd_shred(&args[1..]).await,
         "serve-metrics" => cmd_serve_metrics(&args[1..]).await,
         "watch-compact" => cmd_watch_compact(&args[1..]).await,
@@ -3265,6 +3267,82 @@ fn exit_status_to_code(status: std::process::ExitStatus) -> u8 {
     }
 }
 
+/// Each database once as a whole, under a new name, while everything keeps running. It is a command of its own and no option of
+/// `replicate`: versions that don't know an option ignore it, and would go on with whatever is under that name.
+async fn cmd_safe_copy(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let (mut dbs, mut encrypted) = (Vec::new(), false);
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--encrypted" => encrypted = true,
+            "--tenant-key-id" if rest.next().is_some() => {}
+            "--db" => {
+                // The path can have a `=`, too.
+                let db = rest.next().and_then(|db| db.rsplit_once('=')).filter(|(file, name)| !file.is_empty() && !name.trim_matches(['/', ' ']).is_empty());
+                let (file, name) = db.ok_or("--db needs <file>=<new name>")?;
+                dbs.push((PathBuf::from(file), name.trim().trim_matches('/').to_string()));
+            }
+            "-h" | "--help" => {
+                eprintln!(
+                    "litebucket safe-copy --db <file>=<new name> [--db ...] [--encrypted] [--tenant-key-id <id>]\n\n\
+                     Uploads each database once as a whole. The app and litebucket replicate can keep running.\n\
+                     It ends with an error if something has used that name before, or if there is no such file.\n\n\
+                     \x20 --encrypted           End with an error if LITEBUCKET_ENCRYPTION_KEY is not set, instead of uploading in clear text\n\
+                     \x20 --tenant-key-id <id>  Use the key of this tenant"
+                );
+                return Ok(0);
+            }
+            other => return Err(format!("safe-copy doesn't know {other:?}. Nothing has been uploaded").into()),
+        }
+    }
+    if dbs.is_empty() {
+        return Err("safe-copy needs --db <file>=<new name>".into());
+    }
+    let key = match (EncryptionKey::from_env()?, resolve_tenant_key_id(args)) {
+        (None, id) if encrypted || id.is_some() => return Err("LITEBUCKET_ENCRYPTION_KEY is not set here. Nothing has been uploaded".into()),
+        (Some(key), Some(id)) => Some(key.derive_for_tenant(&id)?),
+        (key, _) => key,
+    };
+    let s3_cfg = S3Config::from_env()?;
+    let failed = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let store: Arc<dyn litebucket_cas::BlockingObjectStore> = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        Ok(dbs.iter().filter_map(|(file, name)| safe_copy(&store, key.clone(), file, name).err()).collect())
+    })
+    .await??;
+    // The others are there.
+    if failed.is_empty() { Ok(0) } else { Err(failed.join("\n").into()) }
+}
+
+/// The name can be the live backup of another server by now, or in a moment, and its app would lose what it has written since. So a
+/// copy is only ever the first commit under its name.
+fn safe_copy(store: &Arc<dyn litebucket_cas::BlockingObjectStore>, key: Option<EncryptionKey>, file: &std::path::Path, name: &str) -> Result<(), String> {
+    const NEW: &str = "Take a name that nothing has used before";
+    let given = file.display();
+    // SQLite keeps the newest rows beside the real file, not beside a link to it.
+    let file = file.canonicalize().map_err(|e| format!("{given} was not copied, because there is no such file, or this user can't see it ({e})"))?;
+    if !store.list_prefix(&format!("{name}/")).map_err(|e| format!("{given} was not copied: {e}"))?.is_empty() {
+        return Err(format!("there is something under {name:?} already, so {given} was not copied. {NEW}"));
+    }
+    let config = WalReplicatorConfig {
+        only_a_new_name: true,
+        // It never goes on from anywhere, so nobody needs its place. And it leaves the file as it is.
+        persist_position: false,
+        passive_shadow: true,
+        checkpoint_threshold_pages: 0,
+        compact_every_txids: 0,
+        ..WalReplicatorConfig::production()
+    };
+    match WalReplicator::with_config(Arc::clone(store), file, name, key, config).sync_once() {
+        Ok(done) if done.txid == 1 && done.mode == "bootstrap" => {
+            println!("{}", serde_json::to_string(&done).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        Ok(done) => Err(format!("{given}: this is no whole copy ({} at txid {}). {NEW}", done.mode, done.txid)),
+        Err(VfsError::Fenced) => Err(format!("somebody else was faster and has used {name:?}, so {given} was not copied. {NEW}")),
+        Err(e) => Err(format!("it isn't certain that {given} was copied: {e}. Don't rely on {name:?}. {NEW}")),
+    }
+}
+
 /// Hardened Incremental SQLite WAL-Frame Replicator (Disk mode).
 ///
 /// Runs stock boring WAL SQLite on persistent local NVMe (Kamal / VPS) with ZERO VFS in the
@@ -3370,6 +3448,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     if let Some(state_dir) = flag_val(flag_args, "--state-dir") {
         rep_cfg.position_dir = Some(PathBuf::from(state_dir));
     }
+    rep_cfg.program = std::env::current_exe().ok();
 
     // Parse repeatable `--db <path>[=<prefix>]` targets, or auto-discover a storage directory
     // (`litebucket replicate /rails/storage`, `litebucket replicate --once /rails/storage`,

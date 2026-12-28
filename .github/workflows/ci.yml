@@ -55,6 +55,7 @@ jobs:
           cargo test -p litebucket-vfs
           --test branch_during_compaction
           --test branch_markers
+          --test broken_backup
           --test catch_up_unflushed
           --test clone_ttl
           --test cloud_force

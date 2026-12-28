@@ -1082,6 +1082,108 @@ async fn cli_replicate_starts_no_app_if_its_port_is_taken() {
     assert!(!started.exists());
 }
 
+/// Somebody types this in because it stands in the log of a broken backup. Without the key, the copy would lie in the bucket in clear
+/// text. If they can't see the file, there is no copy at all. Both have to look like an error, and other databases are still copied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_safe_copy_ends_with_an_error_if_there_is_no_safe_copy() {
+    let (s3, tmp) = (MockS3::default(), TempDirGuard::new("replicate-copy"));
+    let (addr, _srv) = s3.clone().start().await;
+    let path = |name: &str| tmp.path().join(name).display().to_string();
+    rusqlite::Connection::open(path("db0")).unwrap().execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE secret (x)").unwrap();
+    let run = |key: Option<&str>, args: &[&str]| {
+        let mut cmd = cli_cmd(&format!("http://{addr}"));
+        if let Some(key) = key {
+            cmd.env("LITEBUCKET_ENCRYPTION_KEY", key);
+        }
+        let out = cmd.args(args).output().unwrap();
+        let mut objects = s3.objects.lock().unwrap();
+        let there = objects.keys().filter_map(|k| Some(k.split_once("/ltx/")?.0.to_string())).collect::<Vec<_>>();
+        objects.clear();
+        (out.status.code(), there, String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let (db, gone) = (format!("{}=e2e/copy", path("db0")), format!("{}=e2e/gone", path("no such file")));
+    let copied = vec!["e2e/copy".to_string()];
+    let (code, there, said) = run(None, &["safe-copy", "--encrypted", "--db", &db]);
+    assert!(code == Some(1) && there.is_empty() && said.contains("LITEBUCKET_ENCRYPTION_KEY is not set"), "{said}");
+    let (code, there, said) = run(Some(&"ab".repeat(32)), &["safe-copy", "--encrypted", "--db", &db]);
+    assert_eq!((code, &there), (Some(0), &copied), "{said}");
+    let (code, there, said) = run(None, &["safe-copy", "--db", &db]);
+    assert_eq!((code, &there), (Some(0), &copied), "{said}");
+    for args in [["safe-copy", "--db", &gone, "--db", &db], ["safe-copy", "--db", &db, "--db", &gone]] {
+        let (code, there, said) = run(None, &args);
+        assert_eq!((code, &there), (Some(1), &copied), "{said}");
+        assert!(said.contains(&path("no such file")) && !said.contains(&path("db0")), "{said}");
+    }
+    std::fs::create_dir_all(tmp.path().join("a=b")).unwrap();
+    std::fs::copy(path("db0"), path("a=b/c=d.db")).unwrap();
+    let (code, there, said) = run(None, &["safe-copy", "--db", &format!("{}=e2e/copy", path("a=b/c=d.db"))]);
+    assert_eq!((code, &there), (Some(0), &copied), "{said}");
+    // SQLite keeps the newest rows beside the real file.
+    let live = rusqlite::Connection::open(path("db0")).unwrap();
+    live.execute_batch("INSERT INTO secret VALUES (1), (2), (3)").unwrap();
+    std::os::unix::fs::symlink("db0", path("link")).unwrap();
+    std::os::unix::fs::symlink("nowhere", path("dangling")).unwrap();
+    let copy = |file: &str, name: &str| format!("{}={name}", path(file));
+    let out = cli_cmd(&format!("http://{addr}")).args(["safe-copy", "--db", &copy("link", "e2e/link")]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let back = path("back");
+    assert!(cli_cmd(&format!("http://{addr}")).args(["pull", "--prefix", "e2e/link", "-o", &back]).output().unwrap().status.success());
+    let rows: i64 = rusqlite::Connection::open(&back).unwrap().query_row("SELECT count(*) FROM secret", [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 3);
+    drop(live);
+    s3.objects.lock().unwrap().clear();
+    let (code, there, said) = run(None, &["safe-copy", "--db", &copy("dangling", "e2e/copy")]);
+    assert!(code == Some(1) && there.is_empty() && said.contains(&path("dangling")), "{said}");
+    // Each one has to be there: the same name twice, and an id without a key.
+    let (code, there, said) = run(None, &["safe-copy", "--db", &copy("db0", "e2e/copy"), "--db", &copy("a=b/c=d.db", "e2e/copy")]);
+    assert_eq!((code, &there), (Some(1), &copied), "{said}");
+    let (code, there, said) = run(None, &["safe-copy", "--tenant-key-id", "acme", "--db", &copy("db0", "e2e/copy")]);
+    assert!(code == Some(1) && there.is_empty() && said.contains("LITEBUCKET_ENCRYPTION_KEY"), "{said}");
+    let (code, there, said) = run(Some(&"ab".repeat(32)), &["safe-copy", "--tenant-key-id", "no/id", "--db", &copy("db0", "e2e/copy")]);
+    assert!(code == Some(1) && there.is_empty(), "{said}");
+    // Their backups have the names of the live ones.
+    let (code, there, said) = run(None, &["safe-copy", "--db", &db, "--tenants-dir", &path("")]);
+    assert!(code == Some(1) && there.is_empty() && said.contains("--tenants-dir"), "{said}");
+    let (code, there, said) = run(None, &["safe-copy", "--db", &path("db0")]);
+    assert!(code == Some(1) && there.is_empty() && said.contains("<new name>"), "{said}");
+    // It leaves nothing beside the database. And a job that has run every night until now doesn't change.
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().filter(|f| f.as_ref().unwrap().file_name().to_str().unwrap().contains("litebucket")).count(), 0);
+    let (code, there, said) = run(None, &["replicate", "--once", "--passive", "--db", &db, "--db", &gone]);
+    assert_eq!((code, &there), (Some(0), &copied), "{said}");
+}
+
+/// The copy's name has become the live backup of a new server, and somebody types the command in once more on the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_safe_copy_never_writes_where_something_is() {
+    let (s3, tmp) = (MockS3::default(), TempDirGuard::new("replicate-copy-twice"));
+    let (addr, _srv) = s3.clone().start().await;
+    let (old, new) = (tmp.path().join("old"), tmp.path().join("new"));
+    let run = |args: &[&str]| cli_cmd(&format!("http://{addr}")).args(args).output().unwrap();
+    let app = rusqlite::Connection::open(&old).unwrap();
+    app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (who); INSERT INTO t VALUES ('old')").unwrap();
+    let copy = ["safe-copy", "--db", &format!("{}=e2e/copy", old.display())];
+    assert!(run(&copy).status.success());
+    let live = format!("{}=e2e/copy", new.display());
+    // The new server has fetched the copy, and hasn't uploaded anything yet. Then it has.
+    for uploads in [0, 1] {
+        assert!(run(&["replicate", "--once", "--db", &live]).status.success());
+        if uploads == 1 {
+            rusqlite::Connection::open(&new).unwrap().execute("INSERT INTO t VALUES ('new')", []).unwrap();
+            assert!(run(&["replicate", "--once", "--db", &live]).status.success());
+        }
+        app.execute("INSERT INTO t VALUES ('too late')", []).unwrap();
+        let before: Vec<String> = s3.objects.lock().unwrap().keys().cloned().collect();
+        let out = run(&copy);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("e2e/copy") && said.contains("Take a name that nothing has used before"), "{said}");
+        assert_eq!(s3.objects.lock().unwrap().keys().cloned().collect::<Vec<_>>(), before);
+    }
+    let back = tmp.path().join("back");
+    assert!(run(&["pull", "--prefix", "e2e/copy", "-o", back.to_str().unwrap()]).status.success());
+    let who: String = rusqlite::Connection::open(&back).unwrap().query_row("SELECT group_concat(who) FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(who, "old,new");
+}
+
 /// If the app's program doesn't exist, nobody must take this for a server that has started. The port stays taken here
 /// all the time, so that no other test gets it.
 #[cfg(unix)]
