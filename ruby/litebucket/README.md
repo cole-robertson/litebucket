@@ -170,6 +170,30 @@ Rails 8 starts it with `BEGIN IMMEDIATE` by itself. With Rails 7.1 and 7.2, add 
 
 **Ruby without Rails:** stop your own threads that write, and wait for them, before the process ends. A thread that is waiting for a locked database when the process stops can keep it from ending, with `sqlite3` older than 2.10.2 also without LiteBucket.
 
+### Delete a customer's database
+
+If each customer has a database of their own (`LiteBucket.tenanted_database_uri`), this deletes one for good, with all of its old states:
+
+```ruby
+LiteBucket.shred_tenant!("Acme")
+```
+
+- **The name counts exactly as your app opens it:** `Acme` and `acme` are two customers. If your template isn't `tenants/%{tenant}/main`, add it: `template: "app/%{tenant}/db"`.
+- **If nothing is there, it raises `LiteBucket::TenantNotFoundError`:** the database was deleted already, or the name is written differently.
+- **If it breaks off, run it again.** The next run deletes the rest.
+
+A job that may be repeated:
+
+```ruby
+class DeleteCustomerJob < ApplicationJob
+  discard_on(LiteBucket::TenantNotFoundError) { |_job, error| logger.error(error.message) }
+
+  def perform(name) = LiteBucket.shred_tenant!(name)
+end
+```
+
+**This job also ends quietly if the name is wrong,** and then the customer's data is still there. So it logs the error, and you should look at it.
+
 ### Solid Queue with its database in the bucket
 
 Run it inside the web server, in a single Puma process. That needs Solid Queue 1.3.1 or newer (a new Rails app has it) and one change: in `config/puma.rb`, replace the line `plugin :solid_queue if ENV["SOLID_QUEUE_IN_PUMA"]` with
