@@ -530,7 +530,17 @@ pub fn run_batched_world(
                 durable_ids = actual;
             }
             staged_ids.clear();
-            ambiguous_ids.clear();
+            // A commit that was reported as failed can be in the bucket already, or still land. The cleanup must not bring it back.
+            let mut may_appear = std::mem::take(&mut ambiguous_ids);
+            if !may_appear.is_empty() && !s3.commit_on_its_way() {
+                let there = open_batched(&s3, "before-gc", false, hooks, 0, retain_txids)
+                    .map_err(|e| e.to_string())
+                    .and_then(|db| read_all_ids(&db));
+                match there {
+                    Ok(there) => may_appear.retain(|id| there.contains(id)),
+                    Err(e) => violations.push(format!("step {step}: PRE_GC_COLD_OPEN_ERR {e}")),
+                }
+            }
 
             match primary.compact_and_gc() {
                 Ok(rep) => {
@@ -558,14 +568,17 @@ pub fn run_batched_world(
                             if check != "ok" {
                                 violations.push(format!("step {step}: POST_GC_COLD_INTEGRITY_FAILED: {check}"));
                             }
-                            if let Ok(cold_ids) = read_all_ids(&cold)
-                                && cold_ids != durable_ids {
+                            if let Ok(cold_ids) = read_all_ids(&cold) {
+                                // Once it is there, it has to stay.
+                                durable_ids.extend(cold_ids.intersection(&may_appear));
+                                if cold_ids != durable_ids {
                                     violations.push(format!(
                                         "step {step}: POST_GC_ROW_MISMATCH expected={} actual={}",
                                         durable_ids.len(),
                                         cold_ids.len()
                                     ));
                                 }
+                            }
                         }
                         Err(e) => violations.push(format!("step {step}: POST_GC_COLD_OPEN_ERR {e}")),
                     }
