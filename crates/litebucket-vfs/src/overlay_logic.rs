@@ -240,7 +240,7 @@ fn analyze(session: &OverlaySession) -> Result<Analysis, VfsError> {
     let before = read_table_snapshots_from_conn_scoped(base, tables, ranges)?;
     let after = read_table_snapshots_from_conn_scoped(current, tables, ranges)?;
     let (changed_tables, row_diffs) =
-        diff_table_snapshots(&before, &after, ranges, usize::MAX, None)?;
+        diff_table_snapshots(&before, &after, ranges, usize::MAX, Some(current), None)?;
     let mut all = list_user_tables_meta(base)?;
     all.extend(list_user_tables_meta(current)?);
     let logical = LogicalDiffResult {
@@ -536,7 +536,7 @@ fn prepare_schema(conn: &Connection, artifact: &OverlayChangeset) -> Result<(), 
         // Dropping a table must never discard a concurrent insert or edit.
         let dropped = cs.tables_to_drop.iter().cloned().collect::<BTreeSet<_>>();
         let live = read_table_snapshots_from_conn_scoped(conn, Some(&dropped), None)?;
-        let (_, deletes) = diff_table_snapshots(&live, &BTreeMap::new(), None, usize::MAX, None)?;
+        let (_, deletes) = diff_table_snapshots(&live, &BTreeMap::new(), None, usize::MAX, None, None)?;
         let expected = artifact
             .diff
             .logical

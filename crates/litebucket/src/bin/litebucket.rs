@@ -326,7 +326,7 @@ fn parse_merge_options(
             format!("invalid --resolve '{spec}': expected '<table:pk_json>=branch-wins|target-wins'")
         })?;
         let parsed = MergeConflictPolicy::parse(pol)?;
-        conflict_overrides.insert(key.trim().to_string(), parsed);
+        conflict_overrides.insert(key.to_string(), parsed);
     }
     Ok(LogicalMergeOptions {
         policy,
@@ -439,10 +439,29 @@ fn cmd_pr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync
             let repo = LocalBranchRepo::open(&db_path)?;
             let rep = repo.merge_pr(&id, &opts, shred_after)?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
+            say_how_to_decide(&rep.conflicts, false);
             Ok(if rep.mode == "conflict" { 2 } else { 0 })
         }
         other => Err(format!("unknown `litebucket pr` subcommand '{other}' (expected create, list, or merge)").into()),
     }
+}
+
+/// After a migration on both sides, a merge can name rows that somebody has to decide about. The answer is JSON, and nobody can copy a key
+/// with quotes out of that. So here is what to type, for the first row.
+fn say_how_to_decide(conflicts: &[litebucket_vfs::MergeConflict], in_a_changeset: bool) {
+    let mut open = conflicts.iter().filter(|c| c.kind == "after_migration" && c.resolution == "unresolved");
+    let Some(key) = open.next().and_then(|c| c.conflict_key.as_ref()) else { return };
+    let more = match open.count() {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let again = if in_a_changeset { "create the changeset again with a side" } else { "run this again with a side" };
+    let line = format!(
+        "nobody knows which side has changed {key}{more}, because both sides ran a migration. Make a new branch after the migration, or {again}, \
+         branch-wins or target-wins. For this row: --resolve {} For all: --on-conflict branch-wins",
+        litebucket_vfs::in_quotes(&format!("{key}=branch-wins"))
+    );
+    litebucket_vfs::vfs::say_on_stderr(&line, std::time::Instant::now() + std::time::Duration::from_secs(1));
 }
 
 fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
@@ -536,6 +555,7 @@ fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             let repo = LocalBranchRepo::open(&db_path)?;
             let rep = repo.validate_changeset(&id, &opts)?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
+            say_how_to_decide(&rep.conflicts, true);
             Ok(if rep.valid { 0 } else { 2 })
         }
         "invert" => {
@@ -571,6 +591,7 @@ fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                 repo.apply_changeset(&id, &opts)?
             };
             println!("{}", serde_json::to_string_pretty(&rep)?);
+            say_how_to_decide(&rep.conflicts, true);
             Ok(if rep.mode == "conflict" { 2 } else { 0 })
         }
         other => Err(format!("unknown `litebucket changeset` subcommand '{other}'").into()),
@@ -2497,6 +2518,7 @@ async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
         let repo = LocalBranchRepo::open(&db_path)?;
         let report = repo.merge(&from, &to, base_rev.as_deref(), &merge_opts)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
+        say_how_to_decide(&report.conflicts, false);
         return Ok(if report.mode == "conflict" { 2 } else { 0 });
     }
     let s3_cfg = S3Config::from_env()?;
@@ -2532,6 +2554,7 @@ async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
     })
     .await??;
     println!("{}", serde_json::to_string_pretty(&report)?);
+    say_how_to_decide(&report.conflicts, false);
     if report.mode == "conflict" {
         Ok(2)
     } else {

@@ -97,6 +97,8 @@ If no process uses the lease, every commit looks whether somebody else has writt
 
 **Several connections in one process, strict mode and the write lease:** set `LITEBUCKET_SHARED_POOL=1`, or `shared=1` in the URI. Then they share one lease. Without it, each connection has a lease of its own, and commits nearly stand still or fail with `database is locked`. Laravel does that by default, and batched mode always does.
 
+**Many databases in one process with the write lease:** from the fifth on, there are up to 12 more threads that look after the leases, so that a slow bucket doesn't let them run out. If a process may only have 12 to 22 threads, 20 databases no longer open.
+
 **Only if your app uses SQLite's shared cache (`cache=shared`, the flag `SQLITE_OPEN_SHAREDCACHE` or `sqlite3_enable_shared_cache`) and has several databases under one name in one process:** the name is the part before the `?`, as in `file:main?prefix=tenants/1` and `file:main?prefix=tenants/2`. Write `cache=shared` into every address, or give each database a name of its own (our packages' functions do that: `open_database("tenants/1")`). A connection that turns the shared cache on in another way, with the flag or the function, can read and write another one's database, and if both ways are mixed, the app can nearly stand still. Otherwise, there's nothing to do. Up to v0.8.1, `cache=shared` in every address doesn't help: give each database a name of its own.
 
 **Our own commands:**

@@ -270,7 +270,7 @@ With Kamal, the generated `config/deploy.yml` already sets `SOLID_QUEUE_IN_PUMA`
 - **To restart, stop Puma and start it again.** Don't use `bin/rails restart`, `pumactl restart` or the signal `SIGUSR2`: they replace the process without ending it. If a job is running, that can end the server, with plain SQLite too, and without Solid Queue it loses the newest rows.
 - **A job that is running when the app stops runs a second time after the restart, even if it finished in time.** Write jobs so that a second run does no harm. Very rarely, Solid Queue marks such a job as failed instead. If the process is killed without a SIGTERM, it does that with all running jobs, after about 5 minutes. Failed jobs don't run again by themselves: look for them in `SolidQueue::FailedExecution`.
 
-Databases in local files with `litebucket-replicate` aren't affected by any of this. You can also keep only the queue in a local file, but waiting jobs are then gone with the server's disk, and with `DATABASE_URL=litebucket://…` the gem moves the queue, the cache and the cable database into the bucket without a message.
+Databases in local files with `litebucket-replicate` aren't affected by any of this. You can also keep only the queue in a local file. That only helps if no job writes to your app's own database: in our test app, at 20 ms per request to the bucket, it took 71 orders a second then, and 3 if each job wrote there once. Waiting jobs are gone with the server's disk, and with `DATABASE_URL=litebucket://…` the gem moves the queue, the cache and the cable database into the bucket without a message.
 
 ## Restore & Inspect
 
