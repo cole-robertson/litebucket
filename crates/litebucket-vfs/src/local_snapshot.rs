@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::os::raw::{c_int, c_void};
@@ -289,6 +289,137 @@ pub(crate) fn committed_wal_frames(db_path: &Path) -> Result<usize, VfsError> {
     conn.query_row("PRAGMA user_version;", [], |_| Ok(()))?;
     let frames: i64 = conn.query_row("PRAGMA wal_checkpoint(NOOP);", [], |r| r.get(1))?;
     Ok(frames.max(0) as usize)
+}
+
+/// How far the checkpoints of a WAL are, as SQLite notes it for all programs that have the database open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Checkpoints {
+    /// Another one each time the WAL starts over, as in its header.
+    pub(crate) salt: (u32, u32),
+    pub(crate) done: u32,
+    /// Noted before a checkpoint writes its first page. More than `done`: one is running, or was killed.
+    pub(crate) begun: u32,
+}
+
+/// What the database's own file looks like, beside its WAL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Contents {
+    /// So many frames the WAL has. One more, and somebody has written.
+    pub(crate) frames: u32,
+    /// `None`: a checkpoint is running, or was killed. Then nobody can tell.
+    pub(crate) checkpoints: Option<Checkpoints>,
+    /// Whether it has what the last checkpoints wrote into it, as the WAL still has those pages. Another database that somebody has copied there doesn't. `None`: there is nothing that
+    /// could be compared.
+    pub(crate) has_what_was_copied: Option<bool>,
+}
+
+/// So many pages are compared, however large the database is.
+const PAGES_COMPARED: u32 = 16;
+/// Never look through all of a large WAL.
+const FRAMES_LOOKED_AT: usize = 5000;
+
+/// `None`: the database isn't in WAL mode, or nobody can read it just now.
+pub(crate) fn contents_of(db_path: &Path) -> Option<Contents> {
+    let conn = open_local_sqlite_ro(db_path).ok()?;
+    conn.busy_timeout(Duration::from_millis(250)).ok()?;
+    // Without a WAL, SQLite would make a `-shm` below.
+    let mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0)).ok()?;
+    conn.query_row("PRAGMA user_version;", [], |_| Ok(())).ok()?;
+    if mode != "wal" {
+        return None;
+    }
+    let shared = shared_memory(&conn)?;
+    // SAFETY: inside that part, see below. Others may write there at any moment, one whole number at a time, as SQLite itself reads it. The places are part of SQLite's file
+    // format (section "The WAL-Index File Format"), and don't change.
+    let number = |place: usize| unsafe { shared.as_ptr().add(place / 4).read_volatile() };
+    let checkpoints = || Checkpoints { salt: (u32::from_be(number(32)), u32::from_be(number(36))), done: number(96), begun: number(128) };
+    // Before and after the look at the file, or a checkpoint in between would be missed.
+    let (before, frames, pages) = (checkpoints(), number(16), number(20));
+    #[cfg(test)]
+    if let Some(hook) = DURING_A_LOOK.take() {
+        hook(db_path);
+    }
+    let has_what_was_copied = has_what_was_copied(&conn, &wal_path_for(db_path), before.done, frames, pages);
+    let is_calm = checkpoints() == before && before.begun == before.done;
+    Some(Contents { frames, checkpoints: is_calm.then_some(before), has_what_was_copied: has_what_was_copied.filter(|_| is_calm) })
+}
+
+/// `copied`: so many frames, of `frames` in the WAL. `pages`: so many the database has.
+fn has_what_was_copied(conn: &Connection, wal_path: &Path, copied: u32, frames: u32, pages: u32) -> Option<bool> {
+    // raw open: a WAL, and nobody locks those.
+    let mut wal = File::open(wal_path).ok()?;
+    let mut read = |at: usize, buf: &mut [u8]| wal.seek(SeekFrom::Start(at as u64)).and_then(|_| wal.read_exact(buf)).ok();
+    let mut header = [0; WAL_HEADER_SIZE];
+    read(0, &mut header)?;
+    let page_size = parse_wal_header(&header)?.page_size;
+    let (mut seen, mut in_the_wal, mut in_the_file, mut compared) = (HashSet::new(), vec![0; page_size], vec![0; page_size], 0);
+    // The newest ones first. A checkpoint leaves out a page if the WAL has a newer one that it may not copy yet. So only those count whose newest one was copied.
+    for frame in (0..frames).rev().take(FRAMES_LOOKED_AT) {
+        let at = WAL_HEADER_SIZE + frame as usize * (WAL_FRAME_HEADER_SIZE + page_size);
+        let mut head = [0; WAL_FRAME_HEADER_SIZE];
+        read(at, &mut head)?;
+        let page = u32::from_be_bytes(head[..4].try_into().ok()?);
+        if head[8..16] != header[16..24] || page == 0 {
+            return None;
+        }
+        if !seen.insert(page) || frame >= copied || page > pages {
+            continue;
+        }
+        read(at + WAL_FRAME_HEADER_SIZE, &mut in_the_wal)?;
+        if read_main_file(conn, u64::from(page - 1) * page_size as u64, &mut in_the_file).is_err() || in_the_wal != in_the_file {
+            return Some(false);
+        }
+        compared += 1;
+        if compared == PAGES_COMPARED {
+            break;
+        }
+    }
+    (compared > 0).then_some(true)
+}
+
+/// The first part of the `-shm` that this connection already has open. Only for one that has read in WAL mode: otherwise SQLite would make a `-shm`.
+fn shared_memory(conn: &Connection) -> Option<std::ptr::NonNull<u32>> {
+    let (file, methods) = main_file(conn).ok()?;
+    let map = methods.xShmMap.filter(|_| methods.iVersion >= 2)?;
+    let mut shared: *mut c_void = std::ptr::null_mut();
+    // SAFETY: as in `read_main_file`. It's 32 KB large, as SQLite itself asks for it, and stays there until the connection is closed.
+    check(unsafe { map(file, 0, 32 * 1024, 0, &mut shared) }).ok()?;
+    std::ptr::NonNull::new(shared.cast())
+}
+
+/// Whether another process has this file open in SQLite. Each such connection keeps a shared lock on it. This only asks for that lock and never takes one: an app that opens the file just
+/// then would hear "database is locked". `None`: nobody can tell, as on Windows.
+#[cfg(unix)]
+pub(crate) fn somebody_has_it_open(db_path: &Path) -> Option<bool> {
+    use std::os::fd::AsRawFd as _;
+    // Nothing is read, so this connection has no lock itself, and doesn't look at the `-wal`.
+    let conn = open_local_sqlite_ro(db_path).ok()?;
+    let file = borrow_main_file(&conn)?;
+    // SAFETY: only numbers, and all of them may be 0.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    // The bytes of SQLite's shared lock, the same in every version: they are part of its file format.
+    (lock.l_type, lock.l_whence, lock.l_start, lock.l_len) = (libc::F_WRLCK as _, libc::SEEK_SET as _, 0x4000_0002, 510);
+    // SAFETY: the descriptor is open as long as `conn`, and the system writes into `lock` only.
+    (unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } == 0).then_some(lock.l_type != libc::F_UNLCK as libc::c_short)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn somebody_has_it_open(_: &Path) -> Option<bool> {
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called once, after the next look at a database has read how far the checkpoints are, and before it reads the pages.
+    pub(crate) static DURING_A_LOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
+/// As if a checkpoint had been killed after it had begun to write.
+#[cfg(test)]
+pub(crate) fn a_checkpoint_was_killed(conn: &Connection) {
+    let shared = shared_memory(conn).unwrap();
+    // SAFETY: as above, and nobody else is there in the test.
+    unsafe { shared.as_ptr().add(128 / 4).write_volatile(shared.as_ptr().add(96 / 4).read_volatile() + 1) };
 }
 
 /// The header of the WAL and its first `counted` frames. SQLite starts a WAL over, but leaves the file as long as it ever was: after an import, a

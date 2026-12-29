@@ -154,9 +154,10 @@ fn if_the_old_one_cannot_be_read_nothing_is_said() {
     assert_eq!(rig.replicate("second"), "");
 }
 
-/// Somebody stops the app and puts another file in the place of its own, while `replicate` runs. The one that is only a copy goes on being backed up.
+/// Somebody stops the app and puts another file in the place of its own, while `replicate` runs. It goes on being backed up, and one line says that all of it goes up once. `replicate` has
+/// seen that it's another file, so the line from a start, which only guesses, doesn't come as well.
 #[test]
-fn a_file_put_in_place_is_only_named_if_it_is_another_database() {
+fn a_file_put_in_place_is_named_once() {
     for is_another in [false, true] {
         let rig = Rig::empty("4096");
         let (file, new, said) = (rig.dir.join("app"), rig.dir.join("new"), rig.dir.join("said"));
@@ -191,15 +192,12 @@ fn a_file_put_in_place_is_only_named_if_it_is_another_database() {
             write(&rig.database("app"), 5);
             commits() > before + 1
         });
-        let is_named = || std::fs::read_to_string(&said).unwrap().contains("looks like another database");
-        if is_another {
-            until("the line", &is_named);
-        } else {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
+        let named = |how: &str| std::fs::read_to_string(&said).unwrap().lines().filter(|line| line.contains(how)).count();
+        until("the line", &|| named("was replaced, or changed without SQLite") > 0);
+        std::thread::sleep(std::time::Duration::from_secs(1));
         replicate.kill().unwrap();
         replicate.wait().unwrap();
-        assert_eq!(is_named(), is_another);
+        assert_eq!((named("was replaced, or changed without SQLite"), named("BEING REPLACED")), (1, 0), "another one: {is_another}");
     }
 }
 

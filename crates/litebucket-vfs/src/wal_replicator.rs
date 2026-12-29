@@ -38,8 +38,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::{EncryptionKey, sanitize_tenant_id};
 use crate::local_snapshot::{
-    LocalSnapshot, UNREADABLE, change_counter_of, committed_wal_frames, page_size_of, read_change_counter, read_db_header, read_up_to,
-    read_wal_up_to,
+    Contents, LocalSnapshot, UNREADABLE, change_counter_of, committed_wal_frames, contents_of, page_size_of, read_change_counter, read_db_header,
+    read_up_to, read_wal_up_to, somebody_has_it_open,
 };
 use crate::ltx::{
     BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
@@ -113,8 +113,16 @@ struct PersistedWalPosition {
     whose: Option<String>,
 }
 
+/// Time and length of a database's own file, and the mark of its `-wal`.
+type Moment = (Option<(u64, u64)>, Option<(u32, u32)>);
+
 /// Its number on the disk, and when it was created: a new file often gets the number of one that was just deleted.
 fn which_file(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(test)]
+    if let Some((every, looks)) = tests::UNSTEADY.get() {
+        tests::UNSTEADY.set(Some((every, looks + 1)));
+        return path.exists().then_some((looks / every, 0));
+    }
     let m = std::fs::metadata(path).ok()?;
     let created = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
     #[cfg(unix)]
@@ -125,17 +133,29 @@ fn which_file(path: &Path) -> Option<(u64, u64)> {
 }
 
 /// Somebody stands there with a stopped app. If the new file is a backup, the old `-wal` would damage it, also without us. If it's only a copy of the same database, the newest rows can
-/// be in there. So never tell anybody to delete it.
-fn old_wal_line(db_path: &Path) -> String {
+/// be in there. So never tell anybody to delete it. `fetches`: an app already uses both together, and with this command, the old database can be fetched. If it isn't sure that it's another
+/// database, the way that costs no rows comes first.
+fn old_wal_line(db_path: &Path, fetches: Option<&str>, is_sure: bool) -> String {
     let quoted = |suffix: &str| in_quotes(&beside_real_file(db_path, suffix).display().to_string());
+    let db = quoted("");
+    let moves = format!("mv {} {}; mv {} {}", quoted("-wal"), quoted("-wal.old"), quoted("-shm"), quoted("-shm.old"));
+    if let Some(fetches) = fetches {
+        return format!(
+            "NOTHING IS UPLOADED of {db}: another file has taken its place, and an app uses it together with the old one's -wal. That way, SQLite mixes both databases. Stop the app, and let \
+             PRAGMA integrity_check look at the file: often it finds the damage, but not always. If you know that everything is right, restart the replicator. The backup still has the old \
+             database, and this fetches it: {fetches}"
+        );
+    }
+    if !is_sure {
+        return format!(
+            "NOTHING IS UPLOADED of {db}: it was changed without SQLite, and nobody has it open. If only its time was changed, for example by touch or a backup tool, just start the app, and the \
+             backup goes on. The newest rows can be only in the -wal beside it, so don't move that away. Only if somebody has copied another database into it: move the two old files away \
+             before you start the app: {moves}"
+        );
+    }
     format!(
         "NOTHING IS UPLOADED of {db}: another file has taken its place, but the -wal beside it is still the old one's. DON'T START THE APP YET, or SQLite writes the old pages into it. Move \
-         the two old files away first: mv {wal} {}; mv {shm} {}. (Only if the new file is a copy of the very same database: start the app, and the backup goes on with its next write.)",
-        quoted("-wal.old"),
-        quoted("-shm.old"),
-        db = quoted(""),
-        wal = quoted("-wal"),
-        shm = quoted("-shm"),
+         the two old files away first: {moves}. (Only if the new file is a copy of the very same database: start the app, then restart the replicator.)"
     )
 }
 
@@ -179,6 +199,8 @@ pub struct WalReplicatorMutantHooks {
     pub after_a_part: Option<fn(&Path)>,
     /// Called with the database path right after our connection has opened the `-wal` and the `-shm`, before we look which ones they were.
     pub after_opening: Option<fn(&Path)>,
+    /// Called with the database path after we have looked at the time of its own file, and before we look what it contains.
+    pub in_a_look: Option<fn(&Path)>,
     /// Called with the database path before each piece that the comparison with the last upload reads.
     pub while_comparing: Option<fn(&Path)>,
     /// Remember the modification time of the main file without waiting until the next write is
@@ -932,6 +954,8 @@ enum AmbiguousPageHashUpdate {
 #[derive(Debug, Clone)]
 struct PendingAmbiguousPut {
     txid: u64,
+    /// The database's own file that it came from.
+    file: Option<(u64, u64)>,
     sent: LtxHeader,
     commit_pages: u32,
     next_wal_header: Option<WalHeader>,
@@ -1205,8 +1229,21 @@ pub struct WalReplicator {
     found: Option<(u64, u64)>,
     /// The `-wal` that lay beside that one.
     found_wal: Option<(u64, u64)>,
-    /// Since when another file has the place of the database, with the old `-wal` still beside it. And the time and the length of that one.
-    old_wal: Option<(Instant, (u64, u64))>,
+    /// Time and length of the database's own file at the last look, whether the next write was sure to change them, and what it looked like then.
+    main: Option<((u64, u64), bool, Option<Contents>)>,
+    /// Since when another database lies there with the old `-wal`, what both looked like then, and whether that's sure: somebody can also have changed only the time of the file.
+    waits: Option<(Instant, Moment, bool)>,
+    /// The number of the file at the last pass, and its time and length.
+    last_seen: Option<[Option<(u64, u64)>; 2]>,
+    /// When it last had another number although nothing else had changed.
+    renumbered: Option<Instant>,
+    /// This file system gives the same file another number again and again. So numbers say nothing here, and only the contents count.
+    is_unsteady: bool,
+    /// Another database has taken the place of the old one. All of it goes up once, and a line says so.
+    is_replaced: bool,
+    /// All of it goes up, but nobody can tell yet whose `-wal` lies there. Until then, no checkpoint of ours may write it into the file. This is its time and length when that began, and
+    /// the mark of the `-wal`. If it's still the same file, also how many frames that one had.
+    undecided_since: Option<(Moment, Option<u32>)>,
     /// This start has found no position that fits the file. So the file may be another database than the one in the backup.
     maybe_another: bool,
     last_wal_header: Option<WalHeader>,
@@ -1444,7 +1481,13 @@ impl WalReplicator {
             file: None,
             found: None,
             found_wal: None,
-            old_wal: None,
+            main: None,
+            waits: None,
+            last_seen: None,
+            renumbered: None,
+            is_unsteady: false,
+            is_replaced: false,
+            undecided_since: None,
             maybe_another: false,
             last_wal_header: None,
             synced_wal_frames: 0,
@@ -1593,24 +1636,29 @@ impl WalReplicator {
     ///
     /// The file that was uploaded last is its own, also if a VACUUM has made it a little smaller.
     fn say_if_it_takes_over(&mut self, pages: u32, same_file: bool) {
-        let (old, old_pages) = (self.current_txid, self.last_commit_pages);
+        let (old, old_pages, is_replaced) = (self.current_txid, self.last_commit_pages, std::mem::take(&mut self.is_replaced) && self.current_txid > 0);
         let is_smaller = pages < if same_file { old_pages / 2 } else { old_pages };
         // Both are 0 without a backup. And nobody can fetch one that can't be restored.
-        if self.begin_anew_after.is_some() || old == self.replaced || !(is_smaller || old == self.refused_at || self.behind.is_some()) {
+        if self.begin_anew_after.is_some() || old == self.replaced || !(is_smaller || is_replaced || old == self.refused_at || self.behind.is_some()) {
             return;
         }
         (self.replaced, self.takeovers) = (old, self.takeovers + 1);
-        say_on_stderr(&self.about_the_takeover(pages), Instant::now() + std::time::Duration::from_secs(1));
+        say_on_stderr(&self.about_the_takeover(pages, is_replaced), Instant::now() + std::time::Duration::from_secs(1));
+    }
+
+    /// The command that fetches the state that was uploaded last, into a file of its own.
+    fn fetches_the_old_one(&self) -> String {
+        let (old, prefix) = (self.current_txid, self.prefix.trim_matches('/'));
+        let program = self.config.program.as_ref().map_or("litebucket".into(), |program| in_quotes(&program.display().to_string()));
+        let key_id = self.tenant_key_id.as_ref().map(|id| format!(" --tenant-key-id {}", in_quotes(id))).unwrap_or_default();
+        let copy = in_quotes(&format!("{}.txid-{old}", self.db_path.display()));
+        format!("{program} pull --prefix {}{key_id} --txid {old} -o {copy}", in_quotes(prefix))
     }
 
     /// The rest of the line is the same for each of them: until when the old state can be fetched, and how. The date counts from now, because what is
     /// uploaded now takes its place now.
     fn line_about_the_takeover(&self) -> impl Fn(&str, &str, &str) -> String + Send + use<> {
-        let (old, prefix) = (self.current_txid, self.prefix.trim_matches('/').to_string());
-        let program = self.config.program.as_ref().map_or("litebucket".into(), |program| in_quotes(&program.display().to_string()));
-        let key_id = self.tenant_key_id.as_ref().map(|id| format!(" --tenant-key-id {}", in_quotes(id))).unwrap_or_default();
-        let copy = in_quotes(&format!("{}.txid-{old}", self.db_path.display()));
-        let command = format!("{program} pull --prefix {}{key_id} --txid {old} -o {copy}", in_quotes(&prefix));
+        let (prefix, command) = (self.prefix.trim_matches('/').to_string(), self.fetches_the_old_one());
         let kept = chrono::TimeDelta::try_seconds(self.config.retain_duration_secs as i64).filter(|kept| kept.num_seconds() > 0);
         let until = kept.map(|kept| (Utc::now() + kept).format("%Y-%m-%d %H:%M UTC").to_string());
         move |what, if_wrong, one| match &until {
@@ -1622,7 +1670,7 @@ impl WalReplicator {
         }
     }
 
-    fn about_the_takeover(&self, pages: u32) -> String {
+    fn about_the_takeover(&self, pages: u32, is_replaced: bool) -> String {
         let (old, old_pages) = (self.current_txid, self.last_commit_pages);
         let prefix = self.prefix.trim_matches('/');
         let page_size = read_db_header(&self.db_path).map_or(4096, |(header, _)| page_size_of(&header));
@@ -1644,6 +1692,14 @@ impl WalReplicator {
                     "newer",
                 )
             }
+            None if is_replaced => (
+                format!(
+                    "{path} was replaced, or changed without SQLite, so all of it is uploaded once. If an app opened it while the old -wal was still there, SQLite has mixed both databases. \
+                     PRAGMA integrity_check often finds that, but not always"
+                ),
+                "If that has happened, or if it's the wrong file".into(),
+                "old",
+            ),
             None => (
                 format!("THIS BACKUP IS BEING REPLACED by a smaller or new database: {path}. It has {} KB, the old one had {} KB", kb(pages), kb(old_pages)),
                 "If that is wrong".into(),
@@ -1991,6 +2047,11 @@ impl WalReplicator {
             return;
         }
         self.release_read_mark();
+        let thresh = self.config.checkpoint_threshold_pages;
+        if self.undecided_since.is_some() && thresh > 0 && self.synced_wal_frames >= thresh {
+            // A checkpoint is due, and ours has to wait. Then it's the app's turn, and until the next pass we're not in its way. Otherwise the `-wal` would grow without end.
+            return;
+        }
         if self.read_mark_conn.is_none() {
             self.read_mark_conn = open_local_sqlite_ro(&self.db_path).ok();
             self.side_files = None;
@@ -2106,6 +2167,9 @@ impl WalReplicator {
         if thresh == 0 || self.synced_wal_frames < thresh {
             return Ok((false, 0, 0));
         }
+        if self.undecided_since.is_some() {
+            return Ok((false, 0, 0));
+        }
         let Some(last_hdr) = self.last_wal_header.clone() else {
             return Ok((false, 0, 0));
         };
@@ -2195,8 +2259,8 @@ impl WalReplicator {
         let everything = (synced_before, synced_before);
         let (mut copied, mut ckpt_conn) = (None, None);
         if let Ok(conn) = open_existing_local_sqlite(&self.db_path) {
-            // Only now, once it's open: whatever takes the place of the database from here on, this checkpoint goes into the old file.
-            if self.was_replaced() {
+            // Only now, once it's open.
+            if self.is_another_database() {
                 return Ok((false, tail_pages_shipped, tail_bytes_uploaded));
             }
             let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
@@ -2539,7 +2603,10 @@ impl WalReplicator {
         if self.last_wal_header.is_some() {
             self.pin_or_advance_read_mark();
         }
+        // Another file can have taken its place since. A position with that one would say that it is this database.
+        let now = std::mem::replace(&mut self.found, landed.file);
         self.save_position();
+        self.found = now;
         if landed.is_full_sync || landed.is_delta_reset {
             self.save_page_hashes();
         }
@@ -2761,37 +2828,126 @@ impl WalReplicator {
         }
     }
 
-    /// Whether another file has the place of the database since this pass began. Whoever has just opened the database, and hears `false`, has opened the old one. That stays so,
-    /// whatever somebody puts in its place later.
-    ///
-    /// Some file systems give a file another number each time. There, nobody can tell.
-    fn was_replaced(&self) -> bool {
-        let now = which_file(&self.db_path);
-        now.is_some() && self.found.is_some() && now != self.found && now == which_file(&self.db_path)
+    fn is_another_file(&self) -> bool {
+        let file = which_file(&self.db_path);
+        !self.is_unsteady && self.found.is_some() && file != self.found && file == which_file(&self.db_path)
     }
 
-    /// If somebody puts another file in the place of the database, for example a backup, the `-wal` of the old one can still lie there for a while. SQLite would take it for the
-    /// one of the new file, and our next checkpoint would write the old pages into it.
+    /// Some network drives give a file another number each time, or every now and then. Without this, all of it would go up each time.
+    fn look_if_the_numbers_are_steady(&mut self) {
+        let now = [which_file(&self.db_path), file_stamp(&self.db_path)];
+        let only_the_number = self.last_seen.replace(now).is_some_and(|last| last[0] != now[0] && last[1] == now[1]);
+        if !self.is_unsteady && only_the_number && self.renumbered.replace(Instant::now()).is_some_and(|then| then.elapsed().as_secs() < 30) {
+            // If it waits already, that was for nothing. If somebody has put something there after all, the contents show it.
+            (self.is_unsteady, self.waits) = (true, None);
+            let db = in_quotes(&self.db_path.display().to_string());
+            let line = format!("{db} gets another file number again and again, although it's the same file. So if you put another file in its place, stop the replicator first: it might not notice");
+            say_on_stderr(&line, Instant::now() + std::time::Duration::from_secs(1));
+        }
+    }
+
+    /// Whether another database lies there since the last look: another file, or somebody has written into the same one, for example with `cp`. Whoever has just opened it, and hears
+    /// `false`, has opened the right one, and that stays so whatever takes its place later. Only a `cp` into the same file would still meet them.
     ///
-    /// Once somebody writes into it, an app uses both together: then it was only a copy of the same database.
+    /// Another file always counts as another database. Nobody can prove that it's only a copy: an app can have copied the old `-wal` into it already, or it can be a backup from just
+    /// before. As long as it's the same one, only a checkpoint writes into it in WAL mode. So it has what the last checkpoints have copied. If there is nothing to compare, it must not have
+    /// changed at all: SQLite notes how far a checkpoint wants to get before it writes the first page.
+    ///
+    /// Costs nothing as long as the file is as it was and the WAL hasn't started over. But two writes in a row can leave the same time, see [`settled_file_stamp`].
+    fn is_another_database(&mut self) -> bool {
+        if self.main.is_some() && self.is_another_file() {
+            return true;
+        }
+        let (stamp, wal_path) = (file_stamp(&self.db_path), wal_path_for(&self.db_path));
+        let Some(stamp) = stamp else { return false };
+        let has_the_same_time = self.main.is_some_and(|(then, ..)| then == stamp);
+        let is_settled = is_settled(stamp);
+        // Without a WAL, or with another one, nothing old can get into it. And with `--passive`, there is none of our checkpoints that could do any harm.
+        let old_wal = read_wal_header_and_len(&wal_path).filter(|_| self.is_unsteady || self.found_wal.is_none() || which_file(&wal_path) == self.found_wal);
+        let Some((wal, _)) = old_wal.filter(|_| !self.config.passive_shadow) else {
+            self.main = Some((stamp, is_settled, None));
+            return false;
+        };
+        let checkpoints = |of: Option<Contents>| of.and_then(|of| of.checkpoints);
+        let (was_settled, then) = self.main.map_or((false, None), |(_, was_settled, then)| (was_settled, then));
+        if has_the_same_time && was_settled && checkpoints(then).is_some_and(|then| then.salt == (wal.salt1, wal.salt2)) {
+            return false;
+        }
+        if let Some(hook) = self.mutants.in_a_look {
+            hook(&self.db_path);
+        }
+        let now = contents_of(&self.db_path);
+        let is_another = match now.and_then(|now| now.has_what_was_copied) {
+            _ if self.main.is_none() => false,
+            Some(is_right) => !is_right,
+            None => !has_the_same_time && checkpoints(now).is_some() && checkpoints(then) == checkpoints(now),
+        };
+        if !is_another {
+            // If a checkpoint has ended since we looked at the time, the two don't belong together, and its last pages would look like somebody else's.
+            let is_one_moment = file_stamp(&self.db_path) == Some(stamp);
+            self.main = Some((stamp, is_settled, now.map(|now| Contents { checkpoints: now.checkpoints.filter(|_| is_one_moment), ..now })));
+        }
+        is_another
+    }
+
+    /// If somebody puts another database in the place of this one, for example a backup, the `-wal` of the old one can still lie there for a while. SQLite would take it for the one
+    /// of the new file, and our next checkpoint would write the old pages into it. So nothing happens until that one is gone, or a checkpoint of somebody else has copied pages from there
+    /// into the new file: then an app uses both together, and the backup has what it sees.
+    ///
+    /// If somebody has another file open, all of it goes up at once, as they see it. But it can also be somebody who only looks at a file that is about to get its own `-wal`. So we write
+    /// nothing into it before that. That somebody writes into the `-wal` says nothing: it can be an app that still runs with the old file, and is about to be started again.
+    ///
+    /// The same if it's still the same file, and nobody can tell whether somebody has copied another one over it or has only set its time (`touch`). There, the next commit shows that an app
+    /// uses this file with this `-wal`.
     fn waits_for_an_old_wal_to_go(&mut self) -> Result<(), VfsError> {
-        let wal_path = wal_path_for(&self.db_path);
-        let (wal, stamp) = (which_file(&wal_path), file_stamp(&wal_path).filter(|(_, len)| *len > 0));
-        if self.was_replaced() {
-            if wal == self.found_wal
-                && let Some(stamp) = stamp
-                && let (since, then) = *self.old_wal.get_or_insert((Instant::now(), stamp))
-                && then == stamp
-            {
-                // Mostly it's gone in a moment, or the app writes again. Nobody has to read a warning for that.
-                let db = in_quotes(&self.db_path.display().to_string());
+        self.look_if_the_numbers_are_steady();
+        let (wal_path, file, is_another_file) = (wal_path_for(&self.db_path), which_file(&self.db_path), self.is_another_file());
+        let wal = which_file(&wal_path);
+        let is_the_old_one = (self.is_unsteady || wal == self.found_wal) && file_stamp(&wal_path).is_some_and(|(_, len)| len > 0);
+        let moment = |db: &Path| (file_stamp(db), read_wal_header_and_len(&wal_path).map(|(wal, _)| (wal.salt1, wal.salt2)));
+        let is_decided = |db: &Path, then: Moment| !is_the_old_one || moment(db).0 != then.0 && contents_of(db).and_then(|now| now.has_what_was_copied) == Some(true);
+        // If an app always changes the same pages, there is never anything to compare. But the `-wal` only starts over once all of it was copied, and somebody has the new file open.
+        self.undecided_since = self.undecided_since.filter(|(then, frames)| {
+            let has_written = frames.is_some_and(|frames| contents_of(&self.db_path).is_some_and(|now| now.frames > frames));
+            !has_written && moment(&self.db_path).1 == then.1 && !is_decided(&self.db_path, *then)
+        });
+        if self.waits.is_none() && is_the_old_one && self.is_another_database() {
+            let is_sure = is_another_file || contents_of(&self.db_path).is_some_and(|now| now.has_what_was_copied.is_some());
+            self.waits = Some((Instant::now(), moment(&self.db_path), is_sure));
+        }
+        if self.waits.is_some() || is_another_file {
+            // The app couldn't turn on WAL mode in the new one as long as we have it open.
+            self.read_mark_conn = None;
+            self.read_mark_active = false;
+            self.side_files = None;
+        }
+        if let Some((since, then, is_sure)) = self.waits.filter(|(_, then, _)| !is_decided(&self.db_path, *then)) {
+            let is_open = somebody_has_it_open(&self.db_path) == Some(true);
+            let look = contents_of(&self.db_path);
+            let can_tell = !is_another_file && look.is_none_or(|now| now.has_what_was_copied.is_some());
+            if can_tell || !is_open {
+                // Mostly it's over in a moment. Nobody has to read a warning for that.
                 let is_new = since.elapsed() < std::time::Duration::from_secs(5);
-                let why = if is_new { format!("another file has just taken the place of {db}, so nothing is uploaded for a moment") } else { old_wal_line(&self.db_path) };
-                return Err(VfsError::S3(S3Error::Config(why)));
+                let fetches = self.fetches_the_old_one();
+                return Err(VfsError::S3(S3Error::Config(match is_new {
+                    true => format!("another file has just taken the place of {}, so nothing is uploaded for a moment", in_quotes(&self.db_path.display().to_string())),
+                    false => old_wal_line(&self.db_path, (is_open && self.current_txid > 0).then_some(&*fetches), is_sure),
+                })));
             }
+            self.undecided_since = Some((then, look.filter(|_| !is_another_file).map(|now| now.frames)));
+        }
+        if self.waits.take().is_some() || is_another_file {
+            // Not only what comes from now on: the backup has the old one.
+            (self.is_replaced, self.file, self.main) = (true, None, None);
             self.forget_the_place();
         }
-        (self.found, self.found_wal, self.old_wal) = (which_file(&self.db_path), wal, None);
+        let is_new = !self.is_unsteady && (self.found, self.found_wal) != (file, wal);
+        (self.found, self.found_wal) = (file, wal);
+        if is_new || self.main.is_none() {
+            // The first look at these two only notes what they look like.
+            self.main = None;
+            self.is_another_database();
+        }
         Ok(())
     }
 
@@ -2817,7 +2973,8 @@ impl WalReplicator {
         self.read_mark_conn = None;
         self.read_mark_active = false;
         self.side_files = None;
-        (self.found, self.found_wal, self.old_wal) = (None, None, None);
+        (self.found, self.found_wal, self.main, self.waits) = (None, None, None, None);
+        (self.is_replaced, self.undecided_since, self.last_seen) = (false, None, None);
         self.forget_the_place();
     }
 
@@ -3174,6 +3331,7 @@ impl WalReplicator {
                 });
                 self.remember_unanswered_put(PendingAmbiguousPut {
                     txid: next_txid,
+                    file: self.found,
                     sent,
                     commit_pages,
                     next_wal_header: self.last_wal_header.clone(),
@@ -3384,7 +3542,7 @@ impl WalReplicator {
             self.release_read_mark();
         }
         let snapshot = snapshot?;
-        if self.was_replaced() {
+        if self.is_another_database() {
             let why = format!("another file has taken the place of {} during the upload, so nothing of it was uploaded. The next pass looks at the new one", in_quotes(&self.db_path.display().to_string()));
             return Err(VfsError::S3(S3Error::Config(why)));
         }
@@ -3491,6 +3649,7 @@ impl WalReplicator {
                     if !matches!(e, S3Error::PreconditionFailed(_)) {
                         self.remember_unanswered_put(PendingAmbiguousPut {
                             txid: target_txid,
+                            file: self.found,
                             sent,
                             commit_pages,
                             next_wal_header: next_wal_header.clone(),
@@ -3612,6 +3771,7 @@ impl WalReplicator {
                     });
                     self.remember_unanswered_put(PendingAmbiguousPut {
                         txid: target_txid,
+                        file: self.found,
                         sent,
                         commit_pages,
                         next_wal_header: next_wal_header.clone(),
@@ -3899,6 +4059,7 @@ impl WalReplicator {
                     });
                     self.remember_unanswered_put(PendingAmbiguousPut {
                         txid: target_txid,
+                        file: self.found,
                         sent,
                         commit_pages,
                         next_wal_header: next_wal_header.clone(),
@@ -4180,9 +4341,7 @@ pub(crate) fn settled_file_stamp(path: &Path) -> Option<(u64, u64)> {
         let (mtime, now) = (stamp.0, file_clock_now());
         // FAT counts in steps of two seconds.
         let coarse = mtime.is_multiple_of(SECOND) && now.abs_diff(mtime) <= 2 * SECOND;
-        // A time in the future was set by a tool, or the clock was set back since. The next write
-        // gets the current time, which is another one.
-        if !coarse && (now > mtime || mtime - now > SECOND) {
+        if !coarse && is_over(mtime, now) {
             return Some(stamp);
         }
         if coarse || Instant::now() >= deadline {
@@ -4190,6 +4349,17 @@ pub(crate) fn settled_file_stamp(path: &Path) -> Option<(u64, u64)> {
         }
         wait_for_the_file_clock();
     }
+}
+
+/// A time in the future was set by a tool, or the clock was set back since. The next write gets the current time, which is another one.
+fn is_over(mtime: u64, now: u64) -> bool {
+    now > mtime || mtime - now > 1_000_000_000
+}
+
+/// Whether the next write is sure to change this stamp. As in [`settled_file_stamp`], but nobody waits for it. With whole seconds, it takes two of them.
+fn is_settled((mtime, _): (u64, u64)) -> bool {
+    let now = file_clock_now();
+    is_over(mtime, now) && (!mtime.is_multiple_of(1_000_000_000) || now.abs_diff(mtime) > 2_000_000_000)
 }
 
 /// The time a file would be stamped with if it was written now, or a little earlier.
@@ -5499,6 +5669,11 @@ mod tests {
     use crate::vfs::{S3SqliteDb, S3VfsOptions};
 
     type Objects = BTreeMap<String, (Vec<u8>, String)>;
+
+    thread_local! {
+        /// As on a network drive that gives a file another number after so many looks. And how many there were.
+        pub(super) static UNSTEADY: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    }
 
     type Instead = (String, usize, Box<dyn Fn(usize, &mut Vec<u8>) -> Result<(), u16> + Send + Sync>);
 
@@ -9465,7 +9640,7 @@ mod tests {
             let config = WalReplicatorConfig { program: program.map(Into::into), retain_duration_secs: hours * 3600, ..Default::default() };
             let mut r = WalReplicator::with_config(Arc::new(MemStore::default()), &file, "tenants/a b", None, config);
             (r.tenant_key_id, r.current_txid, r.last_commit_pages) = (key_id.map(Into::into), 57, 300);
-            r.about_the_takeover(65)
+            r.about_the_takeover(65, false)
         };
         let path = file.canonicalize().unwrap().display().to_string().replace('\'', r"'\''");
         let what = format!("THIS BACKUP IS BEING REPLACED by a smaller or new database: '{path}'. It has 260 KB, the old one had 1200 KB");
@@ -9488,7 +9663,7 @@ mod tests {
             store.put_if_none_match("tenants/a b/ltx/000000000000003c.ltx", commit).unwrap();
             let mut r = WalReplicator::with_config(store, &file, "tenants/a b", None, config);
             (r.current_txid, r.last_commit_pages, r.behind) = (60, 300, Some(20));
-            r.about_the_takeover(300)
+            r.about_the_takeover(300, false)
         };
         let what = format!(
             "THIS BACKUP IS BEING REPLACED by an older state of the same database: '{path}' stands at number 20, the backup at 60, from \
@@ -11005,7 +11180,20 @@ mod tests {
                 std::fs::rename(db.with_extension("new"), db).unwrap();
             }
         }
-        for when in ["between two passes", "right before the checkpoint"] {
+        // The file keeps its number. In a process of its own: closing it here would drop our locks on it.
+        fn copied_over(db: &Path) {
+            if db.with_extension("new").exists() {
+                assert!(std::process::Command::new("cp").args([&db.with_extension("new"), db]).status().unwrap().success());
+                std::fs::remove_file(db.with_extension("new")).unwrap();
+            }
+        }
+        for (when, comes) in [
+            ("between two passes", put_in_place as fn(&Path)),
+            ("right before the checkpoint", put_in_place),
+            ("copied over it between two passes", copied_over),
+            ("copied over it right before the checkpoint", copied_over),
+            ("copied over it right after a checkpoint of the app, between two passes", copied_over),
+        ] {
             let dir = std::env::temp_dir().join(format!("lb's place {}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
@@ -11019,24 +11207,30 @@ mod tests {
                 app.execute("UPDATE t SET x = hex(randomblob(1500))", []).unwrap();
             }
             rep.sync_once().unwrap();
+            if when.contains("checkpoint of the app") {
+                app.execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+                assert!(contents_of(&db).unwrap().checkpoints.unwrap().done > 100);
+            }
             drop(app);
             assert!(std::fs::metadata(wal_path_for(&db)).unwrap().len() > 0, "our connection keeps it");
             let is_new = std::fs::read(&new).unwrap();
             rep.config.checkpoint_threshold_pages = 10; // due now
-            match when {
-                "between two passes" => put_in_place(&db),
-                _ => rep.mutants.in_checkpoint_window = Some(put_in_place),
+            match when.ends_with("between two passes") {
+                true => comes(&db),
+                false => rep.mutants.in_checkpoint_window = Some(comes),
             }
             let passes: Vec<_> = (0..3).map(|_| rep.sync_once().map(|r| (r.mode, r.checkpointed)).map_err(|e| e.to_string())).collect();
             assert!(std::fs::read(&db).unwrap() == is_new, "{when}: somebody has written into the new file. {} checkpoints, {passes:?}", rep.checkpoint_count());
             assert!(passes[2].as_ref().is_err_and(|why| why.contains("for a moment")), "{when}: {passes:?}");
-            rep.old_wal = rep.old_wal.map(|(since, stamp)| (since - Duration::from_secs(5), stamp));
+            rep.waits = rep.waits.map(|(since, then, is_sure)| (since - Duration::from_secs(5), then, is_sure));
             let why = rep.sync_once().unwrap_err().to_string();
             // The commands work as they stand there, and then all of the new one is in the backup.
-            let commands = why.split_once("Move the two old files away first: ").unwrap().1.split_once(". (Only if").unwrap().0;
+            let commands = &why[why.find("mv ").unwrap()..];
+            let commands = commands.split_once(". (Only if").map_or(commands, |commands| commands.0);
             assert!(std::process::Command::new("sh").args(["-c", commands]).status().unwrap().success(), "{commands}");
             let app = rows(&db, 1);
             rep.sync_once().unwrap();
+            assert_eq!(rep.takeovers(), 1, "{when}: one line says that all of it goes up");
             pull_sqlite_file_with_store_opts(store.clone(), "t", &dir.join("copy"), None, None).unwrap();
             let all = |db: &Connection| {
                 assert_eq!(db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok", "{when}");
@@ -11048,35 +11242,51 @@ mod tests {
         }
     }
 
-    /// The same, but it was only a copy of the same database. As long as nobody writes, nobody can tell. Once the app does, the backup goes on, with checkpoints.
+    /// The same, but it's only a copy of the same database. Nobody can prove that, so all of it goes up once. Here, nobody can tell either whether an app has it open: it's in our own process.
+    /// Then it goes on once a checkpoint has copied pages into it. That somebody writes into the `-wal` says nothing: it can be an app that still has the old file open.
     #[cfg(unix)]
     #[test]
     fn a_copy_of_the_same_database_in_its_place_is_backed_up() {
-        let dir = std::env::temp_dir().join(format!("lb-same-copy-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
-        let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
-        let app = rows(&db, 5);
-        app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
-        rep.sync_once().unwrap();
-        // The newest ones are only in the `-wal`.
-        drop(rows(&db, 5));
-        rep.sync_once().unwrap();
-        drop(app);
-        std::fs::copy(&db, dir.join("same")).unwrap();
-        std::fs::rename(dir.join("same"), &db).unwrap();
-        assert!(rep.sync_once().unwrap_err().to_string().contains("for a moment"));
-        rep.config.checkpoint_threshold_pages = 10;
-        let app = rows(&db, 10);
-        let checkpointed = (0..5).filter(|_| {
+        for is_busy in [false, true] {
+            let dir = std::env::temp_dir().join(format!("lb-same-copy-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+            let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
+            let app = rows(&db, 5);
+            app.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0; INSERT INTO t VALUES ('in the wal')").unwrap();
+            rep.sync_once().unwrap();
+            // The newest ones are only in the `-wal`.
+            drop(rows(&db, 5));
+            rep.sync_once().unwrap();
+            drop(app);
+            assert!(std::process::Command::new("sh").args(["-c", "cp -p app.db same && mv same app.db"]).current_dir(&dir).status().unwrap().success());
+            rep.config.checkpoint_threshold_pages = 10;
+            let app = rows(&db, 10);
+            assert!(rep.sync_once().unwrap_err().to_string().contains("for a moment"));
             app.execute("INSERT INTO t VALUES ('later')", []).unwrap();
-            rep.sync_once().unwrap().checkpointed
-        });
-        assert!(checkpointed.count() > 0);
-        pull_sqlite_file_with_store_opts(store.clone(), "t", &dir.join("copy"), None, None).unwrap();
-        let count = |db: &Connection| db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
-        assert_eq!((count(&app), count(&Connection::open(dir.join("copy")).unwrap())), (25, 25));
-        let _ = std::fs::remove_dir_all(&dir);
+            assert!(rep.sync_once().is_err(), "it can be an app with the old file");
+            app.execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+            if is_busy {
+                // Its `-wal` has started over before we looked. The sentence says what to do then.
+                app.execute("INSERT INTO t VALUES ('later')", []).unwrap();
+                rep.waits = rep.waits.map(|(since, then, is_sure)| (since - Duration::from_secs(5), then, is_sure));
+                assert!(rep.sync_once().unwrap_err().to_string().contains("start the app, then restart the replicator"));
+                rep = WalReplicator::new(store.clone(), &db, "t", None);
+                rep.config.checkpoint_threshold_pages = 10;
+            }
+            let mut checkpoints = 0;
+            for _ in 0..12 {
+                checkpoints += u32::from(rep.sync_once().unwrap().checkpointed);
+                app.execute("INSERT INTO t VALUES ('later')", []).unwrap();
+            }
+            rep.sync_once().unwrap();
+            assert!(checkpoints > 0);
+            pull_sqlite_file_with_store_opts(store.clone(), "t", &dir.join("copy"), None, None).unwrap();
+            let count = |db: &Connection| db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
+            let rows = 34 + i64::from(is_busy);
+            assert_eq!((count(&app), count(&Connection::open(dir.join("copy")).unwrap())), (rows, rows));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Somebody starts the app with another file and the old `-wal`, although nobody should. Then the backup has what the app sees, and not only what it writes from now on.
@@ -11097,10 +11307,498 @@ mod tests {
         std::fs::rename(&other, &db).unwrap();
         rep.sync_once().unwrap_err();
         let app = rows(&db, 1);
+        rep.sync_once().unwrap_err();
+        app.execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
         rep.sync_once().unwrap();
         pull_sqlite_file_with_store_opts(store.clone(), "t", &dir.join("copy"), None, None).unwrap();
         let sees = |db: &Connection| db.query_row("SELECT (SELECT x FROM u), count(*), sum(x = 'in the wal') FROM t", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))).unwrap();
         assert_eq!((sees(&app), sees(&Connection::open(dir.join("copy")).unwrap())), (("after".into(), 7, 1), ("after".into(), 7, 1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another process that has a database open, as a shell or an app would. In this one, SQLite wouldn't ask the system for its locks.
+    #[cfg(unix)]
+    struct Shell(std::process::Child, std::io::BufReader<std::process::ChildStdout>);
+
+    #[cfg(unix)]
+    impl Shell {
+        const OPENS: &str = "LITEBUCKET_TEST_A_SHELL_OPENS";
+
+        fn opens(db: &Path) -> Self {
+            let mut shell = std::process::Command::new(std::env::current_exe().unwrap());
+            shell.args(["--exact", "wal_replicator::tests::a_shell_for_other_tests", "--nocapture"]).env(Self::OPENS, db);
+            let mut child = shell.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+            let says = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut shell = Self(child, says);
+            shell.run("SELECT count(*) FROM sqlite_schema");
+            shell
+        }
+
+        fn run(&mut self, sql: &str) {
+            use std::io::{BufRead as _, Write as _};
+            writeln!(self.0.stdin.as_mut().unwrap(), "{sql}").unwrap();
+            let done = self.1.by_ref().lines().map(Result::unwrap).find(|line| line.starts_with("done")).expect("the shell has ended");
+            assert_eq!(done, "done: Ok(())", "{sql}");
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Shell {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_for_other_tests() {
+        let Some(db) = std::env::var_os(Shell::OPENS) else { return };
+        let conn = open_local_sqlite(Path::new(&db)).unwrap();
+        for sql in std::io::stdin().lines() {
+            println!("\ndone: {:?}", conn.execute_batch(&sql.unwrap()));
+        }
+        std::process::exit(0); // without closing it
+    }
+
+    /// `db` with 20 rows and `u`, which says "before", and beside it `app.new`, where it says "after". All rows are only in the `-wal` as they are now.
+    #[cfg(unix)]
+    fn an_old_wal_with_nothing_copied(db: &Path) -> Connection {
+        let app = rows(db, 20);
+        app.execute_batch("CREATE TABLE u (x); INSERT INTO u VALUES ('before'); PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0").unwrap();
+        assert!(std::process::Command::new("cp").args([db, &db.with_extension("new")]).status().unwrap().success());
+        open_local_sqlite(&db.with_extension("new")).unwrap().execute_batch("PRAGMA journal_mode = DELETE; UPDATE u SET x = 'after'; PRAGMA journal_mode = WAL").unwrap();
+        app.execute("UPDATE t SET x = hex(randomblob(1500))", []).unwrap();
+        app
+    }
+
+    /// If nothing can be compared, it's enough that somebody has the new file open: all of it goes up once, as they see it, and a line says so. But it can be somebody who only looks at a
+    /// file that is about to get its own `-wal`. So nothing is written into it until a checkpoint of theirs has decided it.
+    #[cfg(unix)]
+    #[test]
+    fn whoever_only_looks_at_a_database_put_in_place_finds_it_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("lb-looks-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+        let app = an_old_wal_with_nothing_copied(&db);
+        let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
+        rep.config.retain_duration_secs = 3600;
+        rep.sync_once().unwrap();
+        let sees = |db: &Connection| -> (String, String) { db.query_row("SELECT (SELECT x FROM u), group_concat(x) FROM t", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
+        let (old, saw) = (rep.current_txid(), sees(&app));
+        drop(app);
+        std::fs::rename(db.with_extension("new"), &db).unwrap();
+        assert_eq!(somebody_has_it_open(&db), Some(false));
+        rep.config.checkpoint_threshold_pages = 10;
+        assert!(rep.sync_once().unwrap_err().to_string().contains("for a moment"));
+        let mut shell = Shell::opens(&db);
+        assert_eq!(somebody_has_it_open(&db), Some(true));
+        let both = || (std::fs::read(&db).unwrap(), std::fs::read(wal_path_for(&db)).unwrap());
+        let as_it_was = both();
+        let passes: Vec<_> = (0..4).map(|_| rep.sync_once().map(|done| (done.mode, done.checkpointed)).unwrap()).collect();
+        assert!(both() == as_it_was, "somebody has written into the new file or its -wal: {passes:?}");
+        assert_eq!((passes[0].0.as_str(), passes.iter().any(|(_, checkpointed)| *checkpointed), rep.takeovers()), ("wal_reset_sync", false, 1), "{passes:?}");
+        let copy = |txid| {
+            let copy = dir.join(format!("copy-{txid:?}"));
+            pull_sqlite_file_with_store_opts(store.clone(), "t", &copy, txid, None).unwrap();
+            sees(&Connection::open(copy).unwrap())
+        };
+        assert_eq!((copy(None), copy(Some(old))), (("after".into(), saw.1.clone()), saw));
+
+        // The app does it itself. From then on, both belong together.
+        shell.run("PRAGMA wal_checkpoint(PASSIVE); INSERT INTO t VALUES ('later')");
+        let checkpointed = (0..3).filter(|_| {
+            shell.run("INSERT INTO t VALUES (hex(randomblob(9000)))");
+            rep.sync_once().unwrap().checkpointed
+        });
+        assert!(checkpointed.count() > 0);
+        assert_eq!(rep.takeovers(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Between two looks, an app has opened the new file with the old `-wal`, and its checkpoint has copied everything. So the pages that were copied are in the new file, too. But the others
+    /// are not those that the backup has.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_put_in_place_that_an_app_has_mixed_before_we_look_goes_up_whole() {
+        let dir = std::env::temp_dir().join(format!("lb-mixed-before-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+        let app = an_old_wal_with_nothing_copied(&db);
+        let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
+        rep.sync_once().unwrap();
+        drop(app);
+        std::fs::rename(db.with_extension("new"), &db).unwrap();
+        let mut app = Shell::opens(&db);
+        app.run("PRAGMA wal_checkpoint(PASSIVE)");
+        for _ in 0..3 {
+            app.run("INSERT INTO t VALUES ('later')");
+            rep.sync_once().unwrap();
+        }
+        pull_sqlite_file_with_store_opts(store.clone(), "t", &dir.join("copy"), None, None).unwrap();
+        let sees = |db: &Connection| -> (String, i64) { db.query_row("SELECT (SELECT x FROM u), count(*) FROM t", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
+        assert_eq!((sees(&Connection::open(dir.join("copy")).unwrap()), rep.takeovers()), (("after".into(), 23), 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An app that has opened the new file with the old `-wal`, and always changes the same pages. There is never anything to compare, and our own checkpoints have to wait. But the app's
+    /// own ones go on, and then ours.
+    #[cfg(unix)]
+    #[test]
+    fn the_wal_of_a_database_put_in_place_does_not_grow_without_end() {
+        for due_after in [30, 50] {
+            let dir = std::env::temp_dir().join(format!("lb-hot-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+            let app = an_old_wal_with_nothing_copied(&db);
+            let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
+            rep.config.checkpoint_threshold_pages = due_after;
+            rep.sync_once().unwrap();
+            drop(app);
+            std::fs::rename(db.with_extension("new"), &db).unwrap();
+            let mut app = Shell::opens(&db);
+            app.run("PRAGMA wal_autocheckpoint = 30");
+            let (mut ours, mut whole) = (0, Vec::new());
+            for n in 0..30 {
+                app.run("UPDATE t SET x = hex(randomblob(1500))");
+                let done = rep.sync_once().unwrap();
+                ours += u32::from(done.checkpointed);
+                whole.extend((done.mode == "wal_reset_sync").then_some(n));
+            }
+            let frames = std::fs::metadata(wal_path_for(&db)).unwrap().len() / 4120;
+            assert!(ours > 5 && frames < 120, "{ours} checkpoints of ours, and {frames} frames in the -wal");
+            // Once for the new file. The app starts the `-wal` over without us, and then only the changed pages go up, or all of it once more if there was a commit in between.
+            assert!((1..=1 + usize::from(due_after > 40)).contains(&whole.len()) && whole.iter().all(|n| *n < 6), "{due_after}: everything went up in the passes {whole:?}");
+            pull_sqlite_file_with_store_opts(store.clone(), "t", &dir.join("copy"), None, None).unwrap();
+            let sees = |db: &Connection| -> (String, String) { db.query_row("SELECT (SELECT x FROM u), group_concat(x) FROM t", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
+            assert_eq!(sees(&Connection::open(dir.join("copy")).unwrap()), sees(&open_local_sqlite_ro(&db).unwrap()));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Somebody copies another database into the same file with `cp`, while the app runs on. If the pages show it, nothing is uploaded. Whoever reads that has to know that the database can be
+    /// damaged, and where the old one is.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_that_runs_while_another_database_is_copied_over_its_own_hears_that_both_are_mixed() {
+        // Then the copy gets the same time as the checkpoint just before it.
+        for stands_still in [false, true] {
+            simulate_a_file_clock_that_stands_still(stands_still);
+            let dir = std::env::temp_dir().join(format!("lb-mixed-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+            let app = an_old_wal_with_nothing_copied(&db);
+            let mut rep = WalReplicator::new(store, &db, "t", None);
+            rep.sync_once().unwrap();
+            app.execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+            rep.sync_once().unwrap();
+            let _runs_on = Shell::opens(&db);
+            drop(app);
+            assert!(std::process::Command::new("cp").args([&db.with_extension("new"), &db]).status().unwrap().success());
+            assert!(rep.sync_once().unwrap_err().to_string().contains("for a moment"), "the clock stands still: {stands_still}");
+            rep.waits = rep.waits.map(|(since, then, is_sure)| (since - Duration::from_secs(5), then, is_sure));
+            let why = rep.sync_once().unwrap_err().to_string();
+            assert!(why.contains("an app uses it together with the old one's -wal") && why.contains(&format!("--txid {}", rep.current_txid())) && !why.contains("DON'T START"), "{why}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        simulate_a_file_clock_that_stands_still(false);
+    }
+
+    /// Somebody goes back to a copy from just before. It has all pages that were copied last, and the newest rows are only in the old `-wal`, which is about to be deleted. So our checkpoint
+    /// must not bring them back.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_from_just_before_put_in_place_stays_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("lb-just-before-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.db");
+        let app = an_old_wal_with_nothing_copied(&db);
+        let mut rep = WalReplicator::new(Arc::new(MemStore::default()), &db, "t", None);
+        rep.sync_once().unwrap();
+        app.execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        let sh = |command: &str| assert!(std::process::Command::new("sh").args(["-c", command]).current_dir(&dir).status().unwrap().success());
+        sh("cp -p app.db before");
+        app.execute("INSERT INTO t VALUES ('a mistake')", []).unwrap();
+        rep.sync_once().unwrap();
+        // It still runs, and is about to be started again.
+        let _runs_on = Shell::opens(&db);
+        drop(app);
+        sh("mv before app.db");
+        let as_it_was = std::fs::read(&db).unwrap();
+        rep.config.checkpoint_threshold_pages = 10;
+        let passes: Vec<_> = (0..3).map(|_| rep.sync_once().map(|done| (done.mode, done.checkpointed)).map_err(|why| why.to_string())).collect();
+        assert!(std::fs::read(&db).unwrap() == as_it_was && passes.iter().all(Result::is_err), "{passes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Somebody only sets the time of the file, and nothing of the `-wal` is copied yet. That looks the same as another database that was copied over it. So all of it goes up once, and
+    /// nothing stands still. With the app's next commit, our checkpoints go on, also if it makes none itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_touch_while_an_app_has_it_open_is_not_somebody_else() {
+        let dir = std::env::temp_dir().join(format!("lb-touch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.db");
+        let app = an_old_wal_with_nothing_copied(&db);
+        let mut rep = WalReplicator::new(Arc::new(MemStore::default()), &db, "t", None);
+        rep.sync_once().unwrap();
+        rep.config.checkpoint_threshold_pages = 10;
+        let mut runs_on = Shell::opens(&db);
+        drop(app);
+        runs_on.run("PRAGMA wal_autocheckpoint = 0");
+        let as_it_was = std::fs::read(&db).unwrap();
+        assert!(std::process::Command::new("touch").arg(&db).status().unwrap().success());
+        let passes: Vec<_> = (0..3).map(|_| rep.sync_once().map(|done| (done.mode, done.checkpointed)).unwrap()).collect();
+        assert_eq!(passes, [("wal_reset_sync".into(), false), ("noop".into(), false), ("noop".into(), false)]);
+        assert!(std::fs::read(&db).unwrap() == as_it_was && rep.takeovers() == 1);
+        runs_on.run("INSERT INTO t VALUES (1)");
+        assert!(rep.sync_once().unwrap().checkpointed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Somebody looks at the new file, and an app still writes with the old one. That it writes says nothing about the new one.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_that_writes_with_the_old_file_decides_nothing_about_a_database_put_in_place() {
+        let dir = std::env::temp_dir().join(format!("lb-old-file-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.db");
+        let app = an_old_wal_with_nothing_copied(&db);
+        let mut rep = WalReplicator::new(Arc::new(MemStore::default()), &db, "t", None);
+        rep.sync_once().unwrap();
+        rep.config.checkpoint_threshold_pages = 10;
+        let mut runs_on = Shell::opens(&db);
+        drop(app);
+        std::fs::rename(db.with_extension("new"), &db).unwrap();
+        let _looks = Shell::opens(&db);
+        let as_it_was = std::fs::read(&db).unwrap();
+        for _ in 0..4 {
+            runs_on.run("INSERT INTO t VALUES (hex(randomblob(9000)))");
+            rep.sync_once().unwrap();
+        }
+        assert!(std::fs::read(&db).unwrap() == as_it_was, "{} checkpoints of ours", rep.checkpoint_count());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Until all of the new file is uploaded, there is no checkpoint of ours, also if the bucket takes nothing for a while and it's clear by then that both files belong together.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_put_in_place_gets_no_checkpoint_of_ours_before_it_is_uploaded() {
+        let dir = std::env::temp_dir().join(format!("lb-refused-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+        let app = an_old_wal_with_nothing_copied(&db);
+        let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
+        rep.sync_once().unwrap();
+        drop(app);
+        std::fs::rename(db.with_extension("new"), &db).unwrap();
+        let mut app = Shell::opens(&db);
+        rep.config.checkpoint_threshold_pages = 10;
+        store.takes_no_commits.store(true, Ordering::Relaxed);
+        rep.sync_once().unwrap_err();
+        app.run("PRAGMA wal_checkpoint(PASSIVE); INSERT INTO t VALUES ('later'); INSERT INTO t VALUES (hex(randomblob(9000)))");
+        let both = || (std::fs::read(&db).unwrap(), std::fs::read(wal_path_for(&db)).unwrap());
+        let as_it_was = both();
+        for _ in 0..3 {
+            rep.sync_once().unwrap_err();
+        }
+        assert!(both() == as_it_was && rep.checkpoint_count() == 0, "{} checkpoints", rep.checkpoint_count());
+        store.takes_no_commits.store(false, Ordering::Relaxed);
+        assert_eq!(rep.sync_once().unwrap().mode, "wal_reset_sync");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Some network drives give the same file another number each time, or every now and then. That must not cost a whole upload each time. One line says that nobody can tell here.
+    #[test]
+    fn a_file_that_gets_another_number_again_and_again_is_not_uploaded_whole_each_time() {
+        for every in [1, 3, 7, 20u64] {
+            let dir = std::env::temp_dir().join(format!("lb-unsteady-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+            let app = rows(&db, 5);
+            let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let hears = std::rc::Rc::clone(&lines);
+            crate::vfs::WHILE_SAYING.set(Some(Box::new(move |line| hears.borrow_mut().push(line.to_string()))));
+            UNSTEADY.set(Some((every, 0)));
+            let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
+            let mut modes = Vec::new();
+            for n in 0..60 {
+                app.execute("INSERT INTO t VALUES ('more')", []).unwrap();
+                if (every, n) == (1, 2) {
+                    // As if only the number of the database had changed, and not the one of the `-wal`: then it waits already.
+                    rep.waits = Some((Instant::now(), (file_stamp(&db), None), true));
+                }
+                modes.push(rep.sync_once().map_or_else(|why| why.to_string(), |done| done.mode));
+            }
+            UNSTEADY.set(None);
+            crate::vfs::WHILE_SAYING.set(None);
+            // The first upload, and until it has noticed. In between, it can wait for a few passes, because it can't see that an app in its own process has the file open.
+            let others: Vec<_> = modes.iter().enumerate().filter(|(_, mode)| *mode != "incremental_wal").collect();
+            assert!(others.len() <= 6 && others.iter().all(|(n, _)| *n < 20), "every {every} looks: {others:?}");
+            assert_eq!(lines.borrow().iter().filter(|line| line.contains("gets another file number again and again")).count(), 1, "every {every} looks: {lines:?}");
+            pull_sqlite_file_with_store_opts(store.clone(), "t", &dir.join("copy"), None, None).unwrap();
+            assert_eq!(Connection::open(dir.join("copy")).unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 65);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// If the new file and its own `-wal` were both there at the next look, nobody knows whether an app had opened it before the old `-wal` was gone. So the line comes there, too.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_put_in_place_between_two_looks_is_announced() {
+        let dir = std::env::temp_dir().join(format!("lb-announced-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.db");
+        let app = an_old_wal_with_nothing_copied(&db);
+        let mut rep = WalReplicator::new(Arc::new(MemStore::default()), &db, "t", None);
+        rep.sync_once().unwrap();
+        drop(app);
+        for suffix in ["-wal", "-shm"] {
+            std::fs::remove_file(dir.join(format!("app.db{suffix}"))).unwrap();
+        }
+        std::fs::rename(db.with_extension("new"), &db).unwrap();
+        let app = rows(&db, 1);
+        rep.sync_once().unwrap();
+        assert_eq!(rep.takeovers(), 1);
+        app.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        rep.sync_once().unwrap();
+        assert_eq!(rep.takeovers(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While we compare, the app makes a checkpoint, starts the `-wal` over, and changes the same pages once more. What we read then belongs to two different moments.
+    #[cfg(unix)]
+    #[test]
+    fn a_checkpoint_while_we_compare_is_not_somebody_else() {
+        fn goes_on(db: &Path) {
+            open_local_sqlite(db).unwrap().execute_batch("UPDATE t SET x = hex(randomblob(1500)); PRAGMA wal_checkpoint(PASSIVE); UPDATE t SET x = hex(randomblob(1500))").unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("lb-while-we-compare-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.db");
+        let app = an_old_wal_with_nothing_copied(&db);
+        app.execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        assert_eq!(contents_of(&db).unwrap().has_what_was_copied, Some(true));
+        crate::local_snapshot::DURING_A_LOOK.set(Some(goes_on));
+        let seen = contents_of(&db).unwrap();
+        assert_eq!((seen.checkpoints, seen.has_what_was_copied), (None, None));
+
+        // The `-wal` still has pages that the database no longer has. Nobody copies those.
+        app.execute_batch("DELETE FROM t WHERE rowid > 3; VACUUM; PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        assert_eq!(contents_of(&db).unwrap().has_what_was_copied, Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An app that makes its own checkpoints changes the file all the time. That's never taken for somebody else's, also not in the middle of one, or after one that was killed.
+    #[cfg(unix)]
+    #[test]
+    fn the_checkpoints_of_the_app_are_not_somebody_else() {
+        let dir = std::env::temp_dir().join(format!("lb-own-ckpt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+        let app = rows(&db, 300);
+        app.execute_batch("PRAGMA wal_autocheckpoint = 20").unwrap();
+        let mut rep = WalReplicator::new(store, &db, "t", None);
+        rep.sync_once().unwrap();
+        let ends = Arc::new(AtomicBool::new(false));
+        let goes_on = Arc::clone(&ends);
+        let writes = std::thread::spawn(move || {
+            while !goes_on.load(Ordering::Relaxed) {
+                app.execute("UPDATE t SET x = hex(randomblob(1500)) WHERE rowid % 7 = abs(random()) % 7", []).unwrap();
+            }
+            app
+        });
+        let (mut seen, mut last) = (0, None);
+        let begin = Instant::now();
+        // On a slow machine, it takes longer until it has seen something.
+        while begin.elapsed() < Duration::from_secs(5) || seen < 6 && begin.elapsed() < Duration::from_secs(60) {
+            rep.sync_once().unwrap();
+            seen += u32::from(rep.main.is_some_and(|(.., now)| now.is_some_and(|now| now.has_what_was_copied == Some(true))) && rep.main != last);
+            last = rep.main;
+        }
+        ends.store(true, Ordering::Relaxed);
+        let app = writes.join().unwrap();
+        assert!(seen > 5, "it has seen only {seen} states of the file, so this shows nothing");
+        for _ in 0..5 {
+            rep.sync_once().unwrap();
+            let before = rep.main;
+            assert!(!rep.is_another_database(), "{before:?}, now {:?}", contents_of(&db));
+            app.execute("UPDATE t SET x = hex(randomblob(1500)) WHERE rowid % 7 = 3", []).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another time of the file alone is nothing, as long as it has what was copied last. If nothing is copied yet, somebody else has written into it. And nobody can tell after a
+    /// checkpoint that was killed: then only another number of the file counts.
+    #[cfg(unix)]
+    #[test]
+    fn only_another_time_of_the_file_is_not_somebody_else() {
+        for is_copied in [true, false] {
+            let dir = std::env::temp_dir().join(format!("lb-touched-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("app.db");
+            let app = rows(&db, 5);
+            app.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0").unwrap();
+            drop(rows(&db, 5));
+            let mut rep = WalReplicator::new(Arc::new(MemStore::default()), &db, "t", None);
+            rep.sync_once().unwrap();
+            let touch = |time: &str| assert!(std::process::Command::new("touch").args(["-t", time]).arg(&db).status().unwrap().success());
+            let noted = |rep: &WalReplicator| rep.main.unwrap().2.unwrap();
+            if is_copied {
+                app.execute_batch("PRAGMA wal_checkpoint(PASSIVE); INSERT INTO t VALUES (2)").unwrap();
+                rep.sync_once().unwrap();
+                assert_eq!(noted(&rep).has_what_was_copied, Some(true), "{:?}", noted(&rep));
+                touch("200101010000");
+                assert!(!rep.is_another_database());
+                crate::local_snapshot::a_checkpoint_was_killed(&app);
+                touch("200202020000");
+                assert!(!rep.is_another_database());
+                assert_eq!(noted(&rep).checkpoints, None);
+            } else {
+                // Once everything is copied, the `-wal` starts over, and the file still has its time. What we have noted must not be about the one before.
+                app.execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+                // One that isn't fresh any more.
+                touch("200202020000");
+                rep.sync_once().unwrap();
+                rep.release_read_mark();
+                app.execute_batch("INSERT INTO t VALUES (3)").unwrap();
+                assert!(!rep.is_another_database());
+                assert_eq!(noted(&rep).checkpoints.map(|now| now.done), Some(0));
+                touch("200303030000");
+                assert!(rep.sync_once().unwrap_err().to_string().contains("for a moment"));
+                rep.waits = rep.waits.map(|(since, then, is_sure)| (since - Duration::from_secs(5), then, is_sure));
+                let why = rep.sync_once().unwrap_err().to_string();
+                assert!(why.contains("just start the app, and the backup goes on") && !why.contains("DON'T START"), "{why}");
+                app.execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+                rep.sync_once().unwrap();
+                assert!(!rep.is_another_database());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A checkpoint has written its first pages when we look at the time of the file, and is over when we look what's in it. By then, the app has changed each of those pages again, so
+    /// there is nothing to compare.
+    #[cfg(unix)]
+    #[test]
+    fn a_checkpoint_that_ends_during_a_look_is_not_somebody_else() {
+        fn it_ends(db: &Path) {
+            open_local_sqlite(db).unwrap().execute_batch("PRAGMA wal_checkpoint(PASSIVE); UPDATE t SET x = hex(randomblob(1500))").unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("lb-during-a-look-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.db");
+        let app = rows(&db, 5);
+        app.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0; UPDATE t SET x = hex(randomblob(1500))").unwrap();
+        let mut rep = WalReplicator::new(Arc::new(MemStore::default()), &db, "t", None);
+        rep.sync_once().unwrap();
+        assert!(std::process::Command::new("touch").args(["-t", "200101010000"]).arg(&db).status().unwrap().success());
+        rep.mutants.in_a_look = Some(it_ends);
+        assert!(!rep.is_another_database());
+        rep.mutants.in_a_look = None;
+        let now = contents_of(&db).unwrap();
+        assert!(now.checkpoints.unwrap().done > 0 && now.has_what_was_copied.is_none(), "{now:?}");
+        assert!(!rep.is_another_database());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
