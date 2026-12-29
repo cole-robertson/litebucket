@@ -40,6 +40,33 @@ fn answers(bucket: &Bucket, part: &'static str, statuses: &[u16], meanwhile: imp
     given
 }
 
+/// The next upload whose name contains `part` hears 409. After that, each look for number 1 fails, four times, and theirs lands once somebody asks for
+/// the newest commit.
+fn then_the_look_fails(bucket: &Bucket, part: &'static str, theirs_lands: impl FnOnce() + Send + 'static) -> Arc<AtomicUsize> {
+    let given = Arc::new(AtomicUsize::new(0));
+    let (counts, left) = (given.clone(), Mutex::new((4, Some(theirs_lands))));
+    bucket.on_request(move |op, key| {
+        let says = |status| Err(S3Error::Status { status, key: key.into(), body: "no".into() });
+        if op == Op::Put && key.contains(part) && counts.load(SeqCst) == 0 {
+            counts.store(1, SeqCst);
+            return says(409);
+        }
+        if op != Op::Read || counts.load(SeqCst) == 0 {
+            return Ok(());
+        }
+        let mut left = left.lock().unwrap();
+        if key == "app/ltx/0000000000000001.ltx" && left.0 > 0 {
+            left.0 -= 1;
+            return says(503);
+        }
+        let lands = left.1.take_if(|_| key == "app/ltx/");
+        drop(left);
+        lands.into_iter().for_each(|lands| lands());
+        Ok(())
+    });
+    given
+}
+
 /// A server with a file of its own and a replicator.
 struct Server {
     file: PathBuf,
@@ -121,9 +148,11 @@ fn replicate_ends_at_a_conflict_in_its_first_upload() {
         Server::new(&bucket, &dir, "theirs").rep.sync_once().unwrap();
         bucket.objects.lock()[first].0.clone()
     };
-    for (how, part) in [("with a WAL", "/ltx/"), ("without a WAL", "/ltx/"), ("in pieces", "/ltx/"), ("in pieces", "/snapshots/")] {
+    let ways = [("with a WAL", "/ltx/"), ("without a WAL", "/ltx/"), ("in pieces", "/ltx/"), ("in pieces", "/snapshots/")];
+    for ((how, part), look_fails) in ways.into_iter().flat_map(|way| [(way, false), (way, true)]) {
+        let case = format!("{how}, {}, the look fails: {look_fails}", part.trim_matches('/'));
         let bucket = Bucket::new();
-        let mut server = Server::new(&bucket, &dir, &format!("app {how}{}", part.trim_matches('/')));
+        let mut server = Server::new(&bucket, &dir, &case);
         server.app.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9000) INSERT INTO t SELECT i FROM n").unwrap();
         if how == "without a WAL" {
             // Then the first upload is a `push`.
@@ -132,11 +161,17 @@ fn replicate_ends_at_a_conflict_in_its_first_upload() {
         let cfg = WalReplicatorConfig { snapshot_chunk_pages: if how == "in pieces" { 8 } else { 0 }, ..Default::default() };
         server.rep = WalReplicator::with_config(bucket.clone(), &server.file, "app", None, cfg);
         let (there, body) = (Arc::downgrade(&bucket), theirs.clone());
-        let given = answers(&bucket, part, &[409], move || drop(there.upgrade().unwrap().put_object(first, body)));
-        assert!(matches!(server.rep.sync_once(), Err(VfsError::Fenced)), "{how}, {part}");
+        let lands = move || drop(there.upgrade().unwrap().put_object(first, body));
+        let given = if look_fails { then_the_look_fails(&bucket, part, lands) } else { answers(&bucket, part, &[409], lands) };
+        // The program goes on until it's fenced.
+        let ended_after = (1..=8).find(|_| matches!(server.rep.sync_once(), Err(VfsError::Fenced)));
         assert_eq!(given.load(SeqCst), 1);
+        if !bucket.objects.lock().contains_key(first) {
+            bucket.put_object(first, theirs.clone()).unwrap(); // theirs takes longer
+        }
         let commits: Vec<_> = bucket.objects.lock().iter().filter(|(key, _)| key.contains("/ltx/")).map(|(key, (body, _))| (key.clone(), body.clone())).collect();
-        assert!(commits == [(first.to_string(), theirs.clone())], "{how}, {part}: {} commits", commits.len());
+        assert!(commits == [(first.to_string(), theirs.clone())], "{case}: {} commits, and theirs has to be the only one", commits.len());
+        assert_eq!(ended_after, Some(1), "{case}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

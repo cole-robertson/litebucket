@@ -2770,10 +2770,17 @@ impl WalReplicator {
             if parsed_wal.is_none() {
                 self.warn_if_not_wal_mode();
             }
+            let before = self.unanswered_puts.clone();
             return match self.upload_full_frame(1, parsed_wal.as_ref(), "bootstrap") {
                 // Until a commit of ours is confirmed, nobody can tell whose name this is. Somebody else can have begun at the same moment, and the
                 // next pass would take their backup for an older one of its own, and replace it. So a 409 ends it here, like a 412.
-                Err(VfsError::S3(e)) if self.current_txid == 0 && e.is_refused_for_now() => Err(VfsError::Fenced),
+                //
+                // Like after a 412, this upload isn't remembered: otherwise we'd look for it now, and if that look fails, its error would let the next
+                // pass begin. An earlier one that heard a 503 or nothing stays remembered. It can have landed, and then the backup is ours.
+                Err(VfsError::S3(e)) if self.current_txid == 0 && e.is_refused_for_now() => {
+                    self.unanswered_puts = before;
+                    Err(VfsError::Fenced)
+                }
                 done => done,
             };
         }
