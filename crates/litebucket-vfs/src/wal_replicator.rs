@@ -1191,6 +1191,11 @@ pub struct WalReplicator {
     /// competing writer's.
     unanswered_puts: Vec<PendingAmbiguousPut>,
     txids_since_compact: u64,
+    /// So many more were there before this start, and from when on they count, see [`OLD_COMMITS_COUNT_AFTER`].
+    from_before: u64,
+    from_before_count_from: Instant,
+    /// How many cleanups are running only because of those. All databases of a pool share this.
+    cleanups_of_old_ones: Arc<AtomicUsize>,
     /// Shared per-prefix singleflight guard ensuring at most one detached background compaction
     /// runs at a time when `config.async_compact` is enabled.
     compacting_in_flight: Arc<AtomicBool>,
@@ -1260,6 +1265,27 @@ impl Drop for WriteLockGuard {
     }
 }
 
+/// An app that is deployed often never uploads enough for a cleanup in one process. So the commits of earlier ones count, too, but not right
+/// after a start: a container that is killed every few minutes would begin a cleanup each time, for nothing.
+const OLD_COMMITS_COUNT_AFTER: Duration = Duration::from_secs(600);
+
+/// Such a cleanup has one of these few places in a pool. After an update, hundreds of databases can be due at the same moment.
+struct Place(Arc<AtomicUsize>);
+
+impl Place {
+    fn take(taken: &Arc<AtomicUsize>) -> Option<Self> {
+        const MOST: usize = 4;
+        let place = Self(Arc::clone(taken));
+        (taken.fetch_add(1, Ordering::AcqRel) < MOST).then_some(place)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl Drop for WalReplicator {
     fn drop(&mut self) {
         if self.config.passive_shadow && self.config.persist_position {
@@ -1317,6 +1343,9 @@ impl WalReplicator {
             last_synced_change_counter: None,
             unanswered_puts: Vec::new(),
             txids_since_compact: 0,
+            from_before: 0,
+            from_before_count_from: Instant::now() + OLD_COMMITS_COUNT_AFTER,
+            cleanups_of_old_ones: Arc::default(),
             compacting_in_flight: Arc::new(AtomicBool::new(false)),
             bg_compaction_count: Arc::new(AtomicU64::new(0)),
             bg_compacted_txid: Arc::new(AtomicU64::new(0)),
@@ -2132,15 +2161,18 @@ impl WalReplicator {
         } else {
             self.txids_since_compact = 0;
         }
+        self.from_before = 0;
         true
     }
 
     fn maybe_compact(&mut self) -> bool {
         const BG_COMPACT_RETRY_BACKOFF_SECS: u64 = 30;
         let bg_completed = self.reap_bg_compaction();
-        if self.config.compact_every_txids == 0
-            || self.txids_since_compact < self.config.compact_every_txids
-        {
+        let every = self.config.compact_every_txids;
+        let is_due = self.txids_since_compact >= every;
+        let is_due_with_old_ones =
+            || self.config.async_compact && Instant::now() >= self.from_before_count_from && self.txids_since_compact + self.from_before >= every;
+        if every == 0 || !(is_due || is_due_with_old_ones()) {
             return bg_completed;
         }
 
@@ -2148,6 +2180,11 @@ impl WalReplicator {
             let now_secs = Utc::now().timestamp().max(0) as u64;
             let last_err = self.bg_compact_last_err_secs.load(Ordering::Acquire);
             if last_err > 0 && now_secs.saturating_sub(last_err) < BG_COMPACT_RETRY_BACKOFF_SECS {
+                return bg_completed;
+            }
+            // Without a place, the next upload tries again, and at the latest after `every` uploads of our own, nobody needs one.
+            let place = if is_due { None } else { Place::take(&self.cleanups_of_old_ones) };
+            if !is_due && place.is_none() {
                 return bg_completed;
             }
             if self
@@ -2179,6 +2216,7 @@ impl WalReplicator {
                         }
                     }
                     let _guard = ClearInFlight(in_flight);
+                    let _place = place;
                     let started = Instant::now();
                     let mut opts = S3VfsOptions::new(&prefix);
                     opts.encryption_key = encryption_key;
@@ -2609,7 +2647,7 @@ impl WalReplicator {
         if self.current_txid == 0 {
             match discover_remote_head_with_store(&self.store, &self.prefix, self.encryption_key.as_ref()) {
                 Ok(Some(_)) if self.config.only_a_new_name => return Err(VfsError::Fenced),
-                Ok(Some(RemoteHead { txid, commit_pages, cannot_be_restored })) => {
+                Ok(Some(RemoteHead { txid, commit_pages, compacted, cannot_be_restored })) => {
                     let last = read_persisted_position(&self.position_file_path()).filter(|pos| pos.prefix == self.prefix.trim_matches('/'));
                     let commit_pages = match (commit_pages, &last) {
                         (Ok(pages), _) => pages,
@@ -2653,6 +2691,7 @@ impl WalReplicator {
                         return Err(VfsError::S3(S3Error::Config(format!("can't read {} right now", self.db_path.display()))));
                     }
                     self.current_txid = txid;
+                    self.from_before = txid.saturating_sub(compacted);
                     self.last_commit_pages = commit_pages;
                     // Whoever is killed right after an upload is behind by one as well. But then the file has that commit.
                     let is_behind = |pos: &PersistedWalPosition| pos.txid + 1 < txid || (pos.txid < txid && self.stands_at(pos, &wal_path));
@@ -4223,6 +4262,7 @@ pub struct WalReplicatorPool {
     failing: HashSet<String>,
     /// One of them is looking whether its backup can still be restored.
     looking: Arc<AtomicBool>,
+    cleanups_of_old_ones: Arc<AtomicUsize>,
     /// How many databases may keep a connection between two passes.
     connections: usize,
     /// It has been said that there are too few files for all.
@@ -4288,6 +4328,7 @@ impl WalReplicatorPool {
             last_good_pass: None,
             failing: HashSet::new(),
             looking: Arc::default(),
+            cleanups_of_old_ones: Arc::default(),
             connections: crate::open_files::connections(),
             said_too_few: false,
             left_out: 0,
@@ -4570,6 +4611,7 @@ impl WalReplicatorPool {
                 );
                 rep.tenant_key_id = target.tenant_key_id.clone();
                 rep.looking = Arc::clone(&self.looking);
+                rep.cleanups_of_old_ones = Arc::clone(&self.cleanups_of_old_ones);
                 self.replicators.insert(prefix, rep);
             }
         }
@@ -4631,6 +4673,7 @@ impl WalReplicatorPool {
                     );
                     rep.tenant_key_id = self.config.per_tenant_key.then_some(tid);
                     rep.looking = Arc::clone(&self.looking);
+                    rep.cleanups_of_old_ones = Arc::clone(&self.cleanups_of_old_ones);
                     self.replicators.insert(prefix, rep);
                 }
             }
@@ -5604,6 +5647,100 @@ mod tests {
 
         drop(rep);
         drop(local);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The commits of earlier processes count, but not right after a start, and only if few others are at it.
+    #[test]
+    fn old_commits_lead_to_a_cleanup_only_after_a_while() {
+        let (server, store) = (Server::new(5), Arc::new(MemStore::default()));
+        let start = |in_background| {
+            let mut replicator = server.replicator("app.db", &store, None, false);
+            (replicator.config.compact_every_txids, replicator.config.async_compact) = (8, in_background);
+            replicator
+        };
+        // Uploads a commit, and says whether that has led to a cleanup.
+        let cleans_up = |replicator: &mut WalReplicator| {
+            let cleanups = |r: &WalReplicator| r.compaction_count + r.bg_compaction_count.load(Ordering::Acquire);
+            let before = cleanups(replicator);
+            server.app.execute("INSERT INTO t (v) VALUES ('new')", []).unwrap();
+            replicator.sync_once().unwrap();
+            while replicator.is_compacting() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            cleanups(replicator) > before
+        };
+        let ten_minutes_pass = |replicator: &mut WalReplicator| replicator.from_before_count_from -= Duration::from_secs(600);
+        for n in 1..=20 {
+            assert!(!cleans_up(&mut start(true)), "a process that ends soon begins a cleanup, commit {n}");
+        }
+        let mut once = start(false);
+        ten_minutes_pass(&mut once);
+        assert!(!cleans_up(&mut once), "with `--once`, only its own uploads count");
+        // Those count at once.
+        let mut busy = start(true);
+        let cleaned: Vec<i32> = (1..=10).filter(|_| cleans_up(&mut busy)).collect();
+        assert_eq!(cleaned, [8]);
+        for _ in 0..6 {
+            assert!(!cleans_up(&mut start(true)));
+        }
+        let mut lives_on = start(true);
+        assert!(!cleans_up(&mut lives_on));
+        ten_minutes_pass(&mut lives_on);
+        let places = |of: &WalReplicator| (0..4).map(|_| Place::take(&of.cleanups_of_old_ones).unwrap()).collect::<Vec<_>>();
+        let taken = places(&lives_on);
+        assert!(!cleans_up(&mut lives_on), "a fifth one at the same time");
+        drop(taken);
+        assert!(cleans_up(&mut lives_on), "11 commits since the last cleanup, and only 3 of its own");
+        assert!(!cleans_up(&mut lives_on), "they count twice");
+        places(&lives_on); // it has given its own back
+        let mut next = start(true);
+        ten_minutes_pass(&mut next);
+        assert!(!cleans_up(&mut next), "2 commits since the last cleanup, although there are many more");
+        assert!(server.is_restored_with(&store, None));
+    }
+
+    /// Whoever uploads enough by itself needs no place, or the same few databases would always be faster than the others.
+    #[test]
+    fn a_hundred_busy_databases_all_get_their_cleanup() {
+        let dir = std::env::temp_dir().join(format!("lb-hundred-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(MemStore::default());
+        let (mut apps, mut dbs) = (Vec::new(), Vec::new());
+        for n in 0..100 {
+            let path = dir.join(format!("{n}.db"));
+            let app = Connection::open(&path).unwrap();
+            app.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF; CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+            apps.push(app);
+            dbs.push(ReplicateDbTarget { path, prefix: format!("app-{n}"), tenant_key_id: None });
+        }
+        let start = || {
+            let replicator = WalReplicatorConfig { compact_every_txids: 4, async_compact: true, ..WalReplicatorConfig::default() };
+            let config = ReplicatePoolConfig { dbs: dbs.clone(), replicator, ..ReplicatePoolConfig::default() };
+            WalReplicatorPool::new(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, None, config)
+        };
+        // Each of them uploads a commit. How many have had a cleanup since the start?
+        let cleaned = |pool: &mut WalReplicatorPool| {
+            for app in &apps {
+                app.execute("INSERT INTO t DEFAULT VALUES", []).unwrap();
+            }
+            assert!(pool.sync_pass().iter().all(Result::is_ok));
+            while pool.replicators.values().any(WalReplicator::is_compacting) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            pool.replicators.values().filter(|r| r.bg_compaction_count.load(Ordering::Acquire) > 0).count()
+        };
+        let mut earlier = start();
+        assert_eq!([(); 3].map(|()| cleaned(&mut earlier)), [0; 3]);
+        drop(earlier);
+        let mut pool = start();
+        assert_eq!(cleaned(&mut pool), 0);
+        for replicator in pool.replicators.values_mut() {
+            replicator.from_before_count_from = Instant::now();
+        }
+        let _others_are_at_it = [(); 4].map(|()| Place::take(&pool.cleanups_of_old_ones).unwrap());
+        assert_eq!([(); 3].map(|()| cleaned(&mut pool)), [0, 0, 100]);
+        drop(apps);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
