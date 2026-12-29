@@ -124,6 +124,34 @@ class ReplicateOptionsTest < Minitest::Test
     assert_empty run.call(storage)
   end
 
+  # Whoever gives a folder thinks that everything in it is backed up. What the line says is typed in a new shell and another folder.
+  def test_the_tool_says_what_a_folder_leaves_out
+    [["alone", []], ["beside", ["--db", "it's beside/jobs.sqlite3"]]].each do |name, options|
+      root, folder = "#{@root}-#{name}", File.join(File.realpath(@dir), "it's #{name}")
+      FileUtils.mkdir_p(File.join(folder, "tenants"))
+      %w[production production_queue production_cache jobs tenants/acme].each { |file| FileUtils.cp(@small, File.join(folder, "#{file}.sqlite3")) }
+      run = lambda do |line, from|
+        tool = "#{RbConfig.ruby} '-I#{LIB}' '#{EXE}' --once --prefix #{root}"
+        Open3.capture2e("sh", "-c", line.sub("TOOL", tool), chdir: from).tap { |said, status| assert_predicate status, :success?, said }.first
+      end
+      said = run.call("TOOL #{options.map { |o| %("#{o}") }.join(" ")} \"it's #{name}\"", @dir)
+      line = said.lines.grep(/NO BACKUP/)
+      assert_equal 1, line.size, said
+      left_out = name == "alone" ? ["jobs"] : %w[production production_queue]
+      assert_includes line[0], "NO BACKUP of #{left_out.map { |file| "'#{folder}/#{file}.sqlite3'" }.join(", ")}"
+      refute_includes said.lines.grep(/NO BACKUP/)[0].split(". To back up")[0], "production_cache"
+      assert_equal name == "beside", line[0].include?("1 database(s) in '#{folder}/tenants': beside given databases, the folder #{folder} has no effect")
+
+      # The app goes on writing, and each new row has to get there.
+      %w[production production_queue jobs tenants/acme].each { |file| SQLite3::Database.new(File.join(folder, "#{file}.sqlite3")) { |db| db.execute("INSERT INTO t (x) VALUES ('new')") } }
+      said = run.call("#{line[0].split("leave the rest as it is: ")[1].chomp} TOOL \"#{folder}\"", "/")
+      refute_includes said, "NO BACKUP"
+      # `--db` alone always has the place `production`.
+      places = name == "alone" ? %w[production production_queue jobs tenants/acme] : %w[production production-2 production_queue tenants/acme]
+      assert_equal [2] * 4, places.map { |place| saved("#{root}/#{place}") }, said
+    end
+  end
+
   def test_only_true_counts_for_start_replicator
     ["\"true\"", "1", "false", "nil"].each do |value|
       assert_includes start(@small, "replace_larger_backup: #{value}"), "refusing to overwrite"
@@ -211,9 +239,9 @@ class ReplicateOptionsTest < Minitest::Test
     said
   end
 
-  def saved
+  def saved(place = "#{@root}/production")
     flags = SQLite3::Constants::Open::READONLY | SQLite3::Constants::Open::URI
-    db = SQLite3::Database.new(LiteBucket.database_uri("#{@root}/production", disk_cache_mb: 0), flags: flags)
+    db = SQLite3::Database.new(LiteBucket.database_uri(place, disk_cache_mb: 0), flags: flags)
     db.get_first_value("SELECT count(*) FROM t")
   ensure
     db&.close

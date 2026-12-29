@@ -4442,7 +4442,7 @@ fn is_the_systems(folder: &Path) -> bool {
 }
 
 /// The name without its ending, if it ends like that of a database.
-fn database_stem(path: &Path) -> Option<String> {
+pub(crate) fn database_stem(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_string_lossy().into_owned();
     let without = |end: &str| name.split_at_checked(name.len().checked_sub(end.len())?).filter(|(_, last)| last.eq_ignore_ascii_case(end));
     let (stem, _) = [".sqlite3", ".sqlite", ".db"].into_iter().find_map(without)?;

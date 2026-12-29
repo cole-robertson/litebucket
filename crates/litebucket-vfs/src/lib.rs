@@ -30,7 +30,7 @@ mod wip_copy;
 pub use cache::{DEFAULT_SHARED_RAM_CACHE_BYTES, SharedRamCache, set_global_ram_cache_mb};
 pub use crypto::{EncryptionKey, WrappedDek, sanitize_tenant_id};
 pub use dirty_buf::DEFAULT_DIRTY_SPILL_PAGES;
-pub use given_files::GivenFiles;
+pub use given_files::{GivenFiles, other_databases_in};
 pub use disk_cache::{DiskPageCache, default_disk_cache_dir, sweep_orphaned_caches};
 pub use group_commit::{GroupCommitConfig, GroupCommitMetrics, GroupCommitPool};
 pub use local_branch::{

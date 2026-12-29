@@ -56,7 +56,7 @@ servers:
     cmd: bundle exec litebucket-replicate
 ```
 
-That's it — `bundle exec litebucket-replicate` boots with zero Rails overhead (~32 MiB RAM), replicates `/rails/storage/production.sqlite3` + `/rails/storage/tenants/*.sqlite3` every 1s with 5m L1 / 1h L2 rollups, and drains cleanly on `SIGTERM`.
+That's it — `bundle exec litebucket-replicate` boots with zero Rails overhead (~32 MiB RAM), replicates `/rails/storage/production.sqlite3` + `/rails/storage/tenants/*.sqlite3` every 1s with 5m L1 / 1h L2 rollups, and drains cleanly on `SIGTERM`. The databases of Solid Queue, Solid Cache and Solid Cable are backed up as well if they have the names that Rails gives them, such as `production_queue.sqlite3`. **For a database with another name in that folder, there's no backup.** Stderr says so at every start, with the variables that you have to set.
 
 **If you've written `bin/docker-entrypoint` yourself, it has to end with `exec "${@}"`,** as the one that Rails generates. Otherwise the replicator doesn't hear of a stop, and the newest rows are only on the server's disk until it starts again.
 

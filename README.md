@@ -368,6 +368,11 @@ Or build from source: `cargo install litebucket`.
 # may make its database later, and /ready stays at 200. If none of them has ever been there, replicate ends with 1. --once only says it, and ends with 0
 litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs 30
 
+# A folder only means production.sqlite3 and the tenants in it. Solid Queue has a database of its own: without a backup, its jobs are lost with the server. So
+# name each one. If you leave one out, stderr says so at every start, with the options for all of them. Beside --db, a folder has no effect
+litebucket replicate --db /rails/storage/production.sqlite3=litebucket/production --db /rails/storage/production_queue.sqlite3=litebucket/production_queue \
+  --tenants-dir /rails/storage/tenants --prefix-root litebucket/tenants --lock-file /rails/storage/litebucket.lock
+
 # Supervise an app process with zero-RPO SIGTERM drain. On a new server, it fetches production.sqlite3 first
 # and starts the app only then.
 # Behind `migrate &&` or in a start script, write `exec litebucket …`. With systemd, or in an image of php-fpm: "SIGTERM has to reach litebucket" below
