@@ -8,13 +8,15 @@
 //!
 //! Lookup (`get(pgno)`) is O(1) with zero per-page heap allocations (`Arc<str>` key handles).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::AES_GCM_OVERHEAD;
-use crate::files::FileId;
+use litebucket_cas::ListedObject;
+
+use crate::files::{ETag, FileId};
 use crate::ltx::LTX_HEADER_SIZE;
 
 /// Default pages per immutable snapshot chunk: `4096 × 4096 B = 16 MB`.
@@ -84,6 +86,8 @@ pub(crate) struct PageIndex {
     files: Vec<Option<FileId>>,
     key_to_id: HashMap<Arc<str>, u32>,
     overlay: HashMap<u32, CompactOverlayLoc>,
+    /// The commits since the snapshot, and which file each of them is. `None`: see [`Self::is_unproven`].
+    commits: Option<BTreeMap<u64, FileId>>,
 }
 
 impl PageIndex {
@@ -98,6 +102,7 @@ impl PageIndex {
             files: Vec::new(),
             key_to_id: HashMap::new(),
             overlay: HashMap::new(),
+            commits: Some(BTreeMap::new()),
         }
     }
 
@@ -163,6 +168,11 @@ impl PageIndex {
         if let Some(&id) = self.key_to_id.get(key) {
             self.files[id as usize] = Some(file);
         }
+        if file.etag() == ETag::default() {
+            self.is_unproven(); // without one, even our own cleanup can't notice that it's another file by now
+        } else if let (Some(txid), Some(commits)) = (crate::vfs::txid_in_name(key), &mut self.commits) {
+            commits.insert(txid, file);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -194,6 +204,28 @@ impl PageIndex {
                 flags,
             },
         );
+    }
+
+    /// Whether the bucket has exactly this version of this database: this snapshot, and these commits after it. All or nothing, and what nobody
+    /// can tell counts as another one. The names of chunks are random. The one of a commit says nothing: another can be under it by now, so its
+    /// ETag has to be the same. A bucket whose listing has none, or others than its files, never proves anything.
+    pub fn is_what_is_there(&self, (snapshot, chunks): (u64, &[SnapshotChunk]), listing: &[ListedObject]) -> bool {
+        let mut newer = listing.iter().filter(|file| crate::vfs::txid_in_name(&file.key).is_none_or(|txid| txid > snapshot));
+        let same = |file: &FileId| newer.next().is_some_and(|there| ETag::new(&there.etag) == file.etag());
+        let commits = self.commits.as_ref().is_some_and(|commits| commits.values().all(same));
+        commits && newer.next().is_none() && self.chunks == chunks
+    }
+
+    /// Whether this is still the version `before`, up to its commit `txid`. Newer ones can be on top.
+    pub fn goes_on_from(&self, before: &PageIndex, txid: u64) -> bool {
+        let same = |(now, then): (&BTreeMap<_, _>, &BTreeMap<_, _>)| now.range(..=txid).eq(then);
+        self.commits.as_ref().zip(before.commits.as_ref()).is_some_and(same) && self.chunks == before.chunks
+    }
+
+    /// From here on, it can't be told where the pages come from that somebody has read with this index: a part of it was read anew, and nobody
+    /// has checked that it's still the same database.
+    pub fn is_unproven(&mut self) {
+        self.commits = None;
     }
 
     /// Look up the S3 object & byte range of `pgno` in O(1) time.
@@ -289,6 +321,9 @@ impl PageIndex {
     /// `interned_keys` when bloated so steady writes with `async_compact = true` never leak RAM.
     pub fn prune_overlay_up_to_txid(&mut self, max_txid: u64) {
         self.overlay.retain(|_, loc| loc.txid > max_txid);
+        if let Some(commits) = &mut self.commits {
+            commits.retain(|txid, _| *txid > max_txid);
+        }
         if self.overlay.is_empty() {
             self.interned_keys.clear();
             self.files.clear();

@@ -1993,6 +1993,8 @@ struct DbInner {
     /// When the next look may begin that starts over, and how many in a row have brought nothing.
     next_start: Instant,
     empty_starts: u32,
+    /// With the write lease: a `COMMIT` was refused because the bucket gave no clear answer. Until the next claim of the lease.
+    no_answer: bool,
     stale_pcache_blocks: u64,
     lease_handoffs: u64,
     batched_fences: u64,
@@ -2382,14 +2384,17 @@ impl DbInner {
 
     /// Nobody has looked for ten times `refresh_ms`, or for a second if that's longer. While an app is in use, the background looks more
     /// often than that: with the lease, at least every eight times, until it was quiet for 30 seconds. In an outage, nobody waits.
+    ///
+    /// Or a `COMMIT` was refused without an answer, and nobody has looked since. Until then, whoever has begun to read can't write.
     fn look_is_overdue(&self) -> bool {
         let pause = Duration::from_millis(self.refresh_interval_ms).saturating_mul(10).max(Duration::from_secs(1));
-        self.auto_refresh_on_lock
+        let after_a_pause = self.auto_refresh_on_lock
             && self.refresh_interval_ms > 0
+            && self.looked_at.is_some_and(|t| t.elapsed() >= pause)
+            && !self.lease_held_until.is_some_and(|t| t > Instant::now()); // then nobody else has written
+        (after_a_pause || self.no_answer && self.fenced && self.looked_at.is_none())
             && self.pin_txid.is_none()
             && !self.look_failed
-            && self.looked_at.is_some_and(|t| t.elapsed() >= pause)
-            && !self.lease_held_until.is_some_and(|t| t > Instant::now()) // then nobody else has written
             && self.idle_for_swap()
             && !looks_fail().lock().get(&self.s3.bucket_scope()).is_some_and(|t| t.elapsed() < NOBODY_WAITS_AFTER_A_FAILURE)
     }
@@ -2419,10 +2424,11 @@ impl DbInner {
     }
 
     /// After a refused commit, such an app starts over: it loads everything again in the background, and goes on from there. What it
-    /// has proves nothing any more: others may have written, or even deleted or replaced the database. With the lease, or in
-    /// strict mode, the next transaction looks itself.
+    /// has proves nothing any more: others may have written, or even deleted or replaced the database. In strict mode, or with the
+    /// lease, the next transaction looks itself: the bucket has just answered. If it hasn't, all reads would wait for that look.
+    /// (With the lease, nothing is written before a claim, and that looks again. While we are fenced, nobody claims it.)
     fn starts_over(&self) -> bool {
-        self.fenced && !self.write_lease_enabled && self.sync_mode == SyncMode::Batched
+        self.fenced && self.sync_mode == SyncMode::Batched && (!self.write_lease_enabled || self.no_answer)
     }
 
     /// Every 100 ms at first, and once a second in a long outage: a process can have hundreds of databases.
@@ -3626,6 +3632,7 @@ impl DbInner {
     /// `manifest` is not newer than we are. Every page stays the same, only the place that it is read from changes, so
     /// open queries can go on.
     fn reindex_same_version(&mut self, manifest: &SnapshotManifest) -> Result<bool, VfsError> {
+        self.page_index.is_unproven();
         if !manifest.chunks.is_empty() {
             let cp = if manifest.chunk_pages > 0 {
                 manifest.chunk_pages
@@ -4054,6 +4061,7 @@ impl DbInner {
                             commit_pages: self.commit_pages,
                             page_size: self.page_size,
                             expected_txid: self.current_txid,
+                            expected_load: self.pager_reset_gen,
                             warm_l1: true,
                             warm_l2: self.disk_cache.is_some(),
                             selected_pages: Some((la_start..=la_end).collect()),
@@ -4773,6 +4781,9 @@ impl DbInner {
             } else {
                 self.snapshot_chunk_pages
             };
+            if replaced.is_none() {
+                self.page_index.is_unproven(); // somebody else's snapshot
+            }
             self.page_index
                 .set_base_chunks_at(cp, manifest.chunks.clone(), snap_txid);
             self.page_index.prune_overlay_up_to_txid(snap_txid);
@@ -8065,6 +8076,8 @@ struct BgWarmupJob {
     commit_pages: u32,
     page_size: usize,
     expected_txid: u64,
+    /// [`DbInner::pager_reset_gen`]: another load has begun since if it isn't the same any more.
+    expected_load: u64,
     warm_l1: bool,
     warm_l2: bool,
     /// When `Some`, selectively warms ONLY these page numbers (from `manifest.hot_page_ranges`)
@@ -8099,6 +8112,7 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
         commit_pages,
         page_size,
         expected_txid,
+        expected_load,
         warm_l1,
         warm_l2,
         selected_pages,
@@ -8133,7 +8147,7 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
             };
             let flight_guard = {
                 let mut g = arc.lock();
-                if g.current_txid != expected_txid {
+                if (g.current_txid, g.pager_reset_gen) != (expected_txid, expected_load) {
                     return false;
                 }
                 if warm_l1 && !warm_l2 {
@@ -8211,7 +8225,7 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
                 };
                 let mut g = arc.lock();
                 g.range_latency.record(elapsed);
-                if g.current_txid != expected_txid {
+                if (g.current_txid, g.pager_reset_gen) != (expected_txid, expected_load) {
                     return false;
                 }
                 let mut warmed_here = 0u64;
@@ -8521,6 +8535,10 @@ fn compact_and_gc_detached(
     {
         let mut g = arc.lock();
         if txid > g.page_index.base_snapshot_txid() && g.last_compacted_txid <= txid {
+            // The same number proves nothing: it can be somebody else's snapshot, or we have loaded another database meanwhile.
+            if replaced.is_none() || !g.page_index.goes_on_from(index, txid) {
+                g.page_index.is_unproven();
+            }
             g.page_index.set_base_chunks_at(
                 applied_manifest.chunk_pages,
                 applied_manifest.chunks.clone(),
@@ -11293,6 +11311,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
                         g.last_committed_change_counter = None;
                         g.lease_held_until = None;
                         g.lease_etag = None;
+                        if g.write_lease_enabled {
+                            (g.no_answer, g.look_failed, g.looked_at) = (true, false, None);
+                        }
                     } else if !g.fenced
                         && let Some((
                             prev_staged,
@@ -12084,7 +12105,14 @@ fn flush_staged_unlocked_impl(
         Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
         // Without a `COMMIT` that waits, the next flush looks. At a shutdown, a look for each database would add up.
         Err(e) if commit_waits && e.is_retryable() => {
-            etag = find_own_upload(s3.as_ref(), &mkey, &key, &ltx, &mut seen).ok_or(VfsError::S3(e))?;
+            let began = Instant::now();
+            etag = find_own_upload(s3.as_ref(), &mkey, &key, &ltx, &mut seen).ok_or_else(|| {
+                if began.elapsed() >= LOOK_FOR_OWN_UPLOAD {
+                    // The next query doesn't have to wait for the same silence once more.
+                    looks_fail().lock().insert(s3.bucket_scope(), Instant::now());
+                }
+                VfsError::S3(e)
+            })?;
             Ok(())
         }
         Err(e) => Err(VfsError::S3(e)),
@@ -12226,7 +12254,8 @@ fn enqueue_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
     }
 }
 
-/// How long the first query after a pause waits for its look at the bucket. Then it answers with what is there.
+/// How long the first query after a pause waits for its look at the bucket, or after a `COMMIT` without an answer. Then it answers with what
+/// is there.
 const WAITS_FOR_A_LOOK: Duration = Duration::from_secs(1);
 
 /// After a look without an answer, no database of the process waits for so long.
@@ -12889,6 +12918,26 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
                     g.starts_over(),
                 )
             };
+            if starts_over {
+                // Mostly, nothing has changed. Then there's nothing to load, and what is in memory stays: the bucket can be gone again in a
+                // moment, and then it's all that the app can still read.
+                let Ok(listing) = list_own_files(s3.as_ref(), &ltx_prefix) else { return Some(false) };
+                let snapshot = match s3.get_object(&manifest_key) {
+                    Ok(obj) => serde_json::from_slice::<SnapshotManifest>(&obj.body).ok().map(|m| (m.snapshot_txid, m.chunks)),
+                    Err(S3Error::NotFound(_)) => Some((0, Vec::new())),
+                    Err(_) => return Some(false),
+                };
+                let mut g = inner.lock();
+                if g.has_staged() || !g.flushing_pages.is_empty() || !g.starts_over() || g.failed_commits != failed_commits {
+                    return None;
+                }
+                if snapshot.is_some_and(|(txid, chunks)| g.page_index.is_what_is_there((txid, &chunks), &listing)) {
+                    (g.empty_starts, g.pending_refresh) = (0, None);
+                    g.refreshed();
+                    g.last_refresh = Some(Instant::now());
+                    return Some(true);
+                }
+            }
             let mut has_gap = force_full_reload || starts_over;
             let mut items = Vec::new();
             let mut listed = Vec::new();
@@ -13954,6 +14003,7 @@ fn ensure_write_lease_unlocked(
                     g.lease_shared_at = Some(Instant::now());
                 }
                 g.lease_wait = None;
+                g.no_answer = false;
                 // Even if it is over before it can be used. If somebody waits, that was our turn: claiming again and again
                 // would keep the lease from them for good.
                 g.lease_epoch = epoch;
@@ -15468,6 +15518,7 @@ impl DbInner {
             had_manifest: false,
             next_start: Instant::now(),
             empty_starts: 0,
+            no_answer: false,
             fenced_events: 0,
             stale_pcache_blocks: 0,
             lease_handoffs: 0,
@@ -15665,6 +15716,7 @@ impl S3SqliteDb {
                 commit_pages,
                 page_size,
                 expected_txid,
+                expected_load: inner_arc.lock().pager_reset_gen,
                 warm_l1,
                 warm_l2,
                 selected_pages: if full_l1 { None } else { selected_hot_pages },
@@ -16984,7 +17036,7 @@ unsafe extern "C" fn main_read(
                         let still_current = g_inner
                             .page_index
                             .get(b_pgno)
-                            .map(|cur_loc| cur_loc.key == plan.loc.key && cur_loc.start == b_start)
+                            .map(|cur_loc| cur_loc.key == plan.loc.key && cur_loc.file == plan.loc.file && cur_loc.start == b_start)
                             .unwrap_or(false);
                         if idx == 0 {
                             target_page = Some((still_current, page));
@@ -17569,9 +17621,10 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     }
                 }
                 let force_fence_catchup = g.fenced
+                    && !g.starts_over()
                     && ((g.sync_mode == SyncMode::Strict && g.auto_refresh_on_lock)
                         || g.write_lease_enabled);
-                // Without the lease, batched mode looks in the background: during an outage, reads must not wait for an answer.
+                // Otherwise batched mode looks in the background: during an outage, reads must not wait for an answer.
                 let start_over = g.may_start_over_now();
                 let bg = if (g.auto_refresh_on_lock || force_fence_catchup || start_over)
                     && g.pin_txid.is_none()
@@ -19303,6 +19356,7 @@ fn open_dynamic_uri_state(
         had_manifest: false,
         next_start: Instant::now(),
         empty_starts: 0,
+        no_answer: false,
         fenced_events: 0,
         stale_pcache_blocks: 0,
         lease_handoffs: 0,
@@ -19467,6 +19521,7 @@ fn open_dynamic_uri_state(
             commit_pages,
             page_size,
             expected_txid,
+            expected_load: inner_arc.lock().pager_reset_gen,
             warm_l1,
             warm_l2,
             selected_pages: if full_l1 { None } else { selected_hot_pages },
@@ -28135,6 +28190,25 @@ mod tests {
         assert_eq!(asks(&dbs[1]).0, "a1 a2 a3");
         dbs[0].conn().execute_batch("PRAGMA litebucket_catch_up").unwrap();
         assert!(!dbs[0].state.inner.lock().look_is_overdue(), "that was a look, too");
+    }
+
+    /// While we have the lease, nobody looks for others. So a look that has failed in an outage before stays the last one for as long as the app
+    /// writes, and it says nothing about the bucket of today.
+    #[test]
+    fn after_a_commit_without_an_answer_an_old_failure_does_not_count() {
+        let store = Arc::new(CommitPutFaultStore::new(Arc::new(MemStore::default())));
+        let mut opts = S3VfsOptions::new("no-answer");
+        (opts.sync_mode, opts.write_lease, opts.flush_interval_ms) = (SyncMode::Batched, true, 0);
+        (opts.auto_refresh_on_lock, opts.refresh_interval_ms) = (true, 60_000);
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn().execute_batch("CREATE TABLE t(v)").unwrap();
+        db.flush().unwrap();
+        db.state.inner.lock().look_failed = true;
+        store.arm(1, 1);
+        db.conn().execute("INSERT INTO t VALUES (zeroblob(400000))", []).unwrap_err();
+        assert!(db.state.inner.lock().look_is_overdue(), "the next read waits for a new one");
+        assert_eq!(db.conn().query_row("SELECT count(*) FROM t", [], |r| r.get(0)), Ok(0));
+        assert!(!db.state.inner.lock().fenced, "and with that, it can write again");
     }
 
     #[test]
