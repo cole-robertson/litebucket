@@ -299,6 +299,9 @@ jobs:
             echo "Running $test"
             python3 -m unittest discover -s python/litebucket/tests -p "${test##*/}" -v
           done
+      # Threads of ours that are still there from one file can meet what the next one does. That crashed once, and every file alone was green.
+      - name: Run all Python tests in one process
+        run: python3 -m unittest discover -s python/litebucket/tests
 
   test-macos:
     name: macOS Opens a Cloud Database (Ruby, Node.js & Python)
