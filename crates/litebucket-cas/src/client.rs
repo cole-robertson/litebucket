@@ -1073,9 +1073,8 @@ impl S3Error {
     pub fn is_retryable(&self) -> bool {
         match self {
             S3Error::Http(_) | S3Error::TooSlow(_) => true,
-            S3Error::Status { status, .. } => {
-                matches!(status, 307 | 408 | 409 | 429 | 500 | 502 | 503 | 504)
-            }
+            // Whatever stands before the bucket has numbers of its own, for example 520 to 524 for "it hasn't answered me". Only these two are a no.
+            S3Error::Status { status, .. } => matches!(status, 307 | 408 | 409 | 429 | 499 | 500..=599) && !matches!(status, 501 | 505),
             _ => false,
         }
     }
@@ -4003,6 +4002,10 @@ mod tests {
         assert!(!S3Error::Status { status: 403, key: "k".into(), body: "".into() }.is_retryable());
         assert!(S3Error::Status { status: 503, key: "k".into(), body: "".into() }.is_retryable());
         assert!(S3Error::Status { status: 429, key: "k".into(), body: "".into() }.is_retryable());
+        // From whatever stands before the bucket. It doesn't say what the bucket has done.
+        for (status, may_be_done) in [(499, true), (520, true), (522, true), (524, true), (529, true), (501, false), (505, false), (400, false)] {
+            assert_eq!(S3Error::Status { status, key: "k".into(), body: "".into() }.is_retryable(), may_be_done, "{status}");
+        }
     }
 
     #[test]
