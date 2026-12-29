@@ -4806,8 +4806,8 @@ mod tests {
         takes_no_commits: AtomicBool,
         /// The same for one database only.
         takes_none_of: RwLock<Option<String>>,
-        /// Somebody deletes the unfinished copies in this folder whenever we ask for an object.
-        tidies_up: RwLock<Option<PathBuf>>,
+        /// What somebody else does whenever we ask for an object.
+        meanwhile: RwLock<Option<Box<dyn Fn() + Send + Sync>>>,
     }
 
     impl MemStore {
@@ -4823,11 +4823,7 @@ mod tests {
             Ok(())
         }
         fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
-            for file in self.tidies_up.read().iter().flat_map(|dir| std::fs::read_dir(dir).unwrap().flatten()) {
-                if file.file_name().to_string_lossy().contains(".tmp.") {
-                    std::fs::remove_file(file.path()).unwrap();
-                }
-            }
+            self.meanwhile.read().iter().for_each(|act| act());
             let g = self.objs.read();
             let (b, e) = g.get(key).ok_or_else(|| S3Error::NotFound(key.into()))?;
             Ok(ObjectData {
@@ -7256,6 +7252,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn names_in(folder: &Path) -> Vec<String> {
+        std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+    }
+
     /// An empty database under the name of the real one would look like a restored one.
     #[test]
     fn a_copy_that_somebody_deletes_does_not_become_an_empty_database() {
@@ -7270,7 +7270,7 @@ mod tests {
         WalReplicator::new(Arc::clone(&store), &live, "shop/main", None).sync_once().unwrap();
 
         let path = new_server.join("app.sqlite3");
-        let files = || std::fs::read_dir(&new_server).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>();
+        let files = || names_in(&new_server);
         let rows = || -> i64 {
             open_local_sqlite(&path).unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap()
         };
@@ -7280,23 +7280,43 @@ mod tests {
         let pull = || pull_sqlite_file_with_store_opts(Arc::clone(&store), "shop/main", &path, None, None);
 
         // After it was written and before it is checked.
-        *mem.tidies_up.write() = Some(new_server.clone());
+        let somebody_tidies_up = || {
+            let folder = new_server.clone();
+            *mem.meanwhile.write() = Some(Box::new(move || {
+                let copies = names_in(&folder).into_iter().filter(|name| name.contains(".restoring.") && !name.ends_with(".lock"));
+                copies.for_each(|copy| std::fs::remove_file(folder.join(copy)).unwrap());
+            }));
+        };
+        somebody_tidies_up();
         for error in [pool.restore_missing_explicit_dbs().map(drop), pull().map(drop)] {
             let error = error.expect_err("the copy is gone").to_string();
             assert!(error.contains("was deleted") && !error.contains("damaged"), "{error}");
             assert_eq!(files(), [""; 0]);
         }
-        *mem.tidies_up.write() = None;
+        // What a restore leaves that was killed. Docker starts it again and again. It goes before the new copy is there,
+        // because both may be too large for the disk.
+        let half = "app.sqlite3.restoring.0123456789abcdef";
+        ["", ".lock"].iter().for_each(|end| std::fs::write(new_server.join(format!("{half}{end}")), "half").unwrap());
+        let (folder, copies) = (new_server.clone(), Arc::new(Mutex::new(Vec::new())));
+        let seen = Arc::clone(&copies);
+        *mem.meanwhile.write() = Some(Box::new(move || {
+            let copies = names_in(&folder).into_iter().filter(|name| name.contains(".restoring.") && !name.ends_with(".lock"));
+            *seen.lock() = copies.collect();
+        }));
         pool.restore_missing_explicit_dbs().unwrap();
+        *mem.meanwhile.write() = None;
+        let copies = copies.lock().clone();
+        assert!(copies.len() == 1 && copies[0] != half, "{copies:?}");
+        assert!(files().iter().all(|file| !file.contains(".restoring.")), "{:?}", files());
         assert_eq!(rows(), 2);
 
         // A database that is there stays as it is.
-        *mem.tidies_up.write() = Some(new_server.clone());
+        somebody_tidies_up();
         pull().expect_err("the copy is gone");
         assert_eq!(rows(), 2);
 
         // After it was checked.
-        let copy = new_server.join("app.sqlite3.tmp.1");
+        let copy = new_server.join("app.sqlite3.restoring.1");
         prepare_unnamed_db(&copy, &path, "shop/main", 1, 2).expect_err("the copy is gone");
         assert!(!copy.exists());
 
