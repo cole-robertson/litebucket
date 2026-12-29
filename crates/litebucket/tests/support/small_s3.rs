@@ -70,6 +70,8 @@ fn answer(mut stream: TcpStream, objects: &Objects) -> std::io::Result<()> {
                 (200, String::new(), list.into_bytes())
             }
             "PUT" if whole_bucket => (200, String::new(), Vec::new()),
+            // Another request for it is under way: as often as `409 <bucket>/<key>` has bytes.
+            "PUT" if objects.get_mut(&format!("409 {key}")).is_some_and(|(left, _)| left.pop().is_some()) => (409, String::new(), Vec::new()),
             "PUT" if only_if_new && there.is_some()
                 || only_if.as_ref().is_some_and(|e| there.as_ref().is_none_or(|(_, etag)| etag != e)) =>
             {

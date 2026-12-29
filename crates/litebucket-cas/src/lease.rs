@@ -33,6 +33,16 @@ impl LeaseRecord {
     pub fn can_be_claimed(&self, now_ms: i64) -> bool {
         self.state == LeaseState::Released || self.is_expired(now_ms)
     }
+
+    /// `PreconditionFailed`: somebody else was faster, or is just writing it (409). Whoever hears that reads the lease again, and its holder and
+    /// epoch say whose turn it is. So nobody gives up because of a 409, or takes somebody else's turn for theirs.
+    fn written(self, key: &str, etag: Result<String, S3Error>) -> Result<LeaseSnapshot, S3Error> {
+        match etag {
+            Ok(etag) => Ok(LeaseSnapshot { record: self, etag }),
+            Err(e) if e.is_refused_for_now() => Err(S3Error::PreconditionFailed(key.into())),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +93,16 @@ impl FencedLease {
         }
     }
 
+    /// Only if it's still as `etag` says, or if there's none yet (`None`).
+    async fn write(&self, record: LeaseRecord, etag: Option<&str>) -> Result<LeaseSnapshot, S3Error> {
+        let body = serde_json::to_vec(&record)?;
+        let etag = match etag {
+            Some(etag) => self.s3.put_if_match(&self.key, body, etag).await,
+            None => self.s3.put_if_none_match(&self.key, body).await,
+        };
+        record.written(&self.key, etag)
+    }
+
     /// Create the very first lease (`If-None-Match: *`). Fails with `PreconditionFailed` if another node created it first.
     pub async fn try_acquire_fresh(&self, holder_id: &str) -> Result<LeaseSnapshot, S3Error> {
         if self.ttl_ms <= 0 {
@@ -98,9 +118,7 @@ impl FencedLease {
             expires_at_ms: now.saturating_add(self.ttl_ms),
             updated_at_ms: now,
         };
-        let body = serde_json::to_vec(&record)?;
-        let etag = self.s3.put_if_none_match(&self.key, body).await?;
-        Ok(LeaseSnapshot { record, etag })
+        self.write(record, None).await
     }
 
     /// Renew an active lease held by `holder_id` via `If-Match`.
@@ -113,9 +131,7 @@ impl FencedLease {
         let mut next = current.record.clone();
         next.expires_at_ms = now.saturating_add(self.ttl_ms);
         next.updated_at_ms = now;
-        let body = serde_json::to_vec(&next)?;
-        let etag = self.s3.put_if_match(&self.key, body, &current.etag).await?;
-        Ok(LeaseSnapshot { record: next, etag })
+        self.write(next, Some(&current.etag)).await
     }
 
     /// Standby node signals active primary to drain & yield cleanly (via `If-Match` CAS).
@@ -132,9 +148,7 @@ impl FencedLease {
         let mut next = current.record.clone();
         next.yield_requested_by = Some(requester_id.to_string());
         next.updated_at_ms = Self::now_ms();
-        let body = serde_json::to_vec(&next)?;
-        let etag = self.s3.put_if_match(&self.key, body, &current.etag).await?;
-        Ok(LeaseSnapshot { record: next, etag })
+        self.write(next, Some(&current.etag)).await
     }
 
     /// Active primary transitions to `Draining` before final sync, extending TTL for drain safety.
@@ -147,9 +161,7 @@ impl FencedLease {
         next.state = LeaseState::Draining;
         next.expires_at_ms = now.saturating_add(self.ttl_ms);
         next.updated_at_ms = now;
-        let body = serde_json::to_vec(&next)?;
-        let etag = self.s3.put_if_match(&self.key, body, &current.etag).await?;
-        Ok(LeaseSnapshot { record: next, etag })
+        self.write(next, Some(&current.etag)).await
     }
 
     /// Active primary releases lease after final LTX sync, publishing exact `final_txid`.
@@ -162,9 +174,7 @@ impl FencedLease {
         next.state = LeaseState::Released;
         next.final_txid = final_txid;
         next.updated_at_ms = Self::now_ms();
-        let body = serde_json::to_vec(&next)?;
-        let etag = self.s3.put_if_match(&self.key, body, &current.etag).await?;
-        Ok(LeaseSnapshot { record: next, etag })
+        self.write(next, Some(&current.etag)).await
     }
 
     /// Standby node promotes itself atomically (`epoch + 1`) via `If-Match`,
@@ -195,9 +205,7 @@ impl FencedLease {
             expires_at_ms: now.saturating_add(self.ttl_ms),
             updated_at_ms: now,
         };
-        let body = serde_json::to_vec(&next)?;
-        let etag = self.s3.put_if_match(&self.key, body, &previous.etag).await?;
-        Ok(LeaseSnapshot { record: next, etag })
+        self.write(next, Some(&previous.etag)).await
     }
 }
 
@@ -238,6 +246,15 @@ impl BlockingFencedLease {
         }
     }
 
+    fn write(&self, record: LeaseRecord, etag: Option<&str>) -> Result<LeaseSnapshot, S3Error> {
+        let body = serde_json::to_vec(&record)?;
+        let etag = match etag {
+            Some(etag) => self.store.put_if_match(&self.key, body, etag),
+            None => self.store.put_if_none_match(&self.key, body),
+        };
+        record.written(&self.key, etag)
+    }
+
     pub fn try_acquire_fresh(
         &self,
         holder_id: &str,
@@ -255,9 +272,7 @@ impl BlockingFencedLease {
             expires_at_ms: now_ms.saturating_add(self.ttl_ms),
             updated_at_ms: now_ms,
         };
-        let body = serde_json::to_vec(&record)?;
-        let etag = self.store.put_if_none_match(&self.key, body)?;
-        Ok(LeaseSnapshot { record, etag })
+        self.write(record, None)
     }
 
     pub fn renew(&self, current: &LeaseSnapshot, now_ms: i64) -> Result<LeaseSnapshot, S3Error> {
@@ -267,9 +282,7 @@ impl BlockingFencedLease {
         let mut next = current.record.clone();
         next.expires_at_ms = now_ms.saturating_add(self.ttl_ms);
         next.updated_at_ms = now_ms;
-        let body = serde_json::to_vec(&next)?;
-        let etag = self.store.put_if_match(&self.key, body, &current.etag)?;
-        Ok(LeaseSnapshot { record: next, etag })
+        self.write(next, Some(&current.etag))
     }
 
     pub fn request_yield(
@@ -286,9 +299,7 @@ impl BlockingFencedLease {
         let mut next = current.record.clone();
         next.yield_requested_by = Some(requester_id.to_string());
         next.updated_at_ms = now_ms;
-        let body = serde_json::to_vec(&next)?;
-        let etag = self.store.put_if_match(&self.key, body, &current.etag)?;
-        Ok(LeaseSnapshot { record: next, etag })
+        self.write(next, Some(&current.etag))
     }
 
     pub fn release(
@@ -301,9 +312,7 @@ impl BlockingFencedLease {
         next.state = LeaseState::Released;
         next.final_txid = final_txid;
         next.updated_at_ms = now_ms;
-        let body = serde_json::to_vec(&next)?;
-        let etag = self.store.put_if_match(&self.key, body, &current.etag)?;
-        Ok(LeaseSnapshot { record: next, etag })
+        self.write(next, Some(&current.etag))
     }
 
     pub fn try_promote(
@@ -332,8 +341,6 @@ impl BlockingFencedLease {
             expires_at_ms: now_ms.saturating_add(self.ttl_ms),
             updated_at_ms: now_ms,
         };
-        let body = serde_json::to_vec(&next)?;
-        let etag = self.store.put_if_match(&self.key, body, &previous.etag)?;
-        Ok(LeaseSnapshot { record: next, etag })
+        self.write(next, Some(&previous.etag))
     }
 }
