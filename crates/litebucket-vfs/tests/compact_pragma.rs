@@ -357,3 +357,33 @@ fn a_compaction_that_fails_deletes_only_what_nobody_can_need() {
     }
     assert!(without_ours > 3 && with_theirs > 3 && sent_at_the_end > 0, "{without_ours}, {with_theirs}, {sent_at_the_end}");
 }
+
+/// The first manifest of a database arrives, its answer gets lost, and then the bucket says no to everything but a DELETE. The pieces are in use.
+#[test]
+fn a_first_manifest_without_an_answer_keeps_its_pieces() {
+    let bucket = common::Bucket::new();
+    let db = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new("app")).unwrap();
+    db.conn().execute_batch("CREATE TABLE t(v); INSERT INTO t VALUES(1)").unwrap();
+    assert!(bucket.keys("app/manifest.json").is_empty(), "this has to be the first one");
+    let (there, sent) = (Arc::downgrade(&bucket), AtomicUsize::new(0));
+    bucket.on_request(move |op, key| {
+        if sent.load(SeqCst) > 0 && op != common::Op::Delete {
+            return Err(S3Error::Status { status: 403, key: key.into(), body: String::new() });
+        }
+        if op == common::Op::Put && key.ends_with("app/manifest.json") {
+            sent.store(1, SeqCst);
+            there.upgrade().unwrap().loses_an_answer.store(true, SeqCst);
+        }
+        Ok(())
+    });
+    assert!(db.compact_and_gc().is_err());
+    *bucket.hook.lock() = None;
+    // A database of one piece also has its pages in the manifest. So opening it doesn't show that the piece is gone.
+    let manifest: serde_json::Value = serde_json::from_slice(&bucket.objects.lock()["app/manifest.json"].0).unwrap();
+    let there = bucket.keys("app/snapshots/c");
+    for piece in manifest["chunks"].as_array().unwrap() {
+        assert!(there.iter().any(|key| key == piece["key"].as_str().unwrap()), "{} is gone, and the manifest names it", piece["key"]);
+    }
+    let another = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new("app")).unwrap();
+    assert_eq!(another.conn().query_row("SELECT v FROM t", [], |r| r.get::<_, i64>(0)), Ok(1));
+}

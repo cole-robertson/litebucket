@@ -2884,7 +2884,7 @@ impl BlockingS3Client {
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
-            match self.delete_object_once(key) {
+            match self.delete_object_once(key, None) {
                 Ok(()) => return Ok(()),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                     token_refreshed = true;
@@ -2901,7 +2901,7 @@ impl BlockingS3Client {
         }
     }
 
-    fn delete_object_once(&self, key: &str) -> Result<(), S3Error> {
+    fn delete_object_once(&self, key: &str, timeout: Option<Duration>) -> Result<(), S3Error> {
         let creds = self.request_creds()?;
         let path = self.config.object_path(key)?;
         let host = self.config.host_header()?;
@@ -2929,6 +2929,9 @@ impl BlockingS3Client {
             .header(AUTHORIZATION, signed.authorization);
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
+        }
+        if let Some(timeout) = timeout {
+            req = req.timeout(timeout);
         }
         let resp = req.send()?;
         let status = resp.status().as_u16();
@@ -2976,6 +2979,15 @@ impl BlockingS3Client {
         Ok(())
     }
 
+    /// [`Self::delete_objects`] for what can also stay: every request has `timeout`, and nothing is asked again after the first one that fails.
+    pub fn delete_objects_once(&self, keys: &[String], timeout: Duration) -> Result<(), S3Error> {
+        let keys = keys.iter().map(|key| S3Config::validate_and_normalize_key(key)).collect::<Result<Vec<_>, _>>()?;
+        keys.chunks(1_000).try_for_each(|keys| match self.delete_objects_batch_once_blocking(keys, Some(timeout)) {
+            Err(S3Error::Status { status: 400 | 405 | 501, .. }) => keys.iter().try_for_each(|key| self.delete_object_once(key, Some(timeout))),
+            asked => asked.map(drop),
+        })
+    }
+
     fn delete_objects_parallel_fallback(&self, keys: &[String]) -> Result<(), S3Error> {
         let workers = keys.len().min(16);
         let next_idx = AtomicUsize::new(0);
@@ -3013,7 +3025,7 @@ impl BlockingS3Client {
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
-            match self.delete_objects_batch_once_blocking(&remaining) {
+            match self.delete_objects_batch_once_blocking(&remaining, None) {
                 Ok(BatchDeleteOutcome::Complete) => return Ok(()),
                 Ok(BatchDeleteOutcome::PartialRetryable(failed_keys))
                     if attempt < self.config.max_retries =>
@@ -3055,6 +3067,7 @@ impl BlockingS3Client {
     fn delete_objects_batch_once_blocking(
         &self,
         keys: &[String],
+        timeout: Option<Duration>,
     ) -> Result<BatchDeleteOutcome, S3Error> {
         let creds = self.request_creds()?;
         let path = self.config.bucket_path();
@@ -3091,6 +3104,9 @@ impl BlockingS3Client {
             .header(AUTHORIZATION, signed.authorization);
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
+        }
+        if let Some(timeout) = timeout {
+            req = req.timeout(timeout);
         }
         let resp = req.body(xml_body).send()?;
         let status = resp.status().as_u16();
@@ -4737,6 +4753,24 @@ mod tests {
         let body = vec![7; MB / 2];
         assert_eq!(client.put_object("chunk", body.clone()).unwrap(), "\"v1\"");
         assert_eq!(client.put_if_none_match("chunk", body).unwrap(), "\"v1\"");
+    }
+
+    #[test]
+    fn what_can_also_stay_is_deleted_once_or_not_at_all() {
+        let keys = ["a".to_string(), "b".to_string()];
+        // No answer to anything.
+        let (client, heads) = client_of(30_000, |_, _, _, _| std::thread::sleep(Duration::from_secs(60)));
+        let (client, began) = (retrying(client, 3), Instant::now());
+        client.delete_objects_once(&keys, Duration::from_millis(300)).unwrap_err();
+        assert!(began.elapsed() < Duration::from_secs(5) && heads.lock().unwrap().len() == 1, "{:?}, {heads:?}", began.elapsed());
+        // This one can only delete one by one.
+        let (client, heads) = client_of(30_000, |n, _, sock, len| {
+            take(sock, len, len.max(1), 0);
+            let _ = std::io::Write::write_all(sock.get_mut(), format!("HTTP/1.1 {} X\r\nconnection: close\r\ncontent-length: 0\r\n\r\n", if n == 0 { 501 } else { 204 }).as_bytes());
+        });
+        client.delete_objects_once(&keys, Duration::from_secs(10)).unwrap();
+        let heads = heads.lock().unwrap();
+        assert!(heads.len() == 3 && heads[1].starts_with("delete ") && heads[2].starts_with("delete "), "{heads:?}");
     }
 
     #[test]
