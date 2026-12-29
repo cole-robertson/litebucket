@@ -268,39 +268,32 @@ fn a_flush_knows_whose_change_is_in_the_snapshot() {
     assert!(matches!(told, Err(VfsError::Fenced)), "our change is gone, and the flush says {told:?}");
 }
 
-/// A `COMMIT` that uploads itself, but another flush of this process is first, and gets no answer.
+/// A `COMMIT` uploads itself, and gets no answer. Another flush of this process is there first, and leaves it alone.
 #[test]
 fn a_commit_does_not_take_the_same_change_of_another_process_for_ours() {
-    for _ in 0..50 {
-        let (bucket, node, ours) = first_process(true, None);
-        let inner = Arc::clone(&ours.state.inner);
-        inner.lock().flush_max_pages = 1;
-        let (_, theirs) = open(&bucket, false, None);
-        theirs.conn().query_row("SELECT n FROM c", [], |r| r.get::<_, i64>(0)).unwrap();
-        *node.fault.lock() = Some(Fault::NotStored(Box::new(move || {
-            sleep(Duration::from_millis(5));
-            theirs.conn().execute_batch(ADD_ONE).unwrap();
-            theirs.flush().unwrap();
-        })));
-        // Both wait for the gate, and the flush was there first.
-        let gate = Arc::clone(&inner.lock().flush_gate);
-        let held = gate.lock();
-        let flush = spawn({ let inner = Arc::clone(&inner); move || flush_staged_unlocked(&inner) });
-        sleep(Duration::from_millis(20));
-        let commit = spawn(move || (ours.conn().execute_batch(ADD_ONE), ours));
-        while !inner.lock().has_staged() {
-            sleep(Duration::from_millis(1));
-        }
-        drop(held);
-        let flush_was_first = flush.join().unwrap().is_err();
-        let (told, _ours) = commit.join().unwrap();
-        assert_eq!(counter(&bucket, None), 1);
-        assert!(told.is_err(), "our change is gone, and COMMIT says OK");
-        if flush_was_first {
-            return;
-        }
+    let (bucket, node, ours) = first_process(true, None);
+    let inner = Arc::clone(&ours.state.inner);
+    inner.lock().flush_max_pages = 1;
+    let (_, theirs) = open(&bucket, false, None);
+    theirs.conn().query_row("SELECT n FROM c", [], |r| r.get::<_, i64>(0)).unwrap();
+    *node.fault.lock() = Some(Fault::NotStored(Box::new(move || {
+        sleep(Duration::from_millis(5));
+        theirs.conn().execute_batch(ADD_ONE).unwrap();
+        theirs.flush().unwrap();
+    })));
+    let gate = Arc::clone(&inner.lock().flush_gate);
+    let held = gate.lock();
+    let flush = spawn({ let inner = Arc::clone(&inner); move || flush_staged_unlocked(&inner) });
+    sleep(Duration::from_millis(20));
+    let commit = spawn(move || (ours.conn().execute_batch(ADD_ONE), ours));
+    while !inner.lock().has_staged() {
+        sleep(Duration::from_millis(1));
     }
-    panic!("the other flush was never first");
+    drop(held);
+    assert!(matches!(flush.join().unwrap(), Ok(false)), "it uploads a COMMIT that has said nothing yet");
+    let (told, _ours) = commit.join().unwrap();
+    assert_eq!(counter(&bucket, None), 1);
+    assert!(told.is_err(), "our change is gone, and COMMIT says OK");
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

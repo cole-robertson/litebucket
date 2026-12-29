@@ -387,9 +387,9 @@ fn a_commit_that_waited_for_readers_is_not_saved_without_what_it_is_made_on() {
     }
 }
 
-/// X's pages wait here already, and X for its turn to upload them. F takes them along, and is refused.
+/// X's pages wait here already, and X for its turn to upload them. F is first in line, and leaves them to X: only X can say what became of them.
 #[test]
-fn a_commit_that_another_upload_took_along_fails_with_it() {
+fn an_upload_leaves_the_pages_of_an_open_commit_alone() {
     let bucket = Arc::new(Bucket::default());
     let (_, app) = open(&bucket, batched);
     app.conn().execute_batch(TABLES).unwrap();
@@ -408,8 +408,8 @@ fn a_commit_that_another_upload_took_along_fails_with_it() {
     wait_until("X's pages wait", || inner.lock().has_staged());
     drop(held);
     let (said, app) = x.recv_timeout(Duration::from_secs(20)).expect("COMMIT hangs");
-    assert!(matches!(f.join().unwrap(), Err(VfsError::Fenced)), "F didn't take X along");
-    assert!(said.is_err(), "COMMIT said OK");
+    assert!(matches!(f.join().unwrap(), Ok(false)), "F took X along");
+    assert!(said.is_err(), "others were there first, and COMMIT said OK");
     let _ = app.conn().execute_batch("ROLLBACK");
     app.conn().execute_batch(&add(1, "after", 20)).unwrap();
     app.conn().execute_batch("PRAGMA litebucket_flush").unwrap();
@@ -534,21 +534,16 @@ fn catching_up_waits_for_a_reader_that_becomes_the_writer() {
     assert_eq!((count("first").unwrap(), count("other").unwrap(), count("y").unwrap()), (0, 300, 0));
 }
 
-/// A `COMMIT` uploads itself, and no answer comes. While F asks the bucket whether it has arrived, the `COMMIT` gives up,
-/// says that it has failed, and its pages are gone. Then F gets its answer.
+/// A `COMMIT` uploads itself, and no answer comes. It waits for a reader, says that it has failed, and its pages are gone. Meanwhile, F has nothing
+/// to do.
 struct GivenUp {
     bucket: Arc<Bucket>,
     node: Arc<Node>,
     app: S3SqliteDb,
-    f: Upload,
-    go_on: Sender<()>,
-    /// To close it would wait for F.
-    _reader: Connection,
 }
 
-/// `arrives`: the upload does. `before`: what others do before F asks. `asks`: the request of F that waits, with `{key}` for
-/// the one of the upload.
-fn given_up(set: impl Fn(&mut S3VfsOptions), arrives: bool, before: impl FnOnce(&Arc<Bucket>, &Inner), asks: &str) -> GivenUp {
+/// `arrives`: the upload does. `before`: what others do before F comes.
+fn given_up(set: impl Fn(&mut S3VfsOptions), arrives: bool, before: impl FnOnce(&Arc<Bucket>, &Inner)) -> GivenUp {
     let bucket = Arc::new(Bucket::default());
     let (node, app) = open(&bucket, |o| {
         batched(o);
@@ -574,15 +569,16 @@ fn given_up(set: impl Fn(&mut S3VfsOptions), arrives: bool, before: impl FnOnce(
     upload_goes_on.send(()).unwrap();
     wait_until("COMMIT has no answer", || inner.lock().pending_ambiguous_flush.is_some());
     before(&bucket, &inner);
-    let (is_there, go_on) = node.hold(asks.replace("{key}", &key));
     let f = upload(&inner);
-    is_there.recv_timeout(Duration::from_secs(10)).expect("F asks");
+    wait_until("F has nothing to do", || f.is_finished());
+    let f = f.join().unwrap();
+    assert!(matches!(f, Ok(false)), "F takes care of a COMMIT that is about to say no: {f:?}");
     reader.execute_batch("ROLLBACK").unwrap();
     let (said, app) = x.recv_timeout(Duration::from_secs(20)).expect("COMMIT hangs");
     assert!(said.is_err(), "COMMIT said OK");
     let _ = app.conn().execute_batch("ROLLBACK");
     inner.lock().flush_max_pages = 0;
-    GivenUp { bucket, node, app, f, go_on, _reader: reader }
+    GivenUp { bucket, node, app }
 }
 
 fn counted(c: &Connection) -> i64 {
@@ -594,15 +590,14 @@ fn rows(c: &Connection) -> i64 {
 
 #[test]
 fn a_commit_that_was_given_up_does_not_come_back_under_a_query() {
-    let GivenUp { bucket, node, app, f, go_on, _reader } = given_up(|_| (), true, |_, _| (), "get {key}");
+    let GivenUp { bucket, node, app } = given_up(|_| (), true, |_, _| ());
     let reader = app.open_pooled_conn().unwrap();
     // It would look for newer commits first, but the bucket doesn't answer that at this moment.
     node.no_lists.store(true, Ordering::SeqCst);
     reader.execute_batch("BEGIN").unwrap();
     let before = counted(&reader);
     node.no_lists.store(false, Ordering::SeqCst);
-    go_on.send(()).unwrap();
-    f.join().unwrap().unwrap();
+    app.flush().unwrap();
     assert_eq!(rows(&reader), before, "a query reads two states");
     reader.execute_batch("COMMIT").unwrap();
     // It is in the bucket, so everybody sees it in the end.
@@ -619,7 +614,7 @@ fn a_commit_that_was_given_up_does_not_come_back_under_a_query() {
 /// Others have written meanwhile, and we have loaded it.
 #[test]
 fn a_commit_that_was_given_up_does_not_bring_back_an_older_version() {
-    let GivenUp { bucket, app, f, go_on, _reader, .. } = given_up(|_| (), true, |_, _| (), "get {key}");
+    let GivenUp { bucket, app, .. } = given_up(|_| (), true, |_, _| ());
     let (_, other) = open(&bucket, |_| ());
     for _ in 0..3 {
         other.conn().execute_batch(&format!("BEGIN; {}; UPDATE c SET n = n + 1; COMMIT", add(1, "other", 20))).unwrap();
@@ -628,8 +623,7 @@ fn a_commit_that_was_given_up_does_not_bring_back_an_older_version() {
     run_background_catch_up(Arc::clone(&app.state.inner), Arc::new(AtomicBool::new(true)));
     assert_eq!(app.current_txid(), newest);
     assert_eq!((counted(app.conn()), rows(app.conn())), (4, 4));
-    go_on.send(()).unwrap();
-    f.join().unwrap().unwrap();
+    app.flush().unwrap();
     assert_eq!(app.current_txid(), newest);
     let again = app.open_pooled_conn().unwrap();
     assert_eq!((counted(&again), rows(&again)), (4, 4));
@@ -643,10 +637,9 @@ fn others_write(bucket: &Arc<Bucket>, commits: u32) -> S3SqliteDb {
     other
 }
 
-/// The next commit is made on the newest version, says OK and waits. An answer about the one before must not cost it,
-/// whatever it is.
+/// The next commit is made on the newest version, says OK and waits. The one before must not cost it, whatever became of that.
 fn the_next_commit_stays(what: &str, case: GivenUp) {
-    let GivenUp { bucket, app, f, go_on, _reader, .. } = case;
+    let GivenUp { bucket, app, .. } = case;
     let inner = Arc::clone(&app.state.inner);
     run_background_catch_up(Arc::clone(&inner), Arc::new(AtomicBool::new(true)));
     app.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -654,8 +647,6 @@ fn the_next_commit_stays(what: &str, case: GivenUp) {
     inner.lock().lease_shared_at = None;
     app.conn().execute_batch(&format!("{}; COMMIT", add(1, "next", 20))).unwrap();
     assert!(inner.lock().has_staged(), "{what}: it doesn't wait");
-    go_on.send(()).unwrap();
-    f.join().unwrap().unwrap_or_else(|e| panic!("{what}: F says {e}"));
     app.conn().execute_batch("PRAGMA litebucket_flush").unwrap_or_else(|e| panic!("{what}: {e}"));
     let (_, new) = open(&bucket, |_| ());
     let next: i64 = new.conn().query_row("SELECT count(*) FROM t WHERE who = 'next'", [], |r| r.get(0)).unwrap();
@@ -672,11 +663,11 @@ fn the_next_commit_stays(what: &str, case: GivenUp) {
 fn the_commit_after_one_that_was_given_up_stays() {
     for lease in [true, false] {
         let set = |o: &mut S3VfsOptions| o.write_lease = lease;
-        the_next_commit_stays("somebody else has the number", given_up(set, false, |b, _| drop(others_write(b, 1)), "get {key}"));
+        the_next_commit_stays("somebody else has the number", given_up(set, false, |b, _| drop(others_write(b, 1))));
         let compacted = |b: &Arc<Bucket>, _: &Inner| drop(others_write(b, 3).compact().unwrap());
-        the_next_commit_stays("a snapshot has passed it", given_up(set, true, compacted, "get app/manifest.json"));
+        the_next_commit_stays("a snapshot has passed it", given_up(set, true, compacted));
     }
-    // F hears that somebody else has the lease. By then, they have given it back.
+    // By then, they have given it back.
     let lease_is = |b: &Arc<Bucket>, owner: &str| {
         let mut objects = b.objects.lock();
         let (body, etag) = objects.get_mut("app/write_lock.json").unwrap();
@@ -689,7 +680,7 @@ fn the_commit_after_one_that_was_given_up_stays() {
         drop(others_write(b, 1));
         inner.lock().lease_held_until = None;
     };
-    let case = given_up(|_| (), false, taken, "get app/write_lock.json");
+    let case = given_up(|_| (), false, taken);
     lease_is(&case.bucket, "");
     the_next_commit_stays("somebody else had the lease", case);
 }

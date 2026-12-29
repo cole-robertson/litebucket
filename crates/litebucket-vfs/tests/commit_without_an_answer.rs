@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::ltx::{decode_ltx_pages_with_key, encode_ltx};
-use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, set_draining};
+use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, begin_shutdown_drain, flush_all_open_dbs, flush_prefix, set_draining};
 
 #[derive(Default)]
 struct Bucket {
@@ -33,8 +33,9 @@ impl Bucket {
 /// What others do in their turn. They hear the key of the upload and what is in it.
 type Turn = Box<dyn FnOnce(&str, &[u8]) + Send>;
 
-/// What happens to the next upload of a commit. All but the first get the answer 503.
+/// What happens to the next upload of a commit. All but the first two get the answer 503.
 enum Next {
+    Works,
     Lands,
     Vanishes,
     /// It lands while the process looks for it: that many looks find nothing.
@@ -125,7 +126,7 @@ impl BlockingObjectStore for Node {
         let next = { self.next.lock().unwrap().pop() };
         let down = next.is_some() && self.then_down.load(SeqCst);
         match next {
-            None => return self.bucket.put(key, body, free),
+            None | Some(Next::Works) => return self.bucket.put(key, body, free),
             Some(Next::Lands) => drop(self.bucket.put(key, body, free)?),
             Some(Next::Vanishes) => {}
             Some(Next::LandsLate(looks)) => *self.late.lock().unwrap() = Some((key.into(), body, looks)),
@@ -589,4 +590,93 @@ fn its_lease_runs_out() {
         }
         Ok(())
     });
+}
+
+/// Its upload gets a 503, and it has to wait until a query has ended before it can take its pages back. Meanwhile, somebody else uploads what waits
+/// here. It says no in a moment, so nobody may upload this one. The commit before it has said OK, and has changed the same row.
+#[test]
+fn nobody_uploads_a_commit_that_is_about_to_say_no() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let wrong: Vec<_> = ["a flush", "a flush of all", "the drain", "the background", "whoever reads"].into_iter().filter_map(|how| says_no_beside(how).err()).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+fn says_no_beside(how: &str) -> Result<(), String> {
+    let (bucket, in_background) = (Arc::new(Bucket::default()), how == "the background");
+    let (node, db) = open(&bucket, "app", SyncMode::Batched, |o| (o.write_lease_ttl_ms, o.flush_interval_ms) = (60_000, u64::from(in_background)));
+    db.conn().execute_batch("CREATE TABLE t (v); INSERT INTO t VALUES ('first')").unwrap();
+    db.flush().unwrap();
+    db.conn().execute_batch("UPDATE t SET v = 'said OK'").unwrap();
+    if in_background {
+        db.flush().unwrap();
+    }
+    node.sent.lock().unwrap().clear();
+    let [commits, reads] = [(); 2].map(|()| db.open_pooled_conn().unwrap());
+    let ((uploads, has_sent), (go_on, may_go_on)) = (channel(), channel::<()>());
+    let run: Turn = Box::new(move |_, _| {
+        uploads.send(()).unwrap();
+        may_go_on.recv().unwrap();
+    });
+    *node.next.lock().unwrap() = if in_background { vec![Next::Others { lands: false, run }] } else { vec![Next::Others { lands: false, run }, Next::Works] };
+    let commit = std::thread::spawn(move || {
+        let said = commits.execute_batch("BEGIN IMMEDIATE; UPDATE t SET v = 'said no'; CREATE TABLE new (v); COMMIT").map_err(|e| e.to_string());
+        let _ = commits.execute_batch("ROLLBACK");
+        (said, commits)
+    });
+    has_sent.recv_timeout(Duration::from_secs(20)).expect("COMMIT uploads itself");
+    // All that is left if the process dies.
+    let there = || {
+        let (_, db) = open(&bucket, "app", SyncMode::Strict, |_| ());
+        db.conn().query_row("SELECT v, (SELECT count(*) FROM sqlite_schema WHERE name = 'new') FROM t", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).unwrap()
+    };
+    assert_eq!(there(), ("said OK".into(), 0), "{how}: the one before it has to be saved first");
+    reads.execute_batch("BEGIN; SELECT * FROM t").unwrap();
+    let before = node.sent.lock().unwrap().len();
+    go_on.send(()).unwrap();
+    // Each of these waits for its turn, and that comes after the 503.
+    match how {
+        "a flush" => drop(flush_prefix("app").unwrap()),
+        "a flush of all" => drop(flush_all_open_dbs()),
+        "the drain" => drop(begin_shutdown_drain()),
+        "whoever reads" => reads.execute_batch("PRAGMA litebucket_flush").unwrap(),
+        // It looks for work every 35 ms, and the `COMMIT` first looks for its upload for half a second.
+        _ => drop((0..150).take_while(|_| node.sent.lock().unwrap().len() == before).map(|_| std::thread::sleep(Duration::from_millis(10))).count()),
+    }
+    let sent = node.sent.lock().unwrap().len();
+    assert!(!commit.is_finished(), "{how}: it didn't wait for the query, so this tests nothing");
+    reads.execute_batch("COMMIT").unwrap();
+    let (said, commits) = commit.join().unwrap();
+    set_draining(false);
+    assert!(said.is_err(), "{how}: {said:?}");
+    if (there(), sent - before) != (("said OK".into(), 0), 0) {
+        return Err(format!("{how}: it said {said:?}, and this is saved: {:?}, after {} more uploads", there(), sent - before));
+    }
+    // The next one works, on top of the one that said OK.
+    assert!((0..5).any(|_| commits.execute_batch("UPDATE t SET v = v || ', and more'").is_ok()), "{how}");
+    db.flush().unwrap();
+    assert_eq!(there(), ("said OK, and more".into(), 0), "{how}");
+    Ok(())
+}
+
+/// The one before it can't be uploaded. Then this `COMMIT` says no without an upload of its own, and the other one doesn't wait for it: it goes up
+/// with whoever comes next, also while somebody reads.
+#[test]
+fn an_earlier_commit_does_not_wait_for_a_refused_one() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let bucket = Arc::new(Bucket::default());
+    let (node, db) = open(&bucket, "app", SyncMode::Batched, |o| (o.write_lease_ttl_ms, o.flush_interval_ms) = (60_000, 0));
+    db.conn().execute_batch("CREATE TABLE t (v); INSERT INTO t VALUES ('first')").unwrap();
+    db.flush().unwrap();
+    let [commits, reads] = [(); 2].map(|()| db.open_pooled_conn().unwrap());
+    db.conn().execute_batch("UPDATE t SET v = 'said OK'").unwrap();
+    node.sent.lock().unwrap().clear();
+    *node.next.lock().unwrap() = vec![Next::Vanishes];
+    let said = commits.execute_batch("BEGIN IMMEDIATE; UPDATE t SET v = 'said no'; CREATE TABLE new (v); COMMIT").unwrap_err().to_string();
+    let _ = commits.execute_batch("ROLLBACK");
+    assert_eq!((said.as_str(), node.sent.lock().unwrap().len()), ("disk I/O error", 1), "it has to fail because of the one before it");
+    reads.execute_batch("BEGIN; SELECT * FROM t").unwrap();
+    assert!(flush_prefix("app").unwrap(), "nothing was uploaded");
+    let (_, new) = open(&bucket, "app", SyncMode::Strict, |_| ());
+    let there: (String, i64) = new.conn().query_row("SELECT v, (SELECT count(*) FROM sqlite_schema WHERE name = 'new') FROM t", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(there, ("said OK".into(), 0));
 }

@@ -4363,6 +4363,13 @@ impl DbInner {
         }
     }
 
+    /// What waits here belongs to a `COMMIT` that uploads itself and hasn't said anything yet. Before it, everything else has been uploaded. Nobody
+    /// but itself may send it: after a failed upload, it says no, but first it waits until nobody reads any more. If somebody else got it through
+    /// meanwhile, it would say no to something that is saved.
+    fn waits_for_an_open_commit(&self) -> bool {
+        self.unsettled_commits.last().is_some_and(|(_, commits, fate)| *commits == 1 && fate.load(Ordering::Acquire) == COMMIT_UPLOADS_ITSELF)
+    }
+
     /// How many commits said OK and aren't known to be in the bucket.
     fn commits_that_wait(&self) -> u64 {
         let said_ok = |fate: &CommitFate| fate.load(Ordering::Acquire) != COMMIT_UPLOADS_ITSELF;
@@ -10670,7 +10677,8 @@ fn flush_and_confirm(
 ) -> Result<bool, VfsError> {
     let (newest, idle) = {
         let g = inner.lock();
-        let newest = g.unsettled_commits.last().map(|(_, _, fate)| Arc::clone(fate));
+        // One that uploads itself hasn't said OK. What becomes of it is its own answer.
+        let newest = g.unsettled_commits.last().filter(|_| !g.waits_for_an_open_commit()).map(|(_, _, fate)| Arc::clone(fate));
         (newest, !g.has_staged() && g.flushing_pages.is_empty())
     };
     // Once is enough for what waits now. Until nothing waits any more may be never: others go on writing.
@@ -11292,7 +11300,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
         drop(g);
         if should_flush {
             // The background uploader may have picked this commit up first, and lost it.
-            let flushed = flush_staged_unlocked(inner)
+            let flushed = flush_staged_once(inner, false, true)
                 .and_then(|_| if is_lost(&fate) { Err(VfsError::Fenced) } else { Ok(()) });
             if let Err(e) = flushed {
                 // Roll back this failed transaction's pages from `staged_pages` (unless already
@@ -11766,23 +11774,24 @@ fn drain_all_staged_unlocked(
 ) -> Result<bool, VfsError> {
     let mut flushed_any = false;
     loop {
-        let did_flush = flush_staged_once(inner, lease_already_verified)?;
+        let did_flush = flush_staged_once(inner, lease_already_verified, false)?;
         if did_flush {
             flushed_any = true;
         }
         let g = inner.lock();
-        if !g.has_staged() && g.flushing_pages.is_empty() {
+        if !g.has_staged() && g.flushing_pages.is_empty() || !did_flush && g.waits_for_an_open_commit() {
             return Ok(flushed_any);
         }
     }
 }
 
 fn flush_staged_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<bool, VfsError> {
-    flush_staged_once(inner, false)
+    flush_staged_once(inner, false, false)
 }
 
-fn flush_staged_once(inner: &Arc<Mutex<DbInner>>, lease_already_verified: bool) -> Result<bool, VfsError> {
-    let res = flush_staged_unlocked_impl(inner, lease_already_verified);
+/// `own_commit`: a `COMMIT` that uploads itself does this for its own pages.
+fn flush_staged_once(inner: &Arc<Mutex<DbInner>>, lease_already_verified: bool, own_commit: bool) -> Result<bool, VfsError> {
+    let res = flush_staged_unlocked_impl(inner, lease_already_verified, own_commit);
     if res.is_err() {
         inner.lock().no_upload.get_or_insert_with(NoUpload::from_now).failed = true;
     }
@@ -11792,6 +11801,7 @@ fn flush_staged_once(inner: &Arc<Mutex<DbInner>>, lease_already_verified: bool) 
 fn flush_staged_unlocked_impl(
     inner: &Arc<Mutex<DbInner>>,
     lease_already_verified: bool,
+    own_commit: bool,
 ) -> Result<bool, VfsError> {
     let flush_gate = Arc::clone(&inner.lock().flush_gate);
     let _guard = flush_gate.lock();
@@ -11805,7 +11815,7 @@ fn flush_staged_unlocked_impl(
     // one, or have deleted it and made a new one with the same name, whose numbers begin again. If we can't tell, it is one.
     let verify_lease = {
         let g = inner.lock();
-        if !g.has_staged() {
+        if !g.has_staged() || !own_commit && g.waits_for_an_open_commit() {
             return Ok(false);
         }
         let lapsed = !lease_already_verified
@@ -11845,7 +11855,7 @@ fn flush_staged_unlocked_impl(
                         g.sync_fast_read();
                         drop(g);
                         drop(_guard);
-                        return flush_staged_unlocked_impl(inner, lease_already_verified);
+                        return flush_staged_unlocked_impl(inner, lease_already_verified, own_commit);
                     }
                     let lost = !landed || g.staged_commits > 0;
                     if lost {
@@ -11939,7 +11949,7 @@ fn flush_staged_unlocked_impl(
                                 g.sync_fast_read();
                                 drop(g);
                                 drop(_guard);
-                                return flush_staged_unlocked_impl(inner, lease_already_verified);
+                                return flush_staged_unlocked_impl(inner, lease_already_verified, own_commit);
                             }
                             g.pending_ambiguous_flush = None;
                             if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
@@ -11968,7 +11978,7 @@ fn flush_staged_unlocked_impl(
                     if g.has_given_up(&flush_p) {
                         drop(g);
                         drop(_guard);
-                        return flush_staged_unlocked_impl(inner, lease_already_verified);
+                        return flush_staged_unlocked_impl(inner, lease_already_verified, own_commit);
                     }
                     g.pending_ambiguous_flush = None;
                     let tag = hdr_p.payload_crc64 ^ (hdr_p.timestamp_ms as u64);
@@ -12022,7 +12032,7 @@ fn flush_staged_unlocked_impl(
                         g.sync_fast_read();
                         drop(g);
                         drop(_guard);
-                        return flush_staged_unlocked_impl(inner, lease_already_verified);
+                        return flush_staged_unlocked_impl(inner, lease_already_verified, own_commit);
                     }
                     g.pending_ambiguous_flush = None;
                     if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
