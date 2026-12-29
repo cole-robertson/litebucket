@@ -79,6 +79,8 @@ struct Way {
     bucket: Arc<Bucket>,
     after: Mutex<Vec<String>>,
     away: AtomicBool,
+    /// Somebody has noticed that.
+    noticed: AtomicBool,
     /// How often each file was read.
     reads: Mutex<BTreeMap<String, usize>>,
 }
@@ -86,6 +88,7 @@ struct Way {
 impl Way {
     fn ask<T>(&self, key: &str, what: impl FnOnce(&Bucket) -> Result<T, S3Error>) -> Result<T, S3Error> {
         if self.away.load(SeqCst) {
+            self.noticed.store(true, SeqCst);
             return Err(S3Error::Status { status: 503, key: key.into(), body: "test".into() });
         }
         if key.ends_with(".ltx") {
@@ -164,23 +167,36 @@ struct Seen {
 
 /// Each of the connections reads for 5 ms at a time, without a pause, until all have seen `newest` or `limit` is over.
 fn read_all_the_time(conns: Vec<Connection>, newest: i64, limit: Duration) -> Vec<Seen> {
-    read_and_give_back(conns, newest, limit).0
+    read_and_give_back(None, conns, newest, limit).0
 }
 
-fn read_and_give_back(conns: Vec<Connection>, newest: i64, limit: Duration) -> (Vec<Seen>, Vec<Connection>) {
-    let missing = AtomicU64::new(conns.len() as u64);
+/// Reads while a test gets everything ready, until the others do. If nobody has read for a second, the first one looks at the bucket itself and takes what is there, without any
+/// of the waiting that this is about. On a busy machine, getting ready takes that long.
+fn somebody_reads(app: &S3SqliteDb) -> Option<Connection> {
+    let c = app.open_pooled_conn().unwrap();
+    c.execute_batch("BEGIN").unwrap();
+    assert_eq!(n(&c).unwrap(), 0);
+    Some(c)
+}
+
+fn read_and_give_back(first: Option<Connection>, conns: Vec<Connection>, newest: i64, limit: Duration) -> (Vec<Seen>, Vec<Connection>) {
+    let (missing, not_yet, first) = (AtomicU64::new(conns.len() as u64), AtomicU64::new(conns.len() as u64), Mutex::new(first));
     let began = Instant::now();
     std::thread::scope(|s| {
         let readers: Vec<_> = conns
             .into_iter()
             .map(|c| {
-                let missing = &missing;
+                let (missing, not_yet, first) = (&missing, &not_yet, &first);
                 s.spawn(move || {
                     let mut seen = Seen::default();
+                    let mut is_new = true;
                     while missing.load(SeqCst) > 0 && began.elapsed() < limit {
                         let asked = Instant::now();
                         let read = c.execute_batch("BEGIN").and_then(|()| n(&c));
                         seen.longest_wait = seen.longest_wait.max(asked.elapsed());
+                        if std::mem::take(&mut is_new) && not_yet.fetch_sub(1, SeqCst) == 1 {
+                            first.lock().take();
+                        }
                         std::thread::sleep(Duration::from_millis(5));
                         match read {
                             Ok(n) if n == newest && seen.newest_after.is_none() => {
@@ -219,7 +235,7 @@ fn busy_readers_see_what_others_write() {
 
 /// All that it has read is only in memory.
 fn without_a_disk_cache(bucket: &Arc<Bucket>) -> (S3SqliteDb, Arc<Way>) {
-    let way = Arc::new(Way { bucket: Arc::clone(bucket), after: Mutex::default(), away: AtomicBool::new(false), reads: Default::default() });
+    let way = Arc::new(Way { bucket: Arc::clone(bucket), after: Mutex::default(), away: AtomicBool::new(false), noticed: AtomicBool::new(false), reads: Default::default() });
     let mut opts = S3VfsOptions::new("db");
     (opts.auto_refresh_on_lock, opts.refresh_interval_ms, opts.disk_cache_bytes) = (true, 50, 0);
     let app = S3SqliteDb::open_with_store(Arc::clone(&way) as _, opts).unwrap();
@@ -233,6 +249,7 @@ fn an_outage_right_after_a_commit(commit: &str, outage: Duration) -> Vec<Seen> {
     let (app, way) = without_a_disk_cache(&bucket);
     let conns: Vec<_> = (0..8).map(|_| app.open_pooled_conn().unwrap()).collect();
     conns.iter().for_each(|c| assert_eq!(n(c).unwrap(), 0));
+    let first = somebody_reads(&app);
     *way.after.lock() = vec![format!("ltx/{:016x}.ltx", app.current_txid() + 1), "manifest.json".into()];
     std::thread::scope(|s| {
         s.spawn(|| {
@@ -244,7 +261,7 @@ fn an_outage_right_after_a_commit(commit: &str, outage: Duration) -> Vec<Seen> {
             std::thread::sleep(outage);
             way.away.store(false, SeqCst);
         });
-        let seen = read_all_the_time(conns, 1, Duration::from_secs(12));
+        let seen = read_and_give_back(first, conns, 1, Duration::from_secs(12)).0;
         println!("{seen:#?}");
         assert!(way.after.lock().is_empty(), "nobody has looked at the commit");
         assert!(seen.iter().all(|s| s.errors.is_empty()), "the old version is gone, and the new one can't be read: {seen:#?}");
@@ -276,11 +293,17 @@ fn while_the_bucket_comes_and_goes_busy_readers_stay_with_the_old_version() {
     let (app, way) = without_a_disk_cache(&bucket);
     let conns: Vec<_> = (0..8).map(|_| app.open_pooled_conn().unwrap()).collect();
     conns.iter().for_each(|c| assert_eq!(n(c).unwrap(), 0));
+    let first = somebody_reads(&app);
     way.away.store(true, SeqCst);
     open(&bucket, |_| ()).conn().execute_batch("BEGIN; UPDATE a SET n = 1; UPDATE b SET pad = randomblob(400000); COMMIT").unwrap();
-    let began = Instant::now();
     std::thread::scope(|s| {
         let flicker = s.spawn(|| {
+            let away = Instant::now();
+            while !way.noticed.load(SeqCst) {
+                assert!(away.elapsed() < Duration::from_secs(10), "no reader has noticed that the bucket is away");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let began = Instant::now();
             for _ in 0..6 {
                 std::thread::sleep(Duration::from_millis(300));
                 way.away.store(false, SeqCst);
@@ -290,7 +313,7 @@ fn while_the_bucket_comes_and_goes_busy_readers_stay_with_the_old_version() {
             way.away.store(false, SeqCst);
             began.elapsed()
         });
-        let seen = read_all_the_time(conns, 1, Duration::from_secs(12));
+        let seen = read_and_give_back(first, conns, 1, Duration::from_secs(12)).0;
         let over = flicker.join().unwrap();
         println!("{seen:#?}");
         assert!(seen.iter().all(|s| s.errors.is_empty()), "the old version is gone, and the new one can't be read: {seen:#?}");
@@ -307,6 +330,7 @@ fn a_cleanup_by_others_waits_for_the_end_of_an_outage() {
     let (app, way) = without_a_disk_cache(&bucket);
     let conns: Vec<_> = (0..8).map(|_| app.open_pooled_conn().unwrap()).collect();
     conns.iter().for_each(|c| assert_eq!(n(c).unwrap(), 0));
+    let first = somebody_reads(&app);
     way.away.store(true, SeqCst);
     let other = open(&bucket, |o| (o.retain_txids, o.compact_every_txids) = (1, 0));
     other.conn().execute_batch("UPDATE b SET pad = randomblob(400000); UPDATE b SET n = 1; UPDATE a SET n = 1").unwrap();
@@ -323,7 +347,7 @@ fn a_cleanup_by_others_waits_for_the_end_of_an_outage() {
             std::thread::sleep(outage);
             way.away.store(false, SeqCst);
         });
-        let seen = read_all_the_time(conns, 1, Duration::from_secs(12));
+        let seen = read_and_give_back(first, conns, 1, Duration::from_secs(12)).0;
         println!("{seen:#?}");
         assert!(way.after.lock().is_empty(), "nobody has loaded the snapshot");
         assert!(seen.iter().all(|s| s.errors.is_empty()), "the old version is gone, and the new one can't be read: {seen:#?}");
@@ -469,9 +493,9 @@ fn later_commits_are_seen_as_fast() {
     let other = open(&bucket, |_| ());
     for newest in 1..=4 {
         other.conn().execute_batch("UPDATE a SET n = n + 1").unwrap();
-        let (seen, back) = read_and_give_back(conns, newest, Duration::from_secs(8));
+        let (seen, back) = read_and_give_back(None, conns, newest, Duration::from_secs(8));
         assert!(seen.iter().all(|s| s.newest_after.is_some_and(|after| after < Duration::from_secs(2))), "commit {newest}: {seen:#?}");
-        conns = read_and_give_back(back, -1, Duration::from_millis(1_200)).1; // they go on reading
+        conns = read_and_give_back(None, back, -1, Duration::from_millis(1_200)).1; // they go on reading
     }
 }
 
@@ -562,7 +586,7 @@ fn waiting_costs_nothing_of_the_busy_timeout() {
 fn what_waits_for_the_readers_is_fetched_only_once() {
     let bucket = Arc::new(Bucket::default());
     accounts(&open(&bucket, |_| ()));
-    let way = Arc::new(Way { bucket: bucket.clone(), after: Mutex::default(), away: AtomicBool::new(false), reads: Mutex::default() });
+    let way = Arc::new(Way { bucket: bucket.clone(), after: Mutex::default(), away: AtomicBool::new(false), noticed: AtomicBool::new(false), reads: Mutex::default() });
     let mut opts = S3VfsOptions::new("db");
     (opts.auto_refresh_on_lock, opts.refresh_interval_ms) = (true, 50);
     let app = S3SqliteDb::open_with_store(way.clone(), opts).unwrap();
