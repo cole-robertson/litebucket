@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use litebucket_cas::*;
@@ -21,12 +22,12 @@ struct Bucket {
     changes: Mutex<Vec<String>>,
     /// Deletes below this fail, everything else works.
     keeps: Mutex<Option<&'static str>>,
-    /// Uploads of names that end like this get no answer, and don't arrive.
-    loses: Mutex<Option<&'static str>>,
-    /// Every upload takes as long as over a line with 1 Mbit/s, at least if somebody says how long it may take.
+    /// Commits with a name that ends like this don't arrive, and the answer only comes when the time for it is up.
+    hangs: Mutex<Option<&'static str>>,
+    /// Commits go up over a line with 1 Mbit/s.
     slow_line: AtomicBool,
-    /// How much longer the write lease of `app/dev` lasted when the second commit went up, and how large that was.
-    second_commit: Mutex<Option<(i64, usize)>>,
+    /// For each try of a commit to `app/dev` under the write lease of the clone: how many milliseconds longer the lease lasts than the try.
+    lease_left: Mutex<Vec<i64>>,
     /// Runs before this write or delete below `app/dev/`.
     before: Mutex<Option<(usize, Hook)>>,
 }
@@ -70,22 +71,24 @@ impl BlockingObjectStore for Bucket {
         self.refused("put", key)?;
         Ok(self.put(key, body))
     }
-    fn put_if_none_match_with_timeout(&self, key: &str, body: Vec<u8>, timeout: std::time::Duration) -> Result<String, S3Error> {
-        if self.slow_line.load(SeqCst) && body.len() as f64 / 125_000.0 > timeout.as_secs_f64() {
-            return Err(S3Error::Status { status: 503, key: key.into(), body: "too slow".into() });
+    fn put_if_none_match_with_timeout(&self, key: &str, body: Vec<u8>, timeout: Duration) -> Result<String, S3Error> {
+        if key.starts_with("app/dev/ltx/")
+            && let Ok(lease) = self.get_object("app/dev/write_lock.json")
+        {
+            let lease: serde_json::Value = serde_json::from_slice(&lease.body).unwrap();
+            if lease["owner"].as_str().unwrap().starts_with("command-") {
+                self.lease_left.lock().push(lease["expires_at_ms"].as_i64().unwrap() - now_ms() - timeout.as_millis() as i64);
+            }
+        }
+        let hangs = self.hangs.lock().is_some_and(|end| key.ends_with(end));
+        let takes = Duration::from_secs_f64(if self.slow_line.load(SeqCst) { body.len() as f64 / 125_000.0 } else { 0.0 });
+        std::thread::sleep(if hangs { timeout } else { takes.min(timeout) });
+        if hangs || takes > timeout {
+            return Err(S3Error::Status { status: 503, key: key.into(), body: "no answer in time".into() });
         }
         self.put_if_none_match(key, body)
     }
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
-        if key == "app/dev/ltx/0000000000000002.ltx"
-            && let Ok(lease) = self.get_object("app/dev/write_lock.json")
-        {
-            let lease: serde_json::Value = serde_json::from_slice(&lease.body).unwrap();
-            *self.second_commit.lock() = Some((lease["expires_at_ms"].as_i64().unwrap() - now_ms(), body.len()));
-        }
-        if self.loses.lock().is_some_and(|end| key.ends_with(end)) {
-            return Err(S3Error::Status { status: 503, key: key.into(), body: "no answer".into() });
-        }
         self.refused("put", key)?;
         if self.objects.lock().contains_key(key) {
             return Err(S3Error::PreconditionFailed(key.into()));
@@ -215,7 +218,7 @@ fn an_app_with_the_old_database_open_does_no_harm_to_the_new_one() {
                     let new = state(&b, DEV, None);
                     assert_eq!(new, state(&b, MAIN, None));
                     // Most of them are refused. After that, the app may go on with the new one.
-                    app.conn().busy_timeout(std::time::Duration::ZERO).unwrap();
+                    app.conn().busy_timeout(Duration::ZERO).unwrap();
                     for _ in 0..3 {
                         let _ = app.conn().execute("INSERT INTO t (a) VALUES ('late')", []);
                         let _ = app.flush();
@@ -463,7 +466,7 @@ fn an_app_writes_between_the_two_commits() {
                 });
                 for _ in 0..30 {
                     if done.load(SeqCst) == 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                 }
             };
@@ -520,10 +523,10 @@ fn a_clone_next_to_an_app_that_has_the_lease() {
         }
         // It looks now and then, and finds the copy.
         let writes = || app.conn().execute_batch("INSERT INTO t VALUES (7, 'app', NULL)").is_ok();
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         while !writes() {
             assert!(started.elapsed().as_secs() < 20, "{begins}: {:?}", last_vfs_error());
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(50));
         }
         app.flush().unwrap();
         assert_eq!(state(&b, DEV, None), "ok 1main2,7app,100main2", "{begins}");
@@ -533,25 +536,72 @@ fn a_clone_next_to_an_app_that_has_the_lease() {
     }
 }
 
-/// Over a slow line, the second commit needs more time than an app's `COMMIT` gets, and the lease has to last as long. If it gets no answer,
-/// it can still arrive. So the lease isn't given back as usual: whoever takes it next sees that, and only says OK once its own commit is
-/// uploaded.
-#[test]
-fn the_second_commit_of_a_clone_has_time() {
-    let b = only_main(None);
-    open(&b, MAIN, None).unwrap().conn().execute_batch("INSERT INTO t VALUES (200, 'large', randomblob(3000000))").unwrap();
-    b.slow_line.store(true, SeqCst);
-    assert_eq!(clone(&b, false, None).unwrap().dest_txid, 2);
-    assert_eq!(state(&b, DEV, None), format!("{NEW},200large"));
-    let (lease_ms, bytes) = b.second_commit.lock().take().unwrap();
-    assert!(bytes > 3_000_000 && lease_ms > bytes as i64 / 125, "{lease_ms} ms for {bytes} bytes");
+/// A small `app/main` with a snapshot, and a commit since then that brings `bytes`.
+fn small_main(bytes: usize) -> Arc<Bucket> {
+    let b = Arc::new(Bucket::default());
+    let main = open(&b, MAIN, None).unwrap();
+    main.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, pad BLOB); INSERT INTO t VALUES (1, 'main', randomblob(30000))").unwrap();
+    main.compact_and_gc().unwrap();
+    main.conn().execute_batch(&format!("INSERT INTO t VALUES (100, 'main2', randomblob({bytes}))")).unwrap();
+    b
+}
 
-    let b = only_main(None);
-    *b.loses.lock() = Some("ltx/0000000000000002.ltx");
+/// Over a slow line, the second commit needs longer than an app's `COMMIT` may take, and longer than an ordinary lease lasts. Meanwhile, an
+/// app waits for its tables, and writes as soon as it can.
+#[test]
+fn a_clone_over_a_slow_line_next_to_an_app_that_waits() {
+    let b = small_main(1_000_000);
+    b.slow_line.store(true, SeqCst);
+    let (stop, store) = (Arc::new(AtomicBool::new(false)), b.clone());
+    let stopped = stop.clone();
+    let app = std::thread::spawn(move || {
+        let mut o = S3VfsOptions::new(DEV);
+        (o.disk_cache_bytes, o.sync_mode, o.write_lease, o.auto_refresh_on_lock, o.refresh_interval_ms) = (0, SyncMode::Batched, true, true, 50);
+        let app = S3SqliteDb::open_with_store(store, o).unwrap();
+        let mut said_ok = Vec::new();
+        for n in 0.. {
+            let last = stopped.load(SeqCst);
+            if app.conn().execute(&format!("INSERT INTO t (a) VALUES ('app{n}')"), []).is_ok() {
+                said_ok.push(n);
+            }
+            if last && said_ok.len() > 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        app.flush().unwrap();
+        said_ok
+    });
+    let copied = clone(&b, false, None).map(|r| r.dest_txid).map_err(|e| e.to_string());
+    stop.store(true, SeqCst);
+    let said_ok = app.join().unwrap();
+    let db = open(&b, DEV, None).unwrap();
+    let count = |a: &str| db.conn().query_row("SELECT count(*) FROM t WHERE a = ?1", [a], |r| r.get::<_, i64>(0)).unwrap();
+    let wrong: Vec<_> = said_ok.iter().filter(|n| count(&format!("app{n}")) != 1).collect();
+    assert_eq!(wrong, [&0; 0], "these said OK and aren't there exactly once. The clone: {copied:?}");
+    assert_eq!((copied, count("main"), count("main2")), (Ok(2), 1, 1));
+}
+
+/// No upload of the clone may still be on its way when its lease ends, also if they get no answer and are tried again. And one without an
+/// answer can arrive even later. So the lease isn't given back as usual: whoever takes it over only says OK once its commit is uploaded.
+#[test]
+fn the_uploads_of_a_clone_end_before_its_lease() {
+    let b = small_main(100);
+    *b.hangs.lock() = Some("ltx/0000000000000002.ltx");
+    let began = Instant::now();
     let error = clone(&b, false, None).unwrap_err().to_string();
     assert!(error.contains("may only have the state of 'app/main'"), "{error}");
-    let lease: serde_json::Value = serde_json::from_slice(&b.get_object("app/dev/write_lock.json").unwrap().body).unwrap();
-    assert!(lease["owner"].as_str().unwrap().starts_with("command-"), "{lease}");
+    let (tries, took) = (b.lease_left.lock().clone(), began.elapsed().as_secs());
+    // One for the first commit, and three for the second: the last one gets what is left.
+    assert!(tries.len() == 4 && tries.iter().all(|left| *left > 0) && (25..=35).contains(&took), "{tries:?}, {took} s");
+    *b.hangs.lock() = None;
+
+    let mut o = S3VfsOptions::new(DEV);
+    (o.disk_cache_bytes, o.sync_mode, o.write_lease) = (0, SyncMode::Batched, true);
+    let app = S3SqliteDb::open_with_store(b.clone(), o).unwrap();
+    app.set_simulated_sigstop(true); // nothing uploads by itself
+    app.conn().execute_batch("INSERT INTO t VALUES (7, 'app', NULL)").unwrap();
+    assert_eq!(state(&b, DEV, None), format!("{SNAPSHOT},7app"), "it said OK and hadn't uploaded it");
 }
 
 /// A `push`, a `clone --redact` or an app's first commit died right after its empty `manifest.json`. That says that the main key counts

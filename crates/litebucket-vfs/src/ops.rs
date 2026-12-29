@@ -808,17 +808,17 @@ fn clone_in_bucket(
         let _ = store.delete_objects(&pieces);
         return Err(deleted_meanwhile(src_ps));
     }
-    let begin = || {
+    let begin = |until| {
         match (&empty, &manifest.wrapped_dek) {
             (None, dek) if data_key.is_some() => {
                 empty = Some(put_empty_manifest(store.as_ref(), dst_ps, manifest.page_size, manifest.chunk_pages, dek.clone())?);
             }
             _ => {}
         }
-        commit_version(store.as_ref(), dst_ps, 1, first, Some(&manifest), &pieces, "")
+        commit_version(store.as_ref(), dst_ps, (1, until), first, Some(&manifest), &pieces, "")
     };
-    let go_on = |second| {
-        commit_version(store.as_ref(), dst_ps, 2, second, None, &[], "").map_err(|e| {
+    let go_on = |second, until| {
+        commit_version(store.as_ref(), dst_ps, (2, Some(until)), second, None, &[], "").map_err(|e| {
             let as_of = format_ts_iso(manifest.updated_at_ms);
             VfsError::S3(S3Error::Config(match e {
                 VfsError::S3(S3Error::PreconditionFailed(_)) => format!(
@@ -831,12 +831,14 @@ fn clone_in_bucket(
         })
     };
     // Between the two commits, an app in batched mode could say OK for a row that then finds no place any more. It needs the lease for that.
-    // So we take it, for as long as the second upload may need. If an app has it already, it may only be waiting for this copy, and never
-    // give it back. One commit doesn't need it: an app that has the lease only says OK to its first one once that is in the bucket.
+    // So we take it, for longer than the second upload needs over a slow line, and no upload may take longer than the lease. Whoever takes it
+    // over after that uploads before it says OK, in case one still arrives. If an app has it already, it may only be waiting for this copy,
+    // and never give it back. One commit doesn't need it: an app that has the lease only says OK to its first one once that is in the bucket.
     let done = if changes.is_empty() {
-        begin()
+        begin(None)
     } else {
-        match with_write_lease(store, dst_ps, 4_000 + second.len() as i64 / 128, || begin().and_then(|_| go_on(second))) {
+        let lease_ms = 30_000 + second.len() as u64 / 128;
+        match with_write_lease(store, dst_ps, lease_ms, |until| begin(Some(until)).and_then(|_| go_on(second, until))) {
             Ok(None) => {
                 drop(changes);
                 let _ = store.delete_objects(&pieces);
@@ -1085,7 +1087,7 @@ pub fn restore_in_place_with_store(
             data_key.as_ref(),
         )?;
         let len = ltx_bytes.len();
-        commit_version(store.as_ref(), &ps, next_txid, ltx_bytes, None, &[], LOOK_FOR_THE_NEW_VERSION)?;
+        commit_version(store.as_ref(), &ps, (next_txid, None), ltx_bytes, None, &[], LOOK_FOR_THE_NEW_VERSION)?;
         (cp, len)
     } else {
         // Large DB (> 16 MB): stream 16 MB chunks directly into immutable snapshot chunks
@@ -1101,7 +1103,7 @@ pub fn restore_in_place_with_store(
             &manifest_json,
         );
         let len = ltx_bytes.len();
-        commit_version(store.as_ref(), &ps, next_txid, ltx_bytes, Some(&manifest), &written_for(&manifest), LOOK_FOR_THE_NEW_VERSION)?;
+        commit_version(store.as_ref(), &ps, (next_txid, None), ltx_bytes, Some(&manifest), &written_for(&manifest), LOOK_FOR_THE_NEW_VERSION)?;
         let mkey = format!("{ps}manifest.json");
         // Best-effort monotonic CAS on manifest.json (never overwrite a newer snapshot!)
         for _ in 0..4 {
@@ -1382,7 +1384,7 @@ fn rekey_prefix_wrapped(
     );
     let if_unclear = ": is `litebucket verify --deep` fine with only the new key? Then it worked. Keep the old key until it \
                       has said OK.";
-    commit_version(store.as_ref(), &ps, next_txid, ltx_bytes, Some(&manifest), &written_for(&manifest), if_unclear)?;
+    commit_version(store.as_ref(), &ps, (next_txid, None), ltx_bytes, Some(&manifest), &written_for(&manifest), if_unclear)?;
     let mkey = format!("{ps}manifest.json");
     for _ in 0..4 {
         match store.get_object(&mkey) {
@@ -3799,7 +3801,7 @@ fn promote_branch_at(
         now_ms,
         &manifest_json,
     );
-    commit_version(store.as_ref(), &target_ps, next_txid, ltx_bytes, Some(&promoted_manifest), &copied_keys, LOOK_FOR_THE_NEW_VERSION)?;
+    commit_version(store.as_ref(), &target_ps, (next_txid, None), ltx_bytes, Some(&promoted_manifest), &copied_keys, LOOK_FOR_THE_NEW_VERSION)?;
 
     // Advance `{target_ps}manifest.json` via `If-Match` CAS (preserving live `wrapped_dek` / TTL).
     let mkey = format!("{target_ps}manifest.json");

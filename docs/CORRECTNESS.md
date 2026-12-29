@@ -106,7 +106,7 @@ If no process uses the lease, every commit looks whether somebody else has writt
 | `litebucket sql --rw`, `litebucket repair` | Takes it | Fine |
 | `litebucket compact`, `litebucket watch-compact`, `LiteBucket.compact!` | Doesn't need it: no new commits | Fine, if all writers use the lease |
 | `litebucket merge`, `litebucket changeset apply` | **Writes without it** | One commit. The app's next upload can be refused, so stop its writes first |
-| `litebucket clone` to a new name | Takes it for its two commits: for 4 seconds, and 8 more for each MB of the second one. If an app has the lease, it makes one commit instead, which doesn't need it | If it is killed in between, apps with the lease wait until that has run out |
+| `litebucket clone` to a new name | Takes it for its two commits: for 30 seconds, and 8 more for each MB of the second one. It gives it back as soon as it's done, usually in less than a second. If an app has the lease, it makes one commit instead, which doesn't need it | If it is killed in between, apps with the lease wait until that has run out |
 | `litebucket restore`, `rekey`, `promote`, `push --force`, `branch --force`, `clone --force` | **Writes without it**, and tells the holder to read everything again | They replace the database. Stop the app's writes first |
 | `litebucket replicate` | Doesn't use it | It has to be the only writer of its prefix |
 

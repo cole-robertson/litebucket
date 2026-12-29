@@ -11571,11 +11571,12 @@ fn put_commit_ltx_resolving_ambiguity(
     ltx_bytes: Vec<u8>,
 ) -> Result<ETag, S3Error> {
     let timeout = commit_put_timeout(ltx_bytes.len());
-    put_commit_ltx_within(timeout, s3, prefix, key, ltx_bytes)
+    put_commit_ltx_within(|| timeout, s3, prefix, key, ltx_bytes)
 }
 
+/// `time`: how long the next try may take. None is left if it says zero.
 fn put_commit_ltx_within(
-    timeout: Duration,
+    time: impl Fn() -> Duration,
     s3: &dyn BlockingObjectStore,
     prefix: &str,
     key: &str,
@@ -11583,7 +11584,12 @@ fn put_commit_ltx_within(
 ) -> Result<ETag, S3Error> {
     let mut may_have_landed = false;
     let mut attempt: u32 = 0;
+    let mut last = S3Error::Config("there was no time left for the upload".into());
     loop {
+        let timeout = time();
+        if timeout.is_zero() {
+            return Err(last);
+        }
         attempt += 1;
         let err = match s3.put_if_none_match_with_timeout(key, ltx_bytes.clone(), timeout) {
             Ok(etag) => {
@@ -11617,6 +11623,7 @@ fn put_commit_ltx_within(
             return Err(err);
         }
         warn!(%prefix, %key, attempt, error = %err, "transient S3 error on commit PUT; retrying");
+        last = err;
         std::thread::sleep(Duration::from_millis(50u64 << (attempt - 1)));
     }
 }
@@ -11627,11 +11634,11 @@ fn put_commit_ltx_within(
 ///
 /// `commit`: its own manifest, if it went up in pieces. `uploaded`: what was written for it. That goes again if nothing
 /// was committed, but never after an unclear answer: too many chunks only cost storage. `if_unclear`: what to look for
-/// after an unclear answer.
+/// after an unclear answer. `until`: no upload of it may still be on its way then.
 pub(crate) fn commit_version(
     s3: &dyn BlockingObjectStore,
     ps: &str,
-    txid: u64,
+    (txid, until): (u64, Option<Instant>),
     ltx: Vec<u8>,
     commit: Option<&SnapshotManifest>,
     uploaded: &[String],
@@ -11640,12 +11647,13 @@ pub(crate) fn commit_version(
     let prefix = ps.trim_end_matches('/');
     let (key, mkey) = (format!("{ps}ltx/{txid:016x}.ltx"), format!("{ps}manifest.json"));
     let tag = LtxHeader::decode(&ltx)?.tag();
-    // No app waits for this one. So it has as long as every other upload of its size: over a slow line, a large one needs that.
-    let timeout = Duration::from_secs(30 + ltx.len() as u64 / (128 * 1024));
+    // No app's `COMMIT` waits for this one. So it has as much time for its size as every other upload: a large one needs that over a slow line.
+    let limit = Duration::from_secs(10 + ltx.len() as u64 / (128 * 1024));
+    let time = || until.map_or(limit, |until| limit.min(until.saturating_duration_since(Instant::now())));
     // Others had the whole upload to write on. Before our commit, it is certain that nothing has changed.
     let put = match DbInner::snapshot_contains(s3, &mkey, txid)? {
         true => Err(S3Error::PreconditionFailed(key.clone())),
-        false => put_commit_ltx_within(timeout, s3, prefix, &key, ltx),
+        false => put_commit_ltx_within(time, s3, prefix, &key, ltx),
     };
     if let Err(S3Error::PreconditionFailed(_)) = put {
         for key in uploaded {
@@ -13706,12 +13714,13 @@ fn give_lease_back(s3: &dyn BlockingObjectStore, lock_key: &str, node_id: &str, 
 }
 
 /// Runs `write` with the write lease of `ps`, for a command that has no database open there. Apps with the lease wait for it as for any
-/// other writer. It lasts `ttl_ms` and isn't renewed. `None`: somebody else has it, and nothing was written.
+/// other writer. It lasts `ttl_ms` and isn't renewed. `write` hears when it has to be done: a second before that, because the clocks of two
+/// servers differ a little. `None`: somebody else has it, and nothing was written.
 pub(crate) fn with_write_lease<T>(
     s3: &Arc<dyn BlockingObjectStore>,
     ps: &str,
-    ttl_ms: i64,
-    write: impl FnOnce() -> Result<T, VfsError>,
+    ttl_ms: u64,
+    write: impl FnOnce(Instant) -> Result<T, VfsError>,
 ) -> Result<Option<T>, VfsError> {
     let (lock_key, node_id) = (format!("{ps}write_lock.json"), format!("command-{}", uuid::Uuid::new_v4().simple()));
     // A claim would ask the owner to hand it over, and we don't wait for that.
@@ -13721,16 +13730,17 @@ pub(crate) fn with_write_lease<T>(
         Err(S3Error::NotFound(_)) => false,
         Err(e) => return Err(VfsError::S3(e)),
     };
-    let claimant = Claimant { node_id: &node_id, advertise_addr: None, ttl_ms, last_epoch: 0, insist: false, stuck: false };
     if taken {
         return Ok(None);
     }
+    let until = Instant::now() + Duration::from_millis(ttl_ms).saturating_sub(Duration::from_secs(1));
+    let claimant = Claimant { node_id: &node_id, advertise_addr: None, ttl_ms: ttl_ms as i64, last_epoch: 0, insist: false, stuck: false };
     let epoch = match try_claim_or_request_yield(s3, &lock_key, claimant, |_| {}) {
         LeaseClaim::Claimed { epoch, .. } => epoch,
         LeaseClaim::Busy { .. } => return Ok(None),
         LeaseClaim::Error => return Err(VfsError::S3(S3Error::Config(format!("no answer about {lock_key}. Try again")))),
     };
-    let done = write();
+    let done = write(until);
     give_lease_back(s3.as_ref(), &lock_key, &node_id, epoch, done.is_err());
     done.map(Some)
 }
