@@ -1090,7 +1090,7 @@ module LiteBucket
       raise "liblitebucket does not export litebucket_prefix_exists (upgrade liblitebucket.so)" unless fn
 
       rc = fn.call(prefix.to_s)
-      raise "LiteBucket.prefix_exists?(#{prefix.inspect}) failed (check S3/R2 credentials)" if rc < 0
+      raise "LiteBucket.prefix_exists?(#{prefix.inspect}) failed: #{last_error}" if rc < 0
 
       rc == 1
     end

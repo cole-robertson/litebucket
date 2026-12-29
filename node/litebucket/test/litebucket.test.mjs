@@ -100,6 +100,18 @@ test('URL parsing, URI builder, and dual-load extension idempotency', () => {
   assert.throws(() => parseDatabaseUrl('litebucket://a/../b'), /traversal/i);
 });
 
+test('a question without an answer says why', () => {
+  const bucket = process.env.AWS_ENDPOINT_URL;
+  try {
+    for (const port of [7, 9]) { // nobody is there
+      process.env.AWS_ENDPOINT_URL = `http://127.0.0.1:${port}`;
+      assert.throws(() => prefixExists('tenants/acme/main'), new RegExp(`http://127\\.0\\.0\\.1:${port}/`));
+    }
+  } finally {
+    process.env.AWS_ENDPOINT_URL = bucket;
+  }
+});
+
 test('Cloud VFS strict CRUD, cold reopen, CoW branching, metrics, doctor, and shred in node:sqlite', () => {
   const prefix = `node-vfs/${crypto.randomUUID()}`;
   assert.equal(prefixExists(prefix), false);
