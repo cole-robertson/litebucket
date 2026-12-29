@@ -2324,15 +2324,16 @@ impl BlockingS3Client {
         self.creds.get_blocking()
     }
 
-    fn heard(&self, version: reqwest::Version) {
+    /// After every answer, also on a connection of its own.
+    fn heard(&self, version: reqwest::Version, began: Instant) {
         self.http_1.store(version < reqwest::Version::HTTP_2, Ordering::Relaxed);
+        self.answers_in.store(began.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
 
     fn send(&self, request: reqwest::blocking::RequestBuilder) -> reqwest::Result<reqwest::blocking::Response> {
         let began = Instant::now();
         let answer = request.send()?;
-        self.heard(answer.version());
-        self.answers_in.store(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.heard(answer.version(), began);
         Ok(answer)
     }
 
@@ -2856,9 +2857,10 @@ impl BlockingS3Client {
         // Without a thread for one of its own, it goes on in the background.
         let of_its_own = body.len() > SMALL_UPLOAD_BYTES && self.http_1.load(Ordering::Relaxed);
         let uploader = if of_its_own { Uploader::get(&self.config).ok() } else { None };
+        let began = Instant::now();
         let answer = match &uploader {
             Some(uploader) => uploader.put(url, &headers, body.to_vec(), timeout).map(|(version, answer)| {
-                self.heard(version);
+                self.heard(version, began);
                 answer
             }),
             None => {
@@ -5056,6 +5058,20 @@ mod tests {
         client.http_1.store(false, Ordering::Relaxed); // as with https
         client.get_object("k").unwrap();
         assert!(client.http_1.load(Ordering::Relaxed));
+    }
+
+    /// Whoever looks for a commit afterwards has to know how slow the bucket is, also after an upload on a connection of its own.
+    #[test]
+    fn a_large_upload_says_how_slow_the_bucket_is() {
+        let (client, _) = client_of(28_000, |_, _, sock, len| {
+            take(sock, len, 1024, 0);
+            std::thread::sleep(Duration::from_millis(if len > SMALL_UPLOAD_BYTES { 700 } else { 0 }));
+            say_ok(sock);
+        });
+        client.get_object("k").unwrap();
+        assert!(client.answers_in() < Duration::from_millis(300), "{:?}", client.answers_in());
+        client.put_if_none_match("k", vec![7; SMALL_UPLOAD_BYTES + 1]).unwrap();
+        assert!(client.answers_in() >= Duration::from_millis(700), "{:?}", client.answers_in());
     }
 
     /// There, an upload that's given up ends, and the next request only gets through after all that was on its way already.
