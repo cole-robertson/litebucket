@@ -14,10 +14,11 @@
 //! context with the existing AES-256-GCM codec. Headers, names and frames are all sealed.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crc::{CRC_32_ISCSI, Crc};
 use serde::{Deserialize, Serialize};
@@ -475,6 +476,18 @@ impl Format {
     }
 }
 
+/// If this process starts another program, the child has a copy of all open files until that program runs, and holds their locks with it. So an
+/// overlay that nobody uses any more can still be locked for a moment.
+fn lock(f: &File) -> Result<(), TryLockError> {
+    let until = Instant::now() + Duration::from_millis(200);
+    loop {
+        match f.try_lock() {
+            Err(TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
+            done => return done,
+        }
+    }
+}
+
 fn private_file(path: &Path, create: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(create);
@@ -486,7 +499,7 @@ fn private_file(path: &Path, create: bool) -> io::Result<File> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let f = options.open(path)?;
-    f.try_lock()?;
+    lock(&f)?;
     let meta = f.metadata()?;
     if !meta.is_file() {
         return Err(invalid("overlay must be a regular file"));
@@ -1234,6 +1247,39 @@ mod tests {
         store.commit_dirty(100, &mut dirty)?;
         assert_eq!(store.read_page(99)?, Some(page(99)));
         store.verify()
+    }
+
+    #[cfg(unix)]
+    /// A child has a copy of the open file until its program runs.
+    #[test]
+    fn a_copy_that_a_child_has_for_a_moment_doesnt_matter() -> io::Result<()> {
+        let dir = Dir::new();
+        let store = OverlayStore::create(dir.path(), header(), None)?;
+        // SAFETY: the child only sleeps and ends.
+        let child = unsafe {
+            let child = libc::fork();
+            if child == 0 {
+                libc::usleep(50_000);
+                libc::_exit(0);
+            }
+            child
+        };
+        drop(store);
+        let opened = OverlayStore::open(dir.path(), None);
+        // SAFETY: it's our own child.
+        assert_eq!(unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) }, child);
+        opened.map(drop)
+    }
+
+    #[test]
+    fn an_overlay_that_somebody_uses_is_refused_after_a_moment() -> io::Result<()> {
+        let dir = Dir::new();
+        let _used = OverlayStore::create(dir.path(), header(), None)?;
+        let since = Instant::now();
+        let refused = OverlayStore::open(dir.path(), None).err().map(|e| e.kind());
+        assert_eq!(refused, Some(io::ErrorKind::WouldBlock));
+        assert!((200..10_000).contains(&since.elapsed().as_millis()), "{:?}", since.elapsed());
+        Ok(())
     }
 
     #[cfg(unix)]
