@@ -419,6 +419,21 @@ fn os_chaos_worker_entrypoint() {
             }
             let _ = flush_all_open_dbs();
         }
+        "end" => {
+            // Until its end, only this process has the commits. It closes nothing, like an app with a pool.
+            let uri = |n| format!("file:{prefix}/{n}?vfs={VFS_NAME}&sync_mode=batched&write_lease=1&flush_ms=60000");
+            let all: Vec<_> =
+                (0..iters).map(|n| Connection::open_with_flags_and_vfs(uri(n), flags, VFS_NAME).unwrap()).collect();
+            for db in &all {
+                db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)").unwrap();
+            }
+            println!("READY");
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            for db in &all {
+                db.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+            }
+            std::process::exit(7);
+        }
         other => panic!("unknown chaos role: {other}"),
     }
 }
@@ -604,6 +619,67 @@ fn real_multiprocess_os_chaos_sigkill_and_vacuum() {
 
     state.stop.store(true, Ordering::Relaxed);
     let _ = server_handle.join();
+}
+
+// ---------------------------------------------------------------------------
+// The end of a process that closes nothing
+// ---------------------------------------------------------------------------
+
+/// A process with this many open databases commits, and ends with `exit(7)`. Returns its exit code, and what it said on
+/// stderr.
+fn end_of_a_process(databases: usize) -> (Arc<MockS3State>, String, Option<i32>, String) {
+    let (endpoint, state, _server) = spawn_mock_s3_server(0);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "os_chaos_worker_entrypoint", "--nocapture"])
+        .env("LITEBUCKET_CHAOS_ROLE", "end")
+        .env("LITEBUCKET_CHAOS_PREFIX", "app")
+        .env("LITEBUCKET_CHAOS_ITERS", databases.to_string())
+        .env("LITEBUCKET_ENDPOINT", &endpoint)
+        .env("LITEBUCKET_BUCKET", "chaos")
+        .env("LITEBUCKET_REGION", "us-east-1")
+        .env("LITEBUCKET_ACCESS_KEY_ID", "test")
+        .env("LITEBUCKET_SECRET_ACCESS_KEY", "test")
+        .env("LITEBUCKET_FORCE_PATH_STYLE", "true")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok).any(|l| l.contains("READY"));
+    assert!(ready, "the process did not get to its last commit");
+    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    (state, endpoint, out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn a_process_that_ends_uploads_its_last_commits_and_gives_back_the_lease() {
+    for databases in [1, 3] {
+        let (state, endpoint, code, stderr) = end_of_a_process(databases);
+        assert_eq!(code, Some(7), "with {databases} open: {stderr}");
+        assert!(!stderr.contains("[litebucket]"), "{stderr}");
+        for n in 0..databases {
+            let lease = state.objects.lock()[&format!("app/{n}/write_lock.json")].0.clone();
+            let lease: serde_json::Value = serde_json::from_slice(&lease).unwrap();
+            assert_eq!(lease["expires_at_ms"], 0, "the next process has to wait: {lease}");
+            let client = BlockingS3Client::new(S3Config {
+                endpoint: endpoint.clone(),
+                bucket: "chaos".into(),
+                region: "us-east-1".into(),
+                access_key: "test".into(),
+                secret_key: "test".into(),
+                session_token: None,
+                force_path_style: true,
+                connect_timeout_ms: 5_000,
+                request_timeout_ms: 10_000,
+                max_retries: 3,
+            });
+            let db = S3SqliteDb::open_with_store(Arc::new(client.unwrap()), S3VfsOptions::new(format!("app/{n}")));
+            let rows = db.unwrap().conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!(rows, 2, "a commit that said OK is missing from database {n} of {databases}");
+        }
+        state.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -264,6 +264,8 @@ fn child() {
         "beside a flush, a commit gets no answer" => a_commit_gives_up_beside_a_flush(&bucket, UPLOADS_FAIL),
         "beside a flush, a commit lands without an answer" => a_commit_gives_up_beside_a_flush(&bucket, LANDS_UNSEEN),
         "it ends beside a refused commit" => ends_beside_a_refused_commit(&bucket),
+        "the app holds stdout, and logs to it" => ends_with_a_logger(&bucket, &["app", "more"]),
+        "the app holds stdout, and logs to it, with one database" => ends_with_a_logger(&bucket, &["app"]),
         "closed, and nobody uploads" => closes_without_an_uploader(&bucket),
         "one of two is closed, and nobody uploads" => closes_one_of_two(&bucket),
         "a no for a while" => ends_while_the_bucket_is_away(&bucket, UPLOADS_FAIL, true),
@@ -352,6 +354,18 @@ fn ends_with_commits_that_wait(bucket: &Arc<Folder>, what: &str) {
         }
         _ => {}
     }
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// The uploads fail, and that would be worth a line in the app's log.
+fn ends_with_a_logger(bucket: &Arc<Folder>, names: &[&str]) {
+    let dbs: Vec<_> = names.iter().map(|db| open(bucket, db, 0)).collect();
+    bucket.state.store(UPLOADS_FAIL, SeqCst);
+    dbs.iter().for_each(|db| db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap());
+    begin_shutdown_drain();
+    tracing_subscriber::fmt().with_writer(std::io::stdout).init();
+    std::mem::forget(std::io::stdout().lock());
     tell("ends");
     std::process::exit(ITS_OWN_CODE);
 }
@@ -936,6 +950,23 @@ fn a_commit_that_never_said_ok_is_not_reported() {
     assert!(!stdout.iter().any(|line| line == "the COMMIT has returned"), "it has to be running: {stdout:?}");
     assert_eq!(process.said(), "");
     process.ends();
+}
+
+/// With one database, the thread that uploads isn't the same as with several.
+#[test]
+fn a_logger_that_needs_a_lock_of_the_app_does_not_hold_the_end() {
+    std::thread::scope(|s| {
+        for (what, dbs) in [("the app holds stdout, and logs to it", &["app", "more"][..]), ("the app holds stdout, and logs to it, with one database", &["app"])] {
+            s.spawn(move || {
+                let mut process = Process::start(what, Pipe::IsRead);
+                let said = process.said();
+                process.ends();
+                for db in dbs {
+                    assert!(process.rows(db).is_empty() && said.contains(&not_confirmed(db)), "{what}: {said}");
+                }
+            });
+        }
+    });
 }
 
 #[test]

@@ -99,6 +99,16 @@ pub fn set_draining(draining: bool) {
     DRAINING.store(draining, Ordering::Release);
 }
 
+/// The process ends: the C runtime has called us.
+static ENDS: AtomicBool = AtomicBool::new(false);
+
+/// For each thread that uploads. At the end of the process it logs nothing: the app's logger may need a lock that the
+/// ending thread holds, for example on stdout, and that one waits for us.
+fn quietly_at_the_end(upload: impl FnOnce()) {
+    let _quiet = ENDS.load(Ordering::Acquire).then(|| tracing::dispatcher::set_default(&tracing::Dispatch::none()));
+    upload();
+}
+
 /// Durability / commit mode for the `s3ltx` VFS:
 /// - `Strict`: every SQLite `COMMIT` (`xSync`) synchronously uploads an LTX frame to S3 with
 ///   `If-None-Match: *` (RPO = 0 even on `SIGKILL`, multi-writer safe).
@@ -14787,6 +14797,24 @@ fn track_open_db(
 ) {
     static ATEXIT_INIT: Once = Once::new();
     extern "C" fn atexit_flush_cb() {
+        // First of all: from now on every commit uploads itself, also in a database that another thread is just opening.
+        DRAINING.store(true, Ordering::Release);
+        ENDS.store(true, Ordering::Release);
+        // This thread has lost its thread-locals already. `std` panics without them on a Mac, and Tokio does in debug
+        // builds, and then the last commits would never be uploaded. So another thread does it there. Only there: this
+        // one waits for it without a limit, and may hold a lock of the app that the other one would need.
+        let panics_here = cfg!(any(target_vendor = "apple", debug_assertions));
+        // A forked child has none of its parent's databases, and needs no thread.
+        let uploaded = panics_here
+            && open_dbs().lock().iter().any(|db| db.strong_count() > 0)
+            && std::thread::Builder::new()
+                .spawn(|| quietly_at_the_end(upload_the_rest))
+                .is_ok_and(|upload| upload.join().is_ok());
+        if !uploaded {
+            quietly_at_the_end(upload_the_rest);
+        }
+    }
+    fn upload_the_rest() {
         let _ = begin_shutdown_drain();
         // Nobody uploads what still waits now, or looks whether an upload without an answer has landed. An app that just
         // ends learns it from nobody else.
@@ -15297,7 +15325,7 @@ fn flush_all_open_dbs_inner(flush: FlushDb) -> (usize, Vec<(String, VfsError)>) 
     let again: Mutex<VecDeque<(usize, VfsError)>> = Mutex::default();
     std::thread::scope(|s| {
         for _ in 0..workers {
-            s.spawn(|| loop {
+            s.spawn(|| quietly_at_the_end(|| loop {
                 let next = next_idx.fetch_add(1, Ordering::Relaxed);
                 let is_first = next < arcs.len();
                 let (i, before) = if is_first {
@@ -15330,7 +15358,7 @@ fn flush_all_open_dbs_inner(flush: FlushDb) -> (usize, Vec<(String, VfsError)>) 
                     }
                 }
                 release_write_lease_unless_needed(arc);
-            });
+            }));
         }
     });
     (flushed.load(Ordering::Relaxed), errors.into_inner())
@@ -28599,6 +28627,39 @@ mod tests {
         assert!(g.lease_held_until.is_some() && !g.look_is_overdue());
         g.lease_held_until = None;
         assert!(g.look_is_overdue());
+    }
+
+    /// Another thread may open a database just when the process ends. Whoever looks for open databases first, and says only
+    /// then that the process ends, misses its commits. The process that ends is a child of this test.
+    #[test]
+    fn the_end_of_a_process_is_announced_before_the_look_for_open_databases() {
+        const CHILD: &str = "LITEBUCKET_TEST_THE_END";
+        const NAME: &str = "vfs::tests::the_end_of_a_process_is_announced_before_the_look_for_open_databases";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            let out = child.args(["--exact", NAME, "--nocapture"]).env(CHILD, "1").output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.contains("announced: true"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.status.code(), Some(3), "{said}");
+            return;
+        }
+        let mut opts = S3VfsOptions::new("the-end");
+        opts.sync_mode = SyncMode::Batched;
+        opts.write_lease = true;
+        drop(S3SqliteDb::open_with_store(Arc::new(MemStore::default()), opts).unwrap());
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let list = open_dbs().lock(); // the look has to wait
+            locked.send(()).unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            while !is_draining() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            println!("announced: {}", is_draining());
+            drop(list);
+        });
+        is_locked.recv().unwrap();
+        std::process::exit(3);
     }
 
     /// A forked child gets the parent's lock as it was, and nobody there gives it back. SQLite has such
