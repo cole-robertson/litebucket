@@ -357,6 +357,72 @@ fn only_columns_that_are_certainly_the_same_are_merged_as_always() {
     }
 }
 
+/// A tool that makes a table anew for each migration, like Prisma, writes this if a field gets another name: the new column stands in the place
+/// of the old one, and the values are gone. The table looks exactly as after `RENAME COLUMN`.
+///
+/// So what a row had before is never known in a column with a new name, nor behind it. That refuses merges in which nothing is unclear. Don't make
+/// it finer: whoever takes such a column for the old one has to believe the old value, and then a value that somebody has put back since looks as
+/// if nobody had changed it. The merge deletes it without a word. Rows that nobody has touched don't tell the two apart, because many of them
+/// have NULL or the default there.
+#[test]
+fn a_column_replaced_in_its_place_is_never_taken_for_a_renamed_one() {
+    let fill = |count: usize, name: &str, email: &str| format!("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {count}) INSERT INTO t SELECT i, {name}, {email} FROM s;");
+    let anew = |columns: &str, into: &str, from: &str| format!("CREATE TABLE n ({columns}); INSERT INTO n ({into}) SELECT {from} FROM t; DROP TABLE t; ALTER TABLE n RENAME TO t;");
+    const T: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, email TEXT);";
+    const FULL: &str = "id INTEGER PRIMARY KEY, full_name TEXT, email TEXT";
+    let people = |count| T.to_string() + &fill(count, "'n' || i", "'e' || i");
+    let few_names = T.to_string() + &fill(1000, "CASE WHEN i % 200 = 0 THEN 'n' || i END", "'e' || i");
+    let few_emails = T.to_string() + &fill(20, "'n' || i", "CASE WHEN i < 4 THEN 'e' || i END");
+    let few_off = "CREATE TABLE t (id INTEGER PRIMARY KEY, active INTEGER NOT NULL DEFAULT 1, email TEXT);".to_string() + &fill(1000, "i % 200 <> 0", "'e' || i");
+    let addresses = "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT, address TEXT);".to_string() + &fill(20, "'n' || i", "'a' || i");
+    let two = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, email TEXT, z TEXT); INSERT INTO t VALUES (1, 'n1', 'e1', 'z'), (2, NULL, NULL, 'z'), (3, 's', 's', 'z');";
+
+    let (empty, copied) = (anew(FULL, "id, email", "id, email"), anew(FULL, "id, full_name, email", "id, name, email"));
+    let flag = anew("id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, email TEXT", "id, email", "id, email");
+    let again = "ALTER TABLE t DROP COLUMN name; ALTER TABLE t DROP COLUMN email; ALTER TABLE t ADD COLUMN full_name TEXT; ALTER TABLE t ADD COLUMN email TEXT;";
+    let old_address = "ALTER TABLE t DROP COLUMN note; ALTER TABLE t RENAME COLUMN address TO old_address; ALTER TABLE t ADD COLUMN address TEXT;";
+    let places = anew("id INTEGER PRIMARY KEY, Email TEXT, Name TEXT, z TEXT", "id, Email, Name, z", "id, email, name, z");
+    let names_and_places = anew("id INTEGER PRIMARY KEY, mail TEXT, title TEXT, z TEXT", "id, mail, title, z", "id, email, name, z");
+
+    const EMAIL: &str = "UPDATE t SET email = 'new' WHERE id = 3";
+    const BACK: &str = "UPDATE t SET full_name = 'n' || id";
+    const FEW_BACK: &str = "UPDATE t SET full_name = 'n' || id WHERE id % 200 = 0";
+    const OFF: &str = "UPDATE t SET enabled = 0 WHERE id % 200 = 0";
+    const EMAILS_BACK: &str = "UPDATE t SET email = 'e' || id WHERE id < 4";
+    // The migration of the branch and of the target, what each of them writes after it, and what the merge has to name.
+    const ROW: &str = "after_migration";
+    const TABLE: &str = "schema_conflict";
+    for (what, base, (branch_ran, target_ran), (on_branch, on_target), (kind, named)) in [
+        ("the target has put the names back", people(20), (empty.as_str(), empty.as_str()), (EMAIL, BACK), (ROW, 20)),
+        ("the branch has put the names back", people(20), (&empty, &empty), (BACK, ""), (ROW, 20)),
+        ("only the target's migration kept the names", people(20), (&empty, &copied), (EMAIL, ""), (ROW, 20)),
+        ("only the branch's migration kept the names", people(20), (&copied, &empty), (EMAIL, ""), (ROW, 20)),
+        ("a table with one row", people(1), (&empty, &empty), ("UPDATE t SET email = 'new'", BACK), (ROW, 1)),
+        ("5 of 1,000 had a name, the target has put them back", few_names.clone(), (&empty, &empty), (EMAIL, FEW_BACK), (ROW, 6)),
+        ("5 of 1,000 had a name, the branch has put them back", few_names, (&empty, &empty), (FEW_BACK, ""), (ROW, 5)),
+        ("5 of 1,000 were off, the target has switched them off again", few_off.clone(), (&flag, &flag), (EMAIL, OFF), (ROW, 6)),
+        ("5 of 1,000 were off, the branch has switched them off again", few_off, (&flag, &flag), (OFF, ""), (ROW, 5)),
+        ("all columns dropped and added, the branch has put the emails back", few_emails, (again, again), (EMAILS_BACK, ""), (ROW, 3)),
+        ("a new column with an old name", addresses, (old_address, old_address), ("UPDATE t SET address = 'moved' WHERE id = 3", "UPDATE t SET address = old_address"), (ROW, 20)),
+        ("two columns in each other's place", two.into(), (&places, &places), ("UPDATE t SET z = 'b' WHERE id = 2", "UPDATE t SET Name = 'e1', Email = 'n1' WHERE id = 1"), (TABLE, 1)),
+        ("two columns with new names in each other's place", two.into(), (&names_and_places, &names_and_places), ("UPDATE t SET z = 'b' WHERE id = 2", "UPDATE t SET title = 'e1', mail = 'n1' WHERE id = 1"), (TABLE, 1)),
+    ] {
+        for way in ["merge", "pr", "changeset"] {
+            let (_dir, db, repo) = sides(&base, &format!("{branch_ran} {on_branch}"), &format!("{target_ran} {on_target}"));
+            let (before, opts) = (all_rows(&db, "t"), LogicalMergeOptions::default());
+            let refused = match way {
+                "merge" => repo.merge("work", "main", None, &opts),
+                "pr" => repo.merge_pr(&repo.create_pr("work", "main", what, "test").unwrap().id, &opts, false),
+                _ => repo.apply_changeset(&repo.create_changeset("work", "main", None).unwrap().id, &opts),
+            };
+            let refused = refused.unwrap_or_else(|e| panic!("{way}, {what}: {e}"));
+            assert!(!refused.applied, "{way}, {what}: merged without a word");
+            assert_eq!((refused.conflicts.len(), refused.conflicts.iter().all(|c| c.kind == kind)), (named, true), "{way}, {what}: {:?}", refused.conflicts);
+            assert_eq!(all_rows(&db, "t"), before, "{way}, {what}: a refused merge has changed something");
+        }
+    }
+}
+
 /// `DROP email` and `ADD x` look like a new name for `email`. The target writes into `x` what `email` had, and that's a change.
 #[test]
 fn a_new_last_column_never_counts_as_the_one_that_was_there() {
