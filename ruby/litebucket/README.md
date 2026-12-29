@@ -2,8 +2,6 @@
 
 Durable SQLite on S3 & Cloudflare R2 — **3 env vars**, zero Dockerfile compilation, zero external sidecar images, with `If-None-Match: *` split-brain fencing, wall-clock 5-minute / 1-hour PITR rollup, dynamic multi-tenant discovery, and optional client-side AES-256-GCM encryption.
 
-**Known problem on a Mac: the gem can't open a cloud database or an overlay there** (`no such vfs: litebucket`). Develop with a local SQLite file. Local branches and the replicator work.
-
 ## Local overlays
 
 An existing SQLite file works offline. For a remote source, pass `"litebucket://prod/main"` with read-only credentials. Use the block form to close the database before changing save states.
@@ -260,6 +258,8 @@ end
 ### Servers that fork
 
 Puma with several workers loads the app first and then forks, also without `preload_app!`. **Don't use the database in threads of the main process before that.** If one of them is waiting for a locked database at that moment, the new worker can hang for good: the `sqlite3` gem closes the inherited connections there, and SQLite still has one locked. That's the same without LiteBucket. With `preload_app! false`, each worker loads the app itself, and such threads start there.
+
+**On a Mac, if the thread that forks has used a database in the bucket before, the child dies of signal 5 as soon as its first thread uses one, too.** New threads of the child aren't hit, such as the ones in which Puma answers requests.
 
 ### Solid Queue with its database in the bucket
 

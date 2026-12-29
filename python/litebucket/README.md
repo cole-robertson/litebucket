@@ -8,7 +8,7 @@ pip install ./litebucket-*.whl
 
 Durable SQLite directly on S3 & Cloudflare R2 for Python 3.9+ (FastAPI, Django, AI agent sandboxes, scripts) — zero sidecar process, zero proxy, zero runtime dependencies.
 
-**Known problem on a Mac: this package can't open a cloud database there** (`no such vfs: litebucket`). Develop with a local SQLite file. Local branches and the replicator work, if your Python can load SQLite extensions. Homebrew's can, Apple's `/usr/bin/python3` can't.
+On a Mac, use a Python that can load SQLite extensions. Homebrew's can, Apple's `/usr/bin/python3` can't.
 
 ## Cloud VFS Mode (Zero Local Disk)
 
@@ -144,6 +144,8 @@ gunicorn's own workers (`sync`, `gthread`) end normally and don't need the line.
 A forked process has to open its own connections: one from before the fork raises an error there.
 
 **Don't use the database in threads of the master process before it forks.** If one of them is inside SQLite at that moment, SQLite's memory lock stays locked in the child, and its first query waits forever. That's the same without LiteBucket. The master's main thread may use it, for example for migrations.
+
+**On a Mac, that one mustn't use it before the fork, either.** Otherwise the child dies of signal 5 as soon as its first thread uses a database in the bucket. New threads of the child aren't hit. `multiprocessing` doesn't fork there, unless you tell it to.
 
 ## FastAPI / Starlette Horizontal Write-Forwarding Middleware
 

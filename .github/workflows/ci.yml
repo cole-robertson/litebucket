@@ -297,6 +297,51 @@ jobs:
             python3 -m unittest discover -s python/litebucket/tests -p "${test##*/}" -v
           done
 
+  test-macos:
+    name: macOS Opens a Cloud Database (Ruby, Node.js & Python)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - name: Build release liblitebucket.dylib & the Node.js addon
+        run: cargo build --release -p litebucket-ext -p litebucket-node
+      - name: Ruby
+        working-directory: ruby/litebucket
+        env:
+          LITEBUCKET_EXT_PATH: ${{ github.workspace }}/target/release/liblitebucket.dylib
+        run: |
+          gem install sqlite3 minitest --no-document
+          for test in lost_commits exit attach; do ruby -Ilib "test/test_$test.rb" || failed=1; done
+          ruby -Ilib test/test_litebucket.rb -n /overlay/ || failed=1
+          exit ${failed:-0}
+      - name: Node.js
+        if: ${{ !cancelled() }}
+        working-directory: node/litebucket
+        run: |
+          node --test --test-name-pattern "Cloud VFS" --test-name-pattern "A process that ends" test/litebucket.test.mjs || failed=1
+          node --test test/attach.test.mjs || failed=1
+          exit ${failed:-0}
+      - name: Python
+        if: ${{ !cancelled() }}
+        # Homebrew's: the one from setup-python can't load SQLite extensions on macOS.
+        run: |
+          cd python/litebucket/tests
+          "$(brew --prefix)/bin/python3" -m unittest -v \
+            test_litebucket.TestLiteBucketPython.test_cloud_vfs_strict_crud_cow_branch_metrics_doctor_shred \
+            test_exit.TestExit.test_every_way_to_end test_attach
+      - name: Rust, how a process ends
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo test --release -p litebucket-vfs --test multiprocess_os_chaos --test stderr_lines --
+          a_process_that_ends a_logger_that_needs
+
   test-laravel-rust:
     name: laravel-litebucket Tests, Clippy & Docs
     runs-on: ubuntu-latest
@@ -390,7 +435,7 @@ jobs:
   every-test-ran:
     name: Every test file has run
     # Every job that runs tests belongs here: the check reads their logs.
-    needs: [test-core, test-program, test-dst-mutants, test-mac-branches, test-node-sqlite, test-python-sqlite, test-laravel-rust, test-ruby-multireplica-s3]
+    needs: [test-core, test-program, test-dst-mutants, test-mac-branches, test-node-sqlite, test-python-sqlite, test-macos, test-laravel-rust, test-ruby-multireplica-s3]
     runs-on: ubuntu-latest
     permissions:
       actions: read
