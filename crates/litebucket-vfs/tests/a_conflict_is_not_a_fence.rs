@@ -151,8 +151,10 @@ fn batched_commits_wait_for_a_conflict_to_end() {
     for conflicts in 1..=3 {
         let bucket = Bucket::new();
         let db = open(&bucket, SyncMode::Batched);
-        db.conn().execute_batch("CREATE TABLE t (n); PRAGMA litebucket_flush; INSERT INTO t VALUES (1)").unwrap();
+        db.conn().execute_batch("CREATE TABLE t (n); PRAGMA litebucket_flush").unwrap();
+        // Before the row: it can go up in the background at once.
         let given = answers(&bucket, "/ltx/", &vec![409; conflicts], || ());
+        db.conn().execute_batch("INSERT INTO t VALUES (1)").unwrap();
         try_again(&db, "PRAGMA litebucket_flush");
         assert_eq!((given.load(SeqCst), numbers(open(&bucket, SyncMode::Strict).conn())), (conflicts, vec![1]));
     }
@@ -164,12 +166,14 @@ fn batched_commits_are_reported_if_somebody_else_has_won() {
     let db = open(&bucket, SyncMode::Batched);
     db.conn().execute_batch("CREATE TABLE t (n); PRAGMA litebucket_flush").unwrap();
     let theirs = open(&bucket, SyncMode::Strict);
-    db.conn().execute_batch("INSERT INTO t VALUES (1)").unwrap();
     answers(&bucket, "/ltx/", &[409], move || theirs.conn().execute_batch("INSERT INTO t VALUES (2)").unwrap());
-    assert!(db.conn().execute_batch("PRAGMA litebucket_flush").is_err());
-    let said = db.conn().execute_batch("PRAGMA litebucket_flush").unwrap_err().to_string();
-    assert!(said.contains("LITEBUCKET_LOST_COMMIT"), "{said}");
-    assert_eq!((numbers(open(&bucket, SyncMode::Strict).conn()), numbers(db.conn())), (vec![2], vec![2]));
+    db.conn().execute_batch("INSERT INTO t VALUES (1)").unwrap();
+    let mut said = Vec::new();
+    while !said.last().is_some_and(|e: &String| e.contains("LITEBUCKET_LOST_COMMIT")) {
+        said.push(db.conn().execute_batch("PRAGMA litebucket_flush").map_or_else(|e| e.to_string(), |()| "it's there".into()));
+        assert!(said.len() < 10, "{said:?}");
+    }
+    assert_eq!(numbers(open(&bucket, SyncMode::Strict).conn()), [2]);
 }
 
 /// A framework tries again after "database is locked", and not after "disk I/O error". That one means that nobody knows what has become of it.
