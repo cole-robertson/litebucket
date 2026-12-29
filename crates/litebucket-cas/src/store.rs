@@ -67,6 +67,10 @@ pub trait BlockingObjectStore: Send + Sync {
         }
         Ok(())
     }
+    /// For what can also stay: asks once, and gives up after `timeout`. Test backends have no time limits.
+    fn delete_objects_once(&self, keys: &[String], _timeout: std::time::Duration) -> Result<(), S3Error> {
+        self.delete_objects(keys)
+    }
     /// Server-side S3 `CopyObject` (`PUT` + `x-amz-copy-source`) for zero-download cloning.
     /// Defaults to get+put for simple in-memory/test backends; `BlockingS3Client` overrides with
     /// native zero-download server-side S3/R2 `CopyObject`.
@@ -159,6 +163,9 @@ impl BlockingObjectStore for BlockingS3Client {
     }
     fn delete_objects(&self, keys: &[String]) -> Result<(), S3Error> {
         BlockingS3Client::delete_objects(self, keys)
+    }
+    fn delete_objects_once(&self, keys: &[String], timeout: std::time::Duration) -> Result<(), S3Error> {
+        BlockingS3Client::delete_objects_once(self, keys, timeout)
     }
     fn copy_object(&self, src_key: &str, dst_key: &str) -> Result<String, S3Error> {
         BlockingS3Client::copy_object(self, src_key, dst_key)

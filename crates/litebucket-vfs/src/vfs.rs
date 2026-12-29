@@ -152,8 +152,8 @@ pub(crate) struct GrowingBucket {
     in_a_row: u32,
     since: Option<Instant>,
     told: bool,
-    /// After a compaction that has failed, the next one waits. It uploads its pieces under new names, and those of the failed one
-    /// stay in the bucket for as long as restore points do.
+    /// After a compaction that has failed, the next one waits. It uploads everything again under new names. What the failed one has uploaded
+    /// can stay for as long as restore points do, see [`Unpublished`].
     pause: Duration,
     pub(crate) not_before: Option<Instant>,
 }
@@ -7484,7 +7484,8 @@ impl Drop for Unpublished<'_> {
     fn drop(&mut self) {
         let keys = std::mem::take(&mut *self.keys.lock());
         if !self.stay.get() && !keys.is_empty() {
-            let _ = self.s3.delete_objects(&keys);
+            // A `COMMIT` or an app can be waiting for us. If the bucket doesn't do it now, they go away with the restore points.
+            let _ = self.s3.delete_objects_once(&keys, Duration::from_secs(5));
         }
     }
 }
