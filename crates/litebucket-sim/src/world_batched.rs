@@ -196,6 +196,7 @@ pub fn run_batched_world(
     hooks: VfsMutantHooks,
     record_trace: bool,
 ) -> WorldOutcome {
+    let hooks = crate::in_turn(hooks);
     let mut rng = SimRng::new(seed ^ 0xB47C_4ED1_0000_0001);
     let mut trace = TraceLog::new(record_trace);
     let mut violations = Vec::new();
@@ -441,9 +442,10 @@ pub fn run_batched_world(
                                     ));
                                 }
                                 // Invariant: fenced batched zombie MUST refuse subsequent writes!
+                                let extra_id = zombie_id + 100_000;
                                 let extra_write = primary.conn().execute(
                                     "INSERT INTO items (id, val) VALUES (?1, 'post-fence')",
-                                    [zombie_id + 100_000],
+                                    [extra_id],
                                 );
                                 // Unless it has loaded the new primary's commit by now: it looks in the background.
                                 let caught_up = read_all_ids(&primary).is_ok_and(|ids| ids.contains(&takeover_id));
@@ -451,6 +453,15 @@ pub fn run_batched_world(
                                     violations.push(format!(
                                         "step {step}: FENCED_ZOMBIE_ACCEPTED_WRITE_AFTER_412"
                                     ));
+                                }
+                                // Then that row counts, and the new primary hears of it. Otherwise it would only go up once the old one is
+                                // closed, and the new primary's next flush would be fenced by it.
+                                if extra_write.is_ok() {
+                                    let _ = primary.flush();
+                                    let _ = new_primary.catch_up();
+                                    if ids_in_the_bucket(&s3, hooks).is_ok_and(|there| there.contains(&extra_id)) {
+                                        durable_ids.insert(extra_id);
+                                    }
                                 }
                                 // Invariant: a commit that arrives MUST not hide one that was lost
                                 // before it, and that nobody asked about (kills Mutant #24!)

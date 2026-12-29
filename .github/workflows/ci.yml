@@ -240,6 +240,9 @@ jobs:
       # 50 seeds per world didn't show what #205 changed here: 7 of 1,500 did.
       - name: Run 1,500 more seeds of the batched world
         run: seq 1000 125 2375 | xargs -P 4 -I{} sh -c './target/release/litebucket-sim run --world batched --seeds {}..$(({}+124))'
+      # Otherwise nobody can replay a failure. If two runs part, it says after which step.
+      - name: Each world gives the same run twice for the same seed
+        run: ./target/release/litebucket-sim twice --seeds 1..3
       - name: Replay the seeds that once found a bug
         run: ./target/release/litebucket-sim regressions
       - name: Verify 30/30 fault-injection mutants killed

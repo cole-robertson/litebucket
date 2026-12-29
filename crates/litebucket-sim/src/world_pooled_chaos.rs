@@ -203,6 +203,7 @@ pub fn run_pooled_chaos_world(
     hooks: VfsMutantHooks,
     record_trace: bool,
 ) -> WorldOutcome {
+    let hooks = crate::in_turn(hooks);
     let mut rng = SimRng::new(seed ^ 0x7001_EDCA_0500_0007);
     let mut trace = TraceLog::new(record_trace);
     let mut violations = Vec::new();

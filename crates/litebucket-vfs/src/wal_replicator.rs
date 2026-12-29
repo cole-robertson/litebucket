@@ -3238,7 +3238,7 @@ impl WalReplicator {
         self.replaced = old;
         let (last, line, path, now) = (self.last_commits(), self.line_about_the_takeover(), quoted_path(&self.db_path), now.clone());
         let mark = mark_of(which_file(&self.db_path), &self.prefix);
-        one_after_the_other(Box::new(move || {
+        let compare: Comparison = Box::new(move || {
             // With our mark, it's from this very file, and only the position is gone. Another mark says nothing: a restored copy has one, too.
             let Some(newest) = last.newest().filter(|newest| Some(newest.mark) != mark) else { return };
             let is_there = |pgno: u32, page: &[u8]| now.get(pgno as usize - 1).is_some_and(|hash| *hash == page_content_hash16(page));
@@ -3253,7 +3253,8 @@ impl WalReplicator {
                  newest at {at}) are different in it"
             );
             say_on_stderr(&line(&what, "If that is wrong", "old"), Instant::now() + std::time::Duration::from_secs(1));
-        }));
+        });
+        if self.store.supports_parallel_io() { one_after_the_other(compare) } else { compare() }
     }
     fn upload_full_frame_inner(
         &mut self,
