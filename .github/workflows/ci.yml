@@ -186,6 +186,11 @@ jobs:
           done
           exit ${failed:-0}
 
+      - name: No test lets go of a port and hands over its number
+        # Another test's program can take it in between, and gets the requests. Use `support/ports.rs`, or keep the listener.
+        run: |
+          ! git grep -nF '.port()' -- 'crates/*/tests/*' ':!crates/*/tests/support/ports.rs'
+
       - name: No fs::copy and no io::copy
         # On btrfs they clone, and a clone can lack pages that were just written (`clones_can_lack_pages`). Read and write,
         # or say in a `// may clone: ` comment right above why that can't happen there.
