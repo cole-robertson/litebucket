@@ -346,6 +346,7 @@ fn handed_back(bucket: &Arc<Bucket>, prefix: &str) -> (S3SqliteDb, S3SqliteDb) {
         db.conn().busy_timeout(Duration::ZERO).unwrap();
     }
     insert(&ours, 3).expect_err("the peer has the lease now, and we ask for it");
+    std::thread::sleep(Duration::from_millis(25)); // while it goes on writing, it keeps the lease
     assert!(peer.poll_write_lease_once(), "the peer hands it back");
     (ours, peer)
 }

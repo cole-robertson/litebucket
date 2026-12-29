@@ -1084,6 +1084,7 @@ fn run(seed: u64) -> Tally {
                 }
             }
             84..=91 => {
+                std::thread::sleep(Duration::from_millis(25)); // while it goes on writing, it keeps the lease
                 let handed = p.db.poll_write_lease_once();
                 trace.push(format!("{} poll, handed over: {handed}", p.name));
             }

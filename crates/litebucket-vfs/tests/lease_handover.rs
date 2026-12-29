@@ -129,6 +129,7 @@ fn asked_back_before_it_was_picked_up(sync_mode: SyncMode) {
     let [a, b] = &nodes;
     insert(a, "a1").unwrap();
     insert(b, "b1").unwrap_err();
+    std::thread::sleep(Duration::from_millis(25)); // while it goes on writing, it keeps the lease
     assert!(a.poll_write_lease_once(), "a hands the lease to b");
     insert(a, "a2").unwrap_err();
 
