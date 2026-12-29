@@ -207,6 +207,12 @@ If `with_durable_commit` raises an error during an outage of the bucket, the row
 
 **`SQLite3::IOException: disk I/O error` after a `COMMIT`** is about the bucket, not your disk: it didn't answer, or it said no. The transaction may have been saved all the same, so look here, too, before you write again. `LiteBucket.last_error` says more.
 
+**`SQLite3::LockedException: database table is locked`** is about the bucket as well, and nobody else has a lock: the bucket hasn't answered for ten seconds, or only with errors. Until it does, writes fail at once. If each of them waited for its `timeout`, all of Puma's threads would soon wait, and nobody would get a page. Nothing of the transaction is saved: its first write fails already, so nothing after it runs.
+
+- **In Rails, rescue `ActiveRecord::StatementInvalid`.** That also catches `ActiveRecord::StatementTimeout` (`database is locked`), which you get in the first ten seconds.
+- **If your app should wait for longer,** set a larger `timeout` in `config/database.yml`, for example `15000`. Without Rails, that's `PRAGMA busy_timeout = 15000`.
+- `LiteBucket.last_error` and a line on stderr say since when the bucket is away. Up to v0.8.3, every write waits for its `timeout` each time.
+
 In Rails, that is one `transaction` block that looks and writes. If it fails, run the whole block again:
 
 ```ruby

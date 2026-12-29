@@ -132,6 +132,9 @@ impl BlockingObjectStore for Folder {
         litebucket_cas::S3Metrics::default().snapshot()
     }
     fn reset_metrics(&self) {}
+    fn bucket_scope(&self) -> Option<String> {
+        Some(format!("{}|shop", self.path.display()))
+    }
 }
 
 fn open(bucket: &Arc<Folder>, db: &str, flush_interval_ms: u64) -> S3SqliteDb {
@@ -180,6 +183,7 @@ fn child() {
         "no old lists, in the background" => compacts(&bucket, NO_OLD_LISTS_LATER, Duration::MAX),
         "snapshots stay" => compacts(&bucket, SNAPSHOTS_STAY, Duration::MAX),
         "asks for a WAL" => asks_for_a_wal(&bucket),
+        "goes on in an outage" => goes_on_in_an_outage(&bucket),
         _ => ends_with_commits_that_wait(&bucket, &what),
     }
 }
@@ -222,6 +226,29 @@ fn ends_with_commits_that_wait(bucket: &Arc<Folder>, what: &str) {
         }
         _ => {}
     }
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// Two commits of `app` wait, and none of `more`. The bucket is away for a moment, and then for longer. Somebody wants to write each time.
+fn goes_on_in_an_outage(bucket: &Arc<Folder>) {
+    let [app, _more] = ["app", "more"].map(|db| open(bucket, db, 0));
+    let is_locked = || app.conn().execute_batch("BEGIN IMMEDIATE").is_err();
+    app.conn().execute_batch("PRAGMA busy_timeout = 0").unwrap(); // it's 15 s otherwise
+    (1..3).for_each(|id| app.conn().execute_batch(&format!("INSERT INTO t VALUES({id})")).unwrap());
+    app.release_write_lease();
+    for seconds in [2, 12] {
+        bucket.state.store(DOWN, SeqCst);
+        assert!(is_locked());
+        std::thread::sleep(Duration::from_secs(seconds));
+        assert!(is_locked());
+        if seconds > 10 {
+            tell(&litebucket_vfs::last_vfs_error().unwrap());
+        }
+        bucket.state.store(WORKS, SeqCst);
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    app.flush().unwrap();
     tell("ends");
     std::process::exit(ITS_OWN_CODE);
 }
@@ -440,6 +467,38 @@ fn nothing_is_reported_if_everything_is_saved() {
         assert_eq!(ends(what), (String::new(), 2), "{what}");
     }
     assert_eq!(ends("nothing waits"), (String::new(), 0));
+}
+
+/// Before anybody restarts it, and not because of something that was over soon. And whoever has read that also has to hear when it's over.
+#[test]
+fn a_process_says_what_an_outage_puts_at_risk_while_it_goes_on() {
+    let mut process = Process::start("goes on in an outage", Pipe::IsRead);
+    let stdout = process.is_about_to_end();
+    let said = process.said();
+    // How many seconds it says, and everything else.
+    let seconds = |line: &str| {
+        let (before, after) = line.split_once("for ").and_then(|(before, after)| Some((before, after.split_once(" s,")?))).unwrap_or_else(|| panic!("{said}"));
+        (after.0.parse::<u64>().unwrap(), format!("{before}for # s,{}", after.1))
+    };
+    let lines: Vec<_> = said.lines().map(|line| line.strip_prefix("[litebucket] ").unwrap()).collect();
+    assert_eq!(lines.len(), 4, "{said}");
+    let (at, line) = seconds(lines[0]);
+    assert!((5..9).contains(&at), "{said}");
+    assert_eq!(
+        line,
+        "app: the bucket hasn't answered for # s, or only with errors, and 2 commits that said OK aren't saved yet. They are uploaded as \
+         soon as it answers. If this process ends before that, they are lost."
+    );
+    let (at, line) = seconds(lines[1]);
+    assert!((10..14).contains(&at), "{said}");
+    let fails = "hasn't answered for # s, or only with errors. Until it does, writes fail at once with \"database table is locked\"";
+    assert_eq!(line, format!("the bucket \"shop\" {fails}"));
+    assert_eq!(lines[2..], ["the bucket \"shop\" answers again", "app: its commits are saved now"]);
+    // Whoever gets the error and asks for the last one hears the same.
+    let why = stdout.iter().find(|line| line.starts_with("the bucket")).unwrap_or_else(|| panic!("{stdout:?}"));
+    assert_eq!(seconds(why).1, format!("the bucket {fails}"));
+    process.ends();
+    assert_eq!(process.rows("app"), [1, 2]);
 }
 
 #[test]
