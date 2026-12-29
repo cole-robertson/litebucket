@@ -1293,6 +1293,9 @@ pub struct S3VfsOptions {
     /// Takes a commit that holds every page, although commits before it are missing. For `pull` of a certain commit.
     #[doc(hidden)]
     pub behind_a_gap: bool,
+    /// Whether a bucket that isn't there is created, for an app that starts for the first time. Whoever only wants what is there already gets an
+    /// error: a new bucket would hide that its name is wrong.
+    pub create_bucket: bool,
     /// If `true`, refreshes LTX metadata from S3 automatically whenever SQLite takes a SHARED lock.
     pub auto_refresh_on_lock: bool,
     /// Minimum milliseconds between automatic `xLock(SHARED)` refreshes (0 = every lock).
@@ -1381,6 +1384,7 @@ impl S3VfsOptions {
             pin_txid: None,
             base_manifest_override: None,
             behind_a_gap: false,
+            create_bucket: true,
             auto_refresh_on_lock: false,
             refresh_interval_ms: 0,
             sync_mode: SyncMode::Strict,
@@ -10033,6 +10037,7 @@ fn pull_file(
     let mut opts = S3VfsOptions::new(prefix);
     opts.pin_txid = pin_txid;
     opts.behind_a_gap = pin_txid.is_some();
+    opts.create_bucket = false;
     opts.readahead_pages = 64;
     opts.warmup_mode = WarmupMode::Off;
     opts.disk_cache_bytes = 0;
@@ -10361,6 +10366,7 @@ pub fn verify_prefix_streaming_with_store(
     let started = Instant::now();
     let mut opts = S3VfsOptions::new(prefix);
     opts.encryption_key = encryption_key;
+    opts.create_bucket = false;
     opts.warmup_mode = WarmupMode::Off;
     opts.disk_cache_bytes = 0;
     opts.readahead_pages = 64;
@@ -10554,31 +10560,16 @@ impl S3DbState {
 /// How long a line for stderr may wait for its reader.
 const STDERR_WAIT: Duration = Duration::from_secs(1);
 
-/// To stderr, because nobody sees our log in Python and Node. If its reader is gone, the line is left out: writing would
-/// end every process that doesn't ignore SIGPIPE, and `eprintln!` would panic. If the pipe is full and nobody reads it
-/// until `until`, too: writing would wait for good. `false`: left out.
+/// See [`litebucket_cas::stderr::say`].
 pub fn say_on_stderr(line: &str, until: Instant) -> bool {
     #[cfg(test)]
     WHILE_SAYING.with_borrow_mut(|act| act.iter_mut().for_each(|act| act(line)));
-    stderr_takes_a_line(until) && write_to_stderr(format!("[litebucket] {line}\n").as_bytes()).is_ok()
+    litebucket_cas::stderr::say(line, until)
 }
 
 /// The bucket's error can be a whole page from a proxy. Then there may be no room for it on stderr, and writing would wait for good.
 fn in_short(why: &str) -> String {
     why.chars().map(|c| if c.is_control() { ' ' } else { c }).take(300).collect()
-}
-
-/// Without the lock of `std::io::stderr()`: a thread that ends the process may hold it, and wait for this line.
-#[cfg(unix)]
-fn write_to_stderr(line: &[u8]) -> std::io::Result<()> {
-    use std::os::fd::FromRawFd;
-    // SAFETY: never dropped, so it stays open.
-    std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(libc::STDERR_FILENO) }).write_all(line)
-}
-
-#[cfg(not(unix))]
-fn write_to_stderr(line: &[u8]) -> std::io::Result<()> {
-    std::io::stderr().write_all(line)
 }
 
 /// Why a replicator refuses to upload. Nothing changes by itself then, and every pass fails with the same words, about once a second.
@@ -10600,24 +10591,6 @@ impl Refusals {
         }
         due
     }
-}
-
-#[cfg(unix)]
-fn stderr_takes_a_line(until: Instant) -> bool {
-    loop {
-        let mut stderr = libc::pollfd { fd: libc::STDERR_FILENO, events: libc::POLLOUT, revents: 0 };
-        let left = until.saturating_duration_since(Instant::now()).as_millis() as c_int;
-        let ready = unsafe { libc::poll(&mut stderr, 1, left) };
-        if ready >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            // With an error beside it, nobody has the other end any more.
-            return ready == 1 && stderr.revents == libc::POLLOUT;
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn stderr_takes_a_line(_: Instant) -> bool {
-    true
 }
 
 /// SQLite has a fixed text for each error code, so the reason goes to [`last_vfs_error`] and, once
@@ -16124,7 +16097,7 @@ impl S3SqliteDb {
         let mut inner = DbInner::configured(Arc::clone(&s3), &opts)?;
         match inner.load_initial_index() {
             Ok(()) => {}
-            Err(VfsError::S3(S3Error::Status { status: 404, .. })) => {
+            Err(VfsError::S3(S3Error::Status { status: 404, .. })) if opts.create_bucket && opts.pin_txid.is_none() => {
                 // Bucket does not exist yet (e.g. fresh RustFS/MinIO): auto-create and retry once.
                 inner.s3.ensure_bucket()?;
                 inner.load_initial_index()?;

@@ -65,6 +65,8 @@ AWS_SECRET_ACCESS_KEY=...
 #           LITEBUCKET_ENCRYPTION_KEY, LITEBUCKET_RETAIN_HOURS (default 168 = 7d, see "How far back a restore reaches" below)
 ```
 
+**If the bucket isn't there,** an app creates it at its first start, and so do `litebucket push`, `replicate`, `run` and `doctor`. A line on stderr says so, because the name can have a typo. Commands that only read, such as `pull` and `verify`, end with an error and create nothing. **Up to v0.8.3, nearly every command created it, without a word.** So if a backup looks empty, check the bucket's name first.
+
 > **How S3 vs. R2 works & isolating from other AWS services:** No provider flag is needed — omit the endpoint for AWS S3 (defaults to `https://s3.<region>.amazonaws.com`, virtual-hosted style, `us-east-1`), or set an endpoint for Cloudflare R2 (`https://<account>.r2.cloudflarestorage.com`, path-style, `auto` region) / MinIO / Tigris / B2. Public CDN vars (`AWS_URL`, `FILESYSTEM_URL`) are ignored. If your app already uses `AWS_*` for SES, Bedrock, or user file uploads, setting `LITEBUCKET_BUCKET` separates the bucket, and setting `LITEBUCKET_ACCESS_KEY_ID` + `LITEBUCKET_SECRET_ACCESS_KEY` (or `LITEBUCKET_ENDPOINT`) isolates LiteBucket into its own credential group so `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL`, `AWS_REGION`, and `AWS_USE_PATH_STYLE_ENDPOINT` never bleed across.
 
 ## Ruby on Rails 8+ (`bundle add litebucket`)
@@ -251,7 +253,7 @@ Nobody can apply it after that, and a pull request for it is closed, too. `recla
 `changeset apply --no-copy` leaves out the copy that `apply` writes once the change is live. In Ruby and Python that's `no_copy`, in Node `noCopy`. The change itself is as safe as with it.
 
 - **You give up the way back to the moment right after the change.** `new_target_rev_id` is `null`, `log` doesn't have that moment, and `diff` and `restore --rev` can't use it. `restore --expect-head` doesn't notice that something was applied.
-- **`revert` can still take back the change itself,** with the changeset's own two revisions. `changeset inspect` names them. They are there until the branch is deleted and `gc-branches` has run, with or without `--no-copy`.
+- **`revert` can still take back the change itself,** with the changeset's own two revisions. `changeset inspect` names them. They are there until the branch is deleted and `gc-branches` has run, with or without `--no-copy`. **After that, nobody can take the change back.** `gc-branches` says how many live changes that happens to, and names them in `without_a_way_back`. Look at `litebucket gc-branches ./app.sqlite3 --dry-run` first.
 - **If `apply` is killed in the middle,** the change is live completely or not at all, and `changeset inspect` says which, as without the option.
 
 ```bash
@@ -362,6 +364,8 @@ Or build from source: `cargo install litebucket`.
 # uploaded: set an alert for litebucket_wal_prefix_failing, which says 1 for that one, and for litebucket_wal_prefix_broken: nobody
 # can restore that backup any more, although every upload succeeds. litebucket_wal_takeovers_total counts how often a smaller, new or
 # older database has replaced a backup: stderr has the command that fetches the state before
+# If a --db file isn't there, stderr says `NO BACKUP of '/the/whole/path'` after 10 seconds, and again every 5 minutes. That's no error, because an app
+# may make its database later, and /ready stays at 200. If none of them has ever been there, replicate ends with 1. --once only says it, and ends with 0
 litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs 30
 
 # Supervise an app process with zero-RPO SIGTERM drain. On a new server, it fetches production.sqlite3 first

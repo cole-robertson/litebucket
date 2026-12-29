@@ -76,6 +76,9 @@ LOCAL NATIVE BRANCHING (zero S3 credentials, zero sidecars — works on any .sql
   litebucket prune       <app.sqlite3> [--branch main] [--label <l>]... [--keep <N>] [--protect-rev <rev_id>]... [--dry-run]
   litebucket shred       <app.sqlite3> --branch <name> --yes
 
+  gc-branches also deletes the two copies of a change that is live, once its branch is deleted. Nobody can take that
+  change back then (revert). It says how many those are, with --dry-run as well.
+
 WRITABLE OVERLAYS (see each command's --help for options):
   litebucket overlay create --from <db|prefix> --out <file.lbo> [--at <ts>|--txid <N>]
   litebucket overlay status|inspect|verify|checkpoint|rewind|fork|reset|diff|push|materialize|gc <file.lbo> ...
@@ -1227,6 +1230,7 @@ async fn cmd_compact(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
         opts.retain_duration_secs = retain_hours.saturating_mul(3_600);
         opts.encryption_key = EncryptionKey::from_env()?;
         opts.tenant_key_id = tenant_key_id;
+        opts.create_bucket = false;
         let db = S3SqliteDb::open(s3_cfg, opts).map_err(|e| e.to_string())?;
         let rep = db.compact_and_gc().map_err(|e| e.to_string())?;
         Ok(serde_json::to_value(rep).unwrap())
@@ -1476,7 +1480,6 @@ async fn cmd_clone(
             None => None,
         };
         let client = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
-        client.ensure_bucket().map_err(|e| e.to_string())?;
         let rep = if use_virtual_branch {
             litebucket_vfs::branch_sqlite_prefix_with_store_ttl(
                 client,
@@ -2513,6 +2516,11 @@ async fn cmd_gc_branches(args: &[String]) -> Result<u8, Box<dyn std::error::Erro
         let repo = LocalBranchRepo::open(&db_path)?;
         let report = repo.gc_branches(None, dry_run)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
+        if let lost @ 1.. = report.without_a_way_back.len() {
+            let when = if dry_run { "After this without --dry-run, nobody" } else { "Nobody" };
+            let line = format!("{when} can take back {lost} change(s) that are live: their copies go with it. `without_a_way_back` names them");
+            litebucket_vfs::vfs::say_on_stderr(&line, std::time::Instant::now() + std::time::Duration::from_secs(1));
+        }
         return Ok(0);
     }
     let s3_cfg = S3Config::from_env()?;
@@ -3097,6 +3105,7 @@ async fn cmd_cloud_sql(
         opts.tenant_key_id = tenant_key_id;
         opts.sync_mode = SyncMode::Strict;
         opts.write_lease = rw;
+        opts.create_bucket = rw;
         if let Some(pin) = pin_txid {
             opts.pin_txid = Some(pin);
         }
@@ -3607,7 +3616,9 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \x20                             can't be uploaded, or if one fails and nothing else was. Also 503 if nobody can restore the\n\
              \x20                             backup of a --db file, if another writer has taken over a database, and while replicate is\n\
              \x20                             ending\n\
-             \x20 --once                      Run one replication pass (and auto-restore if absent) then exit\n\
+             \x20 --once                      Run one replication pass (and auto-restore if absent) then exit. If a --db file isn't there and\n\
+             \x20                             has no backup, stderr says so, and it's no error. Without --once, it's one at the end, if\n\
+             \x20                             none of them has ever been there\n\
              \x20 --exec \"<shell cmd>\"        Supervise app process, forward SIGTERM/SIGINT, and drain final WAL before exit\n\
              \x20 -- <cmd...>                 Supervise app argv directly (alternative to --exec)"
         );
@@ -3786,6 +3797,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     }
 
     let single_explicit_mode = dbs.len() == 1 && tenants_dir.is_none();
+    let mut given = GivenFiles::new(&dbs, flag_vals(flag_args, "--db").is_empty());
     let explicit_count = dbs.len();
     let pool_cfg = ReplicatePoolConfig {
         dbs,
@@ -3884,9 +3896,17 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     // Initial pass before spawning child app (or exit immediately in --once mode).
     if once {
         let pass = run_pool_pass.clone();
-        let all_ok = tokio::task::spawn_blocking(move || pass(single_explicit_mode)).await??;
+        let all_ok = tokio::task::spawn_blocking(move || {
+            let all_ok = pass(single_explicit_mode);
+            litebucket_vfs::wait_for_comparisons(Duration::from_secs(5));
+            all_ok
+        })
+        .await??;
         // Each of those was named on stderr.
-        let left_out = pool.lock().unwrap_or_else(|e| e.into_inner()).snapshot().databases_left_out;
+        let snap = pool.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
+        // Only a line: on a new server, `replicate --once && ./app` finds neither the file nor a backup, and the app has to start.
+        given.say(snap.active_databases, true);
+        let left_out = snap.databases_left_out;
         return Ok(if all_ok && left_out == 0 { 0 } else { 1 });
     }
     {
@@ -3947,6 +3967,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
             }
         }
     });
+    let with_backup = || pool.lock().unwrap_or_else(|e| e.into_inner()).snapshot().active_databases;
     let exit_code: u8 = loop {
         tokio::select! {
             // After a slow upload, the next one is due as well. The stop comes first.
@@ -3964,7 +3985,9 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                     let final_pass = run_pool_pass.clone();
                     match tokio::task::spawn_blocking(move || final_pass(false)).await {
                         Ok(Ok(true)) => {
-                            info!("final WAL drain to S3/R2 completed cleanly");
+                            if given.missing(with_backup()).is_empty() {
+                                info!("final WAL drain to S3/R2 completed cleanly");
+                            }
                             break;
                         }
                         Ok(Ok(false)) if attempt < 2 => {
@@ -4019,7 +4042,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
             _ = ticker.tick() => {
                 let pass = run_pool_pass.clone();
                 match tokio::task::spawn_blocking(move || pass(false)).await? {
-                    Ok(_) => {}
+                    Ok(_) => given.look(with_backup()),
                     Err(VfsError::Fenced) => {
                         error!("SPLIT-BRAIN FENCED (412 Precondition Failed); terminating supervised process");
                         if let Some(ref mut c) = child {
@@ -4038,7 +4061,74 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         task.abort();
     }
     drop(_volume_locks);
-    Ok(exit_code)
+    Ok(given.at_the_end(with_backup(), exit_code))
+}
+
+/// The files that somebody has given with `--db`, or `production.sqlite3` in the given folder. An app may make its database later, so a file that isn't
+/// there is no error. But a typo looks just the same, and then nobody would hear that there's no backup.
+struct GivenFiles {
+    /// And whether it has been there at some time.
+    files: Vec<(PathBuf, bool)>,
+    /// We looked for `production.sqlite3` by ourselves. If there are other databases, nobody misses it.
+    is_a_guess: bool,
+    since: Instant,
+    said: Option<Instant>,
+}
+
+impl GivenFiles {
+    const BEFORE_IT_SAYS_SO: Duration = Duration::from_secs(10);
+    const UNTIL_IT_SAYS_SO_AGAIN: Duration = Duration::from_secs(300);
+
+    fn new(dbs: &[ReplicateDbTarget], is_a_guess: bool) -> Self {
+        Self { files: dbs.iter().map(|db| (db.path.clone(), false)).collect(), is_a_guess, since: Instant::now(), said: None }
+    }
+
+    /// Those that have never been there, or why we can't know. `with_backup`: how many databases there are now.
+    fn missing(&mut self, with_backup: usize) -> Vec<(String, Option<std::io::Error>)> {
+        let mut missing = Vec::new();
+        for (path, was_there) in &mut self.files {
+            let error = match path.try_exists() {
+                Ok(is_there) => {
+                    *was_there |= is_there;
+                    None
+                }
+                Err(e) => Some(e),
+            };
+            if !*was_there {
+                // The whole path: a relative one often is right in another folder.
+                let whole = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+                missing.push((litebucket_vfs::in_quotes(&whole.display().to_string()), error));
+            }
+        }
+        if self.is_a_guess && with_backup > 0 { Vec::new() } else { missing }
+    }
+
+    fn say(&mut self, with_backup: usize, it_is_over: bool) {
+        for (path, error) in self.missing(with_backup) {
+            let why = match (error, it_is_over) {
+                (None, false) => "there's no such file yet. The backup begins by itself as soon as it's there. If your app has made it already, this path is wrong".into(),
+                (None, true) => "there's no such file, so nothing of it was backed up. If it should be there, this path is wrong".into(),
+                (Some(e), false) => format!("it can't be read ({e}). The backup begins by itself as soon as the user who runs this may read it"),
+                (Some(e), true) => format!("it can't be read ({e}), so nothing of it was backed up"),
+            };
+            litebucket_vfs::vfs::say_on_stderr(&format!("NO BACKUP of {path}: {why}"), Instant::now() + Duration::from_secs(1));
+        }
+    }
+
+    /// After each pass.
+    fn look(&mut self, with_backup: usize) {
+        if self.said.map_or(self.since.elapsed() >= Self::BEFORE_IT_SAYS_SO, |at| at.elapsed() >= Self::UNTIL_IT_SAYS_SO_AGAIN) {
+            self.said = Some(Instant::now());
+            self.say(with_backup, false);
+        }
+    }
+
+    /// Without any backup, it hasn't ended well. The app's own error comes first.
+    fn at_the_end(&mut self, with_backup: usize, code: u8) -> u8 {
+        self.say(with_backup, true);
+        let none_was_there = !self.is_a_guess && !self.files.is_empty() && self.missing(with_backup).len() == self.files.len();
+        if none_was_there && with_backup == 0 { code.max(1) } else { code }
+    }
 }
 
 async fn cmd_import_litestream(
@@ -4341,6 +4431,7 @@ async fn cmd_watch_compact(args: &[String]) -> Result<u8, Box<dyn std::error::Er
             opts.retain_txids = retain_txids;
             opts.retain_duration_secs = retain_hours.saturating_mul(3_600);
             opts.encryption_key = key_c;
+            opts.create_bucket = false;
             let db = S3SqliteDb::open_with_store(store, opts).map_err(|e| e.to_string())?;
             let rep = db.compact_and_gc().map_err(|e| e.to_string())?;
             Ok(Some(serde_json::to_value(rep).unwrap()))
@@ -4411,6 +4502,37 @@ mod tests {
         for case in all {
             case.await.unwrap();
         }
+    }
+
+    /// A missing file is named after 10 s, and then every 5 minutes. Not one that was there, and `production.sqlite3` only if there's nothing else.
+    #[test]
+    fn a_given_file_that_isnt_there_is_named_again_and_again() {
+        let there = std::env::current_exe().unwrap();
+        let db = |path: &std::path::Path| ReplicateDbTarget { path: path.into(), prefix: "p".into(), tenant_key_id: None };
+        let mut given = GivenFiles::new(&[db(&there), db("typo.sqlite3".as_ref())], false);
+        let names = |missing: Vec<(String, Option<std::io::Error>)>| missing.into_iter().map(|(path, error)| (path, error.is_some())).collect::<Vec<_>>();
+        assert_eq!(names(given.missing(1)), [(format!("'{}/typo.sqlite3'", std::env::current_dir().unwrap().display()), false)]);
+        // Nobody can look into a folder that is a file. That's no typo.
+        let nobody_knows = there.join("app.sqlite3");
+        assert_eq!(names(GivenFiles::new(&[db(&nobody_knows)], false).missing(0)), [(format!("'{}'", nobody_knows.display()), true)]);
+        for (seconds, says) in [(9, false), (10, true)] {
+            given.since = Instant::now().checked_sub(Duration::from_secs(seconds)).unwrap();
+            given.look(1);
+            assert_eq!(given.said.is_some(), says, "{seconds} s");
+        }
+        for (seconds, says) in [(290, false), (300, true)] {
+            let before = Instant::now().checked_sub(Duration::from_secs(seconds)).unwrap();
+            given.said = Some(before);
+            given.look(1);
+            assert_eq!(given.said != Some(before), says, "{seconds} s");
+        }
+        assert_eq!(given.at_the_end(1, 0), 0, "the other one has a backup");
+        let mut only = GivenFiles::new(&[db("typo.sqlite3".as_ref())], false);
+        assert_eq!([0, 3].map(|code| only.at_the_end(0, code)), [1, 3]);
+        let mut guess = GivenFiles::new(&[db("production.sqlite3".as_ref())], true);
+        assert_eq!([0, 1].map(|others| (guess.missing(others).len(), guess.at_the_end(others, 0))), [(1, 0), (0, 0)]);
+        // None are given with `--tenants-dir` alone.
+        assert_eq!(GivenFiles::new(&[], true).at_the_end(0, 0), 0);
     }
 
     #[tokio::test]

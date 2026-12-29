@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use aes_gcm::aead::OsRng;
 use aes_gcm::aead::rand_core::RngCore;
 use chrono::Utc;
+use litebucket_cas::fork::PerProcess;
 use litebucket_cas::threads::beside;
 use litebucket_cas::{BlockingObjectStore, S3Config, S3Error, StillOnTheWay};
 use serde::{Deserialize, Serialize};
@@ -1263,6 +1264,8 @@ pub struct WalReplicator {
     /// that was.
     refused_at: u64,
     replaced: u64,
+    /// Of the snapshot that was there when we started. Ours can have taken its place since.
+    first_piece: Option<String>,
     takeovers: u64,
     /// This start has found the position of an earlier commit than the last one in the backup.
     behind: Option<u64>,
@@ -1466,6 +1469,7 @@ impl WalReplicator {
             full_sync_count: 0,
             refused_at: 0,
             replaced: 0,
+            first_piece: None,
             takeovers: 0,
             behind: None,
             delta_reset_sync_count: 0,
@@ -1580,15 +1584,30 @@ impl WalReplicator {
         say_on_stderr(&self.about_the_takeover(pages), Instant::now() + std::time::Duration::from_secs(1));
     }
 
+    /// The rest of the line is the same for each of them: until when the old state can be fetched, and how. The date counts from now, because what is
+    /// uploaded now takes its place now.
+    fn line_about_the_takeover(&self) -> impl Fn(&str, &str, &str) -> String + Send + use<> {
+        let (old, prefix) = (self.current_txid, self.prefix.trim_matches('/').to_string());
+        let program = self.config.program.as_ref().map_or("litebucket".into(), |program| in_quotes(&program.display().to_string()));
+        let key_id = self.tenant_key_id.as_ref().map(|id| format!(" --tenant-key-id {}", in_quotes(id))).unwrap_or_default();
+        let copy = in_quotes(&format!("{}.txid-{old}", self.db_path.display()));
+        let command = format!("{program} pull --prefix {}{key_id} --txid {old} -o {copy}", in_quotes(&prefix));
+        let kept = chrono::TimeDelta::try_seconds(self.config.retain_duration_secs as i64).filter(|kept| kept.num_seconds() > 0);
+        let until = kept.map(|kept| (Utc::now() + kept).format("%Y-%m-%d %H:%M UTC").to_string());
+        move |what, if_wrong, one| match &until {
+            Some(until) => format!(
+                "{prefix}: {what}. {if_wrong}, stop the app. Until {until}, this fetches the {one} one as it was at its last commit, and \
+                 everything can keep running: {command}"
+            ),
+            None => format!("{prefix}: FETCH THE {} ONE NOW if you need it, the next cleanup deletes it: {command}. {what}", one.to_uppercase()),
+        }
+    }
+
     fn about_the_takeover(&self, pages: u32) -> String {
         let (old, old_pages) = (self.current_txid, self.last_commit_pages);
         let prefix = self.prefix.trim_matches('/');
         let page_size = read_db_header(&self.db_path).map_or(4096, |(header, _)| page_size_of(&header));
         let kb = |pages: u32| u64::from(pages) * u64::from(page_size) / 1024;
-        let program = self.config.program.as_ref().map_or("litebucket".into(), |program| in_quotes(&program.display().to_string()));
-        let key_id = self.tenant_key_id.as_ref().map(|id| format!(" --tenant-key-id {}", in_quotes(id))).unwrap_or_default();
-        let copy = in_quotes(&format!("{}.txid-{old}", self.db_path.display()));
-        let command = format!("{program} pull --prefix {}{key_id} --txid {old} -o {copy}", in_quotes(prefix));
         let path = quoted_path(&self.db_path);
         let (what, if_wrong, one) = match self.behind {
             Some(at) => {
@@ -1612,14 +1631,7 @@ impl WalReplicator {
                 "old",
             ),
         };
-        match chrono::TimeDelta::try_seconds(self.config.retain_duration_secs as i64).filter(|kept| kept.num_seconds() > 0) {
-            Some(kept) => format!(
-                "{prefix}: {what}. {if_wrong}, stop the app. Until {}, this fetches the {one} one as it was at its last commit, and \
-                 everything can keep running: {command}",
-                (Utc::now() + kept).format("%Y-%m-%d %H:%M UTC")
-            ),
-            None => format!("{prefix}: FETCH THE {} ONE NOW if you need it, the next cleanup deletes it: {command}. {what}", one.to_uppercase()),
-        }
+        self.line_about_the_takeover()(&what, &if_wrong, one)
     }
 
     pub fn delta_reset_sync_count(&self) -> u64 {
@@ -2782,7 +2794,7 @@ impl WalReplicator {
         if self.current_txid == 0 {
             match discover_remote_head_with_store(&self.store, &self.prefix, self.encryption_key.as_ref()) {
                 Ok(Some(_)) if self.config.only_a_new_name => return Err(VfsError::Fenced),
-                Ok(Some(RemoteHead { txid, commit_pages, compacted, cannot_be_restored })) => {
+                Ok(Some(RemoteHead { txid, commit_pages, compacted, cannot_be_restored, first_piece })) => {
                     let last = read_persisted_position(&self.position_file_path()).filter(|pos| pos.prefix == self.prefix.trim_matches('/'));
                     let commit_pages = match (commit_pages, &last) {
                         (Ok(pages), _) => pages,
@@ -2826,6 +2838,7 @@ impl WalReplicator {
                         return Err(VfsError::S3(S3Error::Config(format!("can't read {} right now", self.db_path.display()))));
                     }
                     self.current_txid = txid;
+                    self.first_piece = first_piece;
                     self.from_before = txid.saturating_sub(compacted);
                     self.last_commit_pages = commit_pages;
                     // Whoever is killed right after an upload is behind by one as well. But then the file has that commit.
@@ -3232,78 +3245,38 @@ impl WalReplicator {
     /// Somebody may have copied another database into the same file while nobody looked, for example an older copy of this one. Then most of
     /// the pages that were uploaded last are others. But if the last two uploads were whole ones, and as different, that is usual here.
     fn has_the_last_pages_of_the_backup(&self, now: &[(u32, Vec<u8>)]) -> Result<bool, VfsError> {
-        let commits = format!("{}ltx/", prefix_slash(&self.prefix));
-        let key = |txid| format!("{commits}{txid:016x}.ltx");
-        let first = self.current_txid.saturating_sub(16);
-        match self.has_the_last_pages_of(((first + 1)..=self.current_txid).map(key).collect(), now) {
-            // Some have been merged, and have other names since. Without the right to list everything, Amazon S3 says 403 for a missing one.
-            Err(VfsError::S3(S3Error::NotFound(_) | S3Error::Status { status: 403, .. })) => {
-                let commits = list_own_files_after(self.store.as_ref(), &commits, Some(&key(first)))?;
-                self.has_the_last_pages_of(commits.into_iter().map(|commit| commit.key).collect(), now)
-            }
-            known => known,
-        }
+        self.last_commits().are_mostly_in(&|pgno, page| now.binary_search_by_key(&pgno, |now| now.0).is_ok_and(|at| now[at].1 == page))
     }
 
-    /// The beginning of each of these commits, side by side. Most commits are small, so that is all of it.
-    fn beginnings(&self, commits: &[String]) -> Vec<Result<bytes::Bytes, S3Error>> {
-        let store = &self.store;
-        let read = |commit: &String| store.get_range(commit, 0, BEGINNING - 1);
-        if commits.len() < 2 || !self.store.supports_parallel_io() {
-            return commits.iter().map(read).collect();
-        }
-        std::thread::scope(|scope| {
-            let reads: Vec<_> = commits.iter().map(|commit| beside(scope, move || read(commit))).collect();
-            reads.into_iter().map(|read| read.join().unwrap_or_else(|_| Err(S3Error::Config("a download has crashed".into())))).collect()
-        })
+    fn last_commits(&self) -> LastCommits {
+        LastCommits { store: Arc::clone(&self.store), folder: format!("{}ltx/", prefix_slash(&self.prefix)), txid: self.current_txid, first_piece: self.first_piece.clone(), key: self.encryption_key.clone() }
     }
 
-    /// Mostly the last commit is enough. If not, it takes a few round trips for all the others together: with many databases, each counts.
-    ///
-    /// One that can't be read only matters if the comparison gets there. And of a large one, up to 16 MB, only the beginning is fetched until then.
-    fn has_the_last_pages_of(&self, mut commits: Vec<String>, now: &[(u32, Vec<u8>)]) -> Result<bool, VfsError> {
-        // The last one is needed in any case, so all of it.
-        let last = commits.pop().map(|last| (self.store.get_object(&last).map(|commit| commit.body), last));
-        let (mut fetched, mut at_once) = (VecDeque::from_iter(last), 2);
-        /// Whether it has the whole database, and its pages.
-        type Commit = (bool, Vec<(u32, Vec<u8>)>);
-        let mut next = || -> Result<Option<Commit>, VfsError> {
-            if fetched.is_empty() {
-                let batch: Vec<_> = commits.drain(commits.len().saturating_sub(at_once)..).rev().collect();
-                fetched.extend(self.beginnings(&batch).into_iter().zip(batch));
-                at_once = 4;
+    /// The same for a file that `replicate` doesn't know: it has no position, and can be a restored copy of this backup or another database. That isn't
+    /// needed for the upload, so nobody waits for the answer. If the bucket gives none, nothing is said. `now`: a hash of each page.
+    fn say_if_it_looks_like_another(&mut self, now: Option<&Vec<[u8; 16]>>) {
+        let old = self.current_txid;
+        let Some(now) = now.filter(|_| old > 0 && old != self.replaced && self.begin_anew_after.is_none()) else { return };
+        self.replaced = old;
+        let (last, line, path, now) = (self.last_commits(), self.line_about_the_takeover(), quoted_path(&self.db_path), now.clone());
+        let mark = mark_of(which_file(&self.db_path), &self.prefix);
+        one_after_the_other(Box::new(move || {
+            // With our mark, it's from this very file, and only the position is gone. Another mark says nothing: a restored copy has one, too.
+            let Some(newest) = last.newest().filter(|newest| Some(newest.mark) != mark) else { return };
+            let is_there = |pgno: u32, page: &[u8]| now.get(pgno as usize - 1).is_some_and(|hash| *hash == page_content_hash16(page));
+            // An app that writes the same few pages all the time has changed all of these since. So the quiet pages have to be others, too.
+            if !matches!(last.are_mostly_in(&is_there), Ok(false)) || !matches!(last.has_nothing_of_the_base(&is_there), Ok(true)) {
+                return;
             }
-            let Some((beginning, commit)) = fetched.pop_front() else { return Ok(None) };
-            let mut body = beginning?;
-            if body.len() as u64 == BEGINNING {
-                body = self.store.get_object(&commit)?.body;
-            }
-            let (header, pages) = decode_ltx_pages_with_key(&body, self.encryption_key.as_ref())?;
-            Ok(Some((pages.len() == header.commit_pages as usize, pages)))
-        };
-        let mostly_the_same = |old: &[(u32, Vec<u8>)], new: &[(u32, Vec<u8>)]| {
-            // Empty tables look the same in every database, so equal pages count once.
-            let mut contents = HashSet::new();
-            let once = old.iter().filter(|(_, page)| contents.insert(page));
-            let same = once.filter(|page| new.binary_search_by_key(&page.0, |new| new.0).is_ok_and(|at| new[at].1 == page.1)).count();
-            same * 2 > contents.len()
-        };
-        let (mut last, mut numbers, mut is_whole) = (Vec::new(), HashSet::new(), false);
-        while last.len() < 16
-            && !is_whole
-            && let Some(commit) = next()?
-        {
-            is_whole = commit.0;
-            last.extend(commit.1.into_iter().filter(|(pgno, _)| numbers.insert(*pgno)));
-        }
-        last.sort_unstable_by_key(|(pgno, _)| *pgno);
-        if mostly_the_same(&last, now) {
-            return Ok(true);
-        }
-        let earlier = if is_whole { next()? } else { None };
-        Ok(earlier.is_some_and(|(is_whole, pages)| is_whole && !mostly_the_same(&pages, &last)))
+            let Some(at) = chrono::DateTime::from_timestamp_millis(newest.timestamp_ms) else { return };
+            let at = at.format("%Y-%m-%d %H:%M UTC");
+            let what = format!(
+                "THIS BACKUP IS BEING REPLACED by {path}, which looks like another database: most pages that the backup's last commits wrote (the \
+                 newest at {at}) are different in it"
+            );
+            say_on_stderr(&line(&what, "If that is wrong", "old"), Instant::now() + std::time::Duration::from_secs(1));
+        }));
     }
-
     fn upload_full_frame_inner(
         &mut self,
         target_txid: u64,
@@ -3582,6 +3555,9 @@ impl WalReplicator {
             // Only then does the old state stay, and the line can say until when.
             if replaces {
                 self.say_if_it_takes_over(commit_pages, same_file);
+            }
+            if !same_file {
+                self.say_if_it_looks_like_another(built_hashes.as_ref());
             }
             let mut ltx_bytes = encode_ltx_entries_with_key(
                 if replaces && self.config.retain_duration_secs > 0 { LTX_FLAG_SNAPSHOT } else { LTX_FLAG_INCREMENTAL },
@@ -3880,6 +3856,9 @@ impl WalReplicator {
             let ltx_key = format!("{pfx}ltx/{target_txid:016x}.ltx");
             // The pieces may have taken minutes.
             self.check_that_we_are_the_first(&pfx, false)?;
+            if !same_file {
+                self.say_if_it_looks_like_another(built_hashes.as_ref());
+            }
             if let Err(e) = self.store.put_if_none_match(&ltx_key, ltx_bytes) {
                 if !matches!(e, S3Error::PreconditionFailed(_)) {
                     let hash_update = built_hashes.map(|hashes| {
@@ -3990,6 +3969,157 @@ impl WalReplicator {
             checkpointed,
             compacted,
         })
+    }
+}
+
+/// The last commits of a backup, up to 16 of them, to compare them with a file.
+struct LastCommits {
+    store: Arc<dyn BlockingObjectStore>,
+    folder: String,
+    txid: u64,
+    first_piece: Option<String>,
+    key: Option<EncryptionKey>,
+}
+
+/// Whether the file has this page, with this content.
+type IsThere<'a> = &'a dyn Fn(u32, &[u8]) -> bool;
+
+/// How many of these pages are there, and of how many. Empty tables look the same in every database, so equal pages count once.
+fn in_common(old: &[(u32, Vec<u8>)], is_there: IsThere) -> (usize, usize) {
+    let mut contents = HashSet::new();
+    let once = old.iter().filter(|(_, page)| contents.insert(page));
+    let same = once.filter(|(pgno, page)| is_there(*pgno, page)).count();
+    (same, contents.len())
+}
+
+fn mostly_the_same(old: &[(u32, Vec<u8>)], is_there: IsThere) -> bool {
+    let (same, all) = in_common(old, is_there);
+    same * 2 > all
+}
+
+impl LastCommits {
+    /// Reads the first piece of the snapshot, or the first commit if there's none yet. Up to 16 MB.
+    ///
+    /// A restored copy that an app has written to soon has more new pages than old ones, but some old ones are left. Another database of the same app
+    /// has nearly none. A small one says nothing: there, a few writes change every page.
+    fn has_nothing_of_the_base(&self, is_there: IsThere) -> Result<bool, VfsError> {
+        let base = self.first_piece.clone().unwrap_or_else(|| format!("{}{:016x}.ltx", self.folder, 1));
+        let (_, pages) = decode_ltx_pages_with_key(&self.store.get_object(&base)?.body, self.key.as_ref())?;
+        let (same, all) = in_common(&pages, is_there);
+        Ok(all >= 64 && same * 16 <= all)
+    }
+
+    fn newest(&self) -> Option<LtxHeader> {
+        LtxHeader::decode(&self.store.get_range(&format!("{}{:016x}.ltx", self.folder, self.txid), 0, LTX_HEADER_SIZE as u64 - 1).ok()?).ok()
+    }
+
+    fn are_mostly_in(&self, is_there: IsThere) -> Result<bool, VfsError> {
+        let key = |txid| format!("{}{txid:016x}.ltx", self.folder);
+        let first = self.txid.saturating_sub(16);
+        match self.are_these_mostly_in(((first + 1)..=self.txid).map(key).collect(), is_there) {
+            // Some have been merged, and have other names since. Without the right to list everything, Amazon S3 says 403 for a missing one.
+            Err(VfsError::S3(S3Error::NotFound(_) | S3Error::Status { status: 403, .. })) => {
+                // Not our own, which may have landed meanwhile.
+                let commits = list_own_files_after(self.store.as_ref(), &self.folder, Some(&key(first)))?.into_iter().map(|commit| commit.key);
+                self.are_these_mostly_in(commits.filter(|commit| *commit <= key(self.txid)).collect(), is_there)
+            }
+            known => known,
+        }
+    }
+
+    /// The beginning of each of these commits, side by side. Most commits are small, so that is all of it.
+    fn beginnings(&self, commits: &[String]) -> Vec<Result<bytes::Bytes, S3Error>> {
+        let store = &self.store;
+        let read = |commit: &String| store.get_range(commit, 0, BEGINNING - 1);
+        if commits.len() < 2 || !self.store.supports_parallel_io() {
+            return commits.iter().map(read).collect();
+        }
+        std::thread::scope(|scope| {
+            let reads: Vec<_> = commits.iter().map(|commit| beside(scope, move || read(commit))).collect();
+            reads.into_iter().map(|read| read.join().unwrap_or_else(|_| Err(S3Error::Config("a download has crashed".into())))).collect()
+        })
+    }
+
+    /// Mostly the last commit is enough. If not, it takes a few round trips for all the others together: with many databases, each counts.
+    ///
+    /// One that can't be read only matters if the comparison gets there. And of a large one, up to 16 MB, only the beginning is fetched until then.
+    fn are_these_mostly_in(&self, mut commits: Vec<String>, is_there: IsThere) -> Result<bool, VfsError> {
+        // The last one is needed in any case, so all of it.
+        let last = commits.pop().map(|last| (self.store.get_object(&last).map(|commit| commit.body), last));
+        let (mut fetched, mut at_once) = (VecDeque::from_iter(last), 2);
+        /// Whether it has the whole database, and its pages.
+        type Commit = (bool, Vec<(u32, Vec<u8>)>);
+        let mut next = || -> Result<Option<Commit>, VfsError> {
+            if fetched.is_empty() {
+                let batch: Vec<_> = commits.drain(commits.len().saturating_sub(at_once)..).rev().collect();
+                fetched.extend(self.beginnings(&batch).into_iter().zip(batch));
+                at_once = 4;
+            }
+            let Some((beginning, commit)) = fetched.pop_front() else { return Ok(None) };
+            let mut body = beginning?;
+            if body.len() as u64 == BEGINNING {
+                body = self.store.get_object(&commit)?.body;
+            }
+            let (header, pages) = decode_ltx_pages_with_key(&body, self.key.as_ref())?;
+            Ok(Some((pages.len() == header.commit_pages as usize, pages)))
+        };
+        let (mut last, mut numbers, mut is_whole) = (Vec::new(), HashSet::new(), false);
+        while last.len() < 16
+            && !is_whole
+            && let Some(commit) = next()?
+        {
+            is_whole = commit.0;
+            last.extend(commit.1.into_iter().filter(|(pgno, _)| numbers.insert(*pgno)));
+        }
+        last.sort_unstable_by_key(|(pgno, _)| *pgno);
+        if mostly_the_same(&last, is_there) {
+            return Ok(true);
+        }
+        let earlier = if is_whole { next()? } else { None };
+        Ok(earlier.is_some_and(|(is_whole, pages)| is_whole && !mostly_the_same(&pages, &|pgno, page| last.binary_search_by_key(&pgno, |last| last.0).is_ok_and(|at| last[at].1 == page))))
+    }
+}
+
+type Comparison = Box<dyn FnOnce() + Send>;
+
+/// The one that is under way, and those that wait for it.
+fn comparisons() -> &'static Mutex<VecDeque<Comparison>> {
+    static ALL: PerProcess<Mutex<VecDeque<Comparison>>> = PerProcess::new();
+    ALL.get_or_init(Mutex::default)
+}
+
+/// For `replicate --once`: the uploads are through, and nobody else would say what a comparison finds.
+pub fn wait_for_comparisons(at_most: Duration) {
+    let until = Instant::now() + at_most;
+    while Instant::now() < until && !comparisons().lock().is_empty() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// In a thread of its own, but only one for the whole process: each of these fetches up to 16 MB, and there can be thousands of databases at a start.
+/// Without a thread, nothing happens.
+fn one_after_the_other(job: Comparison) {
+    let waiting = comparisons();
+    let is_first = {
+        let mut waiting = waiting.lock();
+        waiting.push_back(job);
+        waiting.len() == 1
+    };
+    // The one that runs leaves its place taken until it's done. So whoever comes meanwhile starts no second thread.
+    let run = move || {
+        loop {
+            let job = std::mem::replace(&mut waiting.lock()[0], Box::new(|| ()));
+            // If it crashes, the others still have their turn.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            let mut waiting = waiting.lock();
+            waiting.pop_front();
+            if waiting.is_empty() {
+                return;
+            }
+        }
+    };
+    if is_first && std::thread::Builder::new().name("litebucket-compares".into()).spawn(run).is_err() {
+        waiting.lock().clear();
     }
 }
 
@@ -5248,6 +5378,16 @@ impl ReplicatePoolStatus {
 mod tests {
     use super::*;
     use crate::vfs::push_sqlite_file_with_store_opts;
+
+    #[test]
+    fn after_a_comparison_that_crashes_the_next_one_has_its_turn() {
+        let was_there = Arc::new(AtomicBool::new(false));
+        let its = Arc::clone(&was_there);
+        one_after_the_other(Box::new(|| panic!("on purpose")));
+        one_after_the_other(Box::new(move || its.store(true, Ordering::Relaxed)));
+        wait_for_comparisons(Duration::from_secs(60));
+        assert!(was_there.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn the_first_line_comes_every_five_minutes_and_all_three_every_hour() {

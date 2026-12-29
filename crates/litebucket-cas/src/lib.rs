@@ -6,6 +6,7 @@ pub mod fork;
 pub mod lease;
 mod on_the_way;
 pub mod sigv4;
+pub mod stderr;
 pub mod store;
 #[doc(hidden)]
 pub mod threads;

@@ -1,4 +1,5 @@
-//! As much of S3 as one app needs.
+//! As much of S3 as one app needs. A bucket whose name begins with "missing" isn't there until somebody creates it, and is then an object
+//! `<bucket>/`. If the name goes on with "-mute", nobody says why.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -56,11 +57,18 @@ fn answer(mut stream: TcpStream, objects: &Objects) -> std::io::Result<()> {
         let whole_bucket = key.trim_end_matches('/').len() < bucket.len();
         let mut objects = objects.lock().unwrap();
         let there = objects.get(&key).cloned();
+        let is_missing = bucket.starts_with("missing") && !objects.contains_key(&bucket);
         let (status, etag, body) = match method.as_str() {
+            "PUT" if is_missing && whole_bucket => {
+                objects.insert(bucket, Default::default());
+                (200, String::new(), Vec::new())
+            }
+            _ if is_missing && bucket.starts_with("missing-mute") => (404, String::new(), Vec::new()),
+            _ if is_missing => (404, String::new(), b"<Error><Code>NoSuchBucket</Code><Message>It isn't there.</Message></Error>".to_vec()),
             "GET" if whole_bucket => {
                 let prefix = query.split('&').find_map(|q| q.strip_prefix("prefix=")).unwrap_or("");
                 let there = objects.iter().filter_map(|(key, object)| Some((key.strip_prefix(&bucket)?, object)));
-                let found = there.filter(|(key, _)| key.starts_with(prefix)).map(|(key, (body, etag))| {
+                let found = there.filter(|(key, _)| !key.is_empty() && key.starts_with(prefix)).map(|(key, (body, etag))| {
                     let etag = etag.replace('"', "&quot;");
                     let key = key.replace('\'', "&#39;"); // as MinIO and others written in Go do it
                     format!("<Contents><Key>{key}</Key><Size>{}</Size><ETag>{etag}</ETag></Contents>", body.len())
@@ -79,6 +87,10 @@ fn answer(mut stream: TcpStream, objects: &Objects) -> std::io::Result<()> {
             }
             "PUT" => {
                 let etag = format!("\"{}\"", uuid::Uuid::new_v4().simple());
+                // From now on, those of `409 later <bucket>/<key>` count.
+                if let Some(later) = objects.remove(&format!("409 later {key}")) {
+                    objects.insert(format!("409 {key}"), later);
+                }
                 objects.insert(key, (body, etag.clone()));
                 (200, etag, Vec::new())
             }
