@@ -9,6 +9,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, Header
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::answer;
 use crate::credentials::{
     AwsCredentials, CredentialProvider, DYNAMIC_IAM_ACCESS_KEY_SENTINEL, DynamicCredentialSource,
     detect_dynamic_source_from_lookup, is_expired_token_error,
@@ -939,13 +940,16 @@ impl S3Config {
         self.full_url(&path, &[])
     }
 
+    /// `creds`: those that the request was signed with.
     fn status_error(
         &self,
+        creds: &AwsCredentials,
         status: u16,
         key: &str,
         headers: &reqwest::header::HeaderMap,
-        body: String,
+        body: &str,
     ) -> S3Error {
+        let body = answer::short(body, &creds.sent());
         if status == 301 {
             let actual_region = headers
                 .get("x-amz-bucket-region")
@@ -1276,7 +1280,7 @@ impl S3Client {
         if head_status == 301 {
             return Err(self
                 .config
-                .status_error(301, &self.config.bucket, &head_headers, String::new()));
+                .status_error(&creds, 301, &self.config.bucket, &head_headers, ""));
         }
         if head_status == 403 {
             // Some object-scoped R2/IAM tokens disallow HeadBucket while permitting ListObjectsV2.
@@ -1304,10 +1308,11 @@ impl S3Client {
         }
         if head_status != 404 {
             return Err(self.config.status_error(
+                &creds,
                 head_status,
                 &self.config.bucket,
                 &head_headers,
-                String::new(),
+                "",
             ));
         }
 
@@ -1353,7 +1358,7 @@ impl S3Client {
             let body = resp.text().await.unwrap_or_default();
             Err(self
                 .config
-                .status_error(status, &self.config.bucket, &headers, body))
+                .status_error(&creds, status, &self.config.bucket, &headers, &body))
         }
     }
 
@@ -1459,7 +1464,7 @@ impl S3Client {
         if status != 200 {
             let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(self.config.status_error(status, key, &headers, body));
+            return Err(self.config.status_error(&creds, status, key, &headers, &body));
         }
         let etag = resp
             .headers()
@@ -1535,7 +1540,7 @@ impl S3Client {
         }
         if status != 200 && status != 206 {
             let body = resp.text().await.unwrap_or_default();
-            return Err(self.config.status_error(status, key, &headers, body));
+            return Err(self.config.status_error(&creds, status, key, &headers, &body));
         }
         let body = resp.bytes().await?;
         let validated = validate_range_response(key, status, start, end_inclusive, &headers, body)?;
@@ -1649,7 +1654,7 @@ impl S3Client {
         if status != 200 && status != 201 {
             let headers = resp.headers().clone();
             let err_body = resp.text().await.unwrap_or_default();
-            return Err(self.config.status_error(status, key, &headers, err_body));
+            return Err(self.config.status_error(&creds, status, key, &headers, &err_body));
         }
         self.metrics
             .bytes_uploaded
@@ -1741,7 +1746,7 @@ impl S3Client {
         } else {
             let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            Err(self.config.status_error(status, key, &headers, body))
+            Err(self.config.status_error(&creds, status, key, &headers, &body))
         }
     }
 
@@ -1873,9 +1878,9 @@ impl S3Client {
         if status != 200 {
             return Err(self
                 .config
-                .status_error(status, keys.first().map(|s| s.as_str()).unwrap_or(""), &headers, resp_body));
+                .status_error(&creds, status, keys.first().map(|s| s.as_str()).unwrap_or(""), &headers, &resp_body));
         }
-        parse_delete_objects_response(&resp_body)
+        parse_delete_objects_response(&resp_body, &creds.sent())
     }
 
     /// List all objects under a prefix using ListObjectsV2 pagination.
@@ -2006,10 +2011,10 @@ impl S3Client {
         let headers = resp.headers().clone();
         if status != 200 {
             let xml = resp.text().await.unwrap_or_default();
-            return Err(self.config.status_error(status, prefix, &headers, xml));
+            return Err(self.config.status_error(&creds, status, prefix, &headers, &xml));
         }
         let xml = resp.text().await?;
-        parse_list_v2_xml(&xml, prefix)
+        parse_list_v2_xml(&xml, prefix, &creds.sent())
     }
 
     /// Live self-test verifying that this S3/R2 bucket supports every atomic CAS & Range primitive
@@ -2359,7 +2364,7 @@ impl BlockingS3Client {
         if head_status == 301 {
             return Err(self
                 .config
-                .status_error(301, &self.config.bucket, &head_headers, String::new()));
+                .status_error(&creds, 301, &self.config.bucket, &head_headers, ""));
         }
         if head_status == 403 {
             return match self.list_prefix("__litebucket_probe__/") {
@@ -2386,10 +2391,11 @@ impl BlockingS3Client {
         }
         if head_status != 404 {
             return Err(self.config.status_error(
+                &creds,
                 head_status,
                 &self.config.bucket,
                 &head_headers,
-                String::new(),
+                "",
             ));
         }
 
@@ -2435,7 +2441,7 @@ impl BlockingS3Client {
             let body = resp.text().unwrap_or_default();
             Err(self
                 .config
-                .status_error(status, &self.config.bucket, &headers, body))
+                .status_error(&creds, status, &self.config.bucket, &headers, &body))
         }
     }
 
@@ -2592,7 +2598,7 @@ impl BlockingS3Client {
         if status != 200 && !(status == 206 && ranged) {
             let headers = resp.headers().clone();
             let body = resp.text().unwrap_or_default();
-            return Err(self.config.status_error(status, key, &headers, body));
+            return Err(self.config.status_error(&creds, status, key, &headers, &body));
         }
         if have == 0 {
             (got.status, got.headers) = (status, resp.headers().clone());
@@ -2768,7 +2774,7 @@ impl BlockingS3Client {
         if status != 200 && status != 201 {
             let headers = resp.headers().clone();
             let err_body = resp.text().unwrap_or_default();
-            return Err(self.config.status_error(status, key, &headers, err_body));
+            return Err(self.config.status_error(&creds, status, key, &headers, &err_body));
         }
         self.metrics
             .bytes_uploaded
@@ -2888,11 +2894,11 @@ impl BlockingS3Client {
             let resp_body = resp.text().unwrap_or_default();
             return Err(self
                 .config
-                .status_error(status.as_u16(), dst_key, &headers, resp_body));
+                .status_error(&creds, status.as_u16(), dst_key, &headers, &resp_body));
         }
         let resp_body = resp.text()?;
         let header_etag = headers.get(ETAG).and_then(|v| v.to_str().ok());
-        parse_copy_object_response(dst_key, &resp_body, header_etag)
+        parse_copy_object_response(dst_key, &resp_body, header_etag, &creds.sent())
     }
 
     pub fn delete_object(&self, key: &str) -> Result<(), S3Error> {
@@ -2955,7 +2961,7 @@ impl BlockingS3Client {
         } else {
             let headers = resp.headers().clone();
             let body = resp.text().unwrap_or_default();
-            Err(self.config.status_error(status, key, &headers, body))
+            Err(self.config.status_error(&creds, status, key, &headers, &body))
         }
     }
 
@@ -3130,9 +3136,9 @@ impl BlockingS3Client {
         if status != 200 {
             return Err(self
                 .config
-                .status_error(status, keys.first().map(|s| s.as_str()).unwrap_or(""), &headers, resp_body));
+                .status_error(&creds, status, keys.first().map(|s| s.as_str()).unwrap_or(""), &headers, &resp_body));
         }
-        parse_delete_objects_response(&resp_body)
+        parse_delete_objects_response(&resp_body, &creds.sent())
     }
 
     pub fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
@@ -3258,10 +3264,10 @@ impl BlockingS3Client {
         let headers = resp.headers().clone();
         if status != 200 {
             let xml = resp.text().unwrap_or_default();
-            return Err(self.config.status_error(status, prefix, &headers, xml));
+            return Err(self.config.status_error(&creds, status, prefix, &headers, &xml));
         }
         let xml = resp.text()?;
-        parse_list_v2_xml(&xml, prefix)
+        parse_list_v2_xml(&xml, prefix, &creds.sent())
     }
 
     /// Synchronous bucket self-test verifying `ensure_bucket`, `If-None-Match: *` create + 412 fence,
@@ -3463,9 +3469,9 @@ fn build_delete_objects_xml(keys: &[String]) -> Vec<u8> {
     xml.into_bytes()
 }
 
-fn parse_delete_objects_response(xml: &str) -> Result<BatchDeleteOutcome, S3Error> {
+fn parse_delete_objects_response(xml: &str, secrets: &[&str]) -> Result<BatchDeleteOutcome, S3Error> {
     if !xml.is_empty() && !xml.contains("<DeleteResult") {
-        let snippet: String = xml.chars().take(200).collect();
+        let snippet = answer::begin(xml, secrets);
         return Err(S3Error::Status {
             status: 502,
             key: "delete".to_string(),
@@ -3499,7 +3505,7 @@ fn parse_delete_objects_response(xml: &str) -> Result<BatchDeleteOutcome, S3Erro
                 return Err(S3Error::Status {
                     status,
                     key,
-                    body: format!("DeleteObjects error ({code}): {message}"),
+                    body: answer::short(&format!("DeleteObjects error ({code}): {message}"), secrets),
                 });
             }
         }
@@ -3694,6 +3700,7 @@ fn parse_copy_object_response(
     dst_key: &str,
     resp_body: &str,
     header_etag: Option<&str>,
+    secrets: &[&str],
 ) -> Result<String, S3Error> {
     // AWS S3 can return HTTP 200 OK with an XML `<Error>` (or `<Error xmlns="...">`) body,
     // or disconnect mid-stream. Fail closed with a retryable 500 error unless `<CopyObjectResult`
@@ -3702,13 +3709,13 @@ fn parse_copy_object_response(
         return Err(S3Error::Status {
             status: 500,
             key: dst_key.to_string(),
-            body: resp_body.to_string(),
+            body: answer::short(resp_body, secrets),
         });
     }
     let has_valid_result = resp_body.contains("<CopyObjectResult")
         && (resp_body.contains("</CopyObjectResult>") || resp_body.contains("<CopyObjectResult/>"));
     if !has_valid_result {
-        let snippet: String = resp_body.chars().take(200).collect();
+        let snippet = answer::begin(resp_body, secrets);
         return Err(S3Error::Status {
             status: 500,
             key: dst_key.to_string(),
@@ -3737,11 +3744,11 @@ fn parse_copy_object_response(
     }
 }
 
-fn parse_list_v2_xml(xml: &str, prefix: &str) -> Result<(Vec<ListedObject>, Option<String>), S3Error> {
+fn parse_list_v2_xml(xml: &str, prefix: &str, secrets: &[&str]) -> Result<(Vec<ListedObject>, Option<String>), S3Error> {
     let has_complete_root = xml.contains("<ListBucketResult")
         && (xml.contains("</ListBucketResult>") || xml.contains("<ListBucketResult/>"));
     if !has_complete_root {
-        let snippet: String = xml.chars().take(200).collect();
+        let snippet = answer::begin(xml, secrets);
         return Err(S3Error::Status {
             status: 502,
             key: prefix.to_string(),
@@ -3876,7 +3883,7 @@ mod tests {
     <ETag>&quot;def456&quot;</ETag>
   </Contents>
 </ListBucketResult>"#;
-        let (items, next) = parse_list_v2_xml(xml, "app/").unwrap();
+        let (items, next) = parse_list_v2_xml(xml, "app/", &[]).unwrap();
         assert_eq!(next.as_deref(), Some("tok&1+2"));
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].key, "app/ltx/0000000000000001.ltx");
@@ -3921,7 +3928,7 @@ mod tests {
           <NextContinuationToken>should-be-ignored</NextContinuationToken>
           <Contents><Key>app/ltx/0000000000000001.ltx</Key><Size>100</Size><ETag>&quot;e1&quot;</ETag></Contents>
         </ListBucketResult>"#;
-        let (items, next) = parse_list_v2_xml(not_trunc, "app/").unwrap();
+        let (items, next) = parse_list_v2_xml(not_trunc, "app/", &[]).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(next, None);
     }
@@ -4247,24 +4254,24 @@ mod tests {
     fn parse_list_v2_fails_closed_on_html_and_copy_object_detects_200_xml_error() {
         // 1. HTML proxy/CDN 200 OK page must fail closed (never return empty Ok)
         let html = "<!doctype html><html><body>502 Bad Gateway</body></html>";
-        let err = parse_list_v2_xml(html, "app/").expect_err("HTML must not be parsed as empty list");
+        let err = parse_list_v2_xml(html, "app/", &[]).expect_err("HTML must not be parsed as empty list");
         assert!(err.is_retryable());
 
         // 2. CopyObject 200 OK with XML <Error> must return retryable server error
         let xml_err = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Error><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>"#;
-        let copy_err = parse_copy_object_response("dst/key", xml_err, None)
+        let copy_err = parse_copy_object_response("dst/key", xml_err, None, &[])
             .expect_err("200 OK XML <Error> must fail");
         assert!(copy_err.is_retryable());
 
         // 3. CopyObject 200 OK parses <ETag> from <CopyObjectResult> XML, falling back to header
         let ok_xml = r#"<CopyObjectResult><ETag>&quot;deadbeef&quot;</ETag></CopyObjectResult>"#;
         assert_eq!(
-            parse_copy_object_response("dst/key", ok_xml, Some("\"hdr\"")).unwrap(),
+            parse_copy_object_response("dst/key", ok_xml, Some("\"hdr\""), &[]).unwrap(),
             "\"deadbeef\""
         );
         assert_eq!(
-            parse_copy_object_response("dst/key", "<CopyObjectResult/>", Some("\"hdr\"")).unwrap(),
+            parse_copy_object_response("dst/key", "<CopyObjectResult/>", Some("\"hdr\""), &[]).unwrap(),
             "\"hdr\""
         );
 
@@ -4274,11 +4281,13 @@ mod tests {
 
         let mut hdrs = reqwest::header::HeaderMap::new();
         hdrs.insert("x-amz-bucket-region", "eu-west-1".parse().unwrap());
+        let creds = CredentialProvider::static_creds("k".into(), "s".into(), None).get_blocking().unwrap();
         let err301 = cfg("https://s3.us-east-1.amazonaws.com", false).status_error(
+            &creds,
             301,
             "app/ltx/0001.ltx",
             &hdrs,
-            String::new(),
+            "",
         );
         assert!(err301.to_string().contains("eu-west-1"));
     }
@@ -4331,21 +4340,21 @@ mod tests {
         }
 
         // HIGH-4: CopyObject fails closed on empty/truncated/XML-attributed-Error/missing-ETag
-        assert!(parse_copy_object_response("dst/k", "", None).unwrap_err().is_retryable());
-        assert!(parse_copy_object_response("dst/k", "<CopyObjectResult><ETag>\"e\"</ETag>", None)
+        assert!(parse_copy_object_response("dst/k", "", None, &[]).unwrap_err().is_retryable());
+        assert!(parse_copy_object_response("dst/k", "<CopyObjectResult><ETag>\"e\"</ETag>", None, &[])
             .unwrap_err()
             .is_retryable());
         assert!(parse_copy_object_response(
             "dst/k",
             r#"<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>InternalError</Code></Error>"#,
-            Some("\"hdr\"")
+            Some("\"hdr\""), &[]
         )
         .unwrap_err()
         .is_retryable());
-        assert!(parse_copy_object_response("dst/k", "<CopyObjectResult></CopyObjectResult>", None)
+        assert!(parse_copy_object_response("dst/k", "<CopyObjectResult></CopyObjectResult>", None, &[])
             .unwrap_err()
             .is_retryable());
-        assert!(parse_copy_object_response("dst/k", "<html>200 Error</html>", Some("\"hdr\""))
+        assert!(parse_copy_object_response("dst/k", "<html>200 Error</html>", Some("\"hdr\""), &[])
             .unwrap_err()
             .is_retryable());
 
@@ -4404,9 +4413,9 @@ mod tests {
 
         // MED-4: parse_list_v2_xml rejects truncated XML and IsTruncated=true without token
         let trunc_xml = "<ListBucketResult><Contents><Key>a/1.ltx</Key><Size>1</Size></Contents>";
-        assert!(parse_list_v2_xml(trunc_xml, "a/").unwrap_err().is_retryable());
+        assert!(parse_list_v2_xml(trunc_xml, "a/", &[]).unwrap_err().is_retryable());
         let no_tok_xml = "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a/1.ltx</Key><Size>1</Size></Contents></ListBucketResult>";
-        assert!(parse_list_v2_xml(no_tok_xml, "a/").unwrap_err().is_retryable());
+        assert!(parse_list_v2_xml(no_tok_xml, "a/", &[]).unwrap_err().is_retryable());
 
         // MED-4: endpoint base_path percent-encodes non-unreserved chars consistently
         let ep_enc = cfg("https://proxy.example.com/s3+store/v1", true);
@@ -5105,6 +5114,67 @@ mod tests {
         assert_eq!(client.credential_provider().refresh_count(), 2);
     }
 
+    /// Whatever is asked, and whatever comes back: S3's own error, the same with a 200, a page from a proxy that repeats what it got, and half of one.
+    #[test]
+    fn no_error_has_our_keys_in_it() {
+        use crate::answer::tests::{KEY, TOKEN, server};
+        let sent = |request: &str| request.replace("\r\n", "\n");
+        let error = move |request: &str| {
+            let signed = sent(request);
+            format!("<Error><Code>SignatureDoesNotMatch</Code><Message>m</Message><AWSAccessKeyId>{KEY}</AWSAccessKeyId><CanonicalRequest>{signed}</CanonicalRequest></Error>")
+        };
+        let page = move |request: &str| format!("<html><pre>{}</pre></html>", sent(request));
+        type Answer = Box<dyn Fn(&str) -> (u16, String) + Send>;
+        let answers: [(&str, Answer); 6] = [
+            ("an error", Box::new(move |request| (403, error(request)))),
+            ("an error with a 200", Box::new(move |request| (200, error(request)))),
+            ("half an error", Box::new(move |request| (403, error(request).replace("</Error>", "")))),
+            ("a page", Box::new(move |request| (403, page(request)))),
+            ("a page with a 200", Box::new(move |request| (200, page(request)))),
+            ("elsewhere", Box::new(move |request| (301, page(request)))),
+        ];
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for (what, answer) in answers {
+            let mut config = cfg(&server(answer), true);
+            (config.access_key, config.session_token, config.max_retries) = (KEY.into(), Some(TOKEN.into()), 0);
+            let (key, keys, body) = ("app/1", vec!["app/1".to_string(), "app/2".to_string()], || b"x".to_vec());
+            let client = BlockingS3Client::new(config.clone()).unwrap();
+            let mut errors = vec![
+                ("bucket", client.ensure_bucket().err()),
+                ("get", client.get_object(key).err()),
+                ("range", client.get_range(key, 0, 1).err()),
+                ("put", client.put_object(key, body()).err()),
+                ("put a new one", client.put_if_none_match(key, body()).err()),
+                ("copy", client.copy_object(key, "app/2").err()),
+                ("delete", client.delete_object(key).err()),
+                ("delete many", client.delete_objects(&keys).err()),
+                ("list", client.list_prefix("app/").err()),
+            ];
+            let client = S3Client::new(config).unwrap();
+            runtime.block_on(async {
+                errors.push(("async bucket", client.ensure_bucket().await.err()));
+                errors.push(("async get", client.get_object(key).await.err()));
+                errors.push(("async range", client.get_range(key, 0, 1).await.err()));
+                errors.push(("async put", client.put_object(key, body()).await.err()));
+                errors.push(("async delete", client.delete_object(key).await.err()));
+                errors.push(("async delete many", client.delete_objects(&keys).await.err()));
+                errors.push(("async list", client.list_prefix("app/").await.err()));
+            });
+            let mut refused = 0;
+            for (asked, error) in errors {
+                let Some(error) = error else { continue };
+                let text = format!("{error} {error:?}");
+                let hidden = !text.contains(KEY) && !TOKEN.split(['/', '+', '=']).any(|part| part.len() >= 8 && text.contains(part));
+                assert!(hidden, "{what}, {asked}: {text}");
+                let is_code = what.contains("error") && !what.ends_with("200");
+                assert!(!is_code || text.contains("<Code>SignatureDoesNotMatch</Code>"), "{what}, {asked}: {text}");
+                refused += 1;
+            }
+            // With a 200, a download, an upload and a DELETE are fine.
+            assert!(refused >= if what.ends_with("200") { 5 } else { 16 }, "{what}: only {refused}");
+        }
+    }
+
     #[test]
     fn md5_digest_matches_rfc1321_vectors() {
         assert_eq!(
@@ -5137,20 +5207,20 @@ mod tests {
 
         assert!(matches!(
             parse_delete_objects_response(
-                "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></DeleteResult>"
+                "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></DeleteResult>", &[]
             )
             .unwrap(),
             BatchDeleteOutcome::Complete
         ));
         assert!(matches!(
             parse_delete_objects_response(
-                "<DeleteResult><Error><Key>a.ltx</Key><Code>NoSuchKey</Code><Message>gone</Message></Error></DeleteResult>"
+                "<DeleteResult><Error><Key>a.ltx</Key><Code>NoSuchKey</Code><Message>gone</Message></Error></DeleteResult>", &[]
             )
             .unwrap(),
             BatchDeleteOutcome::Complete
         ));
         match parse_delete_objects_response(
-            "<DeleteResult><Error><Key>b.ltx</Key><Code>SlowDown</Code><Message>throttle</Message></Error></DeleteResult>",
+            "<DeleteResult><Error><Key>b.ltx</Key><Code>SlowDown</Code><Message>throttle</Message></Error></DeleteResult>", &[],
         )
         .unwrap()
         {
@@ -5158,11 +5228,11 @@ mod tests {
             BatchDeleteOutcome::Complete => panic!("expected retryable partial error"),
         }
         let err = parse_delete_objects_response(
-            "<DeleteResult><Error><Key>c.ltx</Key><Code>AccessDenied</Code><Message>denied</Message></Error></DeleteResult>",
+            "<DeleteResult><Error><Key>c.ltx</Key><Code>AccessDenied</Code><Message>denied</Message></Error></DeleteResult>", &[],
         )
         .unwrap_err();
         assert!(matches!(err, S3Error::Status { status: 403, .. }));
-        assert!(parse_delete_objects_response("<html>502</html>").is_err());
+        assert!(parse_delete_objects_response("<html>502</html>", &[]).is_err());
     }
 
     #[test]

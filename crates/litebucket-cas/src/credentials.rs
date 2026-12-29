@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::answer;
 use crate::client::S3Error;
 use crate::fork::PerProcess;
 
@@ -39,6 +40,13 @@ pub struct AwsCredentials {
     pub secret_key: String,
     pub session_token: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl AwsCredentials {
+    /// What no answer may bring back into an error. The secret key isn't sent, but it costs nothing to look for it, too.
+    pub(crate) fn sent(&self) -> [&str; 3] {
+        [&self.access_key, &self.secret_key, self.session_token.as_deref().unwrap_or_default()]
+    }
 }
 
 impl std::fmt::Debug for AwsCredentials {
@@ -613,22 +621,25 @@ fn fetch_credentials_once(
             auth_token_file,
         } => {
             let mut req = http.get(url);
-            if let Some(tok_file) = auth_token_file {
-                let raw = std::fs::read_to_string(tok_file).map_err(|e| {
+            let raw = match auth_token_file {
+                Some(tok_file) => Some(std::fs::read_to_string(tok_file).map_err(|e| {
                     S3Error::Config(format!(
                         "failed to read AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE: {e}"
                     ))
-                })?;
-                req = req.header("Authorization", raw.trim());
-            } else if let Some(tok) = auth_token {
-                req = req.header("Authorization", tok.trim());
+                })?),
+                None => auth_token.clone(),
+            };
+            let tok = raw.as_deref().map(str::trim);
+            if let Some(tok) = tok {
+                req = req.header("Authorization", tok);
             }
             let resp = req.send()?;
             let status = resp.status().as_u16();
             let body = resp.text().unwrap_or_default();
             if status != 200 {
                 return Err(S3Error::Config(format!(
-                    "ECS credential endpoint returned HTTP {status}: {body}"
+                    "ECS credential endpoint returned HTTP {status}: {}",
+                    answer::short(&body, &[tok.unwrap_or_default()])
                 )));
             }
             let parsed: EcsImdsJson = serde_json::from_str(&body).map_err(|e| {
@@ -673,7 +684,8 @@ fn fetch_credentials_once(
             let body = resp.text().unwrap_or_default();
             if status != 200 {
                 return Err(S3Error::Config(format!(
-                    "STS AssumeRoleWithWebIdentity returned HTTP {status}: {body}"
+                    "STS AssumeRoleWithWebIdentity returned HTTP {status}: {}",
+                    answer::short(&body, &[jwt])
                 )));
             }
             parse_sts_web_identity_xml(&body)
@@ -727,7 +739,8 @@ fn fetch_credentials_once(
             let creds_body = creds_resp.text().unwrap_or_default();
             if creds_status != 200 {
                 return Err(S3Error::Config(format!(
-                    "EC2 IMDSv2 credentials endpoint returned HTTP {creds_status}: {creds_body}"
+                    "EC2 IMDSv2 credentials endpoint returned HTTP {creds_status}: {}",
+                    answer::short(&creds_body, &[imds_token])
                 )));
             }
             let parsed: EcsImdsJson = serde_json::from_str(&creds_body).map_err(|e| {
@@ -1070,6 +1083,41 @@ mod tests {
         let creds = provider.get_blocking().unwrap();
         assert_eq!(creds.access_key, "ASIA_IMDS_1");
         assert_eq!(creds.session_token.as_deref(), Some("TOK_IMDS_1"));
+    }
+
+    /// An endpoint for keys, or a proxy before it, can repeat what it got.
+    #[test]
+    fn no_error_has_the_token_for_the_keys_in_it() {
+        const TOKEN: &str = "made-up/TOKENforTHEkeys";
+        let base = spawn_http_mock(|line, request| match line {
+            line if line.starts_with("PUT ") => (200, TOKEN.into()),
+            line if line.ends_with("security-credentials/ HTTP/1.1") => (200, "role".into()),
+            _ => (403, format!("<html><pre>{request}</pre></html>")),
+        });
+        let file = std::env::temp_dir().join(format!("litebucket-token-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&file, TOKEN).unwrap();
+        let of_a_container = |auth_token: Option<&str>, auth_token_file| DynamicCredentialSource::EcsContainer {
+            url: format!("{base}/keys"),
+            auth_token: auth_token.map(str::to_string),
+            auth_token_file,
+        };
+        for source in [
+            of_a_container(Some(TOKEN), None),
+            of_a_container(None, Some(file.clone())),
+            DynamicCredentialSource::ImdsV2 { base_url: base.clone() },
+            DynamicCredentialSource::WebIdentity {
+                role_arn: "arn:aws:iam::1:role/x".into(),
+                token_file: file.clone(),
+                role_session_name: "s".into(),
+                sts_endpoint: base.clone(),
+                region: "us-east-1".into(),
+            },
+        ] {
+            let error = fetch_credentials_once(&reqwest::blocking::Client::new(), &source).unwrap_err().to_string();
+            assert!(error.contains("HTTP 403") && error.contains("<html>"), "{error}");
+            assert!(!error.contains("TOKENforTHEkeys"), "{error}");
+        }
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

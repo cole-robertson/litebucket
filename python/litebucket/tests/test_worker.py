@@ -12,7 +12,9 @@ import tempfile
 import textwrap
 import time
 import unittest
+import threading
 import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
@@ -93,6 +95,60 @@ class TestWorker(unittest.TestCase):
         local.close()
         cloud.close()
         return found
+
+    def test_no_key_of_ours_gets_into_a_log_or_an_error(self) -> None:
+        """With a wrong key, S3 sends back whose it was and the whole text that was signed, and the session token is in there."""
+        key, token = "AKIAMADEUPKEYID", "FwoGZXIvYXdzEBYaDMADEUPmadeupTOKENmadeUPmade"
+
+        class Refuses(BaseHTTPRequestHandler):
+            def answer(self) -> None:
+                self.rfile.read(int(self.headers.get("content-length") or 0))
+                body = (
+                    f"<Error><Code>SignatureDoesNotMatch</Code><Message>S3 says no.</Message><AWSAccessKeyId>{key}</AWSAccessKeyId>"
+                    f"<Token-0>{token}</Token-0><CanonicalRequest>{self.headers}</CanonicalRequest></Error>"
+                ).encode()
+                self.send_response(403)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(b"" if self.command == "HEAD" else body)
+
+            do_GET = do_PUT = do_POST = do_HEAD = do_DELETE = answer
+
+            def log_message(self, *_: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Refuses)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        code = HEAD + textwrap.dedent("""
+            wait_for(lambda status: status["last_error"])
+            print("the backup:", rep.status()["last_error"])
+            gone = litebucket.start_replicator({"dbs": [{"path": db + "-gone", "prefix": "gone"}]})
+            rep.stop()
+            rep = gone
+            wait_for(lambda status: status["last_error"])
+            print("the restore:", rep.status()["last_error"])
+            try:
+                litebucket.open_database("cloud").execute("CREATE TABLE t (id)")
+            except sqlite3.OperationalError as error:
+                print("the app:", error, litebucket.last_error())
+            try:
+                litebucket.prefix_exists("cloud")
+            except RuntimeError as error:
+                print("the exception:", repr(error))
+        """)
+        env = os.environ | {
+            "AWS_ENDPOINT_URL": f"http://127.0.0.1:{server.server_address[1]}", "AWS_ACCESS_KEY_ID": key, "AWS_SESSION_TOKEN": token,
+            "LITEBUCKET_WORKER_PATH": str(self.worker),
+        }
+        args = [sys.executable, "-c", code, str(PKG_ROOT), str(self.db), self.prefix]
+        text = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env).stdout
+        for who in ("the backup:", "the restore:", "the app:", "the exception:"):
+            [line] = [line for line in text.splitlines() if line.startswith(who)]
+            self.assertIn("<Code>SignatureDoesNotMatch</Code><Message>S3 says no.</Message>", line)
+        for ours in (key, token, "x-amz-", "CanonicalRequest"):
+            self.assertNotIn(ours, text)
 
     def test_it_uploads_the_last_commit_of_a_killed_app_and_ends(self) -> None:
         app = self.app("""
