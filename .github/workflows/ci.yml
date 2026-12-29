@@ -406,7 +406,8 @@ jobs:
         working-directory: ruby/litebucket
         env:
           LITEBUCKET_EXT_PATH: ${{ github.workspace }}/target/release/liblitebucket.so
-        run: scripts/test-with-rails.sh 'github: "rails/rails", branch: "main"'
+        run: |
+          scripts/test-with-rails.sh 'github: "rails/rails", branch: "main"'
       - name: Start RustFS S3 container
         run: |
           docker run -d --name ci-rustfs -p 127.0.0.1:8989:9000 \
