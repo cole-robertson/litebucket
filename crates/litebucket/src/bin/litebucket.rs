@@ -156,13 +156,22 @@ ENVIRONMENT (ONLY required for S3/R2 cloud commands — local branching needs ZE
 }
 
 fn main() -> ExitCode {
+    let mut threads = tokio::runtime::Builder::new_multi_thread();
     if std::env::args_os().nth(1).is_some_and(|command| command == "replicate") {
         litebucket_vfs::malloc::keep_little();
+        // Each pass runs in a thread that Tokio would give back after 10 s without work. If the system refuses a new one then, Tokio panics. Other commands can need hundreds
+        // for a moment, and give them back.
+        threads.thread_keep_alive(Duration::from_secs(365 * 24 * 3600));
     }
-    with_threads()
+    match threads.enable_all().build() {
+        Ok(threads) => threads.block_on(with_threads()),
+        Err(e) => {
+            eprintln!("error: litebucket can't start: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
-#[tokio::main]
 async fn with_threads() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

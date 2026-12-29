@@ -195,7 +195,11 @@ pub(crate) fn start_replicator(config: &str) -> Result<i64, String> {
     replicator.heard(status);
     let replicator = Arc::new(Mutex::new(replicator));
     replicators().insert(id, Arc::clone(&replicator));
-    std::thread::spawn(move || keep_alive(&replicator, process));
+    if let Err(e) = std::thread::Builder::new().spawn(move || keep_alive(&replicator, process)) {
+        // Nobody would start it again. Without its pipe, the worker ends.
+        replicators().remove(&id);
+        return Err(format!("the system gives no thread for the replicator: {e}"));
+    }
     Ok(id)
 }
 

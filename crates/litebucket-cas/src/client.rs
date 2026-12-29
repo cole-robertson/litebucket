@@ -15,6 +15,7 @@ use crate::credentials::{
 };
 use crate::fork::{MadeIn, PerProcess};
 use crate::sigv4::{sign_request, uri_encode};
+use crate::threads::{Names, beside};
 
 #[derive(Clone)]
 pub struct S3Config {
@@ -1182,6 +1183,7 @@ impl S3Client {
     ) -> Result<Self, S3Error> {
         config.validate()?;
         let http = reqwest::Client::builder()
+            .dns_resolver(Arc::new(Names))
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(64)
             .pool_idle_timeout(Duration::from_secs(20))
@@ -2203,6 +2205,7 @@ fn shared_blocking_http_client(
     // `pool_idle_timeout` to detect dead NAT/CDN connections quickly.
     let build = move || {
         reqwest::blocking::Client::builder()
+            .dns_resolver(Arc::new(Names))
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(64)
             .pool_idle_timeout(Duration::from_secs(20))
@@ -2216,7 +2219,9 @@ fn shared_blocking_http_client(
             .build()
     };
     let client = if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::spawn(build)
+        std::thread::Builder::new()
+            .spawn(build)
+            .map_err(|e| S3Error::Config(format!("the system gives no thread for the HTTP client: {e}")))?
             .join()
             .map_err(|_| S3Error::Config("blocking HTTP client builder thread panicked".into()))??
     } else {
@@ -2994,7 +2999,7 @@ impl BlockingS3Client {
             for _ in 0..workers {
                 let next_idx = &next_idx;
                 let first_err = &first_err;
-                s.spawn(move || loop {
+                beside(s, move || loop {
                     if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                         break;
                     }
