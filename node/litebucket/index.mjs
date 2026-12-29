@@ -806,6 +806,7 @@ export class LocalBranchRepo {
       conflictOverrides = null,
       validateSql = null,
       dryRun = false,
+      noCopy = false,
     } = {}
   ) {
     return localOp({
@@ -817,6 +818,7 @@ export class LocalBranchRepo {
       conflict_overrides: conflictOverrides,
       validate_sql: validateSql,
       dry_run: dryRun,
+      no_copy: noCopy,
     });
   }
 

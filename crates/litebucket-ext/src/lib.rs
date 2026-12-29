@@ -2177,9 +2177,12 @@ unsafe fn local_op_here(req_json: *const c_char, out_buf: *mut c_char, out_cap: 
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| "missing 'id'".to_string())?;
                     let opts = parse_logical_merge_opts_json(&req)?;
-                    let rep = repo
-                        .apply_changeset(id, &opts)
-                        .map_err(|e| e.to_string())?;
+                    let rep = if req.get("no_copy").and_then(|v| v.as_bool()) == Some(true) {
+                        repo.apply_changeset_without_copy(id, &opts)
+                    } else {
+                        repo.apply_changeset(id, &opts)
+                    }
+                    .map_err(|e| e.to_string())?;
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "verify" => {

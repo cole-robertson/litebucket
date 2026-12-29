@@ -81,6 +81,14 @@ test('every changing local operation runs once', (t) => {
   assert.equal(reverted.conflicts.length, ROWS);
 });
 
+test('apply without a copy', (t) => {
+  const repo = conflictingRepo(t);
+  repo.branch('c');
+  update(repo, 'c', 'new');
+  const applied = repo.applyChangeset(repo.createChangeset('c').id, { noCopy: true });
+  assert.deepEqual([applied.applied, applied.rows_updated, applied.new_target_rev_id], [true, ROWS, null]);
+});
+
 test('recoverSelective runs once', (t) => {
   const file = tempDb(t);
   const tables = Array.from({ length: 120 }, (_, i) => `recovered_table_with_a_long_name_${i}`);

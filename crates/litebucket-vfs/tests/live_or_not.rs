@@ -598,3 +598,39 @@ fn a_deleted_target_needs_no_question() {
     app.repo.shred_branch("staging").unwrap();
     assert_eq!(app.says(&id), says("open", "catalog"));
 }
+
+/// `--no-copy`: the change goes live as always, only the copy after it is missing. It can still be taken back alone.
+#[test]
+fn without_a_copy_the_change_is_live_and_can_be_taken_back() {
+    for mode in [ChangesetApplyMode::Exact, ChangesetApplyMode::Reconcile] {
+        let app = App::new();
+        let id = app.changeset(mode);
+        let copies = || std::fs::read_dir(app.dir.0.join(".litebucket/app.sqlite3/revisions")).unwrap().count();
+        let before = (copies(), app.repo.log(Some("main"), 100).unwrap().len());
+        let apply = || app.repo.apply_changeset_without_copy(&id, &app.repo.bound_options(&id, false).unwrap());
+
+        let report = apply().unwrap();
+        assert_eq!((report.mode.as_str(), report.applied, report.rows_updated, report.new_target_rev_id), ("three_way", true, 1, None));
+        assert_eq!((copies(), app.repo.log(Some("main"), 100).unwrap().len()), before);
+        assert_eq!((app.stock(), app.in_catalog(&id)), (5, "applied".into()));
+        assert!(apply().unwrap_err().to_string().contains("already applied"));
+
+        // Stopped before the catalog heard of it.
+        app.catalog_forgets(&id, "applying");
+        assert_eq!(app.repo.inspect_changeset(&id).unwrap().status, "applied");
+        let again = apply().unwrap();
+        assert_eq!((again.mode.as_str(), again.new_target_rev_id, app.stock()), ("idempotent_recovered", None, 5));
+
+        // Somebody has changed another row since.
+        exec(&app.db, "UPDATE items SET stock = 99 WHERE id = 2");
+        let rec = app.repo.inspect_changeset(&id).unwrap();
+        assert!(app.repo.revert_revisions(&rec.base_rev_id, &rec.source_rev_id, "main", &LogicalMergeOptions::default()).unwrap().applied);
+        let other: i64 = Connection::open(&app.db).unwrap().query_row("SELECT stock FROM items WHERE id = 2", [], |r| r.get(0)).unwrap();
+        assert_eq!((app.stock(), other), (10, 99));
+    }
+
+    // Only if somebody asks for it.
+    let app = App::new();
+    let id = app.changeset(ChangesetApplyMode::Exact);
+    assert!(app.repo.apply_changeset_bound(&id, false).unwrap().new_target_rev_id.is_some());
+}

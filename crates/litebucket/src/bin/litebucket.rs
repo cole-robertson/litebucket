@@ -62,6 +62,9 @@ LOCAL NATIVE BRANCHING (zero S3 credentials, zero sidecars — works on any .sql
   litebucket pr list     <app.sqlite3> [--status open|merged|closed]
   litebucket pr merge    <app.sqlite3> --id <N> [--granularity column|row] [--on-conflict ...] [--resolve ...] [--dry-run]
   litebucket changeset   <create|list|inspect|validate|invert|apply> <app.sqlite3> ...
+  litebucket changeset apply <app.sqlite3> --id <cs-id> [--bound] [--no-copy] [--validate-sql "<SQL>"]... [--dry-run]
+                                       --no-copy stores no copy of the database after the change. That's much faster, but nobody can go back
+                                       to the moment right after it. `revert` can still take back the change itself.
   litebucket recover     <app.sqlite3> --from-rev <rev_id> [--to main] [--table <name>]... [--include-modified] [--no-fk-deps] [--validate-sql "<SQL>"]...
   litebucket revert      <app.sqlite3> --from-rev <rev_id> --to-rev <rev_id> [--to main] [--on-conflict ...] [--dry-run]
   litebucket verify      <app.sqlite3> [--target main|<rev_id>]
@@ -598,15 +601,15 @@ fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                     "--validate-sql",
                 ],
             )
-            .ok_or("usage: litebucket changeset apply <app.sqlite3> --id <cs-id> [--bound] [--validate-sql ...] [--dry-run]")?;
+            .ok_or("usage: litebucket changeset apply <app.sqlite3> --id <cs-id> [--bound] [--no-copy] [--validate-sql ...] [--dry-run]")?;
             let id = flag_val(rest, "--id").ok_or("missing --id <cs-id>")?;
             let use_bound = rest.iter().any(|a| a == "--bound");
             let dry_run = rest.iter().any(|a| a == "--dry-run");
             let repo = LocalBranchRepo::open(&db_path)?;
-            let rep = if use_bound {
-                repo.apply_changeset_bound(&id, dry_run)?
+            let opts = if use_bound { repo.bound_options(&id, dry_run)? } else { parse_merge_options(rest)? };
+            let rep = if rest.iter().any(|a| a == "--no-copy") {
+                repo.apply_changeset_without_copy(&id, &opts)?
             } else {
-                let opts = parse_merge_options(rest)?;
                 repo.apply_changeset(&id, &opts)?
             };
             println!("{}", serde_json::to_string_pretty(&rep)?);

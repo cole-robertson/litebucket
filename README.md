@@ -231,6 +231,18 @@ It waits up to 2 seconds for an answer. `changeset list` and `pr list` do the sa
 2. Write something in any case, also if there's no such table. `PRAGMA user_version = 7` is enough, with the number that it has already.
 3. `COMMIT`. Only now a "no" is final: without a write, a commit that was killed can still go live after a restart.
 
+### `changeset apply` without the copy
+
+`changeset apply --no-copy` leaves out the copy that `apply` writes once the change is live. In Ruby and Python that's `no_copy`, in Node `noCopy`. The change itself is as safe as with it.
+
+- **You give up the way back to the moment right after the change.** `new_target_rev_id` is `null`, `log` doesn't have that moment, and `diff` and `restore --rev` can't use it. `restore --expect-head` doesn't notice that something was applied.
+- **`revert` can still take back the change itself,** with the changeset's own two revisions. `changeset inspect` names them. They are there until the branch is deleted and `gc-branches` has run, with or without `--no-copy`.
+- **If `apply` is killed in the middle,** the change is live completely or not at all, and `changeset inspect` says which, as without the option.
+
+```bash
+litebucket revert ./app.sqlite3 --from-rev <base_rev_id> --to-rev <source_rev_id>
+```
+
 ### Merging into a database with triggers
 
 `merge`, `changeset apply`, `revert` and `recover` write exactly the rows that the branch changed. **Triggers on the target can refuse a row, but they write nothing**, and `ON DELETE CASCADE` deletes nothing: what they did on the branch is already in its rows.
