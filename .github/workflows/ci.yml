@@ -106,6 +106,7 @@ jobs:
           --test missing_branch_file
           --test multiprocess_os_chaos
           --test names_with_double_slashes
+          --test nothing_has_changed
           --test one_file_one_name
           --test one_version
           --test only_its_own_files
@@ -219,7 +220,7 @@ jobs:
       - name: Local branches
         env:
           LITEBUCKET_TEST_ONE_FILE: "1"
-        run: cargo test -p litebucket-vfs --test local_branch_force
+        run: cargo test -p litebucket-vfs --test local_branch_force --test nothing_has_changed
 
   test-node-sqlite:
     name: Node.js 24 (node:sqlite) Dual-Load VFS & WAL Replicator
