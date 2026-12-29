@@ -178,7 +178,6 @@ fn behind_a_shell_the_app_ends_first_and_nothing_is_lost() {
     }
 }
 
-/// The images of php-fpm and nginx stop with SIGQUIT.
 /// Its own log goes to stderr, and somebody else has filled that, who writes to the same pipe. Its line about SIGTERM comes before everything that it does then.
 #[test]
 fn it_ends_and_saves_everything_even_if_nobody_reads_stderr() {
@@ -199,6 +198,28 @@ fn it_ends_and_saves_everything_even_if_nobody_reads_stderr() {
     fills.join().unwrap();
 }
 
+/// The same if it can't even begin.
+#[test]
+fn an_error_ends_it_even_if_nobody_reads_stderr() {
+    let (from, mut to) = std::io::pipe().unwrap();
+    let stderr = to.try_clone().unwrap();
+    let fills = std::thread::spawn(move || _ = to.write_all(&vec![b'x'; 1 << 20]));
+    std::thread::sleep(Duration::from_millis(500));
+    let mut replicate = Command::new(env!("CARGO_BIN_EXE_litebucket")).args(["replicate", "--interval-ms", "often"]).stderr(stderr).spawn().unwrap();
+    let began = Instant::now();
+    let status = loop {
+        match replicate.try_wait().unwrap() {
+            None if began.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(20)),
+            status => break status,
+        }
+    };
+    let _ = replicate.kill();
+    assert_eq!(status.and_then(|status| status.code()), Some(1), "it doesn't end");
+    drop(from);
+    fills.join().unwrap();
+}
+
+/// The images of php-fpm and nginx stop with SIGQUIT.
 #[test]
 fn sigquit_reaches_the_app_as_sigquit_and_nothing_is_lost() {
     for how in ["export QUIT=1; exec $APP", "export QUIT=1; $APP; true"] {

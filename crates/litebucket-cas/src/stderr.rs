@@ -2,7 +2,7 @@
 //!
 //! `poll` can say that there is room, and the `write` right after it waits for good, if nobody reads: another thread of the app has taken the room, or, on a Mac, `poll`
 //! counts room that a small pipe would only get later. Whoever says a line may hold a database's lock, or end the process. So one thread of ours writes them all, and nobody
-//! waits for it for long.
+//! waits for it for long. If the app takes another stderr while a line is stuck inside of `write`, the lines after it are left out until that `write` ends.
 
 use std::io::Write;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -35,10 +35,10 @@ pub fn say(line: &str, until: Instant) -> bool {
 }
 
 /// Doesn't wait at all: the line is out a moment later, or once somebody reads. Lines come out in the order in which they were said. `false`: left out, because too many wait
-/// already, or one is stuck.
+/// already, one is stuck, or nobody has the other end.
 pub fn say_soon(line: &str) -> bool {
     let out = Out::of_this_process();
-    if out.has_no_room_and_counts() {
+    if out.has_no_room_and_counts() || has_room(Duration::ZERO) == Some(false) {
         return false;
     }
     match out.adds(format!("[litebucket] {line}\n").into_bytes(), false, false) {
@@ -59,6 +59,12 @@ impl Write for Log {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Waits until all lines are out, for a second at most, and not for one that is stuck: the end of the process has its own second for that.
+pub fn wait_for_the_lines() {
+    let out = Out::of_this_process();
+    let _ = out.changed.wait_timeout_while(out.lock(), GOES_OUT_WITHIN, |lines| lines.has_some() && !lines.is_stuck());
 }
 
 /// At the end of a process: waits until all lines are out. If one is stuck, it gets a second for that, and only once, however often this is called.

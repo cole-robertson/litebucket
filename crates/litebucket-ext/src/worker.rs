@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use litebucket_cas::fork::PerProcess;
+use litebucket_cas::stderr::say_soon;
 use litebucket_vfs::OverlayOptions;
 use serde_json::{Value, json};
 
@@ -105,11 +106,6 @@ impl Worker {
         self.late = answer == Err(RecvTimeoutError::Timeout);
         serde_json::from_str(&answer?).map_err(|_| RecvTimeoutError::Disconnected)
     }
-}
-
-/// A closed stderr must not end the thread that keeps the worker alive.
-fn log(line: &str) {
-    let _ = writeln!(std::io::stderr(), "[litebucket] {line}");
 }
 
 fn how_it_ended(process: &mut Child) -> String {
@@ -223,7 +219,7 @@ fn keep_alive(replicator: &Mutex<Replicator>, mut process: Child) {
             replicator.status["total_errors"] = errors.into();
             replicator.counted = replicator.status.clone();
         }
-        log(&format!("litebucket-worker {ended}. Starting it again"));
+        say_soon(&format!("litebucket-worker {ended}. Starting it again"));
         process = loop {
             std::thread::sleep(pause);
             pause = (pause * 2).min(LONGEST_PAUSE);
@@ -237,7 +233,7 @@ fn keep_alive(replicator: &Mutex<Replicator>, mut process: Child) {
                     replicator.heard(status);
                     break process;
                 }
-                Err(e) => log(&format!("NOTHING IS BACKED UP: {e}")),
+                Err(e) => _ = say_soon(&format!("NOTHING IS BACKED UP: {e}")),
             }
         };
     }

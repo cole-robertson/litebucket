@@ -15559,6 +15559,7 @@ pub fn begin_shutdown_drain() -> usize {
             let _ = update_manifest_hotlist_unlocked(&arc);
         }
     }
+    litebucket_cas::stderr::wait_for_the_lines(); // some apps end without `atexit` right after this
     flushed
 }
 

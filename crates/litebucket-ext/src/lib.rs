@@ -4,6 +4,7 @@ use std::sync::{Mutex, Once};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use litebucket_cas::fork::{PerProcess, call_once};
+use litebucket_cas::stderr::{Log, say_soon};
 
 mod endpoints;
 mod worker;
@@ -924,7 +925,7 @@ unsafe fn replicate_start_here(
                                 let msg = format!(
                                     "auto-restore {prefix}: invalid tenant_key_id {tid:?}: {e}"
                                 );
-                                let _ = writeln!(std::io::stderr(), "[litebucket-replicate] {msg}");
+                                let _ = Log.write_all(format!("[litebucket-replicate] {msg}\n").as_bytes());
                                 drop(_volume_lock);
                                 let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
                                 st.total_errors += 1;
@@ -965,7 +966,7 @@ unsafe fn replicate_start_here(
                                         let msg = format!(
                                             "auto-restore {prefix} ensure_bucket failed: {be}"
                                         );
-                                        let _ = writeln!(std::io::stderr(), "[litebucket-replicate] {msg}");
+                                        let _ = Log.write_all(format!("[litebucket-replicate] {msg}\n").as_bytes());
                                         drop(_volume_lock);
                                         let mut st =
                                             status_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -980,7 +981,7 @@ unsafe fn replicate_start_here(
                                 }
                                 Err(e) => {
                                     let msg = format!("auto-restore {prefix} failed: {e}");
-                                    let _ = writeln!(std::io::stderr(), "[litebucket-replicate] {msg}");
+                                    let _ = Log.write_all(format!("[litebucket-replicate] {msg}\n").as_bytes());
                                     drop(_volume_lock);
                                     let mut st =
                                         status_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -1001,7 +1002,7 @@ unsafe fn replicate_start_here(
                             if let Err(be) = store.ensure_bucket() {
                                 let msg =
                                     format!("auto-restore {prefix} ensure_bucket failed: {be}");
-                                let _ = writeln!(std::io::stderr(), "[litebucket-replicate] {msg}");
+                                let _ = Log.write_all(format!("[litebucket-replicate] {msg}\n").as_bytes());
                                 drop(_volume_lock);
                                 let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
                                 st.total_errors += 1;
@@ -1016,7 +1017,7 @@ unsafe fn replicate_start_here(
                         }
                         Err(e) => {
                             let msg = format!("auto-restore {prefix} S3 list failed: {e}");
-                            let _ = writeln!(std::io::stderr(), "[litebucket-replicate] {msg}");
+                            let _ = Log.write_all(format!("[litebucket-replicate] {msg}\n").as_bytes());
                             drop(_volume_lock);
                             let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
                             st.total_errors += 1;
@@ -1040,14 +1041,13 @@ unsafe fn replicate_start_here(
                 let snap = pool.snapshot();
                 *answers.lock().unwrap_or_else(|e| e.into_inner()) = pool.status();
                 let mut last_err = None;
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
                 for out in outcomes {
                     if let Err((pfx, e)) = out {
                         let line = format!("{pfx}: {e}");
                         let is_refusal = litebucket_vfs::vfs::Refusals::is_one(&line);
                         // The others go on, also if nobody reads stderr.
                         if is_refusal && refusals.is_due(pfx, &line, std::time::Instant::now()) {
-                            litebucket_vfs::vfs::say_on_stderr(&line, until);
+                            say_soon(&line);
                         }
                         // This line has said it. If another one fails as well, only the status names that.
                         if !is_refusal || last_err.is_none() {
@@ -1058,12 +1058,10 @@ unsafe fn replicate_start_here(
                 // The app may never ask for the status. Again each minute, as nothing changes by itself.
                 let (at, fenced) = (&told.0, &snap.fenced_prefixes);
                 if !fenced.is_empty() && (told.1 != *fenced || at.elapsed().as_secs() >= 60) {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[litebucket] NOTHING IS BACKED UP ANY MORE for {}: another replicator has \
-                         written to this backup. Once no other one is running, restart this app",
+                    say_soon(&format!(
+                        "NOTHING IS BACKED UP ANY MORE for {}: another replicator has written to this backup. Once no other one is running, restart this app",
                         fenced.join(", ")
-                    );
+                    ));
                     told = (std::time::Instant::now(), fenced.clone());
                 }
                 let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
