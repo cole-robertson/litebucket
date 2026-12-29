@@ -51,6 +51,8 @@ db.exec('PRAGMA busy_timeout = 5000'); // wait while another process hands the l
 
 **If a write to a full-text table (FTS5) says `disk I/O error`, the connection's next write can damage the full-text index,** unless your SQLite is 3.55.0 or newer. So close the connection, and then open a new one. The old one must not write any more, also not later from a pool. Up to v0.8.3, that can happen after every such error. In newer versions, only **while another query is still open on the same connection,** after a full disk, and in a database with pages below 4,096 bytes (`PRAGMA page_size`). But the error looks the same in all of them. A damaged index has empty ranks, and later each `DELETE` and `UPDATE` in that table says `database disk image is malformed`. For a table `docs`, `INSERT INTO docs(docs, rank) VALUES ('integrity-check', 1)` finds it, and `INSERT INTO docs(docs) VALUES ('rebuild')` repairs it.
 
+**Read all rows before you write to a full-text table,** with `statement.all()`, if your SQLite is older than 3.55.0 (`SELECT sqlite_version()`). In `for (const row of statement.iterate())`, the query stays open until its last row. If a write inside such a loop fails because of the bucket, it can damage the index: with SQLite 3.54.1, that happened after 16 of 86 such failures in our test, and after none if all rows were read first. How to find and repair that is in the paragraph above. **Up to v0.8.3, reading them first doesn't help.** There, only a new connection after the error does.
+
 ## `disk I/O error` after a `COMMIT`
 
 This is about the bucket, not your disk: it didn't answer, or it said no. SQLite has no text of its own for that. `lastError()` says more.
