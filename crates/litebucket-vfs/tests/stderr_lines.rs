@@ -765,6 +765,23 @@ enum Pipe {
     HasNoReader,
 }
 
+/// What the threads of a process that hangs are waiting for. Afterwards, nobody can find it out any more.
+fn stacks(pid: libc::pid_t) -> String {
+    let says = |program: &str, args: &[&str]| {
+        let said = Command::new(program).args(args).stdin(Stdio::null()).output();
+        said.map(|said| String::from_utf8_lossy(&said.stdout).into_owned()).unwrap_or_else(|e| format!("{program}: {e}\n"))
+    };
+    if cfg!(target_vendor = "apple") {
+        return says("sample", &[&pid.to_string(), "1", "-file", "/dev/stdout"]);
+    }
+    let mut text = String::new();
+    for thread in std::fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
+        let [name, waits_in, call] = ["comm", "wchan", "syscall"].map(|file| std::fs::read_to_string(thread.path().join(file)).unwrap_or_default());
+        text += &format!("{} waits in {}, system call {}\n", name.trim(), waits_in.trim(), call.trim());
+    }
+    text + &says("gdb", &["-p", &pid.to_string(), "-batch", "-ex", "thread apply all bt"])
+}
+
 struct Process {
     child: Child,
     gone: Arc<AtomicBool>,
@@ -793,6 +810,7 @@ impl Process {
             move || {
                 std::thread::sleep(Duration::from_secs(120));
                 if !gone.load(SeqCst) {
+                    eprintln!("the process hangs, and this is what its threads do:\n{}", stacks(pid));
                     unsafe { libc::kill(pid, libc::SIGKILL) };
                 }
             }
