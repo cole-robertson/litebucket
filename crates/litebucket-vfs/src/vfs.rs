@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -10604,6 +10604,27 @@ fn report_inherited_handle() {
     }
 }
 
+/// SQLite only says "unable to open database file", and that sounds as if the database were gone. Every five minutes at most for the same kind of
+/// error: during an outage, an app can try it with each request and for a thousand customers.
+#[cold]
+fn say_why_nothing_opens(path: &str, why: &VfsError) {
+    static SAID: PerProcess<Mutex<HashMap<String, Instant>>> = PerProcess::new();
+    let kind = match why {
+        VfsError::S3(S3Error::Status { status, .. }) => status.to_string(),
+        VfsError::S3(error) => format!("{:?}", std::mem::discriminant(error)),
+        error => format!("{:?}", std::mem::discriminant(error)),
+    };
+    let (why, now) = (why.to_string(), Instant::now());
+    let mut said = SAID.get_or_init(Mutex::default).lock();
+    if said.get(&kind).is_some_and(|last| now - *last < Duration::from_secs(300)) || has_its_own_line(&why) {
+        return;
+    }
+    said.insert(kind, now);
+    drop(said);
+    let line = format!("'{}' can't be opened: {}. SQLite only says \"unable to open database file\" about this", path.trim_matches('/'), in_short(&why));
+    say_on_stderr(&line, now + STDERR_WAIT);
+}
+
 /// `litebucket run` sets it for its app, and relies on it.
 fn lease_is_asked_for() -> bool {
     env_non_empty("LITEBUCKET_WRITE_LEASE").is_some_and(|v| is_truthy_flag(&v))
@@ -19367,12 +19388,17 @@ where
     }
 }
 
+static SAID_ONCE: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
+
 /// To stderr, once for each database. The line begins with its prefix.
 fn say_line_once(bucket: &str, line: &str) {
-    static SAID: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
-    if SAID.get_or_init(Mutex::default).lock().insert(format!("{bucket}/{line}")) {
+    if SAID_ONCE.get_or_init(Mutex::default).lock().insert(format!("{bucket}/{line}")) {
         say_on_stderr(line, Instant::now() + STDERR_WAIT);
     }
+}
+
+fn has_its_own_line(error: &str) -> bool {
+    SAID_ONCE.get_or_init(Mutex::default).lock().iter().any(|said| said.split_once('/').is_some_and(|(_, line)| error.ends_with(line)))
 }
 
 /// The first connection to a database in a process decides about the lease, also for all others that share its state.
@@ -20400,9 +20426,7 @@ unsafe extern "C" fn vfs_open(
                 Err(e) => {
                     set_last_vfs_error(format!("open '{path}' failed: {e}"));
                     warn!(path = %path, error = %e, "s3ltx dynamic URI open failed");
-                    if std::env::var_os("LITEBUCKET_DEBUG").is_some() {
-                        let _ = writeln!(std::io::stderr(), "[s3ltx] dynamic URI open failed for '{path}': {e}");
-                    }
+                    say_why_nothing_opens(&path, &e);
                     return ffi::SQLITE_CANTOPEN;
                 }
             }
@@ -27809,6 +27833,32 @@ mod tests {
         assert_eq!(faulty.ltx_puts.load(Ordering::SeqCst), COMMIT_PUT_MAX_ATTEMPTS as usize);
         faulty.arm(0, 0);
         assert_eq!(durable_count(inner, prefix), 0);
+    }
+
+    /// During an outage, an app can try it with each request, for each of its customers.
+    #[test]
+    fn why_nothing_opens_is_said_once_for_each_kind_of_error() {
+        let said = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let hears = std::rc::Rc::clone(&said);
+        WHILE_SAYING.set(Some(Box::new(move |line| hears.borrow_mut().push(line.to_string()))));
+        // No other test in this process has these.
+        for status in [597, 598, 597] {
+            for customer in 0..1_000 {
+                let key = format!("tenants/{customer}/manifest.json");
+                say_why_nothing_opens(&format!("/tenants/{customer}"), &VfsError::S3(S3Error::Status { status, key, body: format!("request {customer}") }));
+            }
+        }
+        // It has said why itself.
+        say_line_once("bucket", "another key than the one that is set here");
+        say_why_nothing_opens("shop", &VfsError::S3(S3Error::Config("another key than the one that is set here".into())));
+        WHILE_SAYING.set(None);
+        let line = |status| {
+            format!(
+                "'tenants/0' can't be opened: s3 error: s3 status {status} on tenants/0/manifest.json: request 0. SQLite only says \"unable to open \
+                 database file\" about this"
+            )
+        };
+        assert_eq!(*said.borrow(), [line(597), line(598), "another key than the one that is set here".to_string()]);
     }
 
     #[test]

@@ -169,13 +169,15 @@ fn extract_host_and_scheme(url: &str) -> Result<(&str, String), S3Error> {
         ("http", r)
     } else {
         return Err(S3Error::Config(format!(
-            "credential URL must start with http:// or https://, got {url:?}"
+            "credential URL must start with http:// or https://, got {:?}",
+            answer::address(url)
         )));
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return Err(S3Error::Config(format!(
-            "invalid authority in credential URL {url:?}"
+            "invalid authority in credential URL {:?}",
+            answer::address(url)
         )));
     }
     let host = if let Some(after_open) = authority.strip_prefix('[') {
@@ -193,7 +195,8 @@ fn extract_host_and_scheme(url: &str) -> Result<(&str, String), S3Error> {
     };
     if host.is_empty() {
         return Err(S3Error::Config(format!(
-            "missing host in credential URL {url:?}"
+            "missing host in credential URL {:?}",
+            answer::address(url)
         )));
     }
     Ok((scheme, host))
@@ -643,7 +646,7 @@ fn fetch_credentials_once(
                 )));
             }
             let parsed: EcsImdsJson = serde_json::from_str(&body).map_err(|e| {
-                S3Error::Config(format!("invalid JSON from ECS credential endpoint: {e}"))
+                S3Error::Config(format!("invalid JSON from ECS credential endpoint: {}", answer::json(&e)))
             })?;
             build_checked_creds(
                 parsed.access_key_id,
@@ -744,7 +747,7 @@ fn fetch_credentials_once(
                 )));
             }
             let parsed: EcsImdsJson = serde_json::from_str(&creds_body).map_err(|e| {
-                S3Error::Config(format!("invalid JSON from EC2 IMDSv2 credentials: {e}"))
+                S3Error::Config(format!("invalid JSON from EC2 IMDSv2 credentials: {}", answer::json(&e)))
             })?;
             build_checked_creds(
                 parsed.access_key_id,
@@ -1118,6 +1121,15 @@ mod tests {
             assert!(!error.contains("TOKENforTHEkeys"), "{error}");
         }
         std::fs::remove_file(file).unwrap();
+        // The keys, but as a text instead of an object.
+        let base = spawn_http_mock(|_, _| (200, serde_json::to_string(r#"{"SecretAccessKey": "SECRET"}"#).unwrap()));
+        let source = DynamicCredentialSource::EcsContainer { url: format!("{base}/keys"), auth_token: None, auth_token_file: None };
+        let error = fetch_credentials_once(&reqwest::blocking::Client::new(), &source).unwrap_err().to_string();
+        assert!(error.contains("invalid JSON from ECS") && !error.contains("SECRET"), "{error}");
+        for url in ["me:SECRET@host", "https://me:SECRET@host", "https://"] {
+            let error = validate_ecs_credential_url(url).unwrap_err().to_string();
+            assert!(error.contains("credential URL") && !error.contains("SECRET"), "{error}");
+        }
     }
 
     #[test]

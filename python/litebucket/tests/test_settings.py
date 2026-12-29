@@ -72,6 +72,33 @@ for name in sys.argv[2:]:
             self.assertEqual(len(said), times, said)
             self.assertTrue(all(line.startswith("[litebucket] LITEBUCKET_FLUSH_INTERVAL_MS is 0, so commits only get into the bucket when") for line in said), said)
 
+    def test_a_database_that_cannot_be_opened_says_why_once(self) -> None:
+        """SQLite only says "unable to open database file", as if it were gone."""
+        code = """
+import sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+import litebucket
+for name in ("shop", "shop", "another"):
+    try:
+        litebucket.open_database(name).execute("SELECT 1")
+    except sqlite3.OperationalError as e:
+        print(e)
+"""
+        for settings, reason in (
+            ({"LITEBUCKET_ENDPOINT": "127.0.0.1:9000"}, "invalid endpoint: 127.0.0.1:9000"),
+            ({"LITEBUCKET_ENDPOINT": "https://me:s3cret/2@127.0.0.1:9000"}, "invalid endpoint port: https://…@127.0.0.1:9000"),
+            ({"LITEBUCKET_ENCRYPTION_KEY": "s3cret"}, "LITEBUCKET_ENCRYPTION_KEY must be 64-char hex"),
+            ({"LITEBUCKET_BUCKET": ""}, "missing S3 bucket: set LITEBUCKET_BUCKET"),
+        ):
+            env = {"PATH": os.environ["PATH"], "LITEBUCKET_EXT_PATH": litebucket.library_path(), "LITEBUCKET_BUCKET": "b", "LITEBUCKET_ENDPOINT": self.mock_s3.endpoint,
+                   "LITEBUCKET_ACCESS_KEY_ID": "k", "LITEBUCKET_SECRET_ACCESS_KEY": "s", "LITEBUCKET_FORCE_PATH_STYLE": "1"}
+            ran = subprocess.run([sys.executable, "-c", code, str(PKG_ROOT)], capture_output=True, text=True, env=env | settings, timeout=120)
+            self.assertEqual(ran.stdout, "unable to open database file\n" * 3, ran.stderr)
+            lines = [line for line in ran.stderr.splitlines() if line.startswith("[litebucket] 'shop' can't be opened: ")]
+            self.assertEqual((len(lines), len(ran.stderr.splitlines())), (1, 1), ran.stderr)
+            self.assertIn(reason, lines[0])
+            self.assertNotIn("s3cret", ran.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
