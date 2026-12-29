@@ -10,8 +10,8 @@
 //! ```
 //!
 //! Unlike `litebucket-proxy`, `litebucket run` puts ZERO HTTP proxy in front of
-//! web requests: your app binds directly to `$PORT` after this supervisor acquires the R2/S3
-//! fenced lease, restores/prepares storage, and runs migrations.
+//! web requests: your app binds directly to `$PORT` once the app of the server before has ended and
+//! `$MIGRATE_CMD` is done. It gets the write lease of its database, and goes on if the bucket fails.
 
 #[path = "../mcp.rs"]
 mod mcp;
@@ -40,6 +40,7 @@ use litebucket_vfs::{
 use litebucket_vfs::vfs::Refusals;
 use std::sync::Arc;
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 fn print_usage() {
@@ -198,6 +199,7 @@ async fn with_threads() -> ExitCode {
         }
         args.insert(0, "overlay".into());
     }
+    let runs_an_app = args[0] == "run";
     let res = match args[0].as_str() {
         "overlay" | "worktree" | "speculate" | "repro" | "impact" => {
             tokio::task::spawn_blocking(move || workflows::dispatch(&args))
@@ -259,14 +261,19 @@ async fn with_threads() -> ExitCode {
         }
     };
 
-    match res {
-        Ok(code) => ExitCode::from(code),
+    let code = match res {
+        Ok(code) => code,
         Err(e) => {
             error!(error = %e, "litebucket failed");
             eprintln!("error: {e}");
-            ExitCode::FAILURE
+            1
         }
+    };
+    if runs_an_app {
+        // Without a network, a lookup of the bucket's name hangs for up to 20 s, and leaving `main` would wait for it.
+        std::process::exit(code.into());
     }
+    ExitCode::from(code)
 }
 
 /// A list with `--status` leaves out those whose status nobody knows. They could belong there.
@@ -872,7 +879,7 @@ AWS_SECRET_ACCESS_KEY=<SECRET_ACCESS_KEY>
         ],
         _ => vec![
             "Persistent VPS: replicate local SQLite with `litebucket replicate /data -- ./your-app`.",
-            "Ephemeral cloud VFS: wrap with `litebucket run -- ./your-app` (sets `DATABASE_URL=litebucket://<prefix>`).",
+            "Ephemeral cloud VFS: wrap with `litebucket run -- ./your-app`. It sets `DATABASE_URL=litebucket://<prefix>`, turns on the write lease, and in a deploy the new server waits until the old app has ended.",
             "Run `litebucket doctor` to verify S3/R2 CAS + Range support.",
         ],
     };
@@ -1632,6 +1639,67 @@ async fn terminate_pgroup_gracefully(child: &mut Child, grace: Duration) {
     }
 }
 
+/// Ends the app, and gives our turn back. Meanwhile `lease.json` says `Draining` and goes on being renewed, so that no other server begins
+/// beside it.
+async fn end_the_app(app: &mut Child, group: Option<u32>, others: &BTreeSet<i32>, turn: Option<Turn>) {
+    let asked = Instant::now();
+    if let Some(turn) = &turn {
+        turn.phase.send_replace(Phase::Drain);
+    }
+    end_all_of_it(app, group, others).await;
+    Turn::give_back(turn, ENDS_WITHIN.saturating_sub(asked.elapsed())).await;
+}
+
+/// Everything that the app has started. A shell in between ends at once, while the server behind it still uploads, and in a container
+/// nobody outlives us. Whatever still runs after [`DRAINS_FOR`] is killed. `group`: its number, also if the app itself has ended already.
+/// `others`: who was our child before the app.
+async fn end_all_of_it(app: &mut Child, group: Option<u32>, others: &BTreeSet<i32>) {
+    #[cfg(unix)]
+    if let Some(group) = group.map(|pid| pid as i32) {
+        // Whoever has made a session of its own (`setsid`, `set -m`) isn't in the group. Now it becomes our child once its parent has ended.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
+        }
+        unsafe { libc::kill(-group, libc::SIGTERM) };
+        let mut asked = others.clone();
+        let all = async {
+            let _ = app.wait().await;
+            while somebody_runs(group, others, &mut asked) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        if tokio::time::timeout(DRAINS_FOR, all).await.is_ok() {
+            return;
+        }
+        for pid in our_children().difference(others).chain([&-group]) {
+            unsafe { libc::kill(*pid, libc::SIGKILL) };
+        }
+    }
+    let _ = app.kill().await;
+}
+
+#[cfg(unix)]
+fn somebody_runs(group: i32, others: &BTreeSet<i32>, asked: &mut BTreeSet<i32>) -> bool {
+    // Those without a parent are ours, so we have to take them away once they have ended.
+    while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+    let ours = &our_children() - others;
+    for pid in &ours {
+        // The group has been asked already. For some programs, a second time means "at once".
+        if unsafe { libc::getpgid(*pid) } != group && asked.insert(*pid) {
+            unsafe { libc::kill(*pid, libc::SIGTERM) };
+        }
+    }
+    !ours.is_empty() || unsafe { libc::kill(-group, 0) } == 0
+}
+
+/// Only Linux says so.
+fn our_children() -> BTreeSet<i32> {
+    let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten();
+    let lists = threads.filter_map(|thread| std::fs::read_to_string(thread.path().join("children")).ok());
+    lists.flat_map(|pids| pids.split_whitespace().filter_map(|pid| pid.parse().ok()).collect::<Vec<_>>()).collect()
+}
+
 async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     use axum::body::Body;
     use axum::extract::State;
@@ -2046,81 +2114,40 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     // Cloud VFS lease-handoff runner (use `litebucket replicate` for persistent local-disk WAL replication)
     let node_id = env_non_empty("NODE_ID")
         .unwrap_or_else(|| format!("node-{}", &uuid::Uuid::new_v4().to_string()[..8]));
-    let s3_cfg = S3Config::from_env()?;
-    let s3 = S3Client::new(s3_cfg.clone())?;
-    s3.ensure_bucket().await?;
+    // A renewal that hangs is given up, so that we soon hear of it if somebody else has begun meanwhile.
+    let mut s3_cfg = S3Config::from_env()?;
+    s3_cfg.request_timeout_ms = s3_cfg.request_timeout_ms.min(5_000);
+    let s3 = S3Client::new(s3_cfg)?;
 
     // As the bucket calls it. No app takes an address with a double slash.
     let prefix = S3Config::validate_and_normalize_prefix(&prefix_for_an_app(&[]))?.trim_matches('/').to_string();
-    let lease_key = format!("{prefix}/lease.json");
-    let lease_ttl_ms: i64 = 2500;
-    let acquire_timeout_ms: u64 = 25_000;
     let migrate_cmd = env_non_empty("MIGRATE_CMD");
 
-    let lease = FencedLease::new(s3.clone(), lease_key.clone(), lease_ttl_ms);
-    let mut active_lease: Option<LeaseSnapshot> = None;
-    let mut lease_deadline = Instant::now() + Duration::from_millis(lease_ttl_ms as u64);
-    let mut took_over = false;
+    // From here on, SIGTERM doesn't end us by itself any more. So whatever can take long is raced against it.
+    let mut stop = tokio::spawn(wait_for_termination_signal());
+    let others = our_children();
 
-    // 1. Acquire fenced S3/R2 lease BEFORE binding $PORT (rolling deploy waits cleanly while old primary drains!)
+    tokio::select! {
+        ready = s3.ensure_bucket() => ready?,
+        _ = &mut stop => return Ok(143),
+    }
+
+    // 1. Wait for our turn BEFORE binding $PORT: in a rolling deploy, the old server ends its app first
+    let mut turn = None;
     if use_lease {
-        let deadline = Instant::now() + Duration::from_millis(acquire_timeout_ms);
-        let mut requested_yield = false;
-        loop {
-            let now = FencedLease::now_ms();
-            let req_start = Instant::now();
-            match lease.read().await? {
-                None => match lease.try_acquire_fresh(&node_id).await {
-                    Ok(snap) => {
-                        lease_deadline = req_start + Duration::from_millis(lease_ttl_ms as u64);
-                        active_lease = Some(snap);
-                        break;
-                    }
-                    Err(S3Error::PreconditionFailed(_)) => {}
-                    Err(e) => return Err(Box::new(e)),
-                },
-                Some(snap) if snap.record.can_be_claimed(now) => {
-                    match lease.try_promote(&snap, &node_id).await {
-                        Ok(claimed) => {
-                            took_over = true;
-                            lease_deadline = req_start + Duration::from_millis(lease_ttl_ms as u64);
-                            active_lease = Some(claimed);
-                            break;
-                        }
-                        Err(S3Error::PreconditionFailed(_)) => {}
-                        Err(e) => return Err(Box::new(e)),
-                    }
-                }
-                Some(snap) => {
-                    if !requested_yield
-                        && snap.record.state == LeaseState::Active
-                        && snap.record.holder_id != node_id
-                    {
-                        info!(
-                            node = %node_id,
-                            holder = %snap.record.holder_id,
-                            epoch = snap.record.epoch,
-                            "requesting graceful yield from current primary"
-                        );
-                        if lease.request_yield(&snap, &node_id).await.is_ok()
-                            || snap.record.yield_requested_by.as_deref() == Some(node_id.as_str())
-                        {
-                            requested_yield = true;
-                        }
-                    }
-                }
+        let lease = FencedLease::new(s3.clone(), format!("{prefix}/lease.json"), LEASE_JSON_TTL_MS);
+        let (snap, given_back) = tokio::select! {
+            ours = take_our_turn(&lease, &node_id) => ours?,
+            _ = &mut stop => return Ok(143),
+        };
+        turn = Some(Turn::keep(lease, snap));
+        tokio::select! {
+            _ = wait_until_the_old_app_cannot_write(&s3, &prefix, given_back) => {}
+            _ = &mut stop => {
+                Turn::give_back(turn, ENDS_WITHIN).await;
+                return Ok(143);
             }
-            if Instant::now() >= deadline {
-                return Err("timed out waiting to acquire S3/R2 lease".into());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        info!(
-            node = %node_id,
-            epoch = active_lease.as_ref().map(|s| s.record.epoch).unwrap_or(0),
-            took_over,
-            "acquired S3/R2 fenced lease (cloud VFS mode)"
-        );
     }
 
     // 2. Configure Cloud VFS child environment
@@ -2131,7 +2158,25 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         ("LITEBUCKET_PREFIX".into(), prefix.clone()),
         ("LITEBUCKET_SYNC_MODE".into(), sync_mode.clone()),
     ];
-    if env_non_empty("DATABASE_URL").is_none() {
+    let given_url = env_non_empty("DATABASE_URL");
+    if use_lease {
+        // Without `shared`, strict connections of one process take the lease from each other. Batched ones always share it.
+        let unset = ["LITEBUCKET_WRITE_LEASE", "LITEBUCKET_SHARED_POOL"].into_iter().filter(|name| env_non_empty(name).is_none());
+        child_envs.extend(unset.map(|name| (name.into(), "1".into())));
+        let options = given_url.as_deref().and_then(parse_litebucket_url).map(|(_, options)| options).unwrap_or_default();
+        let in_url = options.into_iter().find(|(name, value)| name == "write_lease" && !value.is_empty()).map(|(_, value)| ("DATABASE_URL", value));
+        let set = in_url.or_else(|| Some(("LITEBUCKET_WRITE_LEASE", env_non_empty("LITEBUCKET_WRITE_LEASE")?)));
+        if let Some((name, value)) = set
+            && !matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        {
+            warn!(
+                "{name} turns the database's write lease off (`{value}`), and that stays so. But `run` doesn't end an app any more because \
+                 it can't reach the bucket: if a new server begins meanwhile, both write, and commits that said OK are lost. Leave it out, \
+                 and `run` turns the lease on"
+            );
+        }
+    }
+    if given_url.is_none() {
         let url = format!("litebucket://{prefix}?sync={sync_mode}");
         if let Some((name, _)) = parse_litebucket_url(&url)
             && name != prefix
@@ -2144,321 +2189,257 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         child_envs.push(("DATABASE_URL".into(), url));
     }
 
-    // 3. Run migrations once safely under lease BEFORE spawning web traffic, renewing the
-    //    FencedLease in the background with strict local TTL self-fencing!
+    // 3. Run migrations once, BEFORE spawning web traffic
     if let Some(ref mig) = migrate_cmd {
         let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(mig).kill_on_drop(true);
+        cmd.arg("-c").arg(mig).envs(child_envs.clone()).kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
-        for (k, v) in &child_envs {
-            cmd.env(k, v);
-        }
-        let renew_interval = Duration::from_millis((lease_ttl_ms as u64 / 4).max(150));
-        let status = run_command_with_lease_renewal(
-            cmd,
-            use_lease.then_some((
-                &lease,
-                &mut active_lease,
-                &mut lease_deadline,
-                node_id.as_str(),
-                renew_interval,
-                lease_ttl_ms,
-            )),
-        )
-        .await?;
-        if !status.success() {
-            if let Some(snap) = active_lease.take() {
-                let cur = lease.read().await.ok().flatten().unwrap_or(snap.clone());
-                if cur.record.holder_id == node_id && cur.record.epoch == snap.record.epoch {
-                    let _ = lease.release(&cur, None).await;
-                }
+        let mut migration = cmd.spawn()?;
+        let group = migration.id();
+        let status = tokio::select! {
+            status = migration.wait() => status?,
+            _ = &mut stop => {
+                info!(node = %node_id, "asked to end during MIGRATE_CMD; draining cleanly");
+                end_the_app(&mut migration, group, &others, turn).await;
+                return Ok(143);
             }
+        };
+        if !status.success() {
+            Turn::give_back(turn, ENDS_WITHIN).await;
             return Err(format!("MIGRATE_CMD failed with {status}").into());
         }
     }
 
     // 4. Spawn app directly on $PORT (zero HTTP proxy in front of requests) in its own pgroup
     let mut app_cmd = Command::new(&cmd_args[0]);
-    if cmd_args.len() > 1 {
-        app_cmd.args(&cmd_args[1..]);
-    }
-    for (k, v) in &child_envs {
-        app_cmd.env(k, v);
-    }
     app_cmd
+        .args(&cmd_args[1..])
+        .envs(child_envs)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
     #[cfg(unix)]
     app_cmd.process_group(0);
     let mut app_child = app_cmd.spawn()?;
+    let group = app_child.id();
 
-    // 5. Supervise app + lease renewal + graceful drain + strict monotonic TTL self-fencing
-    let renew_interval = Duration::from_millis((lease_ttl_ms as u64 / 4).max(150));
-    let mut renew_tick = tokio::time::interval(renew_interval);
-    renew_tick.tick().await;
-
-    let mut exit_code: u8 = 0;
-    let mut fenced_out = false;
-
-    let mut sigterm = {
-        #[cfg(unix)]
-        {
-            Some(tokio::signal::unix::signal(
-                tokio::signal::unix::SignalKind::terminate(),
-            )?)
+    // 5. The app runs until it ends, somebody ends us, or it's another server's turn
+    let exit_code = tokio::select! {
+        status = app_child.wait() => match status {
+            Ok(st) => {
+                info!(node = %node_id, status = %st, "wrapped app exited");
+                st.code().unwrap_or(1) as u8
+            }
+            Err(e) => {
+                error!(error = %e, "failed waiting on wrapped app");
+                1
+            }
+        },
+        _ = &mut stop => {
+            info!(node = %node_id, "asked to end; draining cleanly");
+            0
         }
-        #[cfg(not(unix))]
-        {
-            None::<()>
-        }
+        over = Turn::over(&mut turn) => match over {
+            Over::Asked(requester) => {
+                info!(node = %node_id, %requester, "yield requested by incoming deploy; draining cleanly");
+                0
+            }
+            Over::Taken => {
+                error!(
+                    node = %node_id,
+                    "another server has taken over while this one couldn't reach the bucket; draining cleanly. What the app has saved shortly before \
+                     may be lost, also if it heard OK"
+                );
+                75
+            }
+        },
     };
 
-    loop {
-        tokio::select! {
-            status = app_child.wait() => {
-                match status {
-                    Ok(st) => {
-                        info!(node = %node_id, status = %st, "wrapped app exited");
-                        exit_code = st.code().unwrap_or(1) as u8;
-                    }
-                    Err(e) => {
-                        error!(error = %e, "failed waiting on wrapped app");
-                        exit_code = 1;
-                    }
-                }
-                break;
-            }
-            _ = tokio::signal::ctrl_c() => {
-                info!(node = %node_id, "SIGINT received; draining cleanly");
-                break;
-            }
-            _ = async {
-                #[cfg(unix)]
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-                #[cfg(not(unix))]
-                std::future::pending::<()>().await;
-            } => {
-                info!(node = %node_id, "SIGTERM received; draining cleanly");
-                break;
-            }
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(lease_deadline)), if use_lease => {
-                error!(node = %node_id, "LOCAL LEASE TTL EXPIRED without renewal; self-fencing immediately!");
-                fenced_out = true;
-                exit_code = 75;
-                break;
-            }
-            _ = renew_tick.tick(), if use_lease => {
-                let Some(snap) = active_lease.clone() else { continue };
-                let req_start = Instant::now();
-                match lease.renew(&snap).await {
-                    Ok(next) => {
-                        lease_deadline = req_start + Duration::from_millis(lease_ttl_ms as u64);
-                        let yield_req = next.record.yield_requested_by.clone();
-                        active_lease = Some(next);
-                        if let Some(requester) = yield_req {
-                            info!(node = %node_id, %requester, "yield requested by incoming deploy; draining cleanly");
-                            break;
-                        }
-                    }
-                    Err(S3Error::PreconditionFailed(_)) => match lease.read().await {
-                        Ok(Some(latest))
-                            if latest.record.holder_id == node_id
-                                && latest.record.epoch == snap.record.epoch =>
-                        {
-                            let yield_req = latest.record.yield_requested_by.clone();
-                            active_lease = Some(latest.clone());
-                            if let Some(requester) = yield_req {
-                                info!(node = %node_id, %requester, "yield requested (detected on CAS); draining cleanly");
-                                break;
-                            }
-                            let r2 = Instant::now();
-                            if let Ok(renewed) = lease.renew(&latest).await {
-                                lease_deadline = r2 + Duration::from_millis(lease_ttl_ms as u64);
-                                active_lease = Some(renewed);
-                            }
-                        }
-                        _ => {
-                            error!(node = %node_id, "FENCED OUT! Lease taken by another node; SIGKILLing child pgroup immediately");
-                            fenced_out = true;
-                            exit_code = 75;
-                            break;
-                        }
-                    },
-                    Err(e) => {
-                        warn!(node = %node_id, error = %e, "transient lease renew error");
-                        if Instant::now() >= lease_deadline {
-                            error!(node = %node_id, "LOCAL LEASE TTL EXPIRED during renew error; self-fencing!");
-                            fenced_out = true;
-                            exit_code = 75;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 6. Teardown
-    if fenced_out {
-        kill_pgroup(&mut app_child).await;
-        return Ok(exit_code);
-    }
-
-    // Keep renewing the lease (marked `LeaseState::Draining`) throughout graceful child teardown
-    // so no standby node can promote before `app_child` fully exits! If renewal fails past local
-    // monotonic `lease_deadline`, immediately SIGKILL the child process group!
-    if use_lease && let Some(snap) = active_lease.clone() {
-        let req_start = Instant::now();
-        if let Ok(draining) = lease.mark_draining(&snap).await {
-            lease_deadline = req_start + Duration::from_millis(lease_ttl_ms as u64);
-            active_lease = Some(draining);
-        }
-    }
-
-    #[cfg(unix)]
-    if let Some(pid) = app_child.id() {
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
-        }
-    }
-    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-    let mut drain_renew_tick = tokio::time::interval(renew_interval);
-    drain_renew_tick.tick().await;
-    loop {
-        tokio::select! {
-            _ = app_child.wait() => {
-                break;
-            }
-            _ = tokio::time::sleep_until(drain_deadline) => {
-                kill_pgroup(&mut app_child).await;
-                break;
-            }
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(lease_deadline)), if use_lease => {
-                error!(node = %node_id, "LOCAL LEASE TTL EXPIRED during graceful drain; SIGKILLing child pgroup!");
-                kill_pgroup(&mut app_child).await;
-                return Ok(75);
-            }
-            _ = drain_renew_tick.tick(), if use_lease => {
-                let Some(snap) = active_lease.clone() else { continue };
-                let req_start = Instant::now();
-                match lease.renew(&snap).await {
-                    Ok(next) => {
-                        lease_deadline = req_start + Duration::from_millis(lease_ttl_ms as u64);
-                        active_lease = Some(next);
-                    }
-                    Err(S3Error::PreconditionFailed(_)) => match lease.read().await {
-                        Ok(Some(latest))
-                            if latest.record.holder_id == node_id
-                                && latest.record.epoch == snap.record.epoch =>
-                        {
-                            active_lease = Some(latest.clone());
-                            let r2 = Instant::now();
-                            if let Ok(renewed) = lease.renew(&latest).await {
-                                lease_deadline = r2 + Duration::from_millis(lease_ttl_ms as u64);
-                                active_lease = Some(renewed);
-                            }
-                        }
-                        _ => {
-                            error!(node = %node_id, "FENCED OUT during graceful drain; SIGKILLing child pgroup!");
-                            kill_pgroup(&mut app_child).await;
-                            return Ok(75);
-                        }
-                    },
-                    Err(e) => {
-                        warn!(node = %node_id, error = %e, "transient lease renew error during graceful drain");
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(snap) = active_lease.take() {
-        let cur = lease.read().await.ok().flatten().unwrap_or(snap.clone());
-        if cur.record.holder_id == node_id && cur.record.epoch == snap.record.epoch {
-            let _ = lease.release(&cur, None).await;
-            info!(node = %node_id, "released S3/R2 fenced lease cleanly");
-        }
-    }
-
+    end_the_app(&mut app_child, group, &others, turn).await;
     Ok(exit_code)
 }
 
-#[allow(clippy::type_complexity)]
-async fn run_command_with_lease_renewal(
-    mut cmd: Command,
-    mut lease_ctx: Option<(
-        &FencedLease,
-        &mut Option<LeaseSnapshot>,
-        &mut Instant,
-        &str,
-        Duration,
-        i64,
-    )>,
-) -> Result<std::process::ExitStatus, Box<dyn std::error::Error + Send + Sync>> {
-    let mut child = cmd.spawn()?;
-    let Some((lease, active_lease, lease_deadline, node_id, renew_interval, lease_ttl_ms)) =
-        lease_ctx.take()
-    else {
-        return Ok(child.wait().await?);
-    };
-    let mut renew_tick = tokio::time::interval(renew_interval);
-    renew_tick.tick().await;
-    loop {
-        let cur_deadline = *lease_deadline;
-        tokio::select! {
-            status = child.wait() => return Ok(status?),
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(cur_deadline)) => {
-                error!(node = %node_id, "LOCAL LEASE TTL EXPIRED during MIGRATE_CMD! Killing migration process group immediately");
-                kill_pgroup(&mut child).await;
-                *active_lease = None;
-                return Err("lease TTL expired locally during MIGRATE_CMD (self-fenced)".into());
-            }
-            _ = renew_tick.tick() => {
-                let Some(snap) = active_lease.clone() else { continue };
-                let req_start = Instant::now();
-                match lease.renew(&snap).await {
-                    Ok(next) => {
-                        *lease_deadline = req_start + Duration::from_millis(lease_ttl_ms as u64);
-                        *active_lease = Some(next);
-                    }
-                    Err(S3Error::PreconditionFailed(_)) => match lease.read().await {
-                        Ok(Some(latest))
-                            if latest.record.holder_id == node_id
-                                && latest.record.epoch == snap.record.epoch =>
-                        {
-                            *active_lease = Some(latest.clone());
-                            let r2 = Instant::now();
-                            if let Ok(renewed) = lease.renew(&latest).await {
-                                *lease_deadline = r2 + Duration::from_millis(lease_ttl_ms as u64);
-                                *active_lease = Some(renewed);
-                            }
-                        }
-                        _ => {
-                            error!(node = %node_id, "FENCED OUT during MIGRATE_CMD! Killing migration process group immediately");
-                            kill_pgroup(&mut child).await;
-                            *active_lease = None;
-                            return Err("fenced out of S3/R2 lease during MIGRATE_CMD".into());
-                        }
-                    },
-                    Err(e) => {
-                        warn!(node = %node_id, error = %e, "transient lease renew error during MIGRATE_CMD");
-                        if Instant::now() >= *lease_deadline {
-                            error!(node = %node_id, "LOCAL LEASE TTL EXPIRED during MIGRATE_CMD renew error; self-fencing!");
-                            kill_pgroup(&mut child).await;
-                            *active_lease = None;
-                            return Err("lease TTL expired locally during MIGRATE_CMD (self-fenced)".into());
-                        }
-                    }
-                }
-            }
+const LEASE_JSON_TTL_MS: i64 = 2_500;
+/// Docker kills everything 10 s after SIGTERM.
+const ENDS_WITHIN: Duration = Duration::from_millis(9_500);
+/// With 2 s per request, the last upload of an app needs up to 9 s: it looks after the one before, and whether the write lease is still its own.
+const DRAINS_FOR: Duration = Duration::from_secs(9);
+/// If the old app can still renew the write lease of its database, its `run` hears of us within 6 s, also if a request hangs, and ends it
+/// within [`DRAINS_FOR`]. Whoever renews it later is somebody else.
+const THE_OLD_APP_HAS_ENDED: Duration = Duration::from_secs(15);
+/// A renewal is two requests. If the old server is only slow, or its answers come late, the next one comes this much after the lease is over.
+/// If our app began in between, commits that said OK there would be lost, or ours would give up at its start.
+const RENEWS_TOO_LATE_BY: i64 = 2_000;
+/// Usually, the lease of a killed app is over after 4 s. Somebody may have set more, or the clock of the old server is ahead.
+const WAITS_FOR_THE_OLD_APP: Duration = Duration::from_secs(30);
+
+/// `lease.json` only decides whose turn it is in a deploy. A task of its own renews it, so that a request without an answer holds up
+/// nobody. If a renewal fails, the app goes on: its database has a lease of its own, and without that one nobody can write.
+struct Turn {
+    phase: watch::Sender<Phase>,
+    over: watch::Receiver<Option<Over>>,
+    renews: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Keep,
+    Drain,
+    GiveBack,
+}
+
+#[derive(Clone)]
+enum Over {
+    Asked(String),
+    Taken,
+}
+
+impl Turn {
+    fn keep(lease: FencedLease, snap: LeaseSnapshot) -> Self {
+        let ((phase, phases), (say, over)) = (watch::channel(Phase::Keep), watch::channel(None));
+        Self { phase, over, renews: tokio::spawn(renew_our_turn(lease, snap, phases, say)) }
+    }
+
+    /// Waits for good if there is no `lease.json`.
+    async fn over(turn: &mut Option<Self>) -> Over {
+        if let Some(turn) = turn
+            && let Ok(over) = turn.over.wait_for(Option::is_some).await
+            && let Some(over) = over.clone()
+        {
+            return over;
+        }
+        std::future::pending().await
+    }
+
+    /// If the bucket doesn't answer in time, it runs out by itself.
+    async fn give_back(turn: Option<Self>, most: Duration) {
+        if let Some(turn) = turn {
+            turn.phase.send_replace(Phase::GiveBack);
+            let _ = tokio::time::timeout(most.min(Duration::from_millis(LEASE_JSON_TTL_MS as u64)), turn.renews).await;
         }
     }
+}
+
+async fn renew_our_turn(lease: FencedLease, mut ours: LeaseSnapshot, mut phases: watch::Receiver<Phase>, say: watch::Sender<Option<Over>>) {
+    let node = ours.record.holder_id.clone();
+    let mut tick = tokio::time::interval(Duration::from_millis(LEASE_JSON_TTL_MS as u64 / 4));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut fails = false;
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = phases.changed() => {}
+        }
+        let phase = *phases.borrow_and_update();
+        let mut answer = match phase {
+            Phase::Keep => lease.renew(&ours).await,
+            Phase::Drain => lease.mark_draining(&ours).await,
+            Phase::GiveBack => lease.release(&ours, None).await,
+        };
+        // Somebody has written a wish into it, an answer got lost, or it isn't ours any more
+        if let Err(S3Error::PreconditionFailed(_)) = answer {
+            answer = match lease.read().await {
+                Ok(Some(now)) if now.record.holder_id == node && now.record.epoch == ours.record.epoch => Ok(now),
+                Ok(Some(_)) => {
+                    say.send_replace(Some(Over::Taken));
+                    return;
+                }
+                Ok(None) => lease.try_acquire_fresh(&node).await,
+                Err(e) => Err(e),
+            };
+        } else if phase == Phase::GiveBack && answer.is_ok() {
+            info!(%node, "released S3/R2 fenced lease cleanly");
+            return;
+        }
+        match answer {
+            Ok(now) => {
+                if std::mem::take(&mut fails) {
+                    info!(%node, "the bucket answers again, and it's still our turn");
+                }
+                if let Some(requester) = &now.record.yield_requested_by {
+                    say.send_replace(Some(Over::Asked(requester.clone())));
+                }
+                ours = now;
+            }
+            Err(error) if phase == Phase::Keep && !std::mem::replace(&mut fails, true) => {
+                warn!(%node, %error, "can't renew `lease.json`. The app goes on. If another server begins meanwhile, this one can't write any more");
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Our turn, and whether the server before us has given it back, so that its app has ended.
+async fn take_our_turn(lease: &FencedLease, node_id: &str) -> Result<(LeaseSnapshot, bool), Box<dyn std::error::Error + Send + Sync>> {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut requested_yield = false;
+    loop {
+        let (ours, given_back) = match lease.read().await? {
+            None => (lease.try_acquire_fresh(node_id).await, true),
+            Some(snap) if snap.record.can_be_claimed(FencedLease::now_ms()) => {
+                (lease.try_promote(&snap, node_id).await, snap.record.state == LeaseState::Released)
+            }
+            Some(snap) => {
+                if !requested_yield && snap.record.state == LeaseState::Active && snap.record.holder_id != node_id {
+                    info!(
+                        node = %node_id,
+                        holder = %snap.record.holder_id,
+                        epoch = snap.record.epoch,
+                        "requesting graceful yield from current primary"
+                    );
+                    requested_yield = lease.request_yield(&snap, node_id).await.is_ok();
+                }
+                (Err(S3Error::PreconditionFailed(lease.key().to_string())), false)
+            }
+        };
+        match ours {
+            Ok(ours) => {
+                info!(node = %node_id, epoch = ours.record.epoch, given_back, "acquired S3/R2 fenced lease (cloud VFS mode)");
+                return Ok((ours, given_back));
+            }
+            Err(S3Error::PreconditionFailed(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting to acquire S3/R2 lease".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The app before ours may have been killed, or its server can't reach the bucket and it still runs. Nobody can write without the
+/// database's own lease. So wait until that one is over. Otherwise our app could give up at its start, and MIGRATE_CMD could change the
+/// tables under an old app that still writes. `it_has_ended`, or [`THE_OLD_APP_HAS_ENDED`]: then whoever renews the lease is somebody else,
+/// such as a worker, and hands it over when our app asks.
+async fn wait_until_the_old_app_cannot_write(s3: &S3Client, prefix: &str, it_has_ended: bool) {
+    let lock = format!("{prefix}/write_lock.json");
+    let (began, mut seen) = (Instant::now(), None::<(String, i64)>);
+    while began.elapsed() < WAITS_FOR_THE_OLD_APP {
+        // No file, or no answer: then our app finds out by itself.
+        let Ok(Ok(file)) = tokio::time::timeout(WAITS_FOR_THE_OLD_APP, s3.get_object(&lock)).await else { return };
+        let held: serde_json::Value = serde_json::from_slice(&file.body).unwrap_or_default();
+        let (owner, until) = (held["owner"].as_str().unwrap_or_default(), held["expires_at_ms"].as_i64().unwrap_or_default());
+        let now = FencedLease::now_ms();
+        let left = until + if it_has_ended { 0 } else { RENEWS_TOO_LATE_BY } - now;
+        if owner.is_empty() || left <= 0 {
+            return;
+        }
+        if seen.is_none() {
+            info!(%owner, "somebody still has the write lease of the database. Waiting until it is given back, or over in {} s", left / 1_000 + 1);
+        }
+        if let Some((before, was_until)) = seen.replace((owner.to_string(), until))
+            && was_until < until
+        {
+            // It was over, and a worker, for example, has taken it. Whoever takes an expired one says OK only after an upload.
+            let taken_over = before != owner && was_until < now;
+            if it_has_ended || taken_over || began.elapsed() > THE_OLD_APP_HAS_ENDED {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(left.clamp(50, 500) as u64)).await;
+    }
+    warn!("another process still has the write lease of '{prefix}'. This server begins now, beside it");
 }
 
 fn default_prefix(args: &[String]) -> Result<String, String> {
@@ -4467,113 +4448,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn run_command_with_lease_renewal_renews_lease_during_slow_migration() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let put_count = Arc::new(AtomicUsize::new(0));
-        let put_count_bg = Arc::clone(&put_count);
-
-        let server = tokio::spawn(async move {
-            let mut etag_seq = 0usize;
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    continue;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                if req.starts_with("PUT ") {
-                    etag_seq += 1;
-                    put_count_bg.fetch_add(1, Ordering::SeqCst);
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nETag: \"e{etag_seq}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                } else {
-                    let _ = sock
-                        .write_all(
-                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await;
-                }
-            }
-        });
-
-        let s3_cfg = S3Config {
-            endpoint: format!("http://{addr}"),
-            bucket: "test-bkt".into(),
-            region: "us-east-1".into(),
-            access_key: "ak".into(),
-            secret_key: "sk".into(),
-            session_token: None,
-            force_path_style: true,
-            connect_timeout_ms: 2000,
-            request_timeout_ms: 2000,
-            max_retries: 0,
-        };
-        let s3 = S3Client::new(s3_cfg).unwrap();
-        let lease = FencedLease::new(s3, "app/lease.json", 400);
-        let snap = lease.try_acquire_fresh("node-1").await.unwrap();
-        let initial_puts = put_count.load(Ordering::SeqCst);
-        assert_eq!(initial_puts, 1);
-
-        let mut active = Some(snap);
-        let mut lease_deadline = Instant::now() + Duration::from_millis(400);
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg("sleep 0.35");
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let status = run_command_with_lease_renewal(
-            cmd,
-            Some((
-                &lease,
-                &mut active,
-                &mut lease_deadline,
-                "node-1",
-                Duration::from_millis(80),
-                400,
-            )),
-        )
-        .await
-        .unwrap();
-        assert!(status.success());
-        let total_puts = put_count.load(Ordering::SeqCst);
-        assert!(
-            total_puts >= 3,
-            "expected >=2 background lease renewals during slow migration, got {} total PUTs",
-            total_puts
-        );
-        server.abort();
-
-        // HIGH-7: local monotonic TTL self-fencing kills MIGRATE_CMD when S3 is unreachable!
-        let mut dead_deadline = Instant::now() + Duration::from_millis(120);
-        let mut dead_cmd = Command::new("sh");
-        dead_cmd.arg("-c").arg("sleep 5");
-        #[cfg(unix)]
-        dead_cmd.process_group(0);
-        let fenced_err = run_command_with_lease_renewal(
-            dead_cmd,
-            Some((
-                &lease,
-                &mut active,
-                &mut dead_deadline,
-                "node-1",
-                Duration::from_millis(50),
-                120,
-            )),
-        )
-        .await;
-        assert!(
-            fenced_err.is_err(),
-            "HIGH-7: unreachable S3 past lease TTL must self-fence MIGRATE_CMD"
-        );
-
-        // MED-3: forward_loop_token + ct_eq sanity
+    #[test]
+    fn forward_loop_tokens_differ_by_secret() {
         let t1 = forward_loop_token("super-secret");
         let t2 = forward_loop_token("super-secret");
         let t3 = forward_loop_token("other-secret");
