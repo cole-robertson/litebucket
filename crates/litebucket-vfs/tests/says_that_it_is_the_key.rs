@@ -1,14 +1,18 @@
 //! With a missing or a wrong key, SQLite only says `disk I/O error`, and people look for a broken disk. So stderr says once that it's the
 //! key, and names the variable, and `last_vfs_error` every time. Never if a file is damaged, and never any part of a key.
+//!
+//! And if encryption was asked for and the key is missing, everything goes into the bucket in clear text. That works, and stderr says it once.
 
 use std::collections::BTreeMap;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3Metrics, S3MetricsSnapshot};
-use litebucket_vfs::{EncryptionKey, S3SqliteDb, S3VfsOptions, VfsError, last_vfs_error};
+use litebucket_vfs::{
+    EncryptionKey, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb, S3VfsOptions, SyncMode, VfsError, WalReplicatorPool, last_vfs_error,
+};
 
 #[derive(Default)]
 struct Bucket {
@@ -177,8 +181,85 @@ fn scene(name: &str) {
             opts.encryption_key = Some(EncryptionKey::from_bytes(OTHER).with_previous(EncryptionKey::from_bytes(ONE)));
             assert_eq!(read(&usual, opts).unwrap(), 18_000);
         }
+        "in clear text, a customer" => {
+            let bucket = made_with(|o| o.tenant_key_id = Some("acme".into()), None);
+            let mut again = opts(None);
+            again.tenant_key_id = Some("acme".into());
+            let db = S3SqliteDb::open_with_store(bucket.clone(), again).unwrap();
+            for i in 10..13 {
+                db.conn().execute("INSERT INTO t VALUES (?1, 'x')", [i]).unwrap();
+            }
+        }
+        "in clear text, an envelope, batched" => {
+            let mut opts = opts(None);
+            (opts.envelope_encryption, opts.sync_mode) = (true, SyncMode::Batched);
+            let db = S3SqliteDb::open_with_store(Arc::new(Bucket::default()), opts).unwrap();
+            db.conn().execute_batch("CREATE TABLE t (v); INSERT INTO t VALUES (1)").unwrap();
+            db.flush().unwrap();
+        }
+        // This one is a scene with LITEBUCKET_ENCRYPTION_KEY="".
+        "in clear text, an empty variable" | "in clear text, and nobody asked" => drop(made_with(|_| {}, None)),
+        "in clear text, a replicator" => {
+            let file = std::env::temp_dir().join(format!("lb-clear-{}.sqlite3", uuid::Uuid::new_v4()));
+            let app = rusqlite::Connection::open(&file).unwrap();
+            app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (v); INSERT INTO t VALUES (1)").unwrap();
+            let target = ReplicateDbTarget { path: file.clone(), prefix: "shop".into(), tenant_key_id: Some("acme".into()) };
+            let config = ReplicatePoolConfig { dbs: vec![target], ..ReplicatePoolConfig::default() };
+            let mut pool = WalReplicatorPool::new(Arc::new(Bucket::default()), None, config);
+            for i in 0..3 {
+                app.execute("INSERT INTO t VALUES (?1)", [i]).unwrap();
+                assert!(pool.sync_pass().iter().all(Result::is_ok));
+            }
+            drop(app);
+            for end in ["", "-wal", "-shm", "-litebucket-pos.json"] {
+                let _ = std::fs::remove_file(format!("{}{end}", file.display()));
+            }
+        }
+        "a customer's key, only read" => {
+            let mut opts = opts(None);
+            opts.tenant_key_id = Some("acme".into());
+            read(&made_with(|_| {}, None), opts).unwrap();
+        }
+        "a customer's key" => drop(made_with(|o| o.tenant_key_id = Some("acme".into()), Some(ONE))),
         _ => unreachable!("{name}"),
     }
+}
+
+/// In a process of its own, because each line comes only once per process.
+fn play(scene: &str, key: Option<&str>) -> Output {
+    let mut program = Command::new(std::env::current_exe().unwrap());
+    program.args(["--exact", "stderr_says_that_it_is_the_key", "--nocapture"]).env("KEY_SCENE", scene);
+    for name in ["LITEBUCKET_ENCRYPTION_KEY", "LITEBUCKET_PREVIOUS_ENCRYPTION_KEY", "LITEBUCKET_ENCRYPTION_ENVELOPE", "LITEBUCKET_TENANT_KEY_ID"] {
+        program.env_remove(name);
+    }
+    program.envs(key.map(|key| ("LITEBUCKET_ENCRYPTION_KEY", key))).output().unwrap()
+}
+
+#[test]
+fn stderr_says_that_nothing_is_encrypted() {
+    let app = "run `litebucket rekey --prefix 'shop'";
+    let scenes = [
+        ("in clear text, a customer", None, vec!["tenant_key_id is set, but LITEBUCKET_ENCRYPTION_KEY isn't", app, " --tenant-key-id 'acme'`"]),
+        ("in clear text, a customer", Some(" "), vec!["tenant_key_id is set, but LITEBUCKET_ENCRYPTION_KEY is empty", app]),
+        ("in clear text, an envelope, batched", None, vec!["LITEBUCKET_ENCRYPTION_ENVELOPE is set, but LITEBUCKET_ENCRYPTION_KEY isn't", app]),
+        ("in clear text, an empty variable", Some(""), vec!["LITEBUCKET_ENCRYPTION_KEY is empty", app]),
+        ("in clear text, a replicator", None, vec!["tenant_key_id is set", "start the replicator under a new name"]),
+        ("in clear text, and nobody asked", None, vec![]),
+        ("a customer's key, only read", None, vec![]),
+        ("a customer's key", None, vec![]),
+        ("no key", None, vec!["it is encrypted, and no key is set here"]), // and not the other line, too
+    ];
+    let mut wrong = Vec::new();
+    for (scene, key, want) in scenes {
+        let out = play(scene, key);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let lines: Vec<&str> = stderr.lines().filter_map(|l| l.strip_prefix("[litebucket] ")).collect();
+        let right = lines.len() == usize::from(!want.is_empty()) && want.iter().all(|words| lines[0].contains(words));
+        if !out.status.success() || !right || lines.iter().any(|l| !l.starts_with("'shop' ")) {
+            wrong.push(format!("{scene}, {key:?}: {}\n{stderr}", out.status));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -204,12 +285,7 @@ fn stderr_says_that_it_is_the_key() {
     ];
     let mut wrong = Vec::new();
     for (scene, want) in scenes {
-        let out = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "stderr_says_that_it_is_the_key", "--nocapture"])
-            .env("KEY_SCENE", scene)
-            .stdout(Stdio::piped())
-            .output()
-            .unwrap();
+        let out = play(scene, None);
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let lines: Vec<&str> = stderr.lines().filter_map(|l| l.strip_prefix("[litebucket] ")).collect();
