@@ -128,6 +128,7 @@ jobs:
           --test names_with_double_slashes
           --test nothing_has_changed
           --test one_file_one_name
+          --test one_tenant_of_many
           --test one_version
           --test only_its_own_files
           --test open_files

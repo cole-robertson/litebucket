@@ -74,6 +74,7 @@ const server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     let body = Buffer.concat(chunks);
+    if (key.includes('gets-no-answer')) return;
 
     if (copySource) {
       const srcFull = decodeURIComponent(String(copySource)).replace(/^\/+/, '');

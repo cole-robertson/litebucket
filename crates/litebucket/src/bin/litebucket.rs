@@ -3490,8 +3490,8 @@ async fn open_port(port: tokio::net::TcpSocket, app: Option<&mut Child>) -> std:
 /// Whoever is still alive after 10 s has more time, and it goes on.
 async fn uploads_until(
     all_have_ended: impl Future<Output = ()>,
-    pass: &(impl Fn(bool) -> Result<bool, VfsError> + Clone + Send + 'static),
-    pass_ms: &std::sync::atomic::AtomicU64,
+    pass: &(impl Fn(bool, bool) -> Result<bool, VfsError> + Clone + Send + 'static),
+    takes: impl Fn(Duration) -> Duration,
     asked: Instant,
 ) {
     const DOCKER_WAITS: Duration = Duration::from_secs(10);
@@ -3502,13 +3502,12 @@ async fn uploads_until(
             _ = &mut all_have_ended => return,
             _ = tokio::time::sleep(wait) => wait = Duration::from_millis(100),
         }
-        let two = Duration::from_millis(2 * pass_ms.load(std::sync::atomic::Ordering::Relaxed));
-        if asked.elapsed() < DOCKER_WAITS && asked.elapsed() + two > DOCKER_WAITS {
+        if asked.elapsed() < DOCKER_WAITS && asked.elapsed() + 2 * takes(DOCKER_WAITS) > DOCKER_WAITS {
             continue;
         }
         let pass = pass.clone();
         // What goes wrong is on stderr, and the last pass comes after this.
-        let _ = tokio::task::spawn_blocking(move || pass(false)).await;
+        let _ = tokio::task::spawn_blocking(move || pass(false, false)).await;
     }
 }
 
@@ -3972,17 +3971,13 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
     // What the endpoints answer with. The pool itself is locked for as long as a pass takes.
     let status = Arc::new(std::sync::Mutex::new(pool.lock().unwrap_or_else(|e| e.into_inner()).status()));
 
-    // How long the last one took, and when the last one without an error began: it only has what was there by then.
-    let pass_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let all_uploaded = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let longest_turn = |at_most| pool.lock().unwrap_or_else(|e| e.into_inner()).longest_turn(at_most);
     let run_pool_pass = {
         let (pool, status, refusals) = (Arc::clone(&pool), Arc::clone(&status), Arc::new(std::sync::Mutex::new(Refusals::default())));
-        let (pass_ms, all_uploaded) = (Arc::clone(&pass_ms), Arc::clone(&all_uploaded));
-        move |emit_noop: bool| -> Result<bool, VfsError> {
+        // Not `for_everybody`: whoever takes long doesn't hold up the others.
+        move |for_everybody: bool, emit_noop: bool| -> Result<bool, VfsError> {
             let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-            let began = Instant::now();
-            let outcomes = guard.sync_pass();
-            pass_ms.store(began.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+            let outcomes = if for_everybody { guard.sync_pass() } else { guard.sync_whoever_is_free() };
             *status.lock().unwrap_or_else(|e| e.into_inner()) = guard.status();
             let mut single_fenced = false;
             let mut had_error = false;
@@ -4022,9 +4017,6 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
                     }
                 }
             }
-            if !had_error {
-                *all_uploaded.lock().unwrap_or_else(|e| e.into_inner()) = Some(began);
-            }
             let snap = guard.snapshot();
             if single_fenced
                 || (explicit_count > 0
@@ -4037,14 +4029,14 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
         }
     };
 
-    // By itself, because we only hear of the signal after the upload that is under way, and that one may hang.
+    // By itself, because the last uploads may hang.
     tokio::spawn({
-        let (all_uploaded, mut stop) = (Arc::clone(&all_uploaded), stop.clone());
+        let (uploaded, mut stop) = (pool.lock().unwrap_or_else(|e| e.into_inner()).uploaded(), stop.clone());
         async move {
             stopped(&mut stop).await;
             // Later than the first upload in `uploads_until`, or it would also come if all is well.
             tokio::time::sleep(Duration::from_secs(7)).await;
-            let last = all_uploaded.lock().unwrap_or_else(|e| e.into_inner()).map(|at| at.elapsed().as_secs());
+            let last = uploaded.lock().values().min().copied().unwrap_or_else(|| Some(Instant::now())).map(|at| at.elapsed().as_secs());
             if last.is_none_or(|ago| ago > 2) {
                 let last = last.map_or("not everything has been uploaded even once".into(), |ago| format!("the last time that everything was uploaded was {ago} s ago"));
                 error!("asked to end 7 s ago, and {last}. What is missing in the bucket is only on this disk. Whoever kills this process now loses it if the disk goes, too");
@@ -4056,7 +4048,7 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
     if once {
         let pass = run_pool_pass.clone();
         let all_ok = tokio::task::spawn_blocking(move || {
-            let all_ok = pass(single_explicit_mode);
+            let all_ok = pass(true, single_explicit_mode);
             litebucket_vfs::wait_for_comparisons(Duration::from_secs(5));
             all_ok
         })
@@ -4070,7 +4062,9 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
     }
     {
         let pass = run_pool_pass.clone();
-        if let Err(VfsError::Fenced) = tokio::task::spawn_blocking(move || pass(false)).await? {
+        // An app that we start ourselves only starts once each database has had its turn.
+        let starts_an_app = exec_cmd.is_some() || !trailing_cmd.is_empty();
+        if let Err(VfsError::Fenced) = tokio::task::spawn_blocking(move || pass(starts_an_app, false)).await? {
             return Ok(1);
         }
     }
@@ -4127,14 +4121,14 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
                 draining_flag.store(true, std::sync::atomic::Ordering::Release);
                 info!("litebucket replicate received termination signal; stopping child & running final WAL drain");
                 let code = if let Some(ref mut c) = child {
-                    uploads_until(end_all_of_it(c, group, &others, signal, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked).await;
+                    uploads_until(end_all_of_it(c, group, &others, signal, Duration::from_secs(25)), &run_pool_pass, longest_turn, asked).await;
                     c.try_wait().ok().flatten().map(exit_status_to_code).unwrap_or(0)
                 } else {
                     0
                 };
                 for attempt in 0..3 {
                     let final_pass = run_pool_pass.clone();
-                    match tokio::task::spawn_blocking(move || final_pass(false)).await {
+                    match tokio::task::spawn_blocking(move || final_pass(true, false)).await {
                         Ok(Ok(true)) => {
                             if given.missing(with_backup()).is_empty() {
                                 info!("final WAL drain to S3/R2 completed cleanly");
@@ -4169,11 +4163,11 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
                 info!(exit_code = code, "supervised process exited; running final WAL drain");
                 if let Some(ref mut c) = child {
                     // No stop has come yet, or that would have been its turn.
-                    uploads_until(end_all_of_it(c, group, &others, libc::SIGTERM, Duration::from_secs(25)), &run_pool_pass, &pass_ms, Instant::now()).await;
+                    uploads_until(end_all_of_it(c, group, &others, libc::SIGTERM, Duration::from_secs(25)), &run_pool_pass, longest_turn, Instant::now()).await;
                 }
                 for attempt in 0..3 {
                     let final_pass = run_pool_pass.clone();
-                    match tokio::task::spawn_blocking(move || final_pass(false)).await {
+                    match tokio::task::spawn_blocking(move || final_pass(true, false)).await {
                         Ok(Ok(true)) => break,
                         Ok(Ok(false)) if attempt < 2 => {
                             tokio::time::sleep(Duration::from_millis(250 * (attempt + 1))).await;
@@ -4193,7 +4187,7 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
             }
             _ = ticker.tick() => {
                 let pass = run_pool_pass.clone();
-                match tokio::task::spawn_blocking(move || pass(false)).await? {
+                match tokio::task::spawn_blocking(move || pass(false, false)).await? {
                     Ok(_) => given.look(with_backup()),
                     Err(VfsError::Fenced) => {
                         error!("SPLIT-BRAIN FENCED (412 Precondition Failed); terminating supervised process");
@@ -4618,13 +4612,12 @@ mod tests {
             tokio::spawn(async move {
                 let (done, began) = (Arc::new(std::sync::atomic::AtomicU64::new(0)), Instant::now());
                 let count = Arc::clone(&done);
-                let pass = move |_: bool| {
+                let pass = move |_: bool, _: bool| {
                     std::thread::sleep(Duration::from_secs(takes));
                     count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Ok(true)
                 };
-                let pass_ms = std::sync::atomic::AtomicU64::new(takes * 1_000);
-                uploads_until(tokio::time::sleep(Duration::from_secs(ends_after)), &pass, &pass_ms, began - Duration::from_secs(ago)).await;
+                uploads_until(tokio::time::sleep(Duration::from_secs(ends_after)), &pass, |_| Duration::from_secs(takes), began - Duration::from_secs(ago)).await;
                 let case = format!("{ago} s ago, {takes} s a pass, ends after {ends_after} s: {:?}", began.elapsed());
                 assert_eq!(done.load(std::sync::atomic::Ordering::Relaxed), passes, "{case}");
                 assert!(began.elapsed() < Duration::from_secs(at_most), "{case}");

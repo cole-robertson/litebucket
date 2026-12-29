@@ -1080,7 +1080,7 @@ unsafe fn replicate_start_here(
                 }
             };
 
-            let first = pool.sync_pass();
+            let first = if once { pool.sync_pass() } else { pool.sync_whoever_is_free() };
             update_status(&pool, &first);
 
             if !once {
@@ -1097,7 +1097,7 @@ unsafe fn replicate_start_here(
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
-                    let outcomes = pool.sync_pass();
+                    let outcomes = pool.sync_whoever_is_free();
                     update_status(&pool, &outcomes);
                     given.look(pool.snapshot().active_databases);
                 }

@@ -13,6 +13,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import unittest.mock
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -681,6 +682,24 @@ class TestWorker(unittest.TestCase):
         before = reads()
         self.assertTrue(repo.verify(rev)["ok"])
         self.assertLess(reads() - before, 1000, f"for {self.db.stat().st_size // 4096} pages")
+
+    def test_a_database_without_an_answer_does_not_hold_up_the_others(self) -> None:
+        """The bucket takes one database's uploads and never answers. The other one is backed up all the same, each time that the app writes."""
+        with unittest.mock.patch.dict(os.environ, S3_REQUEST_TIMEOUT_MS="8000"):
+            app = self.app("""
+                rep.stop()
+                sqlite3.connect(db + "-silent").executescript("PRAGMA journal_mode = WAL; CREATE TABLE t (id INTEGER PRIMARY KEY)")
+                dbs = [{"path": db + "-silent", "prefix": prefix + "-gets-no-answer"}, {"path": db, "prefix": prefix}]
+                rep = litebucket.start_replicator({"dbs": dbs, "interval_ms": 50})
+                for _ in range(4):
+                    began, before = time.time(), rep.status()["total_syncs"]
+                    app.execute("INSERT INTO t DEFAULT VALUES")
+                    wait_for(lambda s: s["total_syncs"] > before)
+                    print(time.time() - began)
+            """)
+        took = [float(line) for line in app.communicate()[0].splitlines()]
+        self.assertEqual((len(took), app.returncode), (4, 0))
+        self.assertLess(max(took), 4, took)
 
     def test_a_restored_database_is_backed_up_while_the_app_writes_without_a_pause(self) -> None:
         app = self.app("""
