@@ -12,6 +12,7 @@ use std::time::Duration;
 use base64::Engine;
 use bytes::Bytes;
 use hyper_util::client::proxy::matcher::Matcher;
+use reqwest::Version;
 use reqwest::header::HeaderMap;
 use tokio::sync::oneshot;
 
@@ -147,13 +148,13 @@ impl Uploader {
         Ok(Self { timeouts, client, runtime, stays: Some(stays), gone: Mutex::new(gone) })
     }
 
-    /// The status, the headers and the body of the answer. If the body breaks off, that's its end.
-    pub(crate) fn put(&self, url: String, headers: &[(&str, String)], body: Vec<u8>, timeout: Duration) -> Result<(u16, HeaderMap, Bytes), S3Error> {
+    /// The version of HTTP, and the status, the headers and the body of the answer. If the body breaks off, that's its end.
+    pub(crate) fn put(&self, url: String, headers: &[(&str, String)], body: Vec<u8>, timeout: Duration) -> Result<(Version, (u16, HeaderMap, Bytes)), S3Error> {
         let request = headers.iter().fold(self.client.put(url), |request, (name, value)| request.header(*name, value));
         let (tell, said) = channel();
         self.runtime.spawn(async move {
             let answer = match request.body(body).timeout(timeout).send().await {
-                Ok(answer) => Ok((answer.status().as_u16(), answer.headers().clone(), answer.bytes().await.unwrap_or_default())),
+                Ok(answer) => Ok((answer.version(), (answer.status().as_u16(), answer.headers().clone(), answer.bytes().await.unwrap_or_default()))),
                 Err(e) => Err(e),
             };
             let _ = tell.send(answer);
