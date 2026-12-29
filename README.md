@@ -340,6 +340,22 @@ litebucket replicate --lock-file storage/litebucket.lock \
 
 > **Before you delete or replace a database:** Stop every app that has the database open before you `shred` it, let `gc-branches` delete it, or replace it with `--force`, also with a nightly `push --force`. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and `integrity_check` doesn't find all of that. **The replicator counts too** (`litebucket replicate`, the gem's `litebucket-replicate`, or one that your app starts): if it runs while you `shred` its backup, it goes on and says OK, but the backup can't be restored any more. To get a good backup again **as long as the live database file is there**, stop it, run `shred` once more, and start it. **If that file is gone, don't run `shred` again:** it would delete the last copy. Try `litebucket pull` of v0.8.0 first (`cargo install litebucket --version 0.6.0 --root old`). **As long as an app runs v0.8.0 or older, stop it before a `restore` too:** it could write rows into the wrong table afterwards.
 
+### Is the database there?
+
+**Opening a database that isn't in the bucket doesn't fail: you get a new, empty one, and the app writes on in it.** That's right for a new customer. For one that you already have, it hides a wrong name, a wrong prefix or deleted files. `mode=rw` and `mode=ro` don't change that, unlike with a file. So if each customer has a database of their own, ask before you open it:
+
+| Where | Ask |
+|---|---|
+| Ruby | `LiteBucket.tenant_exists?("acme")` |
+| Python | `litebucket.prefix_exists("tenants/acme/main")` |
+| Node.js | `prefixExists("tenants/acme/main")` |
+| `laravel-tenanted` | `t.litebucket()` wires `check_exists` for you |
+
+- **Open it within three seconds, and the question costs no extra request:** the open uses its answer again.
+- **An error isn't a no.** If the bucket can't be reached, the question raises an error.
+- **Ask for customers that you already have.** In batched mode, the first commit of a new database says OK before it's in the bucket, so another process can still get a no for a moment.
+- **It says whether there is a database,** not whether its newest commits are there.
+
 ### Delete a database for good
 
 ```bash
