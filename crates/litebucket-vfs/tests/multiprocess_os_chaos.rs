@@ -632,17 +632,22 @@ struct CheckpointFixture {
 
 #[cfg(unix)]
 impl CheckpointFixture {
+    /// Large enough to stop a checkpoint in the middle of its copy.
     fn new(tag: &str) -> Self {
+        Self::with_rows(tag, 8000)
+    }
+
+    fn with_rows(tag: &str, rows: usize) -> Self {
         let dir = std::env::temp_dir().join(format!("lb-live-tmp-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("app.sqlite3");
         let conn = Connection::open(&db).unwrap();
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 0;
              CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB);
-             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 8000)
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows})
              INSERT INTO t SELECT i, zeroblob(4000) FROM n;",
-        )
+        ))
         .unwrap();
         let (repo, _) = LocalBranchRepo::init(&db).unwrap();
         Self { dir, db, repo, _conn: conn }
@@ -823,6 +828,14 @@ fn local_command_entrypoint() {
             drop(repo.recover_selective(&serde_json::from_value(req).unwrap()).unwrap());
         }
         "gc" => drop(repo.gc_branches(None, false).unwrap()),
+        "checkpoint" => drop(repo.checkpoint("main", None).unwrap()),
+        "checkpoint --merkle" => drop(repo.checkpoint_with_merkle("main", None).unwrap()),
+        "restore" => drop(repo.restore_revision(&arg("LITEBUCKET_LOCAL_REV"), "b").unwrap()),
+        "diff" => drop(repo.diff("main", "b", true, true, 5).unwrap()),
+        "merge" => assert!(repo.merge("b", "main", None, &opts).unwrap().applied),
+        "verify" => assert!(repo.verify("main").unwrap().ok),
+        "validate" => assert!(repo.validate_changeset(&arg("LITEBUCKET_LOCAL_REV"), &opts).unwrap().valid),
+        "apply" => assert!(repo.apply_changeset(&arg("LITEBUCKET_LOCAL_REV"), &opts).unwrap().applied),
         other => panic!("unknown command {other}"),
     }
 }
@@ -855,7 +868,7 @@ impl CheckpointFixture {
     /// A `main` whose rows in `lost` are gone since the first revision, and a branch `b` with one
     /// more row in `t`. Returns that first revision.
     fn with_branch(tag: &str) -> (Self, String) {
-        let f = Self::new(tag);
+        let f = Self::with_rows(tag, 50);
         f._conn.execute_batch("CREATE TABLE lost (id INTEGER PRIMARY KEY); INSERT INTO lost VALUES (1), (2);").unwrap();
         let first = f.repo.checkpoint("main", Some("first")).unwrap().rev_id;
         f._conn.execute_batch("DELETE FROM lost;").unwrap();
@@ -963,7 +976,7 @@ impl CheckpointFixture {
         let files: BTreeSet<String> = std::fs::read_dir(self.repo.catalog_dir().join("revisions"))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|n| !n.ends_with("-wal") && !n.ends_with("-shm"))
+            .filter(|n| !n.ends_with("-wal") && !n.ends_with("-shm") && !n.ends_with(".merkle.json"))
             .collect();
         assert_eq!(files, rows, "files in revisions/, and rows in the catalog");
     }
@@ -1132,5 +1145,73 @@ fn a_command_killed_before_it_records_its_revision_leaves_nothing_behind() {
         f.assert_whole();
         assert_eq!(f.count("SELECT COUNT(*) FROM revisions WHERE label = 'fork:x' OR label GLOB 'changeset:*'"), 0, "{command}");
         assert!(!f.has_file("branches", |n| n.starts_with('.')), "{command}");
+    }
+}
+
+/// Each of these copies the whole database. If it's killed then, the copy must not stay forever. If it's only slow, nobody may take it away.
+#[cfg(unix)]
+#[test]
+fn a_command_killed_after_its_copy_leaves_none_behind() {
+    for command in ["checkpoint", "checkpoint --merkle", "restore", "diff", "merge", "verify", "validate", "apply", "changeset", "changeset --mode exact", "pr"] {
+        let mut stops = vec![(true, "copied"), (false, "copied")];
+        match command {
+            "checkpoint" | "merge" | "changeset" | "pr" => stops.extend([(true, "revision hashed"), (false, "revision hashed")]),
+            "changeset --mode exact" => stops.push((true, "target copied")),
+            _ => {}
+        }
+        for (killed, place) in stops {
+            let (f, first) = CheckpointFixture::with_branch("copy");
+            // Both databases are in use, or `diff` and `merge` read them where they are.
+            let branch = f.repo.open_branch_conn("b").unwrap();
+            branch.execute_batch("INSERT INTO t VALUES (100001, 'b'); BEGIN; SELECT COUNT(*) FROM t;").unwrap();
+            let rev = match command {
+                "validate" | "apply" => f.repo.create_changeset_with_binding("b", "main", None, litebucket_vfs::ChangesetApplyMode::Exact, &Default::default(), None).unwrap().id,
+                _ => first,
+            };
+            if command == "restore" {
+                branch.execute_batch("COMMIT").unwrap();
+                drop(branch);
+            }
+            // What is there beside the catalog and the locks of an `apply`.
+            let all = || {
+                let mut names = BTreeSet::new();
+                for dir in ["", "revisions", "branches"] {
+                    for e in std::fs::read_dir(f.repo.catalog_dir().join(dir)).unwrap() {
+                        let name = e.unwrap().file_name().into_string().unwrap();
+                        if !name.starts_with("catalog.") && !name.ends_with("-wal") && !name.ends_with("-shm") && !name.starts_with("apply-") && name != "restore.lock" {
+                            names.insert(format!("{dir}/{name}"));
+                        }
+                    }
+                }
+                names
+            };
+            let before = all();
+            let mut child = f.hold(command, &rev, place);
+            assert!(all().len() > before.len(), "{command}: there's no copy to leave behind");
+            let clear_away = || drop(LocalBranchRepo::open(&f.db).unwrap().gc_branches(None, false).unwrap());
+            if killed {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                clear_away();
+                // `assert_whole` looks at finished revisions: one with a row in the catalog may stay.
+                let more: Vec<_> = all().difference(&before).filter(|name| !name.starts_with("revisions/rev-")).cloned().collect();
+                assert!(more.is_empty(), "{command}, killed when it had \"{place}\", has left {more:?}");
+            } else {
+                clear_away();
+                if place == "revision hashed" {
+                    // Others need the very same state of both databases, and clear away what they can.
+                    f.repo.branch("main", "second", None, None, false).unwrap();
+                    f.repo.checkpoint("b", None).unwrap();
+                    f.repo.prune_revisions("main", &[], 1, std::slice::from_ref(&rev), false).unwrap();
+                    f.repo.prune_revisions("b", &[], 1, &[], false).unwrap();
+                }
+                resume(&child);
+                assert_succeeded(child, command);
+            }
+            f.assert_whole();
+            for rev in f.repo.log(None, 100).unwrap() {
+                assert!(f.repo.verify(&rev.rev_id).unwrap().ok, "{command}, {place}: {rev:?}");
+            }
+        }
     }
 }
