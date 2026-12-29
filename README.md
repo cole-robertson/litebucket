@@ -244,6 +244,8 @@ Nobody can apply it after that, and a pull request for it is closed, too. `recla
 2. Write something in any case, also if there's no such table. `PRAGMA user_version = 7` is enough, with the number that it has already.
 3. `COMMIT`. Only now a "no" is final: without a write, a commit that was killed can still go live after a restart.
 
+**If you go back to an older version,** that one can refuse a second `apply` with `advanced since exact changeset review`, although the change is live. The table `_litebucket_applied_changesets` tells the truth, so look there first.
+
 ### `changeset apply` without the copy
 
 `changeset apply --no-copy` leaves out the copy that `apply` writes once the change is live. In Ruby and Python that's `no_copy`, in Node `noCopy`. The change itself is as safe as with it.
