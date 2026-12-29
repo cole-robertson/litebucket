@@ -28,3 +28,14 @@ const char *litebucket_c_host_db_filename(sqlite3 *db, const char *name) {
 int litebucket_c_host_txn_state(sqlite3 *db, const char *name) {
     return host->libversion_number() >= 3034000 ? host->txn_state(db, name) : -2;
 }
+
+/* As `own_may_interrupt` in the VFS. */
+int litebucket_c_host_may_interrupt(sqlite3 *db) {
+    int queries = 0;
+    for (sqlite3_stmt *s = host->next_stmt(db, 0); s; s = host->next_stmt(db, s)) {
+        if (!host->stmt_busy(s)) continue;
+        if (!host->stmt_readonly(s) || !host->sql(s) || host->column_count(s) == 0) return 0;
+        queries++;
+    }
+    return queries == 1 && !host->get_autocommit(db);
+}
