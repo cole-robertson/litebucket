@@ -73,12 +73,22 @@ It is deliberately conservative: guarantees listed here are backed by determinis
 7. **Forked processes (Cloud VFS):** Puma with several workers, `gunicorn --preload`, `multiprocessing` and Solid Queue fork after the app has been loaded. The child starts with nothing open, no write lease and nothing waiting. Commits that waited at the fork are uploaded by the parent, once. In the child, a connection from before the fork returns an error. That holds whatever LiteBucket's own threads are doing at that moment (`test_fork.py`, `tests/fork.rs`, the tests in `sync.rs`). **Not covered:** a thread of the parent that is inside SQLite at the fork, which includes waiting for a locked database. SQLite's own locks then stay locked in the child, and it can wait for them forever. That's the same without LiteBucket.
 8. **A delete with a condition protects nothing on MinIO:** it ignores `If-Match` on `DeleteObject` and `DeleteObjects`, says "done" (204, `Deleted`), and deletes the file also if it is another one by now (tested with RELEASE.2025-10-15T17-29-55Z). RustFS 1.1.0 and SeaweedFS 4.59 refuse it. LiteBucket never sends such a delete, and nothing here may rely on one.
 
+### Copying a database while an app writes to it
+
+`init`, `checkpoint`, `branch`, `pr` and `changeset` copy the database, and the app can go on writing meanwhile.
+
+- **In WAL mode, the copy doesn't hold up the app.** SQLite copies what was there at the beginning, however much is written meanwhile.
+- **In every other journal mode** (`DELETE`, `TRUNCATE`, `PERSIST`), LiteBucket copies a megabyte at a time, and writers get in between. But SQLite starts over whenever somebody has written. Beside an app that writes all the time, that would never end. So after it has started over three times:
+  - **Up to 1 GB,** everything is copied in one step, and the app's next write waits until that is done. With 1 GB, that took between 0.5 and 2 s when we measured it, and longer if less memory is free than the database is large. Rails, Python and better-sqlite3 wait up to 5 s by default. An app that waits for less gets `database is locked`.
+  - **Above 1 GB,** the copy waits until nobody writes for a moment. The app isn't held up, but the command can take as long as that. After 10 seconds, one line on stderr says so.
+
 ### btrfs with Linux 6.13 to 7.3.7
 
 On these kernels, a clone of a file that was written a moment ago can lack pages: it then has old ones, or zeros, between the new ones (CVE-2026-143728, cured in Linux 7.3.8). It needs compression, `compress=zstd` for example. The file itself is right. `fsync` before the clone doesn't help. `cp` clones as well, and so do other programs that copy files.
 
 - **Up to v0.8.3, LiteBucket cloned there.** A revision or a new branch could lack rows of the last commit, and `changeset create` with `changeset apply` could leave out changes and say OK. If an index didn't fit its table any more, the command refused. If only rows were old, `quick_check`, `integrity_check` and `litebucket verify` all said ok.
 - **Nobody can tell afterwards** whether a revision or a branch from such a machine is a mix. After an update of LiteBucket or Linux, make new ones.
+- **An open changeset that an older version made on such a machine: create it again before you apply it.** The rows were already left out when it was made, so the new version can't notice it. The same branch will do. An open pull request that was made from such a copy is refused. An open `exact` changeset of an older version can be refused there after the update, although nobody has written: then create it again, too.
 - **Later versions read and write instead,** or use SQLite's backup. That takes time and space, as on ext4, and one line on stderr says so. The same goes for a kernel whose number can't be read, and for every overlayfs on these kernels: in a container, nobody can tell whether there is btrfs behind it.
 - **The same fault can stop btrfs itself:** it reports "Filesystem corrupted" and can only be read from then on. Any program that clones can cause that, so update Linux.
 

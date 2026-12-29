@@ -127,7 +127,7 @@ fn file_and_folder(path: &Path) -> Option<String> {
     Some(format!("{}/{}", name(real.parent().and_then(Path::file_name)), name(real.file_name())))
 }
 
-fn quoted_path(path: &Path) -> String {
+pub(crate) fn quoted_path(path: &Path) -> String {
     in_quotes(&std::path::absolute(path).unwrap_or(path.into()).display().to_string())
 }
 

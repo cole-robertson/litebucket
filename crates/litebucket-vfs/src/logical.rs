@@ -3759,13 +3759,15 @@ pub(crate) fn diff_open_sqlite_files(
         return None;
     }
 
-    let len_a = fa.metadata().ok()?.len();
-    let len_b = fb.metadata().ok()?.len();
+    let (meta_a, meta_b) = (fa.metadata().ok()?, fb.metadata().ok()?);
+    let (len_a, len_b) = (meta_a.len(), meta_b.len());
 
     // Fast path on Linux Btrfs/XFS reflinks: query physical extents via FS_IOC_FIEMAP and skip
     // every page range backed by identical physical disk extents without reading a single byte!
+    // On two disks, the same place holds something else.
     #[cfg(target_os = "linux")]
-    if !crate::wip_copy::clones_can_lack_pages(fa)
+    if std::os::unix::fs::MetadataExt::dev(&meta_a) == std::os::unix::fs::MetadataExt::dev(&meta_b)
+        && !crate::wip_copy::clones_can_lack_pages(fa)
         && let (Some(ext_a), Some(ext_b)) = (read_fiemap_extents(fa), read_fiemap_extents(fb))
         && let Some(res) = diff_files_using_fiemap(fa, fb, len_a, len_b, ps_a, &ext_a, &ext_b)
     {
@@ -5307,6 +5309,15 @@ mod tests {
             let (found, stats) = changed();
             assert_eq!((stats.fiemap_used, found), (asked, pages), "{kernel}");
         }
+        // On another disk, the same place holds something else.
+        use std::os::unix::fs::MetadataExt as _;
+        let elsewhere = std::path::Path::new("/dev/shm").join(format!("fiemap-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&elsewhere, std::fs::read(&after).unwrap()).unwrap();
+        assert_ne!(elsewhere.metadata().unwrap().dev(), before.metadata().unwrap().dev(), "this test needs two disks");
+        let (found, stats) = diff_sqlite_file_pages_with_stats(&before, &elsewhere).unwrap();
+        std::fs::remove_file(&elsewhere).unwrap();
+        assert!(!stats.fiemap_used && !found.is_empty(), "{found:?}");
+
         ALL_SHARED.set(false);
         crate::wip_copy::AS_IF_ON.set(None);
         std::fs::remove_dir_all(&dir).unwrap();

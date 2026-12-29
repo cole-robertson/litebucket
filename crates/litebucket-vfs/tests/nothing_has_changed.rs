@@ -60,7 +60,7 @@ fn check(kind: &str, before: &str, then: &str, change: Option<&str>) {
         Ok(report) => assert!(report.applied && change.is_none(), "{what}: accepted"),
         Err(e) => {
             let said = e.to_string();
-            assert!(change.is_some() && (said.contains("advanced since") || said.contains("was modified after review")), "{what}: {said}");
+            assert!(change.is_some() && (said.contains("isn't exactly as it was") || said.contains("was modified after review")), "{what}: {said}");
         }
     }
     drop(app);
