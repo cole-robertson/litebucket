@@ -290,7 +290,11 @@ async fn with_threads() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             error!(error = %e, "litebucket failed");
-            eprintln!("error: {e}");
+            if ends_at_once {
+                let _ = std::io::Write::write_all(&mut litebucket_cas::stderr::Log, format!("error: {e}\n").as_bytes()); // it has to end, also if nobody reads
+            } else {
+                eprintln!("error: {e}");
+            }
             1
         }
     };
