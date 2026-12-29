@@ -4615,6 +4615,8 @@ pub struct WalReplicatorPool {
     looked_beside: Option<Instant>,
     /// Files whose place is another one's, with that place. Each has a note of it, for the next start.
     lost: BTreeMap<PathBuf, String>,
+    /// See [`Self::after_a_given_up_fetch`].
+    fetch_was_given_up: bool,
 }
 
 impl WalReplicatorPool {
@@ -4677,7 +4679,16 @@ impl WalReplicatorPool {
             said_closed: HashSet::new(),
             looked_beside: None,
             lost: BTreeMap::new(),
+            fetch_was_given_up: false,
         })
+    }
+
+    /// For the last uploads after a stop, while another pool still fetches a missing database. This one fetches nothing, and leaves the place of that one alone.
+    pub fn after_a_given_up_fetch(store: Arc<dyn BlockingObjectStore>, base_key: Option<EncryptionKey>, config: ReplicatePoolConfig) -> Result<Self, VfsError> {
+        let fetches = config.auto_restore;
+        let mut pool = Self::try_new(store, base_key, ReplicatePoolConfig { auto_restore: false, ..config })?;
+        pool.fetch_was_given_up = fetches;
+        Ok(pool)
     }
 
     pub fn new(
@@ -4971,6 +4982,10 @@ impl WalReplicatorPool {
             for same_place in found.chunk_by(|a, b| a.0 == b.0) {
                 let tid = same_place[0].0.clone();
                 let prefix = self.place_of(&tid);
+                // A database that was named has this place, and its backup was still being fetched. This one's rows would replace that backup.
+                if self.fetch_was_given_up && self.explicit_prefixes.contains(&prefix) && !self.replicators.contains_key(&prefix) {
+                    continue;
+                }
                 places.insert(prefix.clone());
                 let explicit = self.config.dbs.iter().map(|db| db.path.as_path());
                 let explicit: HashSet<&Path> = if same_place.len() > 1 { explicit.collect() } else { HashSet::new() };
@@ -8792,6 +8807,29 @@ mod tests {
         crate::ops::redact(&copy, "DROP TABLE IF EXISTS secrets").expect_err("the copy is gone");
         assert!(!copy.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `x.sqlite3` was named and isn't here, and a tenant has the same place in the bucket. Only while the backup of `x` is being fetched, the tenant is left out.
+    #[test]
+    fn a_tenant_waits_for_the_place_of_a_named_database_only_after_a_given_up_fetch() {
+        let dir = std::env::temp_dir().join(format!("lb-same-place-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("tenants")).unwrap();
+        open_local_sqlite(&dir.join("tenants/t1.sqlite3")).unwrap().execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t (v)").unwrap();
+        let uploads = |given_up: bool, auto_restore, passive_shadow| {
+            let store: Arc<dyn BlockingObjectStore> = Arc::new(MemStore::default());
+            let x = ReplicateDbTarget { path: dir.join("x.sqlite3"), prefix: "root/t1".into(), tenant_key_id: None };
+            let replicator = WalReplicatorConfig { passive_shadow, persist_position: false, ..Default::default() };
+            let config = ReplicatePoolConfig { dbs: vec![x], tenants_dir: Some(dir.join("tenants")), prefix_root: "root".into(), auto_restore, replicator, ..Default::default() };
+            let make = if given_up { WalReplicatorPool::after_a_given_up_fetch } else { WalReplicatorPool::try_new };
+            make(Arc::clone(&store), None, config).unwrap().sync_pass();
+            !store.list_prefix("root/t1/").unwrap().is_empty()
+        };
+        assert!(!uploads(true, true, false), "its rows are in the place of the other one's backup");
+        // Whoever never fetches has always had this tenant's backup there.
+        for passive in [false, true] {
+            assert!(uploads(false, false, passive) && uploads(true, false, passive), "passive: {passive}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
