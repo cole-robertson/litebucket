@@ -22,6 +22,8 @@ pub struct Way {
     pub is: Arc<AtomicU8>,
     /// How often something was sent to the bucket.
     pub sent: Arc<AtomicUsize>,
+    /// How many requests and answers hang because it is silent.
+    pub hang: Arc<AtomicUsize>,
     pub open: Arc<Mutex<Vec<TcpStream>>>,
     pub url: String,
 }
@@ -30,8 +32,8 @@ impl Way {
     pub fn to(bucket: &str) -> Self {
         let door = TcpListener::bind("127.0.0.1:0").unwrap();
         let (bucket, url) = (bucket.trim_start_matches("http://").to_string(), format!("http://{}", door.local_addr().unwrap()));
-        let way = Self { is: Arc::default(), sent: Arc::default(), open: Arc::default(), url };
-        let (is, sent_there, open) = (Arc::clone(&way.is), Arc::clone(&way.sent), Arc::clone(&way.open));
+        let way = Self { is: Arc::default(), sent: Arc::default(), hang: Arc::default(), open: Arc::default(), url };
+        let (is, sent_there, hang, open) = (Arc::clone(&way.is), Arc::clone(&way.sent), Arc::clone(&way.hang), Arc::clone(&way.open));
         std::thread::spawn(move || {
             for here in door.incoming().flatten() {
                 if is.load(Ordering::SeqCst) == REFUSED {
@@ -44,7 +46,7 @@ impl Way {
                 }
                 let back = (there.try_clone().unwrap(), here.try_clone().unwrap());
                 for ((mut from, mut to), counts) in [((here, there), Arc::clone(&sent_there)), (back, Arc::default())] {
-                    let (is, (sent, arrives)) = (Arc::clone(&is), mpsc::channel());
+                    let (is, hang, (sent, arrives)) = (Arc::clone(&is), Arc::clone(&hang), mpsc::channel());
                     std::thread::spawn(move || {
                         let mut bytes = [0; 65536];
                         while let Ok(n @ 1..) = from.read(&mut bytes) {
@@ -52,7 +54,10 @@ impl Way {
                             let wait = match is.load(Ordering::SeqCst) {
                                 OPEN => 0,
                                 slow @ 10.. => (slow as u64 - 10) * 500,
-                                _ => 600_000,
+                                _ => {
+                                    hang.fetch_add(1, Ordering::SeqCst);
+                                    600_000
+                                }
                             };
                             let _ = sent.send((Instant::now() + Duration::from_millis(wait), bytes[..n].to_vec()));
                         }

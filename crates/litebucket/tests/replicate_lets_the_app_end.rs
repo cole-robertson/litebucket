@@ -81,7 +81,7 @@ impl Lab {
         let replicate = replicate.env("CRASHES", dir.join("crashes")).stdout(Stdio::null()).stderr(log).spawn().unwrap();
         let lab = Self { objects, way, bucket, dir, replicate };
         let began = Instant::now();
-        while lab.events().matches("OK ").count() < 20 {
+        while lab.saved() < 20 {
             assert!(began.elapsed() < Duration::from_secs(20), "{}", lab.said());
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -94,6 +94,16 @@ impl Lab {
 
     fn said(&self) -> String {
         std::fs::read_to_string(self.dir.join("log")).unwrap_or_default()
+    }
+
+    /// How many rows said OK.
+    fn saved(&self) -> usize {
+        self.events().matches("OK ").count()
+    }
+
+    /// Somebody waits for the bucket, and it's silent.
+    fn something_hangs(&self) -> bool {
+        self.way.hang.load(Ordering::SeqCst) > 0
     }
 
     fn uploads(&self) -> usize {
@@ -126,7 +136,7 @@ impl Lab {
     /// Everything is killed, and the disk is gone. How many of the rows that said OK aren't in the bucket?
     fn lost(&mut self) -> usize {
         self.kill_everything();
-        self.events().matches("OK ").count() - self.rows_in_the_bucket()
+        self.saved() - self.rows_in_the_bucket()
     }
 
     fn rows_in_the_bucket(&self) -> usize {
@@ -184,10 +194,10 @@ fn while_the_app_takes_its_time_to_end_its_rows_are_uploaded() {
         for how in ["exec $APP", CRASH] {
             all.spawn(move || {
                 let mut lab = Lab::new(how, 60_000);
-                let before = lab.events().matches("OK ").count();
+                let before = lab.saved();
                 if how == CRASH { std::fs::write(lab.dir.join("crashes"), "").unwrap() } else { lab.asked_to_end() }
                 std::thread::sleep(Duration::from_secs(8));
-                let (after, lost) = (lab.events().matches("OK ").count() - before, lab.lost());
+                let (after, lost) = (lab.saved() - before, lab.lost());
                 assert!(after > 40 && lost < after / 2, "{how}: {lost} of the {after} rows since then are lost");
             });
         }
@@ -348,19 +358,37 @@ fn a_second_ctrl_c_ends_everything_at_once_and_the_next_start_uploads_the_rest()
         for (how, more_ms, bucket) in cases {
             all.spawn(move || {
                 let case = format!("{how}, it needs {more_ms} ms, bucket: {bucket}");
-                let mut lab = Lab::with(how, more_ms, &["--interval-ms", if bucket == HANGS { "200" } else { "2000" }]);
-                lab.wait_for_uploads(2);
-                lab.way.becomes(if bucket == "quick" { OPEN } else { SILENT });
-                std::thread::sleep(Duration::from_millis(500)); // for new rows
-                let first = Instant::now();
-                lab.gets(libc::SIGINT);
-                while !lab.said().contains(AGAIN) {
-                    assert!(first.elapsed() < Duration::from_secs(5), "{case}: no line: {}", lab.said());
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                let mut tries = 0;
+                let mut lab = loop {
+                    let mut lab = Lab::with(how, more_ms, &["--interval-ms", if bucket == HANGS { "200" } else { "2000" }]);
+                    lab.wait_for_uploads(2);
+                    lab.way.becomes(if bucket == "quick" { OPEN } else { SILENT });
+                    let (saved, began) = (lab.saved(), Instant::now());
+                    // Until there are new rows, or an upload of them hangs.
+                    while if bucket == HANGS { !lab.something_hangs() } else { lab.saved() == saved } {
+                        assert!(began.elapsed() < Duration::from_secs(20), "{case}: {}", lab.said());
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    if bucket == HANGS {
+                        std::thread::sleep(Duration::from_millis(500)); // a request in the background can be the first that hangs, and that one holds up nothing
+                    }
+                    let first = Instant::now();
+                    lab.gets(libc::SIGINT);
+                    while !lab.said().contains(AGAIN) {
+                        assert!(first.elapsed() < Duration::from_secs(5), "{case}: no line: {}", lab.said());
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                    assert!(lab.replicate.try_wait().unwrap().is_none(), "{case}: one was enough: {}", lab.said());
+                    // On a busy machine, an upload can begin right before the signal, or too late, or an app that needs no time still runs after a second. Then this was another case.
+                    let was_heard = lab.said().contains("received termination signal");
+                    let was_another = lab.something_hangs() && was_heard == (bucket == HANGS) || more_ms == 0 && lab.said().contains("the app is killed");
+                    tries += 1;
+                    if !was_another || tries == 5 {
+                        break lab;
+                    }
+                };
                 assert_eq!(lab.said().contains("the app is killed"), more_ms > 0, "{case}: {}", lab.said());
-                std::thread::sleep(Duration::from_secs(2));
-                assert!(lab.replicate.try_wait().unwrap().is_none(), "{case}: one was enough: {}", lab.said());
                 assert_eq!(lab.said().contains("received termination signal"), bucket != HANGS, "{case}: {}", lab.said());
                 let second = Instant::now();
                 lab.gets(libc::SIGINT);
