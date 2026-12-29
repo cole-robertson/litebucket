@@ -3932,7 +3932,8 @@ fn name_tenants_left_in_bucket(store: &dyn BlockingObjectStore, config: &Replica
         return;
     }
     let (n, dir) = (names.len(), folder.display());
-    if let Some(path) = could_be_a_database(folder, &config.dbs) {
+    let given: Vec<PathBuf> = config.dbs.iter().map(|db| real_path(&db.path)).collect();
+    if let Some(path) = could_be_a_database(folder, &given) {
         let _ = writeln!(log, "[litebucket] {n} TENANTS ARE IN THE BUCKET, BUT NO DATABASE WAS FOUND FOR THEM IN {dir}. Don't restore \
             them before you have looked at {}: that could be a database, and newer than its backup", path.display());
         return;
@@ -3944,15 +3945,26 @@ fn name_tenants_left_in_bucket(store: &dyn BlockingObjectStore, config: &Replica
         [ -s <its file> ] || litebucket pull --prefix {root}<tenant> -o <its file>");
 }
 
-/// Something in `dir` or below, except for `given`, that could be a database, also one that we don't take, or that can't be looked at.
-/// `None`: surely nothing.
-fn could_be_a_database(dir: &Path, given: &[ReplicateDbTarget]) -> Option<PathBuf> {
+/// Something in `dir` or below, except for `given` (real paths), that could be a database, also one that we don't take, or that can't be
+/// looked at. `None`: surely nothing.
+///
+/// It opens nothing. Closing a file drops every lock that this process has on it, also those of an app that has the database open.
+fn could_be_a_database(dir: &Path, given: &[PathBuf]) -> Option<PathBuf> {
     let is_none = |path: &Path| {
-        let mut first = [0; 16];
-        match std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut first)) {
-            Ok(()) => database_stem(path).is_none() && first != *b"SQLite format 3\0",
-            Err(e) => database_stem(path).is_none() && e.kind() == std::io::ErrorKind::UnexpectedEof,
-        }
+        let has_beside = |end: &str| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(end);
+            Path::new(&name).symlink_metadata().is_ok()
+        };
+        // SQLite writes whole pages, and the smallest one has 512 bytes.
+        let has_no_pages = path.symlink_metadata().is_ok_and(|file| file.len() == 0 || file.len() % 512 != 0);
+        has_no_pages && database_stem(path).is_none() && !["-wal", "-shm", "-journal"].into_iter().any(has_beside)
+    };
+    let is_given = |path: &Path| {
+        let real = real_path(path).into_os_string();
+        let after = |db: &PathBuf| real.as_encoded_bytes().strip_prefix(db.as_os_str().as_encoded_bytes()).map(<[u8]>::to_vec);
+        let is_its = |end: Vec<u8>| [&b""[..], b"-wal", b"-shm", b"-journal"].contains(&&end[..]) || end.starts_with(b"-litebucket-");
+        given.iter().filter_map(after).any(is_its)
     };
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -3965,8 +3977,8 @@ fn could_be_a_database(dir: &Path, given: &[ReplicateDbTarget]) -> Option<PathBu
         match entry.file_type() {
             Ok(kind) if kind.is_dir() && is_the_systems(&path) => None,
             Ok(kind) if kind.is_dir() => could_be_a_database(&path, given),
-            Ok(kind) if kind.is_file() && (is_none(&path) || given.iter().any(|db| db.path == path)) => None,
-            _ => Some(path),
+            Ok(kind) if kind.is_file() && is_none(&path) => None,
+            _ => Some(path).filter(|path| !is_given(path)),
         }
     })
 }
@@ -7291,10 +7303,30 @@ mod tests {
             let ran = String::from_utf8(done.stdout).unwrap();
             assert!(ran.starts_with(gets) && ran.is_empty() == gets.is_empty(), "{command}: {ran}");
         }
-        // The database that was named with its own place says nothing about the others.
-        add_tenant(&dir, "main");
+        // No database has such a size.
+        std::fs::write(dir.join("photo.jpg"), [1; 1000]).unwrap();
         std::fs::create_dir(dir.join("lost+found")).unwrap();
+        // The database that was named with its own place says nothing about the others, however it was named.
+        add_tenant(&dir, "main");
+        let open = Connection::open(dir.join("main")).unwrap();
+        open.execute_batch("INSERT INTO who VALUES ('open')").unwrap(); // with a -wal and a -shm
         assert_eq!(said(), line);
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.with_extension("link");
+            std::os::unix::fs::symlink(dir.join("main"), &elsewhere).unwrap();
+            for path in [dir.join("lost+found/../main"), elsewhere.clone()] {
+                let main = ReplicateDbTarget { path, prefix: "app/t/main".into(), tenant_key_id: None };
+                let mut log = Vec::new();
+                name_tenants_left_in_bucket(&store, &ReplicatePoolConfig { dbs: vec![main], ..config.clone() }, &mut log);
+                assert_eq!(String::from_utf8(log).unwrap(), line);
+            }
+            std::fs::remove_file(elsewhere).unwrap();
+        }
+        drop(open);
+        add_tenant(&dir, "main-2");
+        assert!(said().contains("Don't restore them before") && said().contains("main-2: that could be"), "{}", said());
+        std::fs::remove_file(dir.join("main-2")).unwrap();
         // They may have been deleted here on purpose.
         std::fs::write(dir.join("gamma.sqlite3"), "").unwrap();
         assert_eq!(said(), "");
@@ -7307,8 +7339,12 @@ mod tests {
     fn nobody_is_told_to_restore_where_a_database_could_be() {
         let store = MemStore::default();
         store.put_object("app/t/acme/ltx/1.ltx", vec![1]).unwrap();
-        for case in ["Acme GmbH.sqlite3", "acme.data", "acme/data/app.db", "a link"] {
+        for case in ["Acme GmbH.sqlite3", "acme.data", "acme/data/app.db", "a link", "only half of it"] {
             let (dir, _) = tenants_with(&[case]);
+            if case == "only half of it" {
+                std::fs::write(dir.join(case), [1; 1000]).unwrap();
+                std::fs::write(dir.join("only half of it-journal"), "").unwrap();
+            }
             if case == "a link" {
                 std::fs::remove_file(dir.join(case)).unwrap();
                 std::os::unix::fs::symlink("/not/mounted/acme.sqlite3", dir.join("acme.sqlite3")).unwrap();
@@ -7318,6 +7354,40 @@ mod tests {
             name_tenants_left_in_bucket(&store, &config, &mut log);
             let line = String::from_utf8(log).unwrap();
             assert!(line.contains(" 1 TENANTS") && line.contains("Don't restore them before") && !line.contains("litebucket pull"), "{case}: {line}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Closing a file drops every lock that this process has on it, also those of the app's own connections.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn looking_for_databases_leaves_the_locks_of_the_app_alone() {
+        use std::os::fd::AsRawFd;
+        let store = MemStore::default();
+        store.put_object("app/t/acme/ltx/1.ltx", vec![1]).unwrap();
+        for (file, is_given) in [("named", true), ("Acme GmbH.sqlite3", false), ("acme.data", false)] {
+            let (dir, _) = tenants_with(&[file]);
+            let app = Connection::open(dir.join(file)).unwrap();
+            app.execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE").unwrap();
+            // It may only be closed at the end. Asked through it, our own locks are somebody else's.
+            let same = File::open(dir.join(file)).unwrap();
+            let is_locked = || {
+                // SAFETY: zeros are a valid `flock`, and it stays where it is during the call.
+                unsafe {
+                    let mut lock: libc::flock = std::mem::zeroed();
+                    lock.l_type = libc::F_WRLCK as libc::c_short;
+                    assert_eq!(libc::fcntl(same.as_raw_fd(), libc::F_OFD_GETLK, &mut lock), 0);
+                    lock.l_type != libc::F_UNLCK as libc::c_short
+                }
+            };
+            assert!(is_locked());
+            let named = ReplicateDbTarget { path: dir.join(file), prefix: "app/named".into(), tenant_key_id: None };
+            let dbs = if is_given { vec![named] } else { vec![] };
+            let config = ReplicatePoolConfig { dbs, tenants_dir: Some(dir.clone()), prefix_root: "app/t".into(), ..Default::default() };
+            let mut log = Vec::new();
+            name_tenants_left_in_bucket(&store, &config, &mut log);
+            assert!(!log.is_empty() && is_locked(), "{file}: the locks are gone");
+            drop(app);
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
