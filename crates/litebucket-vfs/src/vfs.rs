@@ -1897,6 +1897,8 @@ struct DbInner {
     snapshot_chunk_pages: u32,
     encryption_key: Option<EncryptionKey>,
     kek_encryption_key: Option<EncryptionKey>,
+    /// Whose key it is, if each customer has one. Also set if there is no main key to make it from.
+    tenant_key_id: Option<String>,
     /// [`OwnKey::id`] of the connections that share this database.
     known_keys: Vec<u64>,
     /// Each connection has one more of these. Without any, only work in the background still holds the database.
@@ -4900,6 +4902,30 @@ fn say_that_it_is_the_key(s3: &dyn BlockingObjectStore, db: &str, why: KeyTroubl
         say_on_stderr(&line, Instant::now() + STDERR_WAIT);
     }
     *error = format!("{line} ({error})");
+}
+
+/// Somebody writes without a key. If encryption was asked for, that isn't what they want, and nothing else says so. It goes on all the
+/// same: what starts today has to go on starting. An app can encrypt what is there, and a replicator needs a new name for that.
+pub(crate) fn say_that_it_is_in_clear_text(bucket: &str, db: &str, tenant: Option<&str>, envelope: bool, app: bool) {
+    let empty = std::env::var("LITEBUCKET_ENCRYPTION_KEY").is_ok_and(|key| key.trim().is_empty());
+    let asked = match (tenant, envelope) {
+        (Some(_), _) => "tenant_key_id is set, but LITEBUCKET_ENCRYPTION_KEY ",
+        (None, true) => "LITEBUCKET_ENCRYPTION_ENVELOPE is set, but LITEBUCKET_ENCRYPTION_KEY ",
+        (None, false) if empty => "LITEBUCKET_ENCRYPTION_KEY ",
+        (None, false) => return,
+    };
+    let (db, is) = (db.trim_matches('/'), if empty { "is empty" } else { "isn't" });
+    let way_out = if app {
+        let id = tenant.map(|id| format!(" --tenant-key-id {}", crate::ops::in_quotes(id))).unwrap_or_default();
+        format!(
+            "stop the app, set LITEBUCKET_ENCRYPTION_KEY, run `litebucket rekey --prefix {}{id}`, and start the app again. With the key \
+             alone, it can't read what is there already. Older states stay in clear text until they are cleaned up",
+            crate::ops::in_quotes(db)
+        )
+    } else {
+        "set LITEBUCKET_ENCRYPTION_KEY, and start the replicator under a new name. This backup stays in clear text until you delete it".into()
+    };
+    say_line_once(bucket, &format!("'{db}' is written to the bucket in clear text: {asked}{is}. To encrypt it, {way_out}."));
 }
 
 fn decode_cold_page_batch(
@@ -11484,6 +11510,14 @@ fn commit_put_timeout(ltx_len: usize) -> Duration {
 /// upload is encrypted with already, if it has one. Another connection may have loaded the database since, and then this one
 /// doesn't count any more.
 fn settle_first_key(inner: &Arc<Mutex<DbInner>>, used: Option<Option<WrappedDek>>) -> Result<(), VfsError> {
+    {
+        let g = inner.lock();
+        if g.encryption_key.is_none() {
+            let (bucket, db, tenant, envelope) = (g.s3_bucket.clone(), g.prefix.clone(), g.tenant_key_id.clone(), g.envelope_encryption);
+            drop(g);
+            say_that_it_is_in_clear_text(&bucket, &db, tenant.as_deref(), envelope, true);
+        }
+    }
     let (s3, prefix, mkey, seed) = {
         let g = inner.lock();
         if g.current_txid > 0 {
@@ -15286,6 +15320,7 @@ impl DbInner {
             snapshot_chunk_pages: opts.snapshot_chunk_pages.max(1),
             encryption_key: effective_key.clone(),
             kek_encryption_key: effective_key.clone(),
+            tenant_key_id: opts.tenant_key_id.clone(),
             known_keys: Vec::new(),
             connections: Arc::default(),
             given_up: Arc::default(),
@@ -19104,6 +19139,7 @@ fn open_dynamic_uri_state(
         snapshot_chunk_pages,
         encryption_key: encryption_key.clone(),
         kek_encryption_key: encryption_key.clone(),
+        tenant_key_id: own_key.tenant.clone(),
         known_keys: vec![own_key.id],
         connections: Arc::default(),
         given_up: Arc::default(),
