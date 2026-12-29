@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use rusqlite::ffi;
 use rusqlite::{Connection, OpenFlags};
-use litebucket_cas::fork::{MadeIn, PerProcess};
+use litebucket_cas::fork::{MadeIn, PerProcess, call_once};
 use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error, S3MetricsSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -14621,7 +14621,7 @@ fn track_open_db(
         list.push(OpenDb { prefix, db: Arc::downgrade(inner) });
     }
     if (sync_mode == SyncMode::Batched && flush_interval_ms > 0) || write_lease_enabled {
-        ATEXIT_INIT.call_once(|| unsafe {
+        call_once(&ATEXIT_INIT, || unsafe {
             let _ = atexit(atexit_flush_cb);
         });
         ensure_global_scheduler_started();
@@ -15398,7 +15398,7 @@ fn stats_from_inner(g: &DbInner) -> VfsStats {
 }
 
 fn ensure_vfs_registered() {
-    VFS_INIT.call_once(|| unsafe {
+    call_once(&VFS_INIT, || unsafe {
         register_s3ltx_vfs();
     });
 }
@@ -18341,7 +18341,7 @@ static DEFAULT_VFS_EXPLICIT: AtomicBool = AtomicBool::new(false);
 pub fn register_default_vfs() {
     static DEFAULT_INIT: Once = Once::new();
     DEFAULT_VFS_EXPLICIT.store(true, Ordering::Release);
-    DEFAULT_INIT.call_once(|| unsafe {
+    call_once(&DEFAULT_INIT, || unsafe {
         let raw = alloc_raw_vfs();
         let rc = ffi::sqlite3_vfs_register(raw, 1);
         assert_eq!(rc, ffi::SQLITE_OK, "failed to register default s3ltx SQLite VFS");
@@ -18505,7 +18505,7 @@ pub fn register_router_default_vfs() {
         return;
     }
     static ROUTER_INIT: Once = Once::new();
-    ROUTER_INIT.call_once(|| unsafe {
+    call_once(&ROUTER_INIT, || unsafe {
         let parent = find_os_parent_vfs();
         if parent.is_null() {
             return;
