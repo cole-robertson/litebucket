@@ -2046,6 +2046,8 @@ pub struct LogicalMergePlan {
     pub(crate) sequences: Vec<(String, i64)>,
     /// The other way round: the branch has dropped a table and made it again, and begins at 1 there.
     pub(crate) higher_on_target: Vec<(String, i64)>,
+    /// From [`goes_along`].
+    pub(crate) goes_along: Vec<String>,
     pub conflicts: Vec<MergeConflict>,
     pub has_schema_conflict: bool,
     pub has_unresolved_conflict: bool,
@@ -2553,6 +2555,46 @@ const WHEN_CREATED: &str = ". A changeset has to get it when it's created: `appl
 pub(crate) const NOT_IN_A_COPY: &str = ". LiteBucket's copies may not have what this row has there, so run `checkpoint` before `branch-wins` if somebody could still need it";
 pub(crate) const NO_SIDE: &str = ". Neither side works here: the change adds a row with the same unique value, as it does if it gave this row a new key";
 const ONLY_A_NEW_BRANCH: &str = ". Make a new branch after the migration, and make the change there again";
+
+/// What hangs on the tables that go, and the change doesn't know it: `known` is the database as the change knows it. SQLite drops an index and a
+/// trigger with their table without a word. A view stays, and fails from then on. That's only information, so an error here stops nobody.
+fn goes_along(target: &Connection, known: &Connection, to_drop: &[String], to_create: &[(String, String)]) -> Result<Vec<String>, VfsError> {
+    if to_drop.is_empty() {
+        return Ok(Vec::new());
+    }
+    type Part = (String, String, String, String);
+    let parts = |conn: &Connection| -> rusqlite::Result<Vec<Part>> {
+        conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid")?
+            .query_map([], |r| {
+                // A statement can have bytes that aren't UTF-8.
+                let text = |i| Ok::<_, rusqlite::Error>(String::from_utf8_lossy(r.get_ref(i)?.as_bytes()?).into_owned());
+                Ok((text(0)?, text(1)?, text(2)?, text(3)?))
+            })?
+            .collect()
+    };
+    let (there, before) = (parts(target)?, parts(known)?);
+    let new = |kinds: &'static [&'static str]| there.iter().filter(|part| kinds.contains(&part.0.as_str()) && !before.contains(part));
+    let hangs_on = |part: &&Part| to_drop.iter().any(|table| table.eq_ignore_ascii_case(&part.2));
+    let mut gone: Vec<String> = new(&["index", "trigger"]).filter(hangs_on).map(|(kind, name, table, _)| format!("{kind} '{name}' on '{table}'")).collect();
+
+    // Which views need a table that goes? SQLite says it, in a database that has only the schema.
+    let scratch = Connection::open_in_memory()?;
+    for kind in ["table", "view"] {
+        for (.., sql) in there.iter().filter(|part| part.0 == kind) {
+            let _ = scratch.execute(sql, []);
+        }
+    }
+    let works = |view: &str| scratch.prepare(&format!("SELECT * FROM {}", quote_sql_ident(view))).is_ok();
+    let views: Vec<&str> = new(&["view"]).map(|(_, name, ..)| name.as_str()).filter(|view| works(view)).collect();
+    for table in to_drop {
+        let _ = scratch.execute(&format!("DROP TABLE {}", quote_sql_ident(table)), []);
+    }
+    for (_, sql) in to_create {
+        let _ = scratch.execute(sql, []);
+    }
+    gone.extend(views.iter().filter(|view| !works(view)).map(|view| format!("view '{view}', which fails now")));
+    Ok(gone)
+}
 
 /// For a table as a whole: nobody knows what its rows had before, and so nothing in it is merged.
 fn not_mergeable(table: &str, detail: String) -> MergeConflict {
@@ -3243,6 +3285,7 @@ pub(crate) fn plan_three_way_merge_inner(
     };
     let sequences = higher_sequences(target_conn, branch_conn, &keeps)?;
     let higher_on_target = higher_sequences(branch_conn, target_conn, &keeps)?;
+    let goes_along = goes_along(target_conn, base_conn, &tables_to_drop, &tables_to_create).unwrap_or_default();
 
     Ok(LogicalMergePlan {
         tables_to_create,
@@ -3252,6 +3295,7 @@ pub(crate) fn plan_three_way_merge_inner(
         schema_parts,
         sequences,
         higher_on_target,
+        goes_along,
         conflicts,
         has_schema_conflict,
         has_unresolved_conflict,
@@ -5246,6 +5290,8 @@ pub(crate) fn plan_changeset_since(
     }
     tables_to_drop.retain(|table| !conflicts.iter().any(|c| &c.table == table && c.pk.is_none()));
 
+    let goes_along = old.and_then(|old| goes_along(target_conn, old, &tables_to_drop, &tables_to_create).ok()).unwrap_or_default();
+
     Ok(LogicalMergePlan {
         tables_to_create,
         indexes_to_create,
@@ -5254,6 +5300,7 @@ pub(crate) fn plan_changeset_since(
         schema_parts: Vec::new(),
         sequences: Vec::new(),
         higher_on_target: Vec::new(),
+        goes_along,
         conflicts,
         has_schema_conflict,
         has_unresolved_conflict,

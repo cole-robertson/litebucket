@@ -458,6 +458,7 @@ fn cmd_pr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync
             let rep = repo.merge_pr(&id, &opts, shred_after)?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
             say_how_to_decide(&rep.conflicts, "merge", Some(repo.main_path()));
+            say_what_goes_along(&rep.gone_with_tables, &rep.tables_dropped, rep.applied);
             Ok(if rep.mode == "conflict" { 2 } else { 0 })
         }
         other => Err(format!("unknown `litebucket pr` subcommand '{other}' (expected create, list, or merge)").into()),
@@ -505,6 +506,20 @@ fn say_how_to_decide(conflicts: &[litebucket_vfs::MergeConflict], what: &str, lo
     if let Some(db) = local_db.filter(|_| would_go(first) && !no_side(first)) {
         let line = format!("The copies that LiteBucket has made may not have what's there now. This makes one, before you choose branch-wins: litebucket checkpoint {}", litebucket_vfs::in_quotes(&db.display().to_string()));
         litebucket_vfs::vfs::say_on_stderr(&line, until);
+    }
+}
+
+/// SQLite drops an index and a trigger with their table without a word, and a view fails from then on. Somebody has made these since.
+fn say_what_goes_along(gone: &[String], tables: &[String], applied: bool) {
+    if !gone.is_empty() {
+        let line = format!(
+            "{} the table(s) '{}', something {} that this change doesn't know: {}",
+            if applied { "With" } else { "If this goes through, then with" },
+            tables.join("', '"),
+            if applied { "has gone" } else { "goes" },
+            gone.join(", ")
+        );
+        litebucket_vfs::vfs::say_on_stderr(&line, std::time::Instant::now() + std::time::Duration::from_secs(1));
     }
 }
 
@@ -741,6 +756,7 @@ fn cmd_revert(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + 
     let rep = repo.revert_revisions(&from_rev_id, &to_rev_id, &target, &opts)?;
     println!("{}", serde_json::to_string_pretty(&rep)?);
     say_how_to_decide(&rep.conflicts, "revert", Some(repo.main_path()));
+    say_what_goes_along(&rep.gone_with_tables, &rep.tables_dropped, rep.applied);
     Ok(if rep.mode == "conflict" { 2 } else { 0 })
 }
 
@@ -1331,7 +1347,20 @@ async fn cmd_restore(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
             },
             &litebucket_vfs::RestoreBarrierHooks::default(),
         )?;
-        println!("{}", serde_json::to_string_pretty(&rep)?);
+        let before = &rep.pre_restore_rev.rev_id;
+        let say = |line: &str| litebucket_vfs::vfs::say_on_stderr(line, std::time::Instant::now() + std::time::Duration::from_secs(1));
+        // Before counting: whoever doesn't wait for that has to know that it's done, and how to go back.
+        let db = litebucket_vfs::in_quotes(&repo.main_path().display().to_string());
+        say(&format!("Restored. The database as it was before: litebucket restore {db} --rev {before} --to {}", litebucket_vfs::in_quotes(&target)));
+        let mut report = serde_json::to_value(&rep)?;
+        // The app can write again. If nobody can count, or not in time, that's no reason to call it failed.
+        if let Ok(litebucket_vfs::RowsOverwritten { rows_gone: gone, rows_back: back, rows_changed: changed }) =
+            repo.count_changes(before, &rep.restored_rev.rev_id, std::time::Duration::from_secs(30))
+        {
+            (report["rows_gone"], report["rows_back"], report["rows_changed"]) = (gone.into(), back.into(), changed.into());
+            say(&format!("{gone} row(s) are gone, {back} came back, and {changed} have their old values again"));
+        }
+        println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(0);
     }
     let s3_cfg = S3Config::from_env()?;
@@ -2597,6 +2626,7 @@ async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
         let report = repo.merge(&from, &to, base_rev.as_deref(), &merge_opts)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
         say_how_to_decide(&report.conflicts, "merge", Some(repo.main_path()));
+        say_what_goes_along(&report.gone_with_tables, &report.tables_dropped, report.applied);
         return Ok(if report.mode == "conflict" { 2 } else { 0 });
     }
     let s3_cfg = S3Config::from_env()?;
@@ -2633,6 +2663,7 @@ async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
     .await??;
     println!("{}", serde_json::to_string_pretty(&report)?);
     say_how_to_decide(&report.conflicts, "merge", None);
+    say_what_goes_along(&report.gone_with_tables, &report.tables_dropped, report.applied);
     if report.mode == "conflict" {
         Ok(2)
     } else {

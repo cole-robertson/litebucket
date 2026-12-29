@@ -102,6 +102,14 @@ pub struct LocalRestoreReport {
     pub restored_rev: LocalRevisionInfo,
 }
 
+/// See [`LocalBranchRepo::count_changes`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowsOverwritten {
+    pub rows_gone: i64,
+    pub rows_back: i64,
+    pub rows_changed: i64,
+}
+
 /// Options governing atomic outbox claiming, expiring leases, retries, dead-lettering, and
 /// authorized target branches (P0-01).
 ///
@@ -231,6 +239,9 @@ pub struct LocalMergeReport {
     /// The statements that the merge runs on the target beside tables and rows: for indexes, views, triggers and `user_version`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema_changes: Vec<String>,
+    /// Indexes, triggers and views that this change doesn't know: they go with a dropped table, or fail without it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone_with_tables: Vec<String>,
     /// Only for `revert`, which takes back rows and new tables. What was changed beside them stays, and these statements would undo it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema_not_reverted: Vec<String>,
@@ -433,6 +444,9 @@ pub struct RecoverSelectiveReport {
     pub changeset_id: String,
     pub changeset_sha256: String,
     pub rows_recovered: usize,
+    /// How many of them are still there with other values, which they lose. Only with `include_modified`.
+    #[serde(default)]
+    pub rows_overwritten: usize,
     pub fk_dependencies_recovered: usize,
     pub tables_touched: Vec<String>,
     pub foreign_keys_ok: bool,
@@ -1674,6 +1688,7 @@ impl LocalBranchRepo {
         if !vt_conflicts.is_empty() {
             return Ok(LocalMergeReport {
                 schema_changes: Vec::new(),
+                gone_with_tables: Vec::new(),
                 schema_not_reverted: Vec::new(),
                 branch: branch_label.to_string(),
                 target: target_branch.to_string(),
@@ -1722,6 +1737,7 @@ impl LocalBranchRepo {
             };
             return Ok(LocalMergeReport {
                 schema_changes: plan.schema_changes(),
+                gone_with_tables: plan.goes_along.clone(),
                 schema_not_reverted: Vec::new(),
                 branch: branch_label.to_string(),
                 target: target_branch.to_string(),
@@ -1885,6 +1901,7 @@ impl LocalBranchRepo {
             restore_fk(&target_conn);
             return Ok(LocalMergeReport {
                 schema_changes: plan.schema_changes(),
+                gone_with_tables: plan.goes_along.clone(),
                 schema_not_reverted: Vec::new(),
                 branch: branch_label.to_string(),
                 target: target_branch.to_string(),
@@ -1912,6 +1929,7 @@ impl LocalBranchRepo {
             restore_fk(&target_conn);
             return Ok(LocalMergeReport {
                 schema_changes: Vec::new(),
+                gone_with_tables: Vec::new(),
                 schema_not_reverted: Vec::new(),
                 branch: branch_label.to_string(),
                 target: target_branch.to_string(),
@@ -1980,6 +1998,7 @@ impl LocalBranchRepo {
 
         Ok(LocalMergeReport {
             schema_changes: plan.schema_changes(),
+            gone_with_tables: plan.goes_along.clone(),
             schema_not_reverted: Vec::new(),
             branch: branch_label.to_string(),
             target: target_branch.to_string(),
@@ -3959,6 +3978,7 @@ impl LocalBranchRepo {
         // 3. Collect primary target rows to recover (`(table, pk_vals)`).
         let mut to_restore: BTreeSet<(String, Vec<crate::logical::SqlVal>)> = BTreeSet::new();
         let mut primary_count = 0usize;
+        let mut rows_overwritten = 0usize;
         for tbl in &target_tables {
             let Some(h_snap) = hist_snaps.get(tbl) else {
                 continue;
@@ -3996,6 +4016,7 @@ impl LocalBranchRepo {
                             && to_restore.insert((tbl.clone(), pk_vals.clone())) =>
                     {
                         primary_count += 1;
+                        rows_overwritten += 1;
                     }
                     _ => {}
                 }
@@ -4162,12 +4183,46 @@ impl LocalBranchRepo {
             changeset_id: cs.id,
             changeset_sha256: cs.changeset_sha256,
             rows_recovered: primary_count,
+            rows_overwritten,
             fk_dependencies_recovered: fk_deps_recovered,
             tables_touched: tables_touched_set.into_iter().collect(),
             foreign_keys_ok: true,
             invariants_ok: true,
             source_verify,
         })
+    }
+
+    /// A migration has run between a branch and its merge, so it's between the two revisions in the merge's answer, too. `revert` can't take that
+    /// back, but it can take back what the branch did: from the same revision to one of the branch.
+    fn take_back_the_branch(&self, c_from: &Connection, from: &str, to: &LocalRevisionInfo) -> Result<Option<String>, VfsError> {
+        let Some(branch) = to.label.as_deref().and_then(|label| label.strip_prefix("merge:")) else { return Ok(None) };
+        let source: Option<String> = self
+            .open_catalog()?
+            .query_row(
+                "SELECT source_rev_id FROM changesets WHERE branch_name = ?1 AND base_rev_id = ?2 AND status = 'applied' ORDER BY applied_at_ms DESC LIMIT 1",
+                [branch, from],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let of_the_branch = match &source {
+            Some(rev) => PathBuf::from(self.get_revision(rev)?.snapshot_path),
+            None => self.branch_path(branch)?,
+        };
+        // If the branch has changed a table itself, that can't be taken back either.
+        let tables = |conn: &Connection| -> rusqlite::Result<BTreeMap<String, String>> {
+            conn.prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND sql IS NOT NULL")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+        };
+        let before = tables(c_from)?;
+        if tables(&Connection::open_with_flags(of_the_branch, OpenFlags::SQLITE_OPEN_READ_ONLY)?)?.iter().any(|(name, sql)| before.get(name).is_some_and(|was| was != sql)) {
+            return Ok(None);
+        }
+        let db = crate::ops::in_quotes(&self.main_path.display().to_string());
+        let revert = |to: &str| format!("litebucket revert {db} --from-rev {from} --to-rev {to}");
+        let why = "A migration has changed the table between these two revisions, and `revert` only takes back rows. Nothing was changed. This takes back only what the branch did";
+        Ok(Some(match source {
+            Some(rev) => format!("{why}: {}", revert(&rev)),
+            None => format!("{why}. First: litebucket checkpoint {db} --branch {}\nThen, with the rev_id that it prints: {}", crate::ops::in_quotes(branch), revert("<rev_id>")),
+        }))
     }
 
     /// **Selective Logical Revert (RFC §2, §4):**
@@ -4195,7 +4250,10 @@ impl LocalBranchRepo {
             &to_rev.sha256,
             compute_changed_pages_scope(&c_from, &c_to).as_ref(),
         )?;
-        let inv = invert_logical_changeset(&forward)?;
+        let inv = invert_logical_changeset(&forward).map_err(|e| match (e, self.take_back_the_branch(&c_from, from_rev_id, &to_rev)) {
+            (VfsError::S3(S3Error::PreconditionFailed(why)), Ok(Some(way))) => VfsError::S3(S3Error::PreconditionFailed(format!("{why}. {way}"))),
+            (e, _) => e,
+        })?;
         let target_path = self.branch_path(target_branch)?;
         let policy_str = opts.policy.as_str().to_string();
         let gran_str = opts.granularity.as_str().to_string();
@@ -4230,6 +4288,7 @@ impl LocalBranchRepo {
             };
             return Ok(LocalMergeReport {
                 schema_changes: plan.schema_changes(),
+                gone_with_tables: plan.goes_along.clone(),
                 schema_not_reverted: schema_not_reverted.clone(),
                 branch: format!("revert:{to_rev_id}..{from_rev_id}"),
                 target: target_branch.to_string(),
@@ -4276,6 +4335,7 @@ impl LocalBranchRepo {
             ));
             return Ok(LocalMergeReport {
                 schema_changes: plan.schema_changes(),
+                gone_with_tables: plan.goes_along.clone(),
                 schema_not_reverted: schema_not_reverted.clone(),
                 branch: format!("revert:{to_rev_id}..{from_rev_id}"),
                 target: target_branch.to_string(),
@@ -4330,6 +4390,7 @@ impl LocalBranchRepo {
 
         Ok(LocalMergeReport {
             schema_changes: plan.schema_changes(),
+            gone_with_tables: plan.goes_along.clone(),
             schema_not_reverted: schema_not_reverted.clone(),
             branch: format!("revert:{to_rev_id}..{from_rev_id}"),
             target: target_branch.to_string(),
@@ -4495,6 +4556,50 @@ impl LocalBranchRepo {
             pre_restore_rev,
             restored_rev,
         })
+    }
+
+    /// What a restore has taken away, brought back and changed. SQLite counts it, one row after the other: [`Self::diff`] has all of them in memory,
+    /// and somebody restores when a machine is in trouble. After `limit` it's an error: if a table has another key since, each row looks through the
+    /// whole other table.
+    pub fn count_changes(&self, before: &str, after: &str, limit: Duration) -> Result<RowsOverwritten, VfsError> {
+        let mut conn = Connection::open_with_flags(self.get_revision(before)?.snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.execute("ATTACH ?1 AS after", [self.get_revision(after)?.snapshot_path])?;
+        install_query_budget(&mut conn, limit);
+        let columns = |schema: &str| -> rusqlite::Result<BTreeMap<String, Vec<(String, bool)>>> {
+            let mut tables: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
+            let mut all = conn.prepare(&format!(
+                "SELECT t.name, c.name, c.pk > 0 FROM {schema}.sqlite_schema AS t, pragma_table_info(t.name, '{schema}') AS c
+                 WHERE t.type = 'table' AND t.sql NOT LIKE 'CREATE VIRTUAL%' AND t.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND t.name NOT LIKE '\\_litebucket%' ESCAPE '\\'"
+            ))?;
+            for row in all.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))? {
+                let (table, column) = row?;
+                tables.entry(table).or_default().push(column);
+            }
+            Ok(tables)
+        };
+        let (old, new) = (columns("main")?, columns("after")?);
+        let count = |sql: String| conn.query_row(&sql, [], |r| r.get::<_, i64>(0));
+        let mut rows = RowsOverwritten::default();
+        for table in old.keys().chain(new.keys().filter(|table| !old.contains_key(*table))) {
+            let name = quote_sql_ident(table);
+            let (Some(was), Some(is)) = (old.get(table), new.get(table)) else {
+                let all = count(format!("SELECT count(*) FROM {}.{name}", if old.contains_key(table) { "main" } else { "after" }))?;
+                *if old.contains_key(table) { &mut rows.rows_gone } else { &mut rows.rows_back } += all;
+                continue;
+            };
+            // Without a key, the number of the row is the key.
+            let mut key: Vec<String> = was.iter().filter(|(_, in_key)| *in_key).map(|(c, _)| quote_sql_ident(c)).collect();
+            if key.is_empty() {
+                key.push("_rowid_".into());
+            }
+            let same_key = key.iter().map(|c| format!("a.{c} IS b.{c}")).collect::<Vec<_>>().join(" AND ");
+            let in_both = was.iter().filter(|(c, _)| is.iter().any(|(other, _)| other == c)).map(|(c, _)| quote_sql_ident(c));
+            let other = in_both.map(|c| format!("a.{c} IS NOT b.{c} COLLATE BINARY")).collect::<Vec<_>>().join(" OR ");
+            rows.rows_gone += count(format!("SELECT count(*) FROM main.{name} AS a WHERE NOT EXISTS (SELECT 1 FROM after.{name} AS b WHERE {same_key})"))?;
+            rows.rows_back += count(format!("SELECT count(*) FROM after.{name} AS b WHERE NOT EXISTS (SELECT 1 FROM main.{name} AS a WHERE {same_key})"))?;
+            rows.rows_changed += count(format!("SELECT count(*) FROM main.{name} AS a JOIN after.{name} AS b ON {same_key} WHERE {}", if other.is_empty() { "0" } else { &other }))?;
+        }
+        Ok(rows)
     }
 
     /// Dispatch pending `_litebucket_outbox` side effects ONLY from an authorized `target_branch`
@@ -5220,6 +5325,7 @@ const UNKNOWN_STATUS: &str = "unknown";
 fn recovered(branch: &str, target: &str, base_rev_id: &str, opts: &LogicalMergeOptions, rev: String) -> LocalMergeReport {
     LocalMergeReport {
         schema_changes: Vec::new(),
+        gone_with_tables: Vec::new(),
         schema_not_reverted: Vec::new(),
         branch: branch.into(),
         target: target.into(),
