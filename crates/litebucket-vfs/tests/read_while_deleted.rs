@@ -677,8 +677,7 @@ fn a_clone_over_a_database_starts_a_new_life() {
     }
 }
 
-/// A refused clone leaves the database that was at its destination as it was. Without one, it leaves an
-/// unfinished copy, and has to say so and how to go on.
+/// A refused clone leaves the database that was at its destination as it was. Without one, it leaves nothing.
 #[test]
 fn a_clone_that_is_refused_says_what_is_left() {
     for old_copy in [false, true] {
@@ -702,14 +701,9 @@ fn a_clone_that_is_refused_says_what_is_left() {
                 && e.contains("deleted or replaced")
             {
                 refused += 1;
-                if old_copy {
-                    assert!(e.contains("nothing was changed"), "{e}");
-                    assert_eq!(read(&b, COPY), before);
-                } else {
-                    assert!(e.contains("unfinished copy") && e.contains("run the clone again with --force"), "{e}");
-                    assert!(read(&b, COPY).is_err(), "an unfinished copy must not pass for a database");
-                }
-                clone_sqlite_prefix_with_store(b.store(), BR, COPY, None, None, true, None).unwrap();
+                assert!(e.contains("nothing was changed"), "{e}");
+                assert_eq!(read(&b, COPY), before);
+                clone_sqlite_prefix_with_store(b.store(), BR, COPY, None, None, old_copy, None).unwrap();
                 assert_eq!(read(&b, COPY), read(&b, BR));
             }
             if via.requests.load(SeqCst) <= at {
