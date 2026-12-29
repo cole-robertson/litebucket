@@ -50,6 +50,7 @@ thread_local! {
     /// `sync_all` without racing sibling parallel test threads.
     static FAIL_DURABLE_SYNC_FOR_TEST: Cell<bool> = const { Cell::new(false) };
     /// Is told when a command has made a copy, or has its revision, and the row that needs it doesn't exist yet. Tests stop the command there.
+    /// And between two steps of a copy: there, an app writes.
     static AT_PLACE_FOR_TEST: Cell<fn(&str)> = const { Cell::new(|_| ()) };
 }
 
@@ -5816,6 +5817,7 @@ fn copy_beside_writers(
                 ));
             }
         }
+        AT_PLACE_FOR_TEST.get()("between two steps");
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -6106,7 +6108,6 @@ pub use crate::logical::{
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     /// The check is the last one that looks at a new copy, see [`checksum_and_check`]. Nothing of a damaged one stays, and its checksum isn't written down.
     #[test]
@@ -6181,56 +6182,60 @@ mod tests {
     }
 
     /// An app that writes without a pause. A small database is copied in one step, and a larger one only when the app stops: until then it's never held up.
+    /// It writes from inside the copy, between two steps. On a thread it could wait for a core for so long that a copy fits in, and that's a pause.
     #[test]
     fn a_copy_beside_an_app_that_never_pauses() {
+        struct App {
+            conn: Connection,
+            writes: u32,
+            lines: u32,
+            since_the_line: u32,
+            stopped: bool,
+        }
+        thread_local! {
+            static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+        }
+        AT_PLACE_FOR_TEST.set(|place| {
+            APP.with_borrow_mut(|app| {
+                let Some(app) = app.as_mut().filter(|app| place == "between two steps" && !app.stopped) else { return };
+                // Another value each time: SQLite doesn't write a row that stays the same.
+                app.conn.execute_batch("UPDATE t SET v = v + 1 WHERE id = 1").unwrap();
+                app.writes += 1;
+                app.since_the_line += app.lines.min(1);
+                // Without a line it would go on for good.
+                app.stopped = app.since_the_line == 20 || app.writes == 5000;
+            });
+        });
         const NEVER: Duration = Duration::from_secs(3600);
         for (wait_for, patience, comes_first) in [(u64::MAX, NEVER, "the copy"), (0, Duration::from_millis(200), "the app's end")] {
             let dir = std::env::temp_dir().join(format!("never-pauses-{}", uuid::Uuid::new_v4().simple()));
             fs::create_dir_all(&dir).unwrap();
             let open = |name: &str| {
                 let conn = Connection::open(dir.join(name)).unwrap();
-                conn.busy_timeout(Duration::from_secs(30)).unwrap();
                 conn.execute_batch("PRAGMA synchronous = OFF").unwrap();
                 conn
             };
-            let mut app = open("app.sqlite3");
-            // SQLite would sleep longer and longer while it waits, and the copy could be done before the app wakes up.
-            app.busy_handler(Some(|_| {
-                std::thread::yield_now();
+            let conn = open("app.sqlite3");
+            conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) INSERT INTO t SELECT i, zeroblob(1000) FROM n").unwrap();
+            APP.set(Some(App { conn, writes: 0, lines: 0, since_the_line: 0, stopped: false }));
+            let (src, mut dst) = (open("app.sqlite3"), open("copy.sqlite3"));
+            let backup = rusqlite::backup::Backup::new(&src, &mut dst).unwrap();
+            copy_beside_writers(&src, &backup, wait_for, patience, |line| {
+                assert!(line.contains("app.sqlite3"), "{line}");
+                APP.with_borrow_mut(|app| app.as_mut().unwrap().lines += 1);
                 true
-            }))
+            })
             .unwrap();
-            app.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) INSERT INTO t SELECT i, zeroblob(1000) FROM n").unwrap();
-            let (lines, copied, stopped) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicBool::new(false));
-            let (said, copied, stopped) = (&lines, &copied, &stopped);
-            let first = std::thread::scope(|s| {
-                s.spawn(move || {
-                    // Without a line, it only stops for the copy, or after a minute.
-                    let (began, mut since_the_line) = (Instant::now(), 0);
-                    while !copied.load(Ordering::SeqCst) && since_the_line < 200 && began.elapsed() < Duration::from_secs(60) {
-                        // Another value each time: SQLite doesn't write a row that stays the same.
-                        app.execute_batch("UPDATE t SET v = v + 1 WHERE id = 1").unwrap();
-                        since_the_line += said.load(Ordering::SeqCst).min(1);
-                    }
-                    stopped.store(true, Ordering::SeqCst);
-                });
-                let (src, mut dst) = (open("app.sqlite3"), open("copy.sqlite3"));
-                let backup = rusqlite::backup::Backup::new(&src, &mut dst).unwrap();
-                copy_beside_writers(&src, &backup, wait_for, patience, |line| {
-                    assert!(line.contains("app.sqlite3"), "{line}");
-                    said.fetch_add(1, Ordering::SeqCst);
-                    true
-                })
-                .unwrap();
-                let first = if stopped.load(Ordering::SeqCst) { "the app's end" } else { "the copy" };
-                copied.store(true, Ordering::SeqCst);
-                first
-            });
-            assert_eq!((first, lines.into_inner()), (comes_first, usize::from(wait_for == 0)));
-            let rows: i64 = open("copy.sqlite3").query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
-            assert_eq!(rows, 20000);
+            let app = APP.take().unwrap();
+            let first = if app.stopped { "the app's end" } else { "the copy" };
+            assert_eq!((first, app.lines), (comes_first, u32::from(wait_for == 0)), "after {} writes", app.writes);
+            drop(backup);
+            let copied = dst.query_row("SELECT count(*), (SELECT v FROM t WHERE id = 1) FROM t", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?))).unwrap();
+            assert_eq!(copied, (20000, app.writes), "all rows, and the app's last write");
+            drop((app, src, dst));
             fs::remove_dir_all(&dir).unwrap();
         }
+        AT_PLACE_FOR_TEST.set(|_| ());
     }
 
     /// Neither the app's file nor a revision, and not even as a try: where that works, pages can be missing.
