@@ -514,6 +514,7 @@ where
     let mut sample = None;
     for i in 0..seed_count {
         let seed = seed_start + i as u64;
+        crate::now_running(format!("the mutant {name}, world {world}, seed {seed}"));
         let out = run(seed);
         if !out.violations.is_empty() {
             killed += 1;

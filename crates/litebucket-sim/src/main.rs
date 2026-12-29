@@ -67,7 +67,28 @@ fn parse_seed_range(s: &str) -> (u64, u64) {
     }
 }
 
+/// What is running, for a panic.
+static NOW: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// A panic in the code under test only says where it was. This also says in which world and with which seed, after the message.
+fn name_the_seed_on_a_panic() {
+    let message = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        message(info);
+        if let Ok(now) = NOW.lock() {
+            eprintln!("PANIC in {now}");
+        }
+    }));
+}
+
+pub(crate) fn now_running(what: String) {
+    if let Ok(mut now) = NOW.lock() {
+        *now = what;
+    }
+}
+
 fn run_one(world: &str, seed: u64, steps: usize, faults: SimFaultConfig, trace: bool) -> WorldOutcome {
+    now_running(format!("--world {world} --seed {seed} --steps {steps}. Try: litebucket-sim replay --world {world} --seed {seed} --steps {steps} --trace"));
     match world {
         "vfs" => run_vfs_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         "lease" => run_lease_world(seed, steps, faults, false, trace),
@@ -80,6 +101,8 @@ fn run_one(world: &str, seed: u64, steps: usize, faults: SimFaultConfig, trace: 
         "wal_replicator" => run_wal_replicator_world(seed, steps, faults, WalReplicatorMutantHooks::default(), trace),
         "catch_up" => run_catch_up_world(seed, steps, faults, VfsMutantHooks::default(), trace),
         "forced_push" => run_forced_push_world(seed, steps, faults, trace),
+        // Only for the test of what we say then.
+        "panic" => panic!("this world does nothing else"),
         other => {
             eprintln!("unknown world: {other}");
             std::process::exit(2);
@@ -88,6 +111,7 @@ fn run_one(world: &str, seed: u64, steps: usize, faults: SimFaultConfig, trace: 
 }
 
 fn main() {
+    name_the_seed_on_a_panic();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -226,7 +250,7 @@ fn main() {
                         eprintln!("  - {v}");
                     }
                     eprintln!(
-                        "Replay with: ephemeral-sim replay --world {} --seed {} --steps {} --trace",
+                        "Replay with: litebucket-sim replay --world {} --seed {} --steps {} --trace",
                         fail.world, fail.seed, steps
                     );
                 }
