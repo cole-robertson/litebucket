@@ -275,6 +275,31 @@ fn a_short_silence_while_the_app_ends_costs_nothing() {
     assert_eq!(lab.lost(), 0);
 }
 
+/// From the fifth second on, one is under way nearly all the time. If the bucket is silent for a moment just then, that one hangs. It mustn't hold up the last one, and that one has all
+/// the time it needs, also if the bucket has become slow meanwhile.
+#[test]
+fn an_upload_that_hangs_makes_way_for_the_last_one() {
+    std::thread::scope(|all| {
+        for (how, then, at_most_s) in [("exec $APP", OPEN, 10), (CRASH, OPEN, 10), ("exec $APP", takes(3), 18), (CRASH, takes(3), 18)] {
+            all.spawn(move || {
+                let mut lab = Lab::new(how, 8_000);
+                lab.wait_for_uploads(2);
+                let asked = Instant::now();
+                if how == CRASH { std::fs::write(lab.dir.join("crashes"), "").unwrap() } else { lab.asked_to_end() }
+                std::thread::sleep(Duration::from_millis(5_800));
+                lab.way.becomes(SILENT);
+                lab.way.is_used();
+                std::thread::sleep(Duration::from_millis(300));
+                lab.way.becomes(then);
+                lab.replicate.wait().unwrap();
+                let took = asked.elapsed();
+                assert!(took < Duration::from_secs(at_most_s), "{how}, {then}: {took:?}: {}", lab.said());
+                assert_eq!(lab.lost(), 0, "{how}, {then}: {}", lab.said());
+            });
+        }
+    });
+}
+
 const LINE: &str = "asked to end 7 s ago";
 
 /// Nobody hears afterwards what was missing, if somebody kills `replicate`.
@@ -347,10 +372,13 @@ fn the_app_hears_of_the_stop_right_after_the_upload_that_is_under_way() {
 /// With one more upload in between, it's 13, and Docker kills everything after 10.
 ///
 /// With 2 s, there's time for one in between, at the fifth second. If that counted from when the app hears it, it would be the seventh.
+///
+/// With 3 s, the app ends after 15.7 s, in the middle of the second one in between. That one isn't slower than usual, so it doesn't make way: the last one would only have to ask what has
+/// become of it, and all of it would take 22 s instead of 19.
 #[test]
 fn with_a_slow_bucket_everything_is_through_before_docker_kills_it() {
     std::thread::scope(|all| {
-        for (seconds, more_ms, at_most_ms) in [(4, 1_500, 11_500), (2, 5_200, 10_300)] {
+        for (seconds, more_ms, at_most_ms) in [(4, 1_500, 11_500), (2, 5_200, 10_300), (3, 12_700, 20_500)] {
             all.spawn(move || {
                 let mut lab = Lab::new("exec $APP", more_ms);
                 lab.wait_for_uploads(2);
