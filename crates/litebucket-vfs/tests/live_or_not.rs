@@ -664,6 +664,7 @@ fn a_closed_changeset_never_goes_live() {
         // The branch still needs both.
         let closed = app.repo.close_changeset(id).unwrap();
         assert_eq!((closed.reclaimed_bytes, closed.removed_rev_ids.len(), closed.kept_rev_ids.len(), copies()), (0, 0, 2, [true, true]), "{left}");
+        assert_eq!(closed.was_begun, left == "applying");
         assert_eq!((app.says(id), app.pr_says()), (says("closed", "catalog"), says("closed", "catalog")), "{left}");
         let refused = [
             app.repo.apply_changeset_bound(id, false).map(|_| ()),
@@ -743,4 +744,31 @@ fn closing_leaves_a_checkpoint_of_the_users_own() {
     let closed = app.repo.close_changeset(&id).unwrap();
     assert_eq!((closed.removed_rev_ids.len(), closed.kept_rev_ids), (1, vec![mine.clone()]));
     assert!(app.repo.verify(&mine).unwrap().ok);
+}
+
+/// Many closed ones cost one look at the live database, and nobody waits for the app. One that an older version made live at the last moment is
+/// `applied` all the same.
+#[test]
+fn closed_ones_wait_for_nobody() {
+    let app = App::new();
+    let ids = [(); 20].map(|()| app.repo.create_pr("work", "main", "less stock", "me").unwrap()).map(|pr| (pr.id, pr.changeset_id));
+    for (_, id) in &ids {
+        app.repo.close_changeset(id).unwrap();
+    }
+    let holder = Connection::open(&app.db).unwrap();
+    holder.execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE; UPDATE items SET stock = 0 WHERE id = 2").unwrap();
+    let began = std::time::Instant::now();
+    let all = app.repo.list_changesets(None).unwrap();
+    let one = app.repo.get_changeset(&ids[0].1).unwrap();
+    assert!(began.elapsed() < std::time::Duration::from_secs(1), "{:?}", began.elapsed());
+    assert!(all.len() == 20 && all.iter().chain([&one]).all(|c| c.status == "closed" && c.status_from.contains("can't be asked") && c.status_from.contains("locked")), "{}", one.status_from);
+    holder.execute_batch("ROLLBACK").unwrap();
+
+    assert!(app.repo.list_changesets(None).unwrap().iter().all(|c| (c.status.as_str(), c.status_from.as_str()) == ("closed", "catalog")));
+    // One by its own name, and one by that of its `pr`.
+    exec(&app.db, "CREATE TABLE _litebucket_applied_changesets (changeset_id TEXT PRIMARY KEY, applied_rev_id TEXT NOT NULL, applied_at_ms INTEGER NOT NULL)");
+    exec(&app.db, &format!("INSERT INTO _litebucket_applied_changesets VALUES ('{}', '', 1), ('pr:{}', '', 2)", ids[3].1, ids[7].0));
+    for (n, (_, id)) in ids.iter().enumerate() {
+        assert_eq!(app.says(id), if n == 3 || n == 7 { says("applied", "live database") } else { says("closed", "catalog") }, "{n}");
+    }
 }

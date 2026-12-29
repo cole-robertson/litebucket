@@ -333,6 +333,9 @@ pub struct LocalChangesetRecord {
 pub struct ChangesetCloseReport {
     pub changeset_id: String,
     pub status: String,
+    /// Somebody had begun to make it live, and nobody can tell whether that was stopped. Versions before 0.9.0 take no lock for a `pr merge`, so one
+    /// of those can still be at it. [`LocalBranchRepo::inspect_changeset`] says whether it's live.
+    pub was_begun: bool,
     pub reclaimed_bytes: u64,
     pub removed_rev_ids: Vec<String>,
     pub kept_rev_ids: Vec<String>,
@@ -2691,10 +2694,57 @@ impl LocalBranchRepo {
     pub fn inspect_changeset(&self, changeset_id: &str) -> Result<LocalChangesetRecord, VfsError> {
         let mut rec = self.stored_changeset(changeset_id)?;
         self.look_up(&mut rec, &mut Asked::within(PATIENCE))?;
+        self.look_up_closed(std::slice::from_mut(&mut rec))?;
         Ok(rec)
     }
 
-    /// Puts the truth into a record from the catalog. What that calls applied or closed needs no question.
+    /// Those that are closed were certainly not live then. Only a version before 0.9.0 that was at one at that very moment can have made it live
+    /// since. That's one look at the live database for all of them, and it waits for nobody.
+    fn look_up_closed(&self, records: &mut [LocalChangesetRecord]) -> Result<(), VfsError> {
+        let mut closed: BTreeMap<String, Vec<&mut LocalChangesetRecord>> = BTreeMap::new();
+        for rec in records.iter_mut().filter(|rec| rec.status == "closed") {
+            closed.entry(rec.target_branch.clone()).or_default().push(rec);
+        }
+        if closed.is_empty() {
+            return Ok(());
+        }
+        let prs: BTreeMap<String, String> = {
+            let cat = self.open_catalog()?;
+            let mut prs = cat.prepare("SELECT 'pr:' || id, changeset_id FROM data_prs WHERE changeset_id <> ''")?;
+            prs.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        };
+        for (target, records) in closed {
+            match self.all_marks(&target).map_err(reason) {
+                Ok(marks) => {
+                    let live: BTreeMap<&str, i64> = marks.iter().map(|(name, since)| (prs.get(name).unwrap_or(name).as_str(), *since)).collect();
+                    for rec in records {
+                        if let Some(since) = live.get(rec.id.as_str()) {
+                            (rec.status, rec.status_from, rec.applied_at_ms) = ("applied".into(), LIVE.into(), Some(*since));
+                        }
+                    }
+                }
+                Err(why) => records.into_iter().for_each(|rec| rec.status_from = format!("{CATALOG}. The live database can't be asked: {why}")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Every change that ever went live in this target, and since when.
+    fn all_marks(&self, target: &str) -> Result<Vec<(String, i64)>, VfsError> {
+        let known: bool = self.open_catalog()?.query_row("SELECT EXISTS (SELECT 1 FROM branches WHERE name = ?1 AND status = 'active')", [target], |r| r.get(0))?;
+        if !known {
+            return Ok(Vec::new());
+        }
+        let conn = open_existing(&self.branch_file(target))?;
+        conn.busy_timeout(Duration::ZERO)?;
+        if !conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = '_litebucket_applied_changesets')", [], |r| r.get(0))? {
+            return Ok(Vec::new());
+        }
+        let mut marks = conn.prepare("SELECT changeset_id, applied_at_ms FROM _litebucket_applied_changesets")?;
+        Ok(marks.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
+    }
+
+    /// Puts the truth into a record from the catalog. What that calls applied needs no question, and [`Self::look_up_closed`] does the closed ones.
     fn look_up(&self, rec: &mut LocalChangesetRecord, asked: &mut Asked) -> Result<(), VfsError> {
         if rec.status == "applied" || rec.status == "closed" {
             return Ok(());
@@ -2903,6 +2953,7 @@ impl LocalBranchRepo {
         for rec in &mut all {
             self.look_up(rec, &mut asked)?;
         }
+        self.look_up_closed(&mut all)?;
         let (listed, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|rec| status_filter.is_none_or(|wanted| rec.status == wanted));
         Ok((listed, others.into_iter().filter(|rec| rec.status == UNKNOWN_STATUS).collect()))
     }
@@ -3099,8 +3150,11 @@ impl LocalBranchRepo {
             return Err(is_live());
         }
         // One that is closed already may have copies that nobody else needs any more.
+        let mut was_begun = false;
         if rec.status != "closed" {
-            let (names, mut asked) = (self.names_of(changeset_id, None)?.0, Asked::within(APPLY_PATIENCE));
+            let (names, mut asked);
+            (names, was_begun) = self.names_of(changeset_id, None)?;
+            asked = Asked::within(APPLY_PATIENCE);
             let known = self.find_mark(&rec.target_branch, &names, false, &mut asked)?;
             let mut known = self.unless_another_database(known, &rec, &asked)?;
             // If its branch was deleted, there's nobody to ask.
@@ -3151,7 +3205,7 @@ impl LocalBranchRepo {
                 _ => reclaimed_bytes += size,
             }
         }
-        Ok(ChangesetCloseReport { changeset_id: changeset_id.into(), status: "closed".into(), reclaimed_bytes, removed_rev_ids, kept_rev_ids })
+        Ok(ChangesetCloseReport { changeset_id: changeset_id.into(), status: "closed".into(), was_begun, reclaimed_bytes, removed_rev_ids, kept_rev_ids })
     }
 
     /// Produce the logical inverse of a persisted changeset (for selective logical undo / revert).

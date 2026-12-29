@@ -756,3 +756,57 @@ fn a_change_that_went_live_before_a_kill_is_never_done_twice() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Somebody closes a change that had been begun. A LiteBucket before 0.9.0 can still be at it, which takes no lock, and only a person can know that.
+/// The command in the sentence has to tell the truth, typed in a new shell and in another folder.
+#[test]
+fn close_says_how_to_see_whether_it_went_live() {
+    for begun in ["open", "applying", "merging"] {
+        let dir = std::env::temp_dir().join(format!("it's begun {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.sqlite3");
+        let db_s = db.to_str().unwrap();
+        Connection::open(&db).unwrap().execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, stock INTEGER); INSERT INTO items VALUES (1, 10);").unwrap();
+        let run = |args: &[&str]| {
+            let (ok, out, err) = run_cli(args);
+            assert!(ok, "{args:?}: {err}");
+            (serde_json::from_str::<Value>(&out).unwrap(), err)
+        };
+        run(&["init", db_s]);
+        let work = run(&["branch", db_s, "--to", "work"]).0["path"].as_str().unwrap().to_string();
+        Connection::open(work).unwrap().execute_batch("UPDATE items SET stock = 5").unwrap();
+        let pr = run(&["pr", "create", db_s, "--from", "work", "--title", "less stock"]).0;
+        let id = pr["changeset_id"].as_str().unwrap();
+        let catalog = Connection::open(dir.join(".litebucket/app.sqlite3/catalog.sqlite3")).unwrap();
+        match begun {
+            "applying" => catalog.execute_batch("UPDATE changesets SET status = 'applying'").unwrap(),
+            "merging" => catalog.execute_batch("UPDATE data_prs SET status = 'merging'").unwrap(),
+            _ => {}
+        }
+
+        let (closed, said) = run(&["changeset", "close", db_s, "--id", id]);
+        assert_eq!((closed["status"].as_str(), closed["was_begun"].as_bool()), (Some("closed"), Some(begun != "open")), "{begun}");
+        assert_eq!(said.contains("Somebody had begun to make it live"), begun != "open", "{begun}: {said}");
+        if begun != "open" {
+            let command = said.lines().find_map(|line| line.split("this shows whether it's live: ").nth(1)).unwrap();
+            let typed = || {
+                let programs = std::path::Path::new(env!("CARGO_BIN_EXE_litebucket")).parent().unwrap();
+                let out = Command::new("sh").args(["-c", command]).current_dir("/").env_clear().env("PATH", format!("{}:/usr/bin:/bin", programs.display())).output().unwrap();
+                assert!(out.status.success(), "{command}: {}", String::from_utf8_lossy(&out.stderr));
+                serde_json::from_slice::<Value>(&out.stdout).unwrap()["status"].as_str().unwrap().to_string()
+            };
+            assert_eq!(typed(), "closed", "{command}");
+            // The older one was at it, and was killed before it told the catalog.
+            Connection::open(&db)
+                .unwrap()
+                .execute_batch(&format!(
+                    "BEGIN; UPDATE items SET stock = 5; CREATE TABLE _litebucket_applied_changesets (changeset_id TEXT PRIMARY KEY, applied_rev_id TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
+                     INSERT INTO _litebucket_applied_changesets VALUES ('pr:{}', '', 1); COMMIT;",
+                    pr["id"].as_str().unwrap()
+                ))
+                .unwrap();
+            assert_eq!(typed(), "applied", "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
