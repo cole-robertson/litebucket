@@ -1,0 +1,253 @@
+//! Amazon says 409 to an upload if another one for the same name is under way. It says nothing about whose that is, or whether it arrives.
+
+mod common;
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::{Bucket, Op};
+use litebucket_cas::{BlockingObjectStore, S3Error};
+use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, VfsError, WalReplicator, pull_sqlite_file_for_replication, pull_sqlite_file_with_store, push_sqlite_file_with_store};
+use rusqlite::{Connection, ErrorCode};
+
+/// The next uploads whose name contains `part` get these answers and aren't stored. `meanwhile` happens before the first of them. Returns how many
+/// got theirs.
+fn answers(bucket: &Bucket, part: &'static str, statuses: &[u16], meanwhile: impl FnOnce() + Send + 'static) -> Arc<AtomicUsize> {
+    let given = Arc::new(AtomicUsize::new(0));
+    let counts = given.clone();
+    let left = Mutex::new((statuses.iter().copied().collect::<VecDeque<_>>(), Some(meanwhile)));
+    bucket.on_request(move |op, key| {
+        if op != Op::Put || !key.contains(part) {
+            return Ok(());
+        }
+        let (status, meanwhile) = {
+            let mut left = left.lock().unwrap();
+            (left.0.pop_front(), left.1.take())
+        };
+        let Some(status) = status else { return Ok(()) };
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
+        counts.fetch_add(1, SeqCst);
+        Err(match status {
+            412 => S3Error::PreconditionFailed(key.into()),
+            status => S3Error::Status { status, key: key.into(), body: "ConditionalRequestConflict".into() },
+        })
+    });
+    given
+}
+
+/// A server with a file of its own and a replicator.
+struct Server {
+    file: PathBuf,
+    app: Connection,
+    rep: WalReplicator,
+}
+
+impl Server {
+    fn new(bucket: &Arc<Bucket>, dir: &Path, name: &str) -> Self {
+        let file = dir.join(name);
+        let app = Connection::open(&file).unwrap();
+        app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS t (n INTEGER)").unwrap();
+        let rep = WalReplicator::with_config(bucket.clone(), &file, "app", None, Default::default());
+        Self { file, app, rep }
+    }
+}
+
+fn folder() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lb-conflict-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn numbers(conn: &Connection) -> Vec<i64> {
+    conn.prepare("SELECT n FROM t ORDER BY n").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+fn pulled(bucket: &Arc<Bucket>, dir: &Path) -> Vec<i64> {
+    let copy = dir.join(uuid::Uuid::new_v4().to_string());
+    pull_sqlite_file_with_store(bucket.clone(), "app", &copy, None).unwrap();
+    numbers(&Connection::open(copy).unwrap())
+}
+
+fn open(bucket: &Arc<Bucket>, sync_mode: SyncMode) -> S3SqliteDb {
+    let mut opts = S3VfsOptions::new("app");
+    (opts.sync_mode, opts.write_lease, opts.flush_interval_ms) = (sync_mode, sync_mode == SyncMode::Batched, 3_600_000);
+    opts.auto_refresh_on_lock = true; // as every address has it
+    S3SqliteDb::open_with_store(bucket.clone(), opts).unwrap()
+}
+
+/// As a framework does it.
+fn try_again(db: &S3SqliteDb, sql: &str) {
+    let began = Instant::now();
+    while let Err(e) = db.conn().execute_batch(sql) {
+        assert!(began.elapsed() < Duration::from_secs(5), "{sql}: {e}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn code(result: rusqlite::Result<()>) -> Option<ErrorCode> {
+    result.err().and_then(|e| e.sqlite_error_code())
+}
+
+#[test]
+fn replicate_goes_on_after_a_conflict() {
+    let dir = folder();
+    // In its first upload, which has the whole database, or in a later one.
+    for earlier in 0..2 {
+        let bucket = Bucket::new();
+        let mut server = Server::new(&bucket, &dir, &format!("app-{earlier}"));
+        for _ in 0..earlier {
+            server.rep.sync_once().unwrap();
+        }
+        server.app.execute_batch("INSERT INTO t VALUES (1)").unwrap();
+        answers(&bucket, "/ltx/", &[409, 409], || ());
+        for _ in 0..2 {
+            let e = server.rep.sync_once().unwrap_err();
+            assert!(matches!(e, VfsError::S3(S3Error::Status { status: 409, .. })), "{e}");
+        }
+        server.rep.sync_once().unwrap();
+        server.app.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+        server.rep.sync_once().unwrap();
+        assert_eq!(pulled(&bucket, &dir), [1, 2]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Two servers have the same backup, and their apps make the same change. The bucket has only one of them.
+#[test]
+fn replicate_does_not_take_an_equal_commit_of_another_server_for_its_own() {
+    let dir = folder();
+    for status in [409, 503] {
+        let bucket = Bucket::new();
+        let mut first = Server::new(&bucket, &dir, &format!("first-{status}"));
+        first.app.execute_batch("INSERT INTO t VALUES (0)").unwrap();
+        first.rep.sync_once().unwrap();
+        pull_sqlite_file_for_replication(bucket.clone(), "app", &dir.join(format!("second-{status}")), None).unwrap();
+        let mut second = Server::new(&bucket, &dir, &format!("second-{status}"));
+        second.rep.sync_once().unwrap();
+        let before = bucket.frames("app").len();
+        assert_eq!(before, 1, "{status}: the second one has the first one's state, and goes on from there");
+        for server in [&first, &second] {
+            server.app.execute_batch("UPDATE t SET n = n + 1").unwrap();
+        }
+        answers(&bucket, "/ltx/", &[status], || ());
+        let e = second.rep.sync_once().unwrap_err();
+        assert!(!matches!(e, VfsError::Fenced), "{status}: nobody has written yet: {e}");
+        first.rep.sync_once().unwrap();
+        assert_eq!(bucket.frames("app").len(), before + 1, "{status}");
+        let then = second.rep.sync_once();
+        assert!(matches!(then, Err(VfsError::Fenced)), "{status}: {} takes the other one's commit for its own: {then:?}", second.file.display());
+        assert_eq!(pulled(&bucket, &dir), [1], "{status}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn batched_commits_wait_for_a_conflict_to_end() {
+    for conflicts in 1..=3 {
+        let bucket = Bucket::new();
+        let db = open(&bucket, SyncMode::Batched);
+        db.conn().execute_batch("CREATE TABLE t (n); PRAGMA litebucket_flush; INSERT INTO t VALUES (1)").unwrap();
+        let given = answers(&bucket, "/ltx/", &vec![409; conflicts], || ());
+        try_again(&db, "PRAGMA litebucket_flush");
+        assert_eq!((given.load(SeqCst), numbers(open(&bucket, SyncMode::Strict).conn())), (conflicts, vec![1]));
+    }
+}
+
+#[test]
+fn batched_commits_are_reported_if_somebody_else_has_won() {
+    let bucket = Bucket::new();
+    let db = open(&bucket, SyncMode::Batched);
+    db.conn().execute_batch("CREATE TABLE t (n); PRAGMA litebucket_flush").unwrap();
+    let theirs = open(&bucket, SyncMode::Strict);
+    db.conn().execute_batch("INSERT INTO t VALUES (1)").unwrap();
+    answers(&bucket, "/ltx/", &[409], move || theirs.conn().execute_batch("INSERT INTO t VALUES (2)").unwrap());
+    assert!(db.conn().execute_batch("PRAGMA litebucket_flush").is_err());
+    let said = db.conn().execute_batch("PRAGMA litebucket_flush").unwrap_err().to_string();
+    assert!(said.contains("LITEBUCKET_LOST_COMMIT"), "{said}");
+    assert_eq!((numbers(open(&bucket, SyncMode::Strict).conn()), numbers(db.conn())), (vec![2], vec![2]));
+}
+
+/// A framework tries again after "database is locked", and not after "disk I/O error". That one means that nobody knows what has become of it.
+#[test]
+fn a_strict_commit_is_locked_out_by_a_long_conflict() {
+    let (locked, io) = (Some(ErrorCode::DatabaseBusy), Some(ErrorCode::SystemIoFailure));
+    for (statuses, hears) in [(vec![412], locked), (vec![409; 4], locked), (vec![409], None), (vec![409, 503, 409, 409], io), (vec![503; 4], io)] {
+        let bucket = Bucket::new();
+        let db = open(&bucket, SyncMode::Strict);
+        db.conn().execute_batch("CREATE TABLE t (n)").unwrap();
+        let given = answers(&bucket, "/ltx/", &statuses, || ());
+        assert_eq!(code(db.conn().execute_batch("INSERT INTO t VALUES (1)")), hears, "{statuses:?}");
+        assert_eq!(given.load(SeqCst), statuses.len(), "{statuses:?}");
+        if hears.is_some() {
+            try_again(&db, "INSERT INTO t VALUES (1)");
+        }
+        assert_eq!(numbers(open(&bucket, SyncMode::Strict).conn()), [1], "{statuses:?}");
+    }
+}
+
+#[test]
+fn a_strict_commit_is_locked_out_if_somebody_else_has_won() {
+    let bucket = Bucket::new();
+    let db = open(&bucket, SyncMode::Strict);
+    db.conn().execute_batch("CREATE TABLE t (n)").unwrap();
+    let theirs = open(&bucket, SyncMode::Strict);
+    answers(&bucket, "/ltx/", &[409], move || theirs.conn().execute_batch("INSERT INTO t VALUES (2)").unwrap());
+    assert_eq!(code(db.conn().execute_batch("INSERT INTO t VALUES (1)")), Some(ErrorCode::DatabaseBusy));
+    try_again(&db, "INSERT INTO t VALUES (1)");
+    assert_eq!(numbers(open(&bucket, SyncMode::Strict).conn()), [1, 2]);
+}
+
+#[test]
+fn a_cleanup_waits_for_a_conflict_and_is_locked_out_by_a_long_one() {
+    let (locked, io) = (Some(ErrorCode::DatabaseBusy), Some(ErrorCode::SystemIoFailure));
+    for (part, statuses, hears) in [
+        ("manifest.json", vec![409], None),
+        ("manifest.json", vec![409; 9], locked),
+        ("manifest.json", vec![503; 9], io),
+        // A snapshot that is kept for restores. Without it, nobody can go back to the first one.
+        ("/snapshots/base-", vec![409], None),
+    ] {
+        let bucket = Bucket::new();
+        let db = open(&bucket, SyncMode::Strict);
+        db.conn().execute_batch("CREATE TABLE t (n); PRAGMA litebucket_compact; INSERT INTO t VALUES (1)").unwrap();
+        let given = answers(&bucket, part, &statuses, || ());
+        assert_eq!(code(db.conn().execute_batch("PRAGMA litebucket_compact")), hears, "{part}: {statuses:?}");
+        assert!(given.load(SeqCst) == statuses.len() || statuses.len() == 9, "{part}: {statuses:?}, {given:?}");
+        *bucket.hook.lock() = None;
+        assert!(hears.is_some() || bucket.bases("app").contains(&1), "{part}: {statuses:?}, {:?}", bucket.bases("app"));
+        assert_eq!(numbers(open(&bucket, SyncMode::Strict).conn()), [1], "{part}: {statuses:?}");
+    }
+}
+
+#[test]
+fn the_write_lease_is_claimed_after_a_conflict() {
+    let bucket = Bucket::new();
+    let db = open(&bucket, SyncMode::Batched);
+    let given = answers(&bucket, "write_lock.json", &[409, 409], || ());
+    db.conn().execute_batch("CREATE TABLE t (n); INSERT INTO t VALUES (1); PRAGMA litebucket_flush").unwrap();
+    assert_eq!((given.load(SeqCst), numbers(open(&bucket, SyncMode::Strict).conn())), (2, vec![1]));
+}
+
+#[test]
+fn push_says_that_a_database_is_there_only_if_it_is() {
+    let (dir, bucket) = (folder(), Bucket::new());
+    let file = dir.join("app");
+    Connection::open(&file).unwrap().execute_batch("CREATE TABLE t (n); INSERT INTO t VALUES (1)").unwrap();
+    let push = || push_sqlite_file_with_store(bucket.clone(), "app", &file, false);
+    answers(&bucket, "/ltx/", &[409], || ());
+    let e = push().unwrap_err();
+    assert!(matches!(e, VfsError::S3(S3Error::Status { status: 409, .. })), "{e}");
+    // Some say 409, too, if it's there.
+    let there = Arc::downgrade(&bucket);
+    answers(&bucket, "/ltx/", &[409], move || drop(there.upgrade().unwrap().put_object("app/ltx/0000000000000001.ltx", vec![1; 100])));
+    assert!(matches!(push(), Err(VfsError::Fenced)));
+    bucket.objects.lock().clear();
+    push().unwrap();
+    assert_eq!(pulled(&bucket, &dir), [1]);
+    std::fs::remove_dir_all(dir).unwrap();
+}

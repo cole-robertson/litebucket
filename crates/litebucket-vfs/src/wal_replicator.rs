@@ -902,7 +902,8 @@ enum AmbiguousPageHashUpdate {
 #[derive(Debug, Clone)]
 struct PendingAmbiguousPut {
     txid: u64,
-    expected_crc: u64,
+    /// With its mark: another server can have made the same change.
+    sent: LtxHeader,
     commit_pages: u32,
     next_wal_header: Option<WalHeader>,
     next_synced_wal_frames: usize,
@@ -2318,8 +2319,7 @@ impl WalReplicator {
         };
         let mut ours = std::mem::take(&mut self.unanswered_puts)
             .into_iter()
-            .filter(|put| put.expected_crc == header.payload_crc64);
-        // Attempts with the same content are the same transaction. The newest knows most.
+            .filter(|put| put.sent == header);
         match ours.next_back() {
             Some(landed) => {
                 self.below = self.own.replace(OwnCommit(header)).filter(|_| landed.is_delta_reset);
@@ -2972,7 +2972,7 @@ impl WalReplicator {
                 });
                 self.remember_unanswered_put(PendingAmbiguousPut {
                     txid: next_txid,
-                    expected_crc: sent.payload_crc64,
+                    sent,
                     commit_pages,
                     next_wal_header: self.last_wal_header.clone(),
                     next_synced_wal_frames: self.synced_wal_frames + new_frames.len(),
@@ -3325,7 +3325,7 @@ impl WalReplicator {
                     if !matches!(e, S3Error::PreconditionFailed(_)) {
                         self.remember_unanswered_put(PendingAmbiguousPut {
                             txid: target_txid,
-                            expected_crc: sent.payload_crc64,
+                            sent,
                             commit_pages,
                             next_wal_header: next_wal_header.clone(),
                             next_synced_wal_frames: next_synced_frames,
@@ -3443,7 +3443,7 @@ impl WalReplicator {
                     });
                     self.remember_unanswered_put(PendingAmbiguousPut {
                         txid: target_txid,
-                        expected_crc: sent.payload_crc64,
+                        sent,
                         commit_pages,
                         next_wal_header: next_wal_header.clone(),
                         next_synced_wal_frames: next_synced_frames,
@@ -3727,7 +3727,7 @@ impl WalReplicator {
                     });
                     self.remember_unanswered_put(PendingAmbiguousPut {
                         txid: target_txid,
-                        expected_crc: sent.payload_crc64,
+                        sent,
                         commit_pages,
                         next_wal_header: next_wal_header.clone(),
                         next_synced_wal_frames: next_synced_frames,
