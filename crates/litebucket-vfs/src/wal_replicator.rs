@@ -1200,10 +1200,12 @@ pub struct WalReplicator {
     /// So many cleanups in a row have got no thread.
     refused_cleanups: u32,
     from_before_count_from: Instant,
-    /// How many cleanups are running only because of those. All databases of a pool share this.
-    cleanups_of_old_ones: Arc<AtomicUsize>,
+    /// All databases of a pool share this.
+    cleanups: Arc<Cleanups>,
+    /// Whoever had to wait in line only gets its cleanup while this is there. By then, its file or the whole pool can be gone, or another server has the place in the bucket.
+    wants_its_cleanup: Arc<()>,
     /// Shared per-prefix singleflight guard ensuring at most one detached background compaction
-    /// runs at a time when `config.async_compact` is enabled.
+    /// runs, or waits for its turn, at a time when `config.async_compact` is enabled.
     compacting_in_flight: Arc<AtomicBool>,
     bg_compaction_count: Arc<AtomicU64>,
     bg_compacted_txid: Arc<AtomicU64>,
@@ -1275,20 +1277,85 @@ impl Drop for WriteLockGuard {
 /// after a start: a container that is killed every few minutes would begin a cleanup each time, for nothing.
 const OLD_COMMITS_COUNT_AFTER: Duration = Duration::from_secs(600);
 
-/// Such a cleanup has one of these few places in a pool. After an update, hundreds of databases can be due at the same moment.
-struct Place(Arc<AtomicUsize>);
+/// So many databases of a pool are cleaned up at the same time. Each takes a dozen threads or more, and all of them can be due at the same moment.
+const CLEANUPS_AT_ONCE: usize = 8;
 
-impl Place {
-    fn take(taken: &Arc<AtomicUsize>) -> Option<Self> {
-        const MOST: usize = 4;
-        let place = Self(Arc::clone(taken));
-        (taken.fetch_add(1, Ordering::AcqRel) < MOST).then_some(place)
-    }
+/// The line for the cleanups of a pool. Who came first is first, and each database is in it only once. Never let somebody who finds no place come back later instead: the
+/// same databases would always be too late.
+#[derive(Default)]
+struct Cleanups(Mutex<InLine>);
+
+#[derive(Default)]
+struct InLine {
+    waiting: VecDeque<Cleanup>,
+    threads: usize,
+    /// So many of those that are running have failed the last time.
+    failed_before: usize,
 }
 
-impl Drop for Place {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+struct Cleanup {
+    /// The last one of this database has failed. Its folder may not answer, and that takes minutes each time.
+    has_failed: bool,
+    /// Not if nobody was in line and a new thread takes it at once.
+    has_to_wait: bool,
+    /// It gets whether it had to wait.
+    run: Box<dyn FnOnce(bool) + Send>,
+}
+
+impl Cleanups {
+    /// An error if the system gives us no thread, and nobody else is there who gets to it.
+    fn get_in_line(self: &Arc<Self>, cleanup: Cleanup) -> std::io::Result<()> {
+        self.get_in_line_with(cleanup, |work| std::thread::Builder::new().name("litebucket-wal-compact".into()).spawn(work).map(drop))
+    }
+
+    /// `start` gives the work a thread, or says why not.
+    fn get_in_line_with(self: &Arc<Self>, cleanup: Cleanup, start: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>) -> std::io::Result<()> {
+        let mut line = self.0.lock();
+        let nobody_waits = line.waiting.is_empty();
+        line.waiting.push_back(cleanup);
+        if line.threads == CLEANUPS_AT_ONCE {
+            return Ok(());
+        }
+        // Counted only once it's there: somebody else who is refused at the same moment would rely on it.
+        let its = Arc::clone(self);
+        match start(Box::new(move || its.take_turns())) {
+            Ok(()) => {
+                line.threads += 1;
+                if nobody_waits && let Some(ours) = line.waiting.back_mut() {
+                    ours.has_to_wait = false;
+                }
+            }
+            Err(_) if line.threads > 0 => {}
+            Err(e) => {
+                let ours = line.waiting.pop_back();
+                drop((line, ours));
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn take_turns(&self) {
+        let mut before = None;
+        while let Some(cleanup) = self.next(before) {
+            before = Some(cleanup.has_failed);
+            // The others still want their turn.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (cleanup.run)(cleanup.has_to_wait)));
+        }
+    }
+
+    /// If this thread gets nothing, it isn't counted any more.
+    fn next(&self, before: Option<bool>) -> Option<Cleanup> {
+        let mut line = self.0.lock();
+        line.failed_before -= usize::from(before == Some(true));
+        // One place is always left for those that haven't failed.
+        let may_one_that_failed = line.failed_before + 1 < CLEANUPS_AT_ONCE;
+        let next = line.waiting.iter().position(|cleanup| !cleanup.has_failed || may_one_that_failed).and_then(|at| line.waiting.remove(at));
+        match &next {
+            Some(cleanup) => line.failed_before += usize::from(cleanup.has_failed),
+            None => line.threads -= 1,
+        }
+        next
     }
 }
 
@@ -1352,7 +1419,8 @@ impl WalReplicator {
             from_before: 0,
             refused_cleanups: 0,
             from_before_count_from: Instant::now() + OLD_COMMITS_COUNT_AFTER,
-            cleanups_of_old_ones: Arc::default(),
+            cleanups: Arc::default(),
+            wants_its_cleanup: Arc::default(),
             compacting_in_flight: Arc::new(AtomicBool::new(false)),
             bg_compaction_count: Arc::new(AtomicU64::new(0)),
             bg_compacted_txid: Arc::new(AtomicU64::new(0)),
@@ -2188,11 +2256,6 @@ impl WalReplicator {
             if last_err > 0 && now_secs.saturating_sub(last_err) < BG_COMPACT_RETRY_BACKOFF_SECS || !self.growing.lock().may_try() {
                 return bg_completed;
             }
-            // Without a place, the next upload tries again, and at the latest after `every` uploads of our own, nobody needs one.
-            let place = if is_due { None } else { Place::take(&self.cleanups_of_old_ones) };
-            if !is_due && place.is_none() {
-                return bg_completed;
-            }
             if self
                 .compacting_in_flight
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2206,23 +2269,28 @@ impl WalReplicator {
             let encryption_key = self.encryption_key.clone();
             let retain_txids = self.config.retain_txids;
             let retain_duration_secs = self.config.retain_duration_secs;
-            let in_flight = Arc::clone(&self.compacting_in_flight);
+            /// Also if this one never gets its turn.
+            struct ClearInFlight(Arc<AtomicBool>);
+            impl Drop for ClearInFlight {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let guard = ClearInFlight(Arc::clone(&self.compacting_in_flight));
+            let is_wanted = Arc::downgrade(&self.wants_its_cleanup);
             let bg_count = Arc::clone(&self.bg_compaction_count);
             let bg_txid = Arc::clone(&self.bg_compacted_txid);
             let bg_err_secs = Arc::clone(&self.bg_compact_last_err_secs);
             let growing = Arc::clone(&self.growing);
 
-            let spawn_res = std::thread::Builder::new()
-                .name("litebucket-wal-compact".into())
-                .spawn(move || {
-                    struct ClearInFlight(Arc<AtomicBool>);
-                    impl Drop for ClearInFlight {
-                        fn drop(&mut self) {
-                            self.0.store(false, Ordering::Release);
-                        }
+            let spawn_res = self.cleanups.get_in_line(Cleanup {
+                has_failed: last_err > 0,
+                has_to_wait: true,
+                run: Box::new(move |has_waited| {
+                    let _guard = guard;
+                    if has_waited && is_wanted.strong_count() == 0 {
+                        return;
                     }
-                    let _guard = ClearInFlight(in_flight);
-                    let _place = place;
                     let started = Instant::now();
                     let mut opts = S3VfsOptions::new(&prefix);
                     opts.encryption_key = encryption_key;
@@ -2257,9 +2325,9 @@ impl WalReplicator {
                             );
                         }
                     }
-                });
+                }),
+            });
             if let Err(e) = spawn_res {
-                self.compacting_in_flight.store(false, Ordering::Release);
                 tracing::warn!(
                     prefix = %self.prefix,
                     error = %e,
@@ -2459,6 +2527,9 @@ impl WalReplicator {
             Ok(_) => self.look_if_due(),
             // Also without a standstill, for example the very first upload. In the packages, nobody would see the error.
             Err(e) => {
+                if matches!(e, VfsError::Fenced) {
+                    self.wants_its_cleanup = Arc::default();
+                }
                 if let Some(why) = Standstill::refusal(e) {
                     self.standstill.refused = Some((why.to_string(), self.start_of_the_wal(), Instant::now()));
                     self.warn(why);
@@ -4322,7 +4393,7 @@ pub struct WalReplicatorPool {
     failing: HashSet<String>,
     /// One of them is looking whether its backup can still be restored.
     looking: Arc<AtomicBool>,
-    cleanups_of_old_ones: Arc<AtomicUsize>,
+    cleanups: Arc<Cleanups>,
     /// How many databases may keep a connection between two passes.
     connections: usize,
     /// It has been said that there are too few files for all.
@@ -4391,7 +4462,7 @@ impl WalReplicatorPool {
             last_good_pass: None,
             failing: HashSet::new(),
             looking: Arc::default(),
-            cleanups_of_old_ones: Arc::default(),
+            cleanups: Arc::default(),
             connections: crate::open_files::connections(),
             said_too_few: false,
             said_crashed: None,
@@ -4675,7 +4746,7 @@ impl WalReplicatorPool {
                 );
                 rep.tenant_key_id = target.tenant_key_id.clone();
                 rep.looking = Arc::clone(&self.looking);
-                rep.cleanups_of_old_ones = Arc::clone(&self.cleanups_of_old_ones);
+                rep.cleanups = Arc::clone(&self.cleanups);
                 self.replicators.insert(prefix, rep);
             }
         }
@@ -4737,7 +4808,7 @@ impl WalReplicatorPool {
                     );
                     rep.tenant_key_id = self.config.per_tenant_key.then_some(tid);
                     rep.looking = Arc::clone(&self.looking);
-                    rep.cleanups_of_old_ones = Arc::clone(&self.cleanups_of_old_ones);
+                    rep.cleanups = Arc::clone(&self.cleanups);
                     self.replicators.insert(prefix, rep);
                 }
             }
@@ -5774,22 +5845,17 @@ mod tests {
         let mut lives_on = start(true);
         assert!(!cleans_up(&mut lives_on));
         ten_minutes_pass(&mut lives_on);
-        let places = |of: &WalReplicator| (0..4).map(|_| Place::take(&of.cleanups_of_old_ones).unwrap()).collect::<Vec<_>>();
-        let taken = places(&lives_on);
-        assert!(!cleans_up(&mut lives_on), "a fifth one at the same time");
-        drop(taken);
-        assert!(cleans_up(&mut lives_on), "11 commits since the last cleanup, and only 3 of its own");
+        assert!(cleans_up(&mut lives_on), "10 commits since the last cleanup, and only 2 of its own");
         assert!(!cleans_up(&mut lives_on), "they count twice");
-        places(&lives_on); // it has given its own back
         let mut next = start(true);
         ten_minutes_pass(&mut next);
         assert!(!cleans_up(&mut next), "2 commits since the last cleanup, although there are many more");
         assert!(server.is_restored_with(&store, None));
     }
 
-    /// Whoever uploads enough by itself needs no place, or the same few databases would always be faster than the others.
+    /// All of them are due with the same upload, those with commits of an earlier process as well. Eight at a time are cleaned up, and the others wait in line.
     #[test]
-    fn a_hundred_busy_databases_all_get_their_cleanup() {
+    fn a_hundred_databases_all_get_their_cleanup_eight_at_a_time() {
         let dir = std::env::temp_dir().join(format!("lb-hundred-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Arc::new(MemStore::default());
@@ -5806,29 +5872,205 @@ mod tests {
             let config = ReplicatePoolConfig { dbs: dbs.clone(), replicator, ..ReplicatePoolConfig::default() };
             WalReplicatorPool::new(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, None, config)
         };
-        // Each of them uploads a commit. How many have had a cleanup since the start?
-        let cleaned = |pool: &mut WalReplicatorPool| {
+        let (held, now, most) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (is_held, at_it, at_most) = (Arc::clone(&held), Arc::clone(&now), Arc::clone(&most));
+        *store.meanwhile.write() = Some(Box::new(move || {
+            if std::thread::current().name() == Some("litebucket-wal-compact") {
+                at_most.fetch_max(at_it.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                let begin = Instant::now();
+                while is_held.load(Ordering::SeqCst) && begin.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                at_it.fetch_sub(1, Ordering::SeqCst);
+            }
+        }));
+        // Each of them uploads a commit. How many are in line then?
+        let upload = |pool: &mut WalReplicatorPool| {
             for app in &apps {
                 app.execute("INSERT INTO t DEFAULT VALUES", []).unwrap();
             }
             assert!(pool.sync_pass().iter().all(Result::is_ok));
-            while pool.replicators.values().any(WalReplicator::is_compacting) {
+            pool.replicators.values().filter(|r| r.is_compacting()).count()
+        };
+        let until = |what: &str, so: &dyn Fn() -> bool| {
+            let begin = Instant::now();
+            while !so() {
+                assert!(begin.elapsed() < Duration::from_secs(60), "not within a minute: {what}");
                 std::thread::sleep(Duration::from_millis(1));
             }
-            pool.replicators.values().filter(|r| r.bg_compaction_count.load(Ordering::Acquire) > 0).count()
         };
         let mut earlier = start();
-        assert_eq!([(); 3].map(|()| cleaned(&mut earlier)), [0; 3]);
+        assert_eq!([(); 3].map(|()| upload(&mut earlier)), [0; 3]);
         drop(earlier);
         let mut pool = start();
-        assert_eq!(cleaned(&mut pool), 0);
-        for replicator in pool.replicators.values_mut() {
-            replicator.from_before_count_from = Instant::now();
-        }
-        let _others_are_at_it = [(); 4].map(|()| Place::take(&pool.cleanups_of_old_ones).unwrap());
-        assert_eq!([(); 3].map(|()| cleaned(&mut pool)), [0, 0, 100]);
+        assert_eq!(upload(&mut pool), 0);
+        pool.replicators.values_mut().for_each(|replicator| replicator.from_before_count_from = Instant::now());
+        assert_eq!([(); 5].map(|()| upload(&mut pool)), [100; 5], "the uploads go on, and nobody is in line twice");
+        until("eight are at it", &|| now.load(Ordering::SeqCst) == CLEANUPS_AT_ONCE);
+        assert_eq!(pool.cleanups.0.lock().waiting.len(), 100 - CLEANUPS_AT_ONCE);
+        held.store(false, Ordering::SeqCst);
+        until("all are through", &|| !pool.replicators.values().any(WalReplicator::is_compacting));
+        assert!(pool.replicators.values().all(|r| r.bg_compaction_count.load(Ordering::Acquire) == 1), "a cleanup each");
+        // At the end, whoever only waits is forgotten.
+        held.store(true, Ordering::SeqCst);
+        while upload(&mut pool) < 100 {}
+        until("eight are at it again", &|| now.load(Ordering::SeqCst) == CLEANUPS_AT_ONCE);
+        let (line, counts) = (Arc::clone(&pool.cleanups), pool.replicators.values().map(|r| Arc::clone(&r.bg_compaction_count)).collect::<Vec<_>>());
+        drop(pool);
+        held.store(false, Ordering::SeqCst);
+        until("the line is empty", &|| line.0.lock().threads == 0);
+        assert_eq!(counts.iter().map(|count| count.load(Ordering::Acquire)).sum::<u64>(), 100 + CLEANUPS_AT_ONCE as u64);
+        assert_eq!(most.load(Ordering::SeqCst), CLEANUPS_AT_ONCE);
         drop(apps);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// If the system had no thread for a while, some are in line already when the next one gets a new thread. That thread takes the first one, and that one has waited.
+    #[test]
+    fn a_new_thread_takes_somebody_who_has_waited() {
+        let (line, waited) = (Arc::new(Cleanups::default()), Arc::new(Mutex::new(Vec::new())));
+        let cleanup = |name: &'static str| {
+            let its_waited = Arc::clone(&waited);
+            Cleanup { has_failed: false, has_to_wait: true, run: Box::new(move |has_waited| its_waited.lock().push((name, has_waited))) }
+        };
+        line.0.lock().waiting.push_back(cleanup("somebody"));
+        line.get_in_line(cleanup("the next one")).unwrap();
+        let until_all_are_through = || {
+            let begin = Instant::now();
+            while line.0.lock().threads > 0 {
+                assert!(begin.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        until_all_are_through();
+        line.get_in_line(cleanup("one alone")).unwrap();
+        until_all_are_through();
+        assert_eq!(*waited.lock(), [("somebody", true), ("the next one", true), ("one alone", false)]);
+    }
+
+    /// The system gives us no new thread. As long as another one is there, nobody is turned away.
+    #[test]
+    fn whoever_gets_no_thread_stays_in_line_if_somebody_is_there() {
+        let (line, ran, may_go) = (Arc::new(Cleanups::default()), Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        let cleanup = |name: &'static str| {
+            let (its_ran, its_go) = (Arc::clone(&ran), Arc::clone(&may_go));
+            let run = move |_| {
+                let begin = Instant::now();
+                while !its_go.load(Ordering::SeqCst) && begin.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                its_ran.lock().push(name);
+            };
+            Cleanup { has_failed: false, has_to_wait: true, run: Box::new(run) }
+        };
+        let without_a_thread = |name| line.get_in_line_with(cleanup(name), |_| Err(std::io::ErrorKind::WouldBlock.into()));
+        assert!(without_a_thread("nobody is there").is_err());
+        line.get_in_line(cleanup("somebody")).unwrap();
+        assert!(without_a_thread("the next one").is_ok());
+        may_go.store(true, Ordering::SeqCst);
+        let begin = Instant::now();
+        while line.0.lock().threads > 0 {
+            assert!(begin.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(*ran.lock(), ["somebody", "the next one"]);
+    }
+
+    /// While it waits for its turn, its file can go, or another server can take its place in the bucket. But a program that opens a replicator for one pass only gets
+    /// its cleanup: that one doesn't have to wait.
+    #[test]
+    fn whoever_is_gone_or_has_lost_its_place_gets_no_cleanup_any_more() {
+        for what in ["waits", "is gone", "has lost its place", "is gone, but didn't have to wait"] {
+            let (server, store) = (Server::new(5), Arc::new(MemStore::default()));
+            let mut replicator = server.replicator("app.db", &store, None, false);
+            (replicator.config.compact_every_txids, replicator.config.async_compact) = (2, true);
+            let line = Arc::clone(&replicator.cleanups);
+            let (held, asked) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)));
+            for _ in 0..CLEANUPS_AT_ONCE {
+                let held = Arc::clone(&held);
+                let run = move |_| {
+                    let begin = Instant::now();
+                    while held.load(Ordering::SeqCst) && begin.elapsed() < Duration::from_secs(60) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                };
+                line.get_in_line(Cleanup { has_failed: false, has_to_wait: true, run: Box::new(run) }).unwrap();
+            }
+            let its_asked = Arc::clone(&asked);
+            *store.meanwhile.write() = Some(Box::new(move || _ = its_asked.fetch_add(1, Ordering::SeqCst)));
+            let upload = |replicator: &mut WalReplicator| {
+                server.app.execute("INSERT INTO t (v) VALUES ('new')", []).unwrap();
+                replicator.sync_once()
+            };
+            let has_failed = what == "waits";
+            replicator.bg_compact_last_err_secs.store(u64::from(has_failed), Ordering::SeqCst);
+            while !replicator.is_compacting() {
+                upload(&mut replicator).unwrap();
+            }
+            assert_eq!(line.0.lock().waiting.iter().map(|cleanup| cleanup.has_failed).collect::<Vec<_>>(), [has_failed]);
+            let mut replicator = Some(replicator);
+            match what {
+                "is gone" | "is gone, but didn't have to wait" => replicator = None,
+                "has lost its place" => {
+                    let next = format!("app/ltx/{:016x}.ltx", replicator.as_ref().unwrap().current_txid() + 1);
+                    store.put_if_none_match(&next, b"another server's".to_vec()).unwrap();
+                    assert!(matches!(upload(replicator.as_mut().unwrap()), Err(VfsError::Fenced)));
+                }
+                _ => {}
+            }
+            // From now on, only a cleanup asks for something.
+            asked.store(0, Ordering::SeqCst);
+            if what.ends_with("wait") {
+                let cleanup = line.0.lock().waiting.pop_back().unwrap();
+                (cleanup.run)(false);
+            }
+            held.store(false, Ordering::SeqCst);
+            let begin = Instant::now();
+            while line.0.lock().threads > 0 {
+                assert!(begin.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(asked.load(Ordering::SeqCst) > 0, what.contains("wait"), "{what}");
+            assert!(replicator.is_none_or(|replicator| !replicator.is_compacting()), "{what}");
+        }
+    }
+
+    /// With many folders that don't answer, the cleanups of the others go on.
+    #[test]
+    fn one_place_in_the_line_is_not_for_those_that_have_failed() {
+        let (line, ran) = (Arc::new(Cleanups::default()), Arc::new(Mutex::new(Vec::new())));
+        let (may_go, first_may_go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let add = |name: &'static str, has_failed: bool| {
+            let (its_ran, its_go) = (Arc::clone(&ran), Arc::clone(if name == "first" { &first_may_go } else { &may_go }));
+            let run = move |_| {
+                its_ran.lock().push(name);
+                let begin = Instant::now();
+                while (has_failed || name == "first") && !its_go.load(Ordering::SeqCst) && begin.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(name != "panics", "on purpose");
+            };
+            line.get_in_line(Cleanup { has_failed, has_to_wait: true, run: Box::new(run) }).unwrap();
+        };
+        let count = |name: &str| ran.lock().iter().filter(|other| **other == name).count();
+        let until = |so: &dyn Fn() -> bool| {
+            let begin = Instant::now();
+            while !so() {
+                assert!(begin.elapsed() < Duration::from_secs(30), "{:?}", ran.lock());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        (0..20).for_each(|_| add("silent", true));
+        until(&|| count("silent") == CLEANUPS_AT_ONCE - 1);
+        // The others share the last place, one after the other.
+        ["first", "panics", "second", "third"].into_iter().for_each(|name| add(name, false));
+        first_may_go.store(true, Ordering::SeqCst);
+        until(&|| count("third") == 1);
+        assert_eq!(ran.lock()[CLEANUPS_AT_ONCE - 1..], ["first", "panics", "second", "third"]);
+        may_go.store(true, Ordering::SeqCst);
+        until(&|| count("silent") == 20 && line.0.lock().threads == 0);
+        let left = line.0.lock();
+        assert_eq!((left.waiting.len(), left.failed_before), (0, 0));
     }
 
     /// Proves persistent read-mark + tail-seek + lossless controlled checkpointing + built-in
