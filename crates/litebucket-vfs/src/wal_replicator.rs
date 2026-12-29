@@ -4650,7 +4650,11 @@ impl WalReplicatorPool {
         if store.supports_parallel_io() && config.auto_restore {
             let (store, config) = (Arc::clone(&store), config.clone());
             // Without a thread, nobody names them this time. That's no reason to have no backup.
-            let _ = std::thread::Builder::new().spawn(move || name_tenants_left_in_bucket(store.as_ref(), &config, &mut std::io::stderr()));
+            let _ = std::thread::Builder::new().spawn(move || {
+                let mut line = Vec::new();
+                name_tenants_left_in_bucket(store.as_ref(), &config, &mut line);
+                let _ = litebucket_cas::stderr::Log.write_all(&line);
+            });
         }
         Ok(Self {
             store,
