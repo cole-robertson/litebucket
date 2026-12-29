@@ -252,7 +252,8 @@ export class LocalBranchRepo {
   revertRevisions(
     fromRevId: string,
     toRevId: string,
-    options?: LogicalMergeOptions & { target?: string }
+    /** `again`: also take back rows that somebody has set to the change once more since it was taken back. Without it, `mode` is `set_again` then. */
+    options?: LogicalMergeOptions & { target?: string; again?: boolean }
   ): Record<string, unknown>;
   restoreRevision(revId: string, options?: { target?: string }): Record<string, unknown>;
   auditLog(options?: { limit?: number }): Record<string, unknown>[];

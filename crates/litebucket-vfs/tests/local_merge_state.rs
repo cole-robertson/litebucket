@@ -720,7 +720,8 @@ fn change(path: &Path, rng: &mut Rng, side: &str) {
 fn rows(path: &Path) -> Vec<String> {
     let c = Connection::open(path).unwrap();
     let mut out: Vec<String> = vec![];
-    let mut names = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").unwrap();
+    // `revert` leaves a note, which isn't one of the app's rows.
+    let mut names = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name != '_litebucket_reverted_changes' ORDER BY name").unwrap();
     for t in names.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap) {
         // A row with a key of its own gets another rowid if it's deleted and inserted again.
         let id = match t.as_str() {

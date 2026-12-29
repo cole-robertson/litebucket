@@ -68,7 +68,7 @@ LOCAL NATIVE BRANCHING (zero S3 credentials, zero sidecars — works on any .sql
                                        --no-copy stores no copy of the database after the change. That's much faster, but nobody can go back
                                        to the moment right after it. `revert` can still take back the change itself.
   litebucket recover     <app.sqlite3> --from-rev <rev_id> [--to main] [--table <name>]... [--include-modified] [--no-fk-deps] [--validate-sql "<SQL>"]...
-  litebucket revert      <app.sqlite3> --from-rev <rev_id> --to-rev <rev_id> [--to main] [--on-conflict ...] [--dry-run]
+  litebucket revert      <app.sqlite3> --from-rev <rev_id> --to-rev <rev_id> [--to main] [--on-conflict ...] [--again] [--dry-run]
   litebucket verify      <app.sqlite3> [--target main|<rev_id>]
   litebucket restore     <app.sqlite3> --rev <rev_id> [--to main]
   litebucket audit       <app.sqlite3> [--limit <N>]
@@ -759,17 +759,29 @@ fn cmd_revert(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + 
             "--validate-sql",
         ],
     )
-    .ok_or("usage: litebucket revert <app.sqlite3> --from-rev <rev_id> --to-rev <rev_id> [--to main] [--on-conflict ...] [--dry-run]")?;
+    .ok_or("usage: litebucket revert <app.sqlite3> --from-rev <rev_id> --to-rev <rev_id> [--to main] [--on-conflict ...] [--again] [--dry-run]")?;
     let from_rev_id = flag_val(args, "--from-rev").ok_or("missing --from-rev <rev_id>")?;
     let to_rev_id = flag_val(args, "--to-rev").ok_or("missing --to-rev <rev_id>")?;
     let target = flag_val(args, "--to").unwrap_or_else(|| "main".into());
     let opts = parse_merge_options(args)?;
     let repo = LocalBranchRepo::open(&db_path)?;
-    let rep = repo.revert_revisions(&from_rev_id, &to_rev_id, &target, &opts)?;
+    let again = args.iter().any(|a| a == "--again");
+    let rep = if again { repo.revert_revisions_again(&from_rev_id, &to_rev_id, &target, &opts) } else { repo.revert_revisions(&from_rev_id, &to_rev_id, &target, &opts) }?;
     println!("{}", serde_json::to_string_pretty(&rep)?);
+    if let Some(at) = rep.reverted_before_at_ms {
+        let rows = rep.rows_updated + rep.rows_inserted + rep.rows_deleted;
+        let what_now = match rep.mode.as_str() {
+            "conflict" | "revert" => String::new(),
+            _ if rows == 0 => ". There is nothing left to do".into(),
+            "dry_run" if again => format!(". Since then, somebody has changed {rows} of its row(s) again"),
+            _ => format!(". Since then, somebody has changed {rows} of its row(s) again. Without --again, those stay as they are"),
+        };
+        let line = format!("this change was taken back before, at {}{what_now}", litebucket_vfs::ops::format_ts_iso(at));
+        litebucket_vfs::vfs::say_on_stderr(&line, Instant::now() + Duration::from_secs(1));
+    }
     say_how_to_decide(&rep.conflicts, "revert", Some(repo.main_path()));
     say_what_goes_along(&rep.gone_with_tables, &rep.tables_dropped, rep.applied);
-    Ok(if rep.mode == "conflict" { 2 } else { 0 })
+    Ok(if matches!(rep.mode.as_str(), "conflict" | "set_again") { 2 } else { 0 })
 }
 
 fn cmd_audit(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {

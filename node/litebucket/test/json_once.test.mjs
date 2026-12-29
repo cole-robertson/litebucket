@@ -83,6 +83,9 @@ test('every changing local operation runs once', (t) => {
     repo.revertRevisions(older.rev_id, newer.rev_id, { onConflict: 'theirs' })
   );
   assert.equal(reverted.conflicts.length, ROWS);
+  update(repo, 'main', 'unwanted');
+  const modes = [false, true].map((again) => repo.revertRevisions(older.rev_id, newer.rev_id, { again }).mode);
+  assert.deepEqual(modes, ['set_again', 'revert']);
 });
 
 test('apply without a copy', (t) => {

@@ -929,6 +929,106 @@ fn gc_says_which_live_changes_have_no_way_back_after_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Somebody reads "failed" because of a time limit, and takes the change back once more. The database knows that it was done, but only a row that somebody has set
+/// to the change again since makes a difference: that one stays, unless `--again` says otherwise.
+#[test]
+fn revert_knows_that_it_was_done() {
+    let dir = std::env::temp_dir().join(format!("done-already-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("app.sqlite3");
+    let db_s = db.to_str().unwrap();
+    let exec = |sql: &str| Connection::open(&db).unwrap().execute_batch(sql).unwrap();
+    let text = |sql: &str| Connection::open(&db).unwrap().query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    let stock = || text("SELECT group_concat(id || ':' || stock) FROM items");
+    let our_tables = || text("SELECT ifnull(group_concat(name), '') FROM sqlite_schema WHERE type = 'table' AND name GLOB '_litebucket_*'");
+    exec("CREATE TABLE items (id INTEGER PRIMARY KEY, stock INTEGER); INSERT INTO items VALUES (1, 10), (2, 10), (3, 10);");
+    let run = |args: &[&str]| {
+        let bin = Command::new(env!("CARGO_BIN_EXE_litebucket")).args(args).output().unwrap();
+        (bin.status.code().unwrap(), serde_json::from_slice::<Value>(&bin.stdout).unwrap_or_default(), String::from_utf8(bin.stderr).unwrap())
+    };
+    let create = |branch: &str, sql: &str| {
+        let work = run(&["branch", db_s, "--to", branch]).1["path"].as_str().unwrap().to_string();
+        Connection::open(work).unwrap().execute_batch(sql).unwrap();
+        run(&["changeset", "create", db_s, "--from", branch]).1
+    };
+    let apply = |change: &Value| assert_eq!(run(&["changeset", "apply", db_s, "--id", change["id"].as_str().unwrap()]).0, 0);
+    let change = |branch: &str, sql: &str| {
+        let change = create(branch, sql);
+        apply(&change);
+        change
+    };
+    run(&["init", db_s]);
+    let first = create("work", "UPDATE items SET stock = 5 WHERE id < 3; INSERT INTO items VALUES (4, 5)");
+    let of = |field: &str| first[field].as_str().unwrap();
+    let revert = |more: &[&str]| run(&[&["revert", db_s, "--from-rev", of("base_rev_id"), "--to-rev", of("source_rev_id")], more].concat());
+    let says = |(code, report, said): (i32, Value, String), mode: &str, wanted: i32, rows: u64, line: &str| {
+        let counted: u64 = ["rows_updated", "rows_inserted", "rows_deleted"].iter().map(|n| report[n].as_u64().unwrap()).sum();
+        let before = report["reverted_before_at_ms"].as_i64().is_some();
+        assert_eq!((code, report["mode"].as_str(), counted, before, said.contains(line)), (wanted, Some(mode), rows, !line.is_empty(), true), "{report} {said}");
+        assert_eq!(said.contains("was taken back before, at 20"), before, "{said}");
+    };
+    let revisions = || run(&["log", db_s, "--limit", "1000"]).1.as_array().unwrap().len();
+
+    // It isn't live yet, so nothing is taken back, and nothing is noted: it can still go live.
+    says(revert(&[]), "revert", 0, 0, "");
+    assert_eq!((stock().as_str(), our_tables().as_str()), ("1:10,2:10,3:10", ""));
+    apply(&first);
+    assert_eq!((stock().as_str(), our_tables().as_str()), ("1:5,2:5,3:10,4:5", "_litebucket_applied_changesets"));
+    let live = run(&["checkpoint", db_s]).1;
+    says(revert(&["--dry-run"]), "dry_run", 0, 3, "");
+    assert_eq!(our_tables(), "_litebucket_applied_changesets", "a dry run writes nothing");
+    says(revert(&[]), "revert", 0, 3, "");
+    assert_eq!((stock().as_str(), our_tables().as_str()), ("1:10,2:10,3:10", "_litebucket_applied_changesets,_litebucket_reverted_changes"));
+    assert_eq!(text("SELECT changeset_id FROM _litebucket_reverted_changes"), of("id"));
+    assert_eq!(text("SELECT changeset_id FROM _litebucket_applied_changesets"), of("id"), "it went live once");
+
+    // Nobody has touched the rows: nothing is written, not even a copy.
+    let had = revisions();
+    says(revert(&["--dry-run"]), "dry_run", 0, 0, "There is nothing left to do");
+    let again = revert(&[]);
+    assert_eq!(again.1["applied"], true);
+    says(again, "already_reverted", 0, 0, "There is nothing left to do");
+    assert_eq!(revisions(), had);
+
+    // Somebody wants the 5 after all.
+    exec("UPDATE items SET stock = 5 WHERE id = 1");
+    says(revert(&["--dry-run"]), "dry_run", 0, 1, "somebody has changed 1 of its row(s) again. Without --again, those stay");
+    let kept = revert(&[]);
+    assert_eq!(kept.1["applied"], false);
+    says(kept, "set_again", 2, 1, "somebody has changed 1 of its row(s) again. Without --again, those stay");
+    assert_eq!((stock().as_str(), revisions()), ("1:5,2:10,3:10", had));
+    let since = || Connection::open(&db).unwrap().query_row("SELECT reverted_at_ms FROM _litebucket_reverted_changes", [], |r| r.get::<_, i64>(0)).unwrap();
+    let before = since();
+    says(revert(&["--again"]), "revert", 0, 1, "this change was taken back before");
+    assert_eq!((stock().as_str(), since() > before), ("1:10,2:10,3:10", true));
+
+    // A conflict stays one, with or without `--again`.
+    exec("UPDATE items SET stock = 7 WHERE id = 1; INSERT INTO items VALUES (4, 5)");
+    for more in [&[][..], &["--again"]] {
+        says(revert(more), "conflict", 2, 1, "this change was taken back before");
+    }
+    assert_eq!(stock(), "1:7,2:10,3:10,4:5");
+
+    // The new table is ours: no change brings it along or drops it, and no comparison shows it.
+    let second = change("more", "UPDATE items SET stock = 1 WHERE id = 3");
+    assert_eq!((second["changeset"]["tables"].as_object().map_or(1, |tables| tables.len()), stock().as_str()), (1, "1:7,2:10,3:1,4:5"), "{second}");
+    let compared = run(&["diff", db_s, "--from", of("base_rev_id"), "--to", "main", "--tables"]);
+    assert!(compared.0 == 0 && !compared.1.to_string().contains("_litebucket_"), "{compared:?}");
+    let work = run(&["branch", db_s, "--to", "merged"]).1["path"].as_str().unwrap().to_string();
+    Connection::open(work).unwrap().execute_batch("DELETE FROM _litebucket_reverted_changes; UPDATE items SET stock = 2 WHERE id = 3").unwrap();
+    assert_eq!(run(&["merge", db_s, "--from", "merged"]).0, 0);
+    assert_eq!((stock().as_str(), text("SELECT count(*) || '' FROM _litebucket_reverted_changes").as_str()), ("1:7,2:10,3:2,4:5", "1"));
+
+    // Before the `revert`, there's no note, and the change is live. So it can be taken back. Rails 8.1.3 makes the table from its `schema.rb`, with the columns sorted by name.
+    assert_eq!(run(&["restore", db_s, "--rev", live["rev_id"].as_str().unwrap()]).0, 0);
+    assert_eq!((stock().as_str(), our_tables().as_str()), ("1:5,2:5,3:10,4:5", "_litebucket_applied_changesets"));
+    exec("CREATE TABLE _litebucket_reverted_changes (changeset_id TEXT NOT NULL, from_rev_id TEXT NOT NULL, reverted_at_ms INTEGER NOT NULL, to_rev_id TEXT NOT NULL, PRIMARY KEY (from_rev_id, to_rev_id))");
+    says(revert(&[]), "revert", 0, 3, "");
+    assert_eq!((stock().as_str(), text("SELECT changeset_id FROM _litebucket_reverted_changes").as_str()), ("1:10,2:10,3:10", of("id")));
+    says(revert(&[]), "already_reverted", 0, 0, "There is nothing left to do");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `restore` overwrites everything, and `recover --include-modified` what was edited since. Both say how many rows that are, and `restore` how to go back.
 #[test]
 fn restore_and_recover_say_what_they_overwrite() {

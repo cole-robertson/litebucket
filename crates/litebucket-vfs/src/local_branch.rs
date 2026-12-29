@@ -240,7 +240,7 @@ pub struct LocalMergeReport {
     pub target: String,
     pub base_rev_id: String,
     pub new_target_rev_id: Option<String>,
-    /// `"three_way"`, `"noop"`, `"dry_run"`, or `"conflict"`.
+    /// `"three_way"`, `"noop"`, `"dry_run"`, or `"conflict"`. For `revert`: `"revert"`, `"already_reverted"`, or `"set_again"`.
     pub mode: String,
     pub applied: bool,
     pub dry_run: bool,
@@ -257,6 +257,9 @@ pub struct LocalMergeReport {
     /// Only for `revert`, which takes back rows and new tables. What was changed beside them stays, and these statements would undo it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema_not_reverted: Vec<String>,
+    /// Only for `revert`: when this very change was taken back before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted_before_at_ms: Option<i64>,
     pub rows_inserted: usize,
     pub rows_updated: usize,
     pub rows_deleted: usize,
@@ -1727,6 +1730,7 @@ impl LocalBranchRepo {
         let vt_conflicts = check_virtual_table_changes(&c_base, &c_branch)?;
         if !vt_conflicts.is_empty() {
             return Ok(LocalMergeReport {
+                reverted_before_at_ms: None,
                 schema_changes: Vec::new(),
                 gone_with_tables: Vec::new(),
                 schema_not_reverted: Vec::new(),
@@ -1776,6 +1780,7 @@ impl LocalBranchRepo {
                 "dry_run"
             };
             return Ok(LocalMergeReport {
+                reverted_before_at_ms: None,
                 schema_changes: plan.schema_changes(),
                 gone_with_tables: plan.goes_along.clone(),
                 schema_not_reverted: Vec::new(),
@@ -1940,6 +1945,7 @@ impl LocalBranchRepo {
             let _ = target_conn.execute_batch("ROLLBACK;");
             restore_fk(&target_conn);
             return Ok(LocalMergeReport {
+                reverted_before_at_ms: None,
                 schema_changes: plan.schema_changes(),
                 gone_with_tables: plan.goes_along.clone(),
                 schema_not_reverted: Vec::new(),
@@ -1968,6 +1974,7 @@ impl LocalBranchRepo {
             let _ = target_conn.execute_batch(if names.is_empty() || marked.is_err() { "ROLLBACK;" } else { "COMMIT;" });
             restore_fk(&target_conn);
             return Ok(LocalMergeReport {
+                reverted_before_at_ms: None,
                 schema_changes: Vec::new(),
                 gone_with_tables: Vec::new(),
                 schema_not_reverted: Vec::new(),
@@ -2038,6 +2045,7 @@ impl LocalBranchRepo {
         );
 
         Ok(LocalMergeReport {
+            reverted_before_at_ms: None,
             schema_changes: plan.schema_changes(),
             gone_with_tables: plan.goes_along.clone(),
             schema_not_reverted: Vec::new(),
@@ -4308,6 +4316,15 @@ impl LocalBranchRepo {
         target_branch: &str,
         opts: &LogicalMergeOptions,
     ) -> Result<LocalMergeReport, VfsError> {
+        self.revert_with(from_rev_id, to_rev_id, target_branch, opts, false)
+    }
+
+    /// The same, also if this change was taken back before and somebody has set rows to it again since.
+    pub fn revert_revisions_again(&self, from_rev_id: &str, to_rev_id: &str, target_branch: &str, opts: &LogicalMergeOptions) -> Result<LocalMergeReport, VfsError> {
+        self.revert_with(from_rev_id, to_rev_id, target_branch, opts, true)
+    }
+
+    fn revert_with(&self, from_rev_id: &str, to_rev_id: &str, target_branch: &str, opts: &LogicalMergeOptions, again: bool) -> Result<LocalMergeReport, VfsError> {
         let from_rev = self.get_revision(from_rev_id)?;
         let to_rev = self.get_revision(to_rev_id)?;
         let c_from =
@@ -4359,6 +4376,7 @@ impl LocalBranchRepo {
                 "dry_run"
             };
             return Ok(LocalMergeReport {
+                reverted_before_at_ms: when_reverted(&target_conn, from_rev_id, to_rev_id)?,
                 schema_changes: plan.schema_changes(),
                 gone_with_tables: plan.goes_along.clone(),
                 schema_not_reverted: schema_not_reverted.clone(),
@@ -4399,13 +4417,18 @@ impl LocalBranchRepo {
             }
         };
         let tables_created = plan.tables_created_names();
-        if plan.has_schema_conflict || plan.has_unresolved_conflict {
+        let is_conflict = plan.has_schema_conflict || plan.has_unresolved_conflict;
+        let before = when_reverted(&target_conn, from_rev_id, to_rev_id)?;
+        // Taken back already. If nothing of it is there, that's all. If somebody has set rows to it again since, they have meant it, so only `again` takes those back.
+        let is_done = before.is_some() && plan.is_noop();
+        if is_conflict || is_done || before.is_some() && !again {
             let _ = target_conn.execute_batch("ROLLBACK;");
             let _ = target_conn.execute_batch(&format!(
                 "PRAGMA foreign_keys = {};",
                 if prev_fk != 0 { "ON" } else { "OFF" }
             ));
             return Ok(LocalMergeReport {
+                reverted_before_at_ms: before,
                 schema_changes: plan.schema_changes(),
                 gone_with_tables: plan.goes_along.clone(),
                 schema_not_reverted: schema_not_reverted.clone(),
@@ -4413,8 +4436,8 @@ impl LocalBranchRepo {
                 target: target_branch.to_string(),
                 base_rev_id: to_rev_id.to_string(),
                 new_target_rev_id: None,
-                mode: "conflict".into(),
-                applied: false,
+                mode: if is_conflict { "conflict" } else if is_done { "already_reverted" } else { "set_again" }.into(),
+                applied: is_done && !is_conflict,
                 dry_run: false,
                 policy: policy_str,
                 granularity: gran_str,
@@ -4428,8 +4451,10 @@ impl LocalBranchRepo {
                 conflicts: plan.conflicts,
             });
         }
-        if let Err(e) = apply_merge_plan_body_and_validate(&target_conn, &plan, &opts.validate_sql)
-        {
+        // A change that isn't live has not been taken back. It can still go live, and be taken back then.
+        let written = apply_merge_plan_body_and_validate(&target_conn, &plan, &opts.validate_sql)
+            .and_then(|()| if plan.is_noop() { Ok(()) } else { self.note_the_revert(&target_conn, from_rev_id, to_rev_id) });
+        if let Err(e) = written {
             let _ = target_conn.execute_batch("ROLLBACK;");
             let _ = target_conn.execute_batch(&format!(
                 "PRAGMA foreign_keys = {};",
@@ -4462,6 +4487,7 @@ impl LocalBranchRepo {
         );
 
         Ok(LocalMergeReport {
+            reverted_before_at_ms: before,
             schema_changes: plan.schema_changes(),
             gone_with_tables: plan.goes_along.clone(),
             schema_not_reverted: schema_not_reverted.clone(),
@@ -4483,6 +4509,26 @@ impl LocalBranchRepo {
             tables_skipped: 0,
             conflicts: plan.conflicts,
         })
+    }
+
+    /// In the transaction that takes the change back. A table of its own: apps read a row in `_litebucket_applied_changesets` as "this change is live", and that
+    /// one stays, because it went live once.
+    fn note_the_revert(&self, target: &Connection, from_rev_id: &str, to_rev_id: &str) -> Result<(), VfsError> {
+        let of = "SELECT id FROM changesets WHERE base_rev_id = ?1 AND source_rev_id = ?2 ORDER BY created_at_ms DESC LIMIT 1";
+        let changeset_id: String = self.open_catalog()?.query_row(of, [from_rev_id, to_rev_id], |r| r.get(0)).optional()?.unwrap_or_default();
+        target.execute_batch(
+            "CREATE TABLE IF NOT EXISTS _litebucket_reverted_changes (
+                from_rev_id TEXT NOT NULL,
+                to_rev_id TEXT NOT NULL,
+                changeset_id TEXT NOT NULL,
+                reverted_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (from_rev_id, to_rev_id)
+             );",
+        )?;
+        // By name: Rails 8.1.0 to 8.1.3 sort the columns in `schema.rb`, so a database made from that has them in another order.
+        let note = "INSERT OR REPLACE INTO _litebucket_reverted_changes (from_rev_id, to_rev_id, changeset_id, reverted_at_ms) VALUES (?1, ?2, ?3, ?4)";
+        target.execute(note, params![from_rev_id, to_rev_id, changeset_id, Utc::now().timestamp_millis()])?;
+        Ok(())
     }
 
     /// Explicit destructive point-in-time restoration of `target_branch` to an immutable
@@ -5435,6 +5481,7 @@ const UNKNOWN_STATUS: &str = "unknown";
 /// The answer of an `apply` that finds its change live already.
 fn recovered(branch: &str, target: &str, base_rev_id: &str, opts: &LogicalMergeOptions, rev: String) -> LocalMergeReport {
     LocalMergeReport {
+        reverted_before_at_ms: None,
         schema_changes: Vec::new(),
         gone_with_tables: Vec::new(),
         schema_not_reverted: Vec::new(),
@@ -5456,6 +5503,14 @@ fn recovered(branch: &str, target: &str, base_rev_id: &str, opts: &LogicalMergeO
         tables_skipped: 0,
         conflicts: Vec::new(),
     }
+}
+
+/// When `revert` has taken back what changed from one revision to the other, if it has. An older version doesn't write that down.
+fn when_reverted(target: &Connection, from_rev_id: &str, to_rev_id: &str) -> rusqlite::Result<Option<i64>> {
+    if !target.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = '_litebucket_reverted_changes')", [], |r| r.get(0))? {
+        return Ok(None);
+    }
+    target.query_row("SELECT reverted_at_ms FROM _litebucket_reverted_changes WHERE from_rev_id = ?1 AND to_rev_id = ?2", [from_rev_id, to_rev_id], |r| r.get(0)).optional()
 }
 
 pub(crate) fn record_applied_changeset_marker(
