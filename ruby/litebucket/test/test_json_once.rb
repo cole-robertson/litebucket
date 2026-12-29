@@ -60,6 +60,9 @@ class JsonOnceTest < Minitest::Test
       repo.revert_revisions(from_rev_id: old["rev_id"], to_rev_id: new["rev_id"], on_conflict: "theirs")
     end
     assert_equal ROWS, reverted["conflicts"].size
+    update(repo, "main", "unwanted")
+    modes = [false, true].map { |again| repo.revert_revisions(from_rev_id: old["rev_id"], to_rev_id: new["rev_id"], again: again)["mode"] }
+    assert_equal %w[set_again revert], modes
   end
 
   def test_a_typo_makes_no_database

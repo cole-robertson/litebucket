@@ -278,9 +278,12 @@ module LiteBucket
       )
     end
 
-    def revert_revisions(from_rev_id:, to_rev_id:, target: "main", granularity: "column", on_conflict: "fail", conflict_overrides: nil, validate_sql: nil, dry_run: false)
+    # Take a change back. If that was done before (`reverted_before_at_ms`) and somebody has set rows to the change again since, nothing is written, and `mode`
+    # is `set_again`. `again: true` takes those back as well.
+    def revert_revisions(from_rev_id:, to_rev_id:, target: "main", granularity: "column", on_conflict: "fail", conflict_overrides: nil, validate_sql: nil, dry_run: false, again: false)
       req = {
         op: "revert_revisions",
+        again: again,
         db_path: @db_path,
         from_rev_id: from_rev_id,
         to_rev_id: to_rev_id,

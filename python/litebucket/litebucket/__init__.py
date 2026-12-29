@@ -1179,9 +1179,13 @@ class LocalBranchRepo:
         conflict_overrides: Mapping[str, str] | None = None,
         validate_sql: list[str] | tuple[str, ...] | None = None,
         dry_run: bool = False,
+        again: bool = False,
     ) -> dict[str, Any]:
+        """Take a change back. If that was done before (``reverted_before_at_ms``) and somebody has set rows to the change again since, nothing is
+        written, and ``mode`` is ``set_again``. ``again=True`` takes those back as well."""
         payload: dict[str, Any] = {
             "op": "revert_revisions",
+            "again": bool(again),
             "db_path": self.db_path,
             "from_rev_id": from_rev_id,
             "to_rev_id": to_rev_id,

@@ -99,6 +99,9 @@ class JsonOnceTest(unittest.TestCase):
             repo, "revert", lambda: repo.revert_revisions(old["rev_id"], new["rev_id"], on_conflict="theirs")
         )
         self.assertEqual(len(reverted["conflicts"]), ROWS)
+        update(repo, "main", "unwanted")
+        modes = [repo.revert_revisions(old["rev_id"], new["rev_id"], again=again)["mode"] for again in (False, True)]
+        self.assertEqual(modes, ["set_again", "revert"])
 
     def test_apply_without_a_copy(self) -> None:
         repo = conflicting_repo(self.tmp)

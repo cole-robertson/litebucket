@@ -2283,9 +2283,9 @@ unsafe fn local_op_here(req_json: *const c_char, out_buf: *mut c_char, out_cap: 
                         .ok_or_else(|| "missing 'to_rev_id'".to_string())?;
                     let target = req.get("target").and_then(|v| v.as_str()).unwrap_or("main");
                     let opts = parse_logical_merge_opts_json(&req)?;
-                    let rep = repo
-                        .revert_revisions(from_rev, to_rev, target, &opts)
-                        .map_err(|e| e.to_string())?;
+                    let again = req.get("again").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let rep = if again { repo.revert_revisions_again(from_rev, to_rev, target, &opts) } else { repo.revert_revisions(from_rev, to_rev, target, &opts) };
+                    let rep = rep.map_err(|e| e.to_string())?;
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "restore_revision" => {

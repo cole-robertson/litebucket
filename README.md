@@ -231,7 +231,27 @@ It waits up to 2 seconds for an answer. `changeset list` and `pr list` do the sa
 
 **Don't run `apply` again just to find out.** If the change isn't live yet, that makes it live. If that's what you want, run the same `changeset apply` once more, or the same `pr merge`. Neither does a change twice, also if the other one has done it.
 
-**`merge` and `revert` have no id.** Run the same command with `--dry-run`: that writes nothing, and it counts 0 rows if the change is live. If its `mode` is `conflict`, look at the rows yourself.
+**`merge` has no id.** Run the same command with `--dry-run`: that writes nothing, and it counts 0 rows if the change is live. If its `mode` is `conflict`, look at the rows yourself.
+
+**`revert` notes in the database that it was done,** in the same transaction. So you can send the same `revert` once more:
+
+| Since it was done | `mode` | Exit code | What it does |
+|---|---|---|---|
+| nobody has touched the rows | `already_reverted` | 0 | nothing |
+| somebody has set a row to the change again | `set_again` | 2 | nothing. They have meant it. With `--again`, it takes that back as well |
+| somebody has set a row to something else | `conflict` | 2 | nothing, as with any conflict |
+
+`reverted_before_at_ms` in the answer says when it was done, also with `--dry-run`. The note is in a table of its own, `_litebucket_reverted_changes`, with the two revisions and the `changeset_id`. `apply`'s table stays as it is: the changeset is still in `_litebucket_applied_changesets`, because it went live once.
+
+**An older `litebucket` on the same database** writes no note and doesn't look for one. After its `revert`, there's no `reverted_before_at_ms`, and `--dry-run` counts 0 rows if it's done. If it gets the same `revert` a second time, it also takes back what somebody has set again since. Its `diff` lists the table. Apart from that, each works on what the other one has done.
+
+**Both tables are in your app's database, so your tools see them.** Rails writes them into `schema.rb` or `structure.sql`, and that does no harm. To leave them out there, put this into an initializer:
+
+```ruby
+ActiveRecord::SchemaDumper.ignore_tables << /\A_litebucket_/
+```
+
+If another tool compares the database with its own schema (Prisma, Atlas or Django's `inspectdb`, for example), tell it to leave out the tables whose names begin with `_litebucket_`. Don't let it delete them: `apply` looks there whether a change is live.
 
 **If a change isn't meant to go live any more, close it.** Until then, its changeset keeps up to two full copies of the database:
 

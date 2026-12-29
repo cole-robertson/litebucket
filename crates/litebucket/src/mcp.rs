@@ -875,9 +875,9 @@ impl McpServer {
                     return Err(denied);
                 }
                 let opts = parse_merge_opts_from_json(args)?;
-                let rep = repo
-                    .revert_revisions(&from_rev_id, &to_rev_id, &target, &opts)
-                    .map_err(|e| e.to_string())?;
+                let again = args.get("again").and_then(|v| v.as_bool()).unwrap_or(false);
+                let rep = if again { repo.revert_revisions_again(&from_rev_id, &to_rev_id, &target, &opts) } else { repo.revert_revisions(&from_rev_id, &to_rev_id, &target, &opts) };
+                let rep = rep.map_err(|e| e.to_string())?;
                 serde_json::to_value(rep).map_err(|e| e.to_string())
             }
 
@@ -1100,7 +1100,7 @@ impl McpServer {
             tools.extend([
                 tool_def("apply_changeset", "Atomically apply an exact immutable reviewed changeset to target (Operator).", json!({"type":"object","properties":{"database":{"type":"string"},"changeset_id":{"type":"string"},"policy":{"type":"string"},"granularity":{"type":"string"},"validate_sql":{"type":"array","items":{"type":"string"}},"dry_run":{"type":"boolean"}},"required":["database","changeset_id"]})),
                 tool_def("merge", "Run 3-way column-level SQL merge from branch to target (Operator).", json!({"type":"object","properties":{"database":{"type":"string"},"branch":{"type":"string"},"target":{"type":"string"},"policy":{"type":"string"},"granularity":{"type":"string"},"validate_sql":{"type":"array","items":{"type":"string"}},"dry_run":{"type":"boolean"}},"required":["database","branch"]})),
-                tool_def("revert", "Selectively invert changes between two revisions and apply against target (Operator).", json!({"type":"object","properties":{"database":{"type":"string"},"from_rev_id":{"type":"string"},"to_rev_id":{"type":"string"},"target":{"type":"string"}},"required":["database","from_rev_id","to_rev_id"]})),
+                tool_def("revert", "Selectively invert changes between two revisions and apply against target (Operator).", json!({"type":"object","properties":{"database":{"type":"string"},"from_rev_id":{"type":"string"},"to_rev_id":{"type":"string"},"target":{"type":"string"},"again":{"type":"boolean"}},"required":["database","from_rev_id","to_rev_id"]})),
             ]);
         }
         if self.cfg.profile >= McpProfile::Admin {
