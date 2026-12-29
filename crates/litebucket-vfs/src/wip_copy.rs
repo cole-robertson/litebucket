@@ -126,17 +126,21 @@ pub(crate) fn sweep_beside(db: &Path, just_made: &File) {
     say_what_is_left("restores by v0.8.3 or older were stopped and have left", &of_older_releases);
 }
 
-/// Name what killed commands have left in a catalog, and nobody clears away: the folders of older releases, and revisions that the catalog
-/// doesn't know.
-pub(crate) fn say_what_is_left_beside(catalog: &Path, revisions: &Path, is_known: impl Fn(&str) -> bool) {
-    say_what_is_left("commands were killed and have left", &left_beside(catalog, revisions, SystemTime::now(), is_known));
+/// Name what killed commands have left in a catalog, and nobody clears away: the folders of older releases, revisions that the catalog
+/// doesn't know, and copies from a volume where locks say nothing.
+pub(crate) fn say_what_is_left_beside(catalog: &Path, revisions: &Path, branches: &Path, is_known: impl Fn(&str) -> bool) {
+    say_what_is_left("commands were killed and have left", &left_beside(catalog, revisions, branches, SystemTime::now(), is_known));
 }
 
-fn left_beside(catalog: &Path, revisions: &Path, now: SystemTime, is_known: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+fn left_beside(catalog: &Path, revisions: &Path, branches: &Path, now: SystemTime, is_known: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     let in_dir = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())));
     let folders = in_dir(catalog).filter(|(name, _)| OLD_FOLDERS.iter().any(|p| name.strip_prefix(p).is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())));
     let copies = in_dir(revisions).filter(|(name, _)| name.strip_suffix(EXT).is_some_and(|id| id.starts_with("rev-") && !is_known(id)));
-    let mut left: Vec<_> = folders.chain(copies).map(|(_, path)| path).filter(|path| is_old(path, now)).collect();
+    // One with a lock file is for `sweep` to judge.
+    let without_a_lock = in_dir(revisions).chain(in_dir(branches)).filter(|(name, path)| {
+        name.strip_prefix(PREFIX).and_then(|name| name.strip_suffix(EXT)).is_some_and(is_id) && !path.with_extension(&LOCK_EXT[1..]).exists()
+    });
+    let mut left: Vec<_> = folders.chain(copies).chain(without_a_lock).map(|(_, path)| path).filter(|path| is_old(path, now)).collect();
     left.sort();
     left
 }
@@ -459,12 +463,14 @@ mod tests {
         assert!(line.contains(&format!("3 MB here: {}, {}, {} and 2 more", named(0), named(1), named(2))), "{line}");
     }
 
-    /// They took no lock, so the command may still run. Nobody deletes them, but `gc-branches` says how much there is.
+    /// They took no lock, or it says nothing on this volume, so the command may still run. Nobody deletes them, but `gc-branches` says how much
+    /// there is.
     #[test]
-    fn what_killed_commands_of_older_releases_have_left_is_named() {
+    fn what_killed_commands_have_left_without_a_lock_is_named() {
         let dir = Dir::new();
-        let revisions = dir.0.join("revisions");
+        let [revisions, branches] = ["revisions", "branches"].map(|name| dir.0.join(name));
         fs::create_dir(&revisions).unwrap();
+        fs::create_dir(&branches).unwrap();
         let now = SystemTime::now() + 2 * A_DAY;
         let folder = |name: String| {
             let path = dir.0.join(name);
@@ -477,13 +483,21 @@ mod tests {
         for name in ["rev-1.sqlite3", "rev-2.sqlite3", "rev-1.merkle.json", ".wip-1.sqlite3", "notes.sqlite3"] {
             fs::write(revisions.join(name), vec![0; 1 << 20]).unwrap();
         }
-        left.insert(0, revisions.join("rev-2.sqlite3"));
-        let found = left_beside(&dir.0, &revisions, now, |id| id == "rev-1");
+        left.push(revisions.join("rev-2.sqlite3"));
+        for dir in [&revisions, &branches] {
+            // Killed where locks say nothing.
+            left.push(dir.join(".wip-0123456789abcdef.sqlite3"));
+            fs::write(left.last().unwrap(), vec![0; 1 << 20]).unwrap();
+            // With its lock file, it's cleared away or in use.
+            fs::write(die(WipCopy::new_in(dir).unwrap()), vec![0; 1 << 20]).unwrap();
+        }
+        left.sort();
+        let found = left_beside(&dir.0, &revisions, &branches, now, |id| id == "rev-1");
         assert_eq!(found, left);
         let line = what_is_left("they have left", &found).unwrap();
-        assert!(line.contains("left 7 MB here: ") && line.contains(" and 4 more"), "{line}");
+        assert!(line.contains("left 9 MB here: ") && line.contains(" and 6 more"), "{line}");
         // Written a moment ago: such a command may be running right now.
-        assert!(left_beside(&dir.0, &revisions, SystemTime::now(), |_| false).is_empty());
+        assert!(left_beside(&dir.0, &revisions, &branches, SystemTime::now(), |_| false).is_empty());
     }
 
     #[test]

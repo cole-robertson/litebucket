@@ -2172,7 +2172,7 @@ impl LocalBranchRepo {
             }
             self.sweep_orphan_tmp_files();
             let known: BTreeSet<String> = self.open_catalog()?.prepare("SELECT rev_id FROM revisions")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            crate::wip_copy::say_what_is_left_beside(&self.catalog_dir, &self.revisions_dir(), |rev_id| known.contains(rev_id));
+            crate::wip_copy::say_what_is_left_beside(&self.catalog_dir, &self.revisions_dir(), &self.branches_dir(), |rev_id| known.contains(rev_id));
         }
 
         reaped_branches.sort();
@@ -4943,7 +4943,8 @@ pub fn stream_sha256_file(path: &Path) -> Result<String, VfsError> {
 /// - 40, 4 bytes: the schema cookie. A changed schema is also in the pages, in `sqlite_schema`
 /// - 92, 8 bytes: the version number of the SQLite that wrote last, and before it the change counter that it's valid for
 ///
-/// `user_version` (60) and the application id (68) count. So whoever changes a row and changes it back has changed nothing.
+/// `user_version` (60) and the application id (68) count. This is what the database is, not whether somebody has written: whoever changes a row and
+/// changes it back can leave the same state behind.
 fn state_hash(path: &Path) -> Result<String, VfsError> {
     sha256_of(path, |start| {
         for counter in [24..28, 40..44, 92..100] {
