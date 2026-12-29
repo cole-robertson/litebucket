@@ -15,6 +15,7 @@ use crate::credentials::{
     detect_dynamic_source_from_lookup, is_expired_token_error,
 };
 use crate::fork::{MadeIn, PerProcess};
+use crate::on_the_way::StillOnTheWay;
 use crate::sigv4::{sign_request, uri_encode};
 use crate::threads::{Names, beside};
 
@@ -2252,7 +2253,8 @@ const SMALL_UPLOAD_BYTES: usize = 64 * 1024;
 const IDLE_UPLOADERS: usize = 4;
 
 /// An HTTP client for one upload at a time. When the time of a request is over, the client only stops waiting, and goes on sending the rest of the
-/// file. It stops sending only if the client itself goes. So one whose upload got no good answer is thrown away.
+/// file. It stops sending only if the client itself goes. So one whose upload got no good answer is thrown away, or kept for a while in a
+/// [`StillOnTheWay`].
 ///
 /// That's no promise that the upload won't arrive: what is on its way already can't be called back, and that can be the rest of it.
 struct Uploader {
@@ -2270,7 +2272,7 @@ impl Uploader {
         let timeouts = (config.connect_timeout_ms, config.request_timeout_ms);
         let mut idle = Self::idle().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(at) = idle.iter().position(|uploader| uploader.timeouts == timeouts) {
-            return Ok(idle.swap_remove(at));
+            return Ok(idle.remove(at));
         }
         drop(idle);
         Ok(Self { timeouts, client: new_blocking_http_client(timeouts.0, timeouts.1)? })
@@ -2278,9 +2280,11 @@ impl Uploader {
 
     fn waits_for_the_next(self) {
         let mut idle = Self::idle().lock().unwrap_or_else(|e| e.into_inner());
-        if idle.len() < IDLE_UPLOADERS {
-            idle.push(self);
-        }
+        idle.push(self);
+        // The one that has waited longest goes: its time limits may not be needed any more.
+        let goes = (idle.len() > IDLE_UPLOADERS).then(|| idle.remove(0));
+        drop(idle);
+        drop(goes);
     }
 }
 
@@ -2721,10 +2725,10 @@ impl BlockingS3Client {
         // transport/5xx errors: retrying a winning write turns it into a false 412 fence!
         // Surface the error immediately so callers can run CRC/lease recovery safely.
         if if_none_match.is_some() || if_match.is_some() {
-            match self.put_once(key, &body, if_none_match, if_match, None) {
+            match self.put_once(key, &body, if_none_match, if_match, None, None) {
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) => {
                     let _ = self.creds.force_refresh_blocking()?;
-                    return self.put_once(key, &body, if_none_match, if_match, None);
+                    return self.put_once(key, &body, if_none_match, if_match, None, None);
                 }
                 other => return other,
             }
@@ -2732,7 +2736,7 @@ impl BlockingS3Client {
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
-            match self.put_once(key, &body, if_none_match, if_match, None) {
+            match self.put_once(key, &body, if_none_match, if_match, None, None) {
                 Ok(etag) => return Ok(etag),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                     token_refreshed = true;
@@ -2756,6 +2760,7 @@ impl BlockingS3Client {
         if_none_match: Option<&str>,
         if_match: Option<&str>,
         timeout: Option<Duration>,
+        on_the_way: Option<&mut StillOnTheWay>,
     ) -> Result<String, S3Error> {
         let creds = self.request_creds()?;
         let path = self.config.object_path(key)?;
@@ -2783,7 +2788,7 @@ impl BlockingS3Client {
         let url = self.config.full_url(&path, &[])?;
         let body_len = body.len() as u64;
         self.metrics.put_requests.fetch_add(1, Ordering::Relaxed);
-        // Without a thread for one of its own, it goes the way of all others.
+        // Without a thread for one of its own, it goes the way of all others, and goes on in the background.
         let uploader = if body.len() > SMALL_UPLOAD_BYTES { Uploader::get(&self.config).ok() } else { None };
         let mut req = uploader
             .as_ref()
@@ -2806,7 +2811,15 @@ impl BlockingS3Client {
             Duration::from_millis(self.config.request_timeout_ms)
                 + Duration::from_secs(body_len / SLOWEST_UPLOAD_BYTES_PER_SEC)
         });
-        let resp = req.timeout(timeout).send()?;
+        let resp = match req.timeout(timeout).send() {
+            Ok(resp) => resp,
+            Err(e) => {
+                if let (true, Some(uploader), Some(on_the_way)) = (e.is_timeout() && !e.is_connect(), uploader, on_the_way) {
+                    on_the_way.keep(uploader, timeout);
+                }
+                return Err(e.into());
+            }
+        };
         let status = resp.status().as_u16();
         // Not a 409, see `is_retryable`.
         if status == 412 {
@@ -2855,10 +2868,19 @@ impl BlockingS3Client {
         body: Vec<u8>,
         timeout: Duration,
     ) -> Result<String, S3Error> {
-        match self.put_once(key, &body, Some("*"), None, Some(timeout)) {
+        self.put_new(key, &body, Some(timeout), None)
+    }
+
+    /// For whoever sends the same file again if its time runs out. The upload goes on then, for as long as `on_the_way` is there.
+    pub fn put_if_none_match_again(&self, key: &str, body: Vec<u8>, timeout: Option<Duration>, on_the_way: &mut StillOnTheWay) -> Result<String, S3Error> {
+        self.put_new(key, &body, timeout, Some(on_the_way))
+    }
+
+    fn put_new(&self, key: &str, body: &[u8], timeout: Option<Duration>, mut on_the_way: Option<&mut StillOnTheWay>) -> Result<String, S3Error> {
+        match self.put_once(key, body, Some("*"), None, timeout, on_the_way.as_deref_mut()) {
             Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) => {
                 let _ = self.creds.force_refresh_blocking()?;
-                self.put_once(key, &body, Some("*"), None, Some(timeout))
+                self.put_once(key, body, Some("*"), None, timeout, on_the_way)
             }
             other => other,
         }

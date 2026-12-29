@@ -3,6 +3,7 @@ pub mod client;
 pub mod credentials;
 pub mod fork;
 pub mod lease;
+mod on_the_way;
 pub mod sigv4;
 pub mod store;
 #[doc(hidden)]
@@ -12,6 +13,7 @@ pub use client::{
     BlockingS3Client, DoctorReport, ListedObject, ObjectData, S3Client, S3Config, S3Error,
     S3Metrics, S3MetricsSnapshot,
 };
+pub use on_the_way::StillOnTheWay;
 pub use credentials::{
     AwsCredentials, CredentialProvider, DYNAMIC_IAM_ACCESS_KEY_SENTINEL, DynamicCredentialSource,
     detect_dynamic_source_from_lookup, is_expired_token_error,

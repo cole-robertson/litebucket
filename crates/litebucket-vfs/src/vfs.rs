@@ -14,7 +14,7 @@ use rusqlite::ffi;
 use rusqlite::{Connection, OpenFlags};
 use litebucket_cas::fork::{MadeIn, PerProcess, call_once};
 use litebucket_cas::threads::beside;
-use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error, S3MetricsSnapshot};
+use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error, S3MetricsSnapshot, StillOnTheWay};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
@@ -2171,6 +2171,7 @@ struct AmbiguousFlush {
     /// The pages alone don't prove that a file is this one: another process can have made the same change.
     hdr: LtxHeader,
     ltx: Arc<Vec<u8>>,
+    on_the_way: Arc<Mutex<StillOnTheWay>>,
 }
 
 impl AmbiguousFlush {
@@ -2192,16 +2193,19 @@ const LOOK_FOR_OWN_UPLOAD: Duration = Duration::from_secs(2);
 
 /// An upload without an answer can be there all the same. If `COMMIT` said that it has failed, the app would write its rows again. So
 /// look at the file there: its header says whether it is ours. `None`: nobody can tell, or it can still land.
+///
+/// It is sent no further than until the last look. Otherwise it could get through after that.
 fn find_own_upload(
     s3: &dyn BlockingObjectStore,
     manifest_key: &str,
     key: &str,
     ltx: &[u8],
     seen: &mut Option<SeenSnapshot>,
+    on_the_way: &mut StillOnTheWay,
 ) -> Option<ETag> {
     let until = Instant::now() + LOOK_FOR_OWN_UPLOAD;
     // Nothing arrives in a simulated bucket while its only thread waits.
-    let mut waits_ms = [50, 150, 300].into_iter().filter(|_| s3.supports_parallel_io());
+    let mut waits_ms = [50, 150, 300].into_iter().filter(|_| s3.supports_parallel_io()).peekable();
     let (header, etag) = loop {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -2210,7 +2214,11 @@ fn find_own_upload(
         if let Ok(found) = s3.get_range_once(key, 0, LTX_HEADER_SIZE as u64 - 1, left) {
             break found;
         }
-        std::thread::sleep(Duration::from_millis(waits_ms.next()?).min(until.saturating_duration_since(Instant::now())));
+        let wait = Duration::from_millis(waits_ms.next()?);
+        if waits_ms.peek().is_none() {
+            on_the_way.end();
+        }
+        std::thread::sleep(wait.min(until.saturating_duration_since(Instant::now())));
     };
     if header != ltx[..LTX_HEADER_SIZE] {
         return None;
@@ -9101,10 +9109,31 @@ pub(crate) fn push_sqlite_file_with_fork(
     opts: PushOptions,
     fork: (Option<String>, Option<u64>),
 ) -> Result<PushReport, VfsError> {
-    let chunk_pages = env_parse::<u32>("LITEBUCKET_SNAPSHOT_CHUNK_PAGES")
-        .filter(|&n| n >= 4)
-        .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_PAGES);
-    push_sqlite_file_with_store_chunk_pages_opts(client, prefix, local_path, opts, chunk_pages, fork)
+    push_sqlite_file_with_store_chunk_pages_opts(client, prefix, local_path, opts, push_chunk_pages(), fork, &mut Default::default())
+}
+
+fn push_chunk_pages() -> u32 {
+    env_parse::<u32>("LITEBUCKET_SNAPSHOT_CHUNK_PAGES").filter(|&n| n >= 4).unwrap_or(DEFAULT_SNAPSHOT_CHUNK_PAGES)
+}
+
+/// The commit of a push in one file, for whoever pushes again if it fails: `replicate`.
+#[derive(Default)]
+pub(crate) struct FirstCommit {
+    pub on_the_way: StillOnTheWay,
+    /// If the push fails after this, the commit can still arrive.
+    pub sent: Option<LtxHeader>,
+}
+
+/// [`push_sqlite_file_with_store_opts`] for the first backup of `replicate`.
+pub(crate) fn push_first_backup(
+    client: Arc<dyn BlockingObjectStore>,
+    prefix: &str,
+    local_path: &Path,
+    encryption_key: Option<EncryptionKey>,
+    first: &mut FirstCommit,
+) -> Result<PushReport, VfsError> {
+    let opts = PushOptions { encryption_key, integrity_check: PushIntegrityCheck::Full, ..Default::default() };
+    push_sqlite_file_with_store_chunk_pages_opts(client, prefix, local_path, opts, push_chunk_pages(), (None, None), first)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -9128,6 +9157,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages(
         },
         chunk_pages,
         (None, None),
+        &mut Default::default(),
     )
 }
 
@@ -9138,6 +9168,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     opts: PushOptions,
     chunk_pages: u32,
     (fork_parent_prefix, fork_txid): (Option<String>, Option<u64>),
+    first: &mut FirstCommit,
 ) -> Result<PushReport, VfsError> {
     let force = opts.force;
     let encryption_key = opts.encryption_key;
@@ -9251,19 +9282,20 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             encryption_key.as_ref(),
         )?;
         let len = ltx_bytes.len();
-        let tag = LtxHeader::decode(&ltx_bytes)?.tag();
+        let header = LtxHeader::decode(&ltx_bytes)?;
         let key = format!("{prefix_slash}ltx/{:016x}.ltx", 1u64);
         let empty_manifest = nothing_there(client.as_ref(), &prefix_slash)?;
         if encryption_key.is_some() && empty_manifest.is_none() {
             put_empty_manifest(client.as_ref(), &prefix_slash, page_size as u32, chunk_pages, None)?;
         }
-        match client.put_if_none_match(&key, ltx_bytes) {
+        first.sent = Some(header);
+        match client.put_if_none_match_again(&key, ltx_bytes, None, &mut first.on_the_way) {
             Ok(_) => {}
             Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
             Err(e) => return Err(push_failed(client.as_ref(), &key, e)),
         }
         // A large push finds out when it replaces the manifest.
-        match first_commit_counts(client.as_ref(), &prefix_slash, tag) {
+        match first_commit_counts(client.as_ref(), &prefix_slash, header.tag()) {
             Ok(true) => {}
             Ok(false) => return Err(VfsError::Fenced),
             Err(e) => {
@@ -9555,7 +9587,7 @@ fn push_failed(s3: &dyn BlockingObjectStore, key: &str, e: S3Error) -> VfsError 
 ///
 /// `false`: nobody can tell, because a snapshot is past it, and only names its own last commit. So the file has to stay: restore
 /// points can need it. And a DELETE has no condition, so one that arrives late could hit the next database with this name.
-fn first_commit_counts(s3: &dyn BlockingObjectStore, ps: &str, tag: u64) -> Result<bool, VfsError> {
+pub(crate) fn first_commit_counts(s3: &dyn BlockingObjectStore, ps: &str, tag: u64) -> Result<bool, VfsError> {
     match s3.get_object(&format!("{ps}manifest.json")) {
         Ok(obj) => Ok(serde_json::from_slice::<SnapshotManifest>(&obj.body)
             .is_ok_and(|m| m.snapshot_txid == 0 || (m.snapshot_txid == 1 && m.last_ltx == Some(tag)))),
@@ -11939,6 +11971,9 @@ fn put_commit_ltx_resolving_ambiguity(
 }
 
 /// `time`: how long the next try may take. None is left if it says zero.
+///
+/// A try that has run out of time goes on beside the next one, because on a slow line it is the furthest. Whatever comes out here, none is sent any
+/// further after that.
 fn put_commit_ltx_within(
     time: impl Fn() -> Duration,
     s3: &dyn BlockingObjectStore,
@@ -11946,28 +11981,39 @@ fn put_commit_ltx_within(
     key: &str,
     ltx_bytes: Vec<u8>,
 ) -> Result<ETag, S3Error> {
+    let mut on_the_way = StillOnTheWay::default();
     // What a try has heard that can still land.
     let mut unclear = None;
     let mut attempt: u32 = 0;
     let gives_up = |unclear: Option<S3Error>| Err(unclear.unwrap_or_else(|| S3Error::PreconditionFailed(key.to_string())));
     loop {
         let timeout = time();
-        if timeout.is_zero() {
-            return if attempt == 0 { Err(S3Error::Config("there was no time left for the upload".into())) } else { gives_up(unclear) };
-        }
-        attempt += 1;
-        let err = match s3.put_if_none_match_with_timeout(key, ltx_bytes.clone(), timeout) {
-            Ok(etag) => {
-                if attempt > 1 {
-                    info!(%prefix, %key, attempt, "commit PUT succeeded after transient S3 error");
+        let is_last = timeout.is_zero() || attempt + 1 >= COMMIT_PUT_MAX_ATTEMPTS;
+        let err = if timeout.is_zero() {
+            match unclear.take() {
+                Some(err) => err,
+                None if attempt == 0 => return Err(S3Error::Config("there was no time left for the upload".into())),
+                None => return gives_up(None),
+            }
+        } else {
+            attempt += 1;
+            match s3.put_if_none_match_again(key, ltx_bytes.clone(), Some(timeout), &mut on_the_way) {
+                Ok(etag) => {
+                    if attempt > 1 {
+                        info!(%prefix, %key, attempt, "commit PUT succeeded after transient S3 error");
+                    }
+                    return Ok(ETag::new(&etag));
                 }
-                return Ok(ETag::new(&etag));
+                Err(S3Error::PreconditionFailed(msg)) if attempt == 1 => {
+                    return Err(S3Error::PreconditionFailed(msg));
+                }
+                Err(e) => e,
             }
-            Err(S3Error::PreconditionFailed(msg)) if attempt == 1 => {
-                return Err(S3Error::PreconditionFailed(msg));
-            }
-            Err(e) => e,
         };
+        if is_last {
+            // Before the last look. Otherwise one could get through after it, and we would say that it has failed.
+            on_the_way.end();
+        }
         if matches!(err, S3Error::PreconditionFailed(_)) || err.is_retryable() {
             match s3.get_object(key) {
                 Ok(obj) if obj.body.as_ref() == ltx_bytes.as_slice() => {
@@ -11982,7 +12028,7 @@ fn put_commit_ltx_within(
         } else {
             return Err(err);
         }
-        if attempt >= COMMIT_PUT_MAX_ATTEMPTS {
+        if is_last {
             warn!(%prefix, %key, attempt, error = %err, "commit PUT failed after transient S3 errors; failing SQLite commit");
             return gives_up(if err.is_refused_for_now() { unclear } else { Some(err) });
         }
@@ -12243,7 +12289,7 @@ fn flush_staged_unlocked_impl(
         if matches!(found, Err(VfsError::S3(S3Error::NotFound(_)))) && !forget {
             // It has not landed so far, but still can. Send the same bytes again: whichever of the
             // two lands, it is this flush, and newer commits go to the next txid.
-            match s3_p.put_if_none_match(&key_p, flush_p.ltx.to_vec()) {
+            match s3_p.put_if_none_match_again(&key_p, flush_p.ltx.to_vec(), None, &mut flush_p.on_the_way.lock()) {
                 // S3 has it, so there is nothing to read back: a read that fails would leave it in doubt.
                 Ok(etag) => {
                     let hdr = LtxHeader::decode(&flush_p.ltx)?;
@@ -12438,7 +12484,8 @@ fn flush_staged_unlocked_impl(
 
     let ltx = Arc::new(ltx_bytes);
     let mut etag = ETag::default();
-    let verified_res: Result<(), VfsError> = key_saved.and_then(|()| match s3.put_if_none_match(&key, ltx.to_vec()) {
+    let mut on_the_way = StillOnTheWay::default();
+    let verified_res: Result<(), VfsError> = key_saved.and_then(|()| match s3.put_if_none_match_again(&key, ltx.to_vec(), None, &mut on_the_way) {
         Ok(uploaded) => {
             etag = ETag::new(&uploaded);
             DbInner::check_not_behind_compacted_snapshot(
@@ -12454,7 +12501,7 @@ fn flush_staged_unlocked_impl(
         // Without a `COMMIT` that waits, the next flush looks. At a shutdown, a look for each database would add up.
         Err(e) if commit_waits && e.is_retryable() => {
             let began = Instant::now();
-            etag = find_own_upload(s3.as_ref(), &mkey, &key, &ltx, &mut seen).ok_or_else(|| {
+            etag = find_own_upload(s3.as_ref(), &mkey, &key, &ltx, &mut seen, &mut on_the_way).ok_or_else(|| {
                 if began.elapsed() >= LOOK_FOR_OWN_UPLOAD {
                     // The next query doesn't have to wait for the same silence once more.
                     looks_fail().lock().insert(s3.bucket_scope(), Instant::now());
@@ -12580,7 +12627,7 @@ fn flush_staged_unlocked_impl(
                 g.staged_pages.retain(|&pg, _| pg <= cp);
             }
             g.pending_ambiguous_flush =
-                Some(AmbiguousFlush { txid: next_txid, hdr, ltx });
+                Some(AmbiguousFlush { txid: next_txid, hdr, ltx, on_the_way: Arc::new(Mutex::new(on_the_way)) });
             g.sync_fast_read();
             Err(e)
         }
@@ -28106,6 +28153,7 @@ mod tests {
             },
             8,
             (None, None),
+            &mut Default::default(),
         )
         .unwrap();
         let bp_key = rep
@@ -28160,6 +28208,7 @@ mod tests {
             },
             8,
             (None, None),
+            &mut Default::default(),
         )
         .unwrap();
         assert!(rep_no_hl.boot_pack_key.is_none());
@@ -28184,6 +28233,7 @@ mod tests {
                 },
                 8,
                 (None, None),
+                &mut Default::default(),
             )
             .is_err()
         );
