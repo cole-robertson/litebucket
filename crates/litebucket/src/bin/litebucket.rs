@@ -3808,7 +3808,9 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                         had_error = true;
                         error!(
                             prefix = %pfx,
-                            "SPLIT-BRAIN FENCED (412 Precondition Failed): another host advanced this prefix's LTX txid; halting replication for this prefix"
+                            "SPLIT-BRAIN FENCED (412 Precondition Failed): another host advanced this prefix's LTX txid; halting replication for this prefix. \
+                             If no other host writes to it, that was a late upload of this one from before its last start, for example because the database \
+                             file has been replaced since. Then start it again: the backup becomes this file as it is now"
                         );
                         if single_explicit_mode {
                             single_fenced = true;

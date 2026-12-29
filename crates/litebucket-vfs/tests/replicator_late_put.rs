@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
+use litebucket_vfs::ltx::{LTX_HEADER_SIZE, LtxHeader};
 use litebucket_vfs::{
     ReplicateDbTarget, ReplicatePoolConfig, VfsError, WalReplicator, WalReplicatorConfig,
     WalReplicatorPool, WalSyncReport, pull_sqlite_file_with_store,
@@ -278,6 +279,84 @@ fn a_real_rival_still_fences() {
             }
         }
     }
+}
+
+impl Rig {
+    /// What the process knew is gone, except for what lies beside the database.
+    fn restart(&mut self, cfg: &WalReplicatorConfig) {
+        self.rep = WalReplicator::with_config(Arc::clone(&self.store), &self.db, PREFIX, None, cfg.clone());
+    }
+
+    /// Somebody else has made what is on its way.
+    fn set_mark(&self, mark: impl Fn(u32) -> u32) {
+        for (_, body) in &mut self.bucket.0.lock().on_its_way {
+            let header = LtxHeader::decode(body).unwrap();
+            body[..LTX_HEADER_SIZE].copy_from_slice(&LtxHeader { mark: mark(header.mark), ..header }.encode());
+        }
+    }
+}
+
+/// `replicate` is stopped or killed while an upload without an answer is on its way. The new process sends the same change, and hears nothing either.
+#[test]
+fn an_upload_of_the_process_before_is_recognised() {
+    for (name, cfg) in configs() {
+        for arrives in MOMENTS {
+            // Up to v0.8.2, the mark is 0: a restart for an update.
+            for before in ["this version", "v0.8.2"] {
+                let case = format!("{name}, arrives {arrives:?}, from {before}");
+                let mut rig = Rig::new(cfg.clone());
+                rig.bucket.0.lock().lose = 2;
+                rig.write(1);
+                assert!(rig.sync().is_err(), "{case}: the upload got no answer");
+                if before == "v0.8.2" {
+                    rig.set_mark(|_| 0);
+                }
+                rig.restart(&cfg);
+                assert!(rig.sync().is_err(), "{case}: nor did the second one");
+                rig.bucket.0.lock().arrives = Some(arrives);
+                for n in 6..10 {
+                    rig.sync().unwrap_or_else(|e| panic!("{case}: {e}"));
+                    rig.write(n);
+                }
+                rig.sync().unwrap();
+                assert!(rig.bucket.0.lock().on_its_way.is_empty(), "{case}");
+                rig.assert_backup_is_complete();
+            }
+        }
+    }
+}
+
+#[test]
+fn the_same_change_from_another_file_is_not_ours_after_a_restart() {
+    let mut rig = Rig::new(WalReplicatorConfig::default());
+    rig.bucket.0.lock().lose = 2;
+    rig.write(1);
+    assert!(rig.sync().is_err());
+    rig.set_mark(|mark| mark ^ 1);
+    rig.restart(&WalReplicatorConfig::default());
+    assert!(rig.sync().is_err());
+    rig.bucket.0.lock().arrives = Some(Arrives::BeforeTheNextLook);
+    assert!(matches!(rig.sync(), Err(VfsError::Fenced)));
+}
+
+/// An outage is long, and the interval is short. Only so many tries are remembered, and the first one arrives after all.
+#[test]
+fn an_upload_is_recognised_after_more_tries_than_anybody_remembers() {
+    let mut rig = Rig::new(WalReplicatorConfig::default());
+    rig.bucket.0.lock().lose = usize::MAX;
+    rig.write(1);
+    for _ in 0..1_005 {
+        assert!(rig.sync().is_err());
+        rig.bucket.0.lock().on_its_way.truncate(1);
+    }
+    {
+        let mut state = rig.bucket.0.lock();
+        (state.lose, state.arrives) = (0, Some(Arrives::BeforeTheNextLook));
+    }
+    rig.sync().unwrap();
+    rig.write(2);
+    rig.sync().unwrap();
+    rig.assert_backup_is_complete();
 }
 
 /// What a false fence means: the pool drops the database for good.

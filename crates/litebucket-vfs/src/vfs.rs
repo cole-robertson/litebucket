@@ -11905,7 +11905,8 @@ fn settle_first_key(inner: &Arc<Mutex<DbInner>>, used: Option<Option<WrappedDek>
 ///
 /// A `412` on a re-PUT is resolved the same way, because it may be our own earlier PUT landing late.
 ///
-/// `PreconditionFailed`, too, if every try got a `409`: somebody else's upload takes a while, and none of ours can still land.
+/// `PreconditionFailed`, too, if every try got a `409`: somebody else's upload takes a while, and none of ours can still land. But never while one can
+/// have landed that got no clear no: whoever hears "database is locked" writes the same row again.
 fn put_commit_ltx_resolving_ambiguity(
     s3: &dyn BlockingObjectStore,
     prefix: &str,
@@ -11924,13 +11925,14 @@ fn put_commit_ltx_within(
     key: &str,
     ltx_bytes: Vec<u8>,
 ) -> Result<ETag, S3Error> {
-    let mut can_still_land = false;
+    // What a try has heard that can still land.
+    let mut unclear = None;
     let mut attempt: u32 = 0;
-    let mut last = S3Error::Config("there was no time left for the upload".into());
+    let gives_up = |unclear: Option<S3Error>| Err(unclear.unwrap_or_else(|| S3Error::PreconditionFailed(key.to_string())));
     loop {
         let timeout = time();
         if timeout.is_zero() {
-            return Err(last);
+            return if attempt == 0 { Err(S3Error::Config("there was no time left for the upload".into())) } else { gives_up(unclear) };
         }
         attempt += 1;
         let err = match s3.put_if_none_match_with_timeout(key, ltx_bytes.clone(), timeout) {
@@ -11946,7 +11948,6 @@ fn put_commit_ltx_within(
             Err(e) => e,
         };
         if matches!(err, S3Error::PreconditionFailed(_)) || err.is_retryable() {
-            can_still_land |= !err.is_refused_for_now();
             match s3.get_object(key) {
                 Ok(obj) if obj.body.as_ref() == ltx_bytes.as_slice() => {
                     info!(%prefix, %key, attempt, error = %err, "commit PUT reported an error but landed (byte-identical LTX)");
@@ -11962,10 +11963,12 @@ fn put_commit_ltx_within(
         }
         if attempt >= COMMIT_PUT_MAX_ATTEMPTS {
             warn!(%prefix, %key, attempt, error = %err, "commit PUT failed after transient S3 errors; failing SQLite commit");
-            return Err(if can_still_land { err } else { S3Error::PreconditionFailed(key.to_string()) });
+            return gives_up(if err.is_refused_for_now() { unclear } else { Some(err) });
         }
         warn!(%prefix, %key, attempt, error = %err, "transient S3 error on commit PUT; retrying");
-        last = if can_still_land { err } else { S3Error::PreconditionFailed(key.to_string()) };
+        if !err.is_refused_for_now() {
+            unclear = Some(err);
+        }
         std::thread::sleep(Duration::from_millis(50u64 << (attempt - 1)));
     }
 }

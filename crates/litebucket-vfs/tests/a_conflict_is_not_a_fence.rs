@@ -206,6 +206,34 @@ fn a_strict_commit_is_locked_out_if_somebody_else_has_won() {
     assert_eq!(numbers(open(&bucket, SyncMode::Strict).conn()), [1, 2]);
 }
 
+/// It's there, but nobody has said so: the answer got lost, the next tries hear "it's there" (412), and every look at it fails. After "database is
+/// locked", a framework would write the row a second time.
+#[test]
+fn a_strict_commit_that_may_have_landed_is_never_locked_out() {
+    for conflicts in 0..2 {
+        let bucket = Bucket::new();
+        let db = open(&bucket, SyncMode::Strict);
+        db.conn().execute_batch("CREATE TABLE t (n)").unwrap();
+        let (there, puts) = (Arc::downgrade(&bucket), AtomicUsize::new(0));
+        bucket.on_request(move |op, key| {
+            let no = |status| Err(S3Error::Status { status, key: key.into(), body: String::new() });
+            match op {
+                Op::Put if key.contains("/ltx/") => match puts.fetch_add(1, SeqCst) {
+                    n if n < conflicts => return no(409),
+                    n if n == conflicts => there.upgrade().unwrap().loses_an_answer.store(true, SeqCst),
+                    _ => {}
+                },
+                Op::Read if key.ends_with(".ltx") && puts.load(SeqCst) > 0 => return no(503),
+                _ => {}
+            }
+            Ok(())
+        });
+        assert_eq!(code(db.conn().execute_batch("INSERT INTO t VALUES (1)")), Some(ErrorCode::SystemIoFailure), "after {conflicts} conflicts");
+        *bucket.hook.lock() = None;
+        assert_eq!(numbers(open(&bucket, SyncMode::Strict).conn()), [1], "after {conflicts} conflicts");
+    }
+}
+
 #[test]
 fn a_cleanup_waits_for_a_conflict_and_is_locked_out_by_a_long_one() {
     let (locked, io) = (Some(ErrorCode::DatabaseBusy), Some(ErrorCode::SystemIoFailure));
@@ -228,6 +256,7 @@ fn a_cleanup_waits_for_a_conflict_and_is_locked_out_by_a_long_one() {
     }
 }
 
+/// Only that the row gets there. A claim that is refused and one without an answer both mean "busy", so this can't tell a conflict from an outage.
 #[test]
 fn the_write_lease_is_claimed_after_a_conflict() {
     let bucket = Bucket::new();

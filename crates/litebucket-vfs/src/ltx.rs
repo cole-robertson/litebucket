@@ -55,6 +55,8 @@ pub struct LtxHeader {
     /// Random, new for each file that is made, and the same whenever that one is sent again. So equal headers are the same file, even
     /// if two servers make the same change to the same version in the same millisecond. The header's checksum covers it. Up to
     /// v0.8.2, everybody writes 0 here, and nobody looks at it.
+    ///
+    /// The files of `replicate` have the same mark for as long as they come from the same database file, see [`LtxHeader::is_the_same_upload`].
     pub mark: u32,
 }
 
@@ -63,6 +65,15 @@ impl LtxHeader {
     /// millisecond: [`LtxHeader::mark`] tells those apart. The manifest has only this one.
     pub fn tag(&self) -> u64 {
         self.payload_crc64 ^ (self.timestamp_ms as u64)
+    }
+
+    /// For `replicate`: whether this file has the same change as `ours`, made from the same database file. Not whether it's the same file: a new
+    /// try has a new time, also after a restart. With mark 0, a version up to v0.8.2 has made it, and nobody can tell where. It counts as ours, as
+    /// it did there. v0.8.3 gives every file a random mark: what it uploads late, while it's being replaced by this version, isn't ours, and
+    /// `replicate` says so once. Its flags can differ.
+    pub(crate) fn is_the_same_upload(&self, ours: &LtxHeader) -> bool {
+        let what = |h: &LtxHeader| (h.payload_crc64, h.page_size, h.commit_pages, h.min_txid, h.max_txid, h.page_count);
+        what(self) == what(ours) && (self.mark == ours.mark || self.mark == 0)
     }
 
     pub fn is_snapshot(&self) -> bool {
