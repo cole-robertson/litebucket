@@ -501,10 +501,18 @@ ${table(['Server', 'By itself', 'What you add'], [
   [`uvicorn, and gunicorn with uvicorn workers`, `<strong>no</strong>`, `Stop your own threads that write first, then call <code>litebucket.flush_staged()</code> at the end of the app's lifespan (<a href="https://github.com/cole-robertson/litebucket/blob/main/python/litebucket/README.md#fastapi-upload-the-last-commits-at-shutdown">example</a>).`],
   [`Node.js`, `<strong>no</strong>`, `Handle <code>SIGTERM</code>: <code>server.close()</code> or <code>process.exit(0)</code>. Without a handler, Node ends at once.`],
   [`Your own Rust program`, `<strong>no</strong>`, `Handle <code>SIGTERM</code> and return from <code>main</code> or call <code>process::exit</code>.`],
-  [`<code>litebucket replicate</code>, <code>litebucket-replicate</code>`, `yes`, `&ndash;`],
+  [`<code>litebucket replicate</code>, <code>litebucket-replicate</code>`, `yes`, `<a href="#stop-signal">The signal has to reach them</a>.`],
   [`Replicator started by your app`, `<strong>no</strong>`, `Handle <code>SIGTERM</code> and call <code>stop()</code>, in Ruby <code>stop!</code>. In a container, the replicator ends together with the app.`],
 ])}
 <p><strong>Give the container enough time to stop,</strong> longer than your slowest upload takes. And don't deploy while the bucket has an outage: the commits that are still waiting are only in the old process's memory. Strict mode needs none of this.</p>
+
+${h3('stop-signal', '<code>SIGTERM</code> has to reach <code>litebucket</code>')}
+<p>At a stop, <code>litebucket run</code> and <code>litebucket replicate</code> let your app end, and upload what is left. If they don't hear of the stop, they're killed together with your app. With <code>run</code>, rows that said OK can be lost then. With <code>replicate</code>, the newest ones are only on the server's disk until it starts again. Three things get in the way:</p>
+<ul>
+  <li><strong>A shell in front of it.</strong> Behind <code>migrate &amp;&amp;</code> and in a start script, write <code>exec</code>: <code>migrate &amp;&amp; exec litebucket run -- ./your-app</code>. Without it, the shell gets the <code>SIGTERM</code> and doesn't pass it on.</li>
+  <li><strong>systemd.</strong> Put <code>KillMode=mixed</code> into the unit. Without it, your app gets <code>SIGTERM</code> twice, from systemd and from <code>litebucket</code>. If it ends at once at the second one, as Node.js apps with <code>close-with-grace</code> do, <code>run</code> can lose rows that said OK.</li>
+  <li><strong>An image that stops with another signal.</strong> The images of <code>php-fpm</code> and nginx do that with <code>SIGQUIT</code>, <code>php:apache</code> with <code>SIGWINCH</code>, and <code>litebucket</code> hears neither. Put <code>STOPSIGNAL SIGTERM</code> into your Dockerfile, or <code>stop_signal: SIGTERM</code> into <code>compose.yaml</code>. <strong>That has a price:</strong> at <code>SIGTERM</code>, <code>php-fpm</code>, nginx and Apache cut off the requests that are under way. Without that line, they're cut off as well, only 10 seconds later, when Docker kills everything.</li>
+</ul>
 
 ${h3('fencing', 'Fencing: no split-brain')}
 <p>Each commit is written to <code>ltx/{txid}.ltx</code> with <code>If-None-Match: *</code>. S3 lets exactly one writer create a given key, so two containers can never both commit transaction 42. The loser gets <code>412 Precondition Failed</code> and catches up. The write lease in <code>write_lock.json</code> moves with <code>If-Match</code> ETag compare-and-swap, so during a rolling deploy the old container drains, releases the lease, and the new one takes over.</p>
@@ -924,6 +932,7 @@ LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=$OLD_KEK LITEBUCKET_ENCRYPTION_KEY=$NEW_KEK \
 ${h3('kamal', 'Kamal or any VPS (CLI or Cloud VFS)')}
 <p>For non-Ruby apps on a VPS, supervise your process with one command (auto-discovers <code>production.sqlite3</code> + <code>tenants/</code> + <code>litebucket.lock</code>). On a new server, it fetches <code>production.sqlite3</code> first and starts your app only then:</p>
 ${code(`litebucket replicate /data -- ./your-app`, 'bash')}
+<p><strong>Behind <code>migrate &amp;&amp;</code> or in a start script, write <code>exec litebucket …</code>,</strong> or the newest rows can be missing in the bucket after a stop. In a systemd unit, set <code>KillMode=mixed</code>, or your app gets <code>SIGTERM</code> twice. The images of <code>php-fpm</code>, nginx and <code>php:apache</code> need a line as well: <a href="#stop-signal">all three, and why</a>.</p>
 <p>Or use Cloud VFS with a persistent L2 cache across restarts:</p>
 ${code(`
 env:

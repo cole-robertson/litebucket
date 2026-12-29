@@ -108,6 +108,8 @@ With the write lease, only one process writes at a time, and it hands the lease 
 
 **After SIGTERM, `run` waits for up to 9 s** until the app and everything that it has started have ended, also behind a shell (`sh -c "migrate && server"`) and, on Linux, in a session of its own. Then it kills what still runs. It ends after 9.5 s at the latest, because Docker kills everything after 10. If the uploads take longer than that, commits that said OK are lost with `sync=batched`: with more than 2 s per request, if SIGTERM comes in the first seconds after the bucket has become so slow. A platform that waits for less than 10 s has a lower limit. With `sync=strict`, none is. More time for the container (`docker stop -t`) doesn't change that.
 
+**For that, it has to hear of the stop.** A shell in front of `litebucket`, systemd's default and the images of `php-fpm`, nginx and `php:apache` get in the way: [what to write instead](../README.md#sigterm-has-to-reach-litebucket).
+
 **If the old server is only slow,** it can renew its write lease up to 2 s too late. So if the lease wasn't given back, `run` waits 2 s longer before it starts the new app. If the lease is renewed in that time, it waits until the old app has ended, up to about 20 s. In our tests with requests or answers that took 1 to 2 s on the old server, no row was lost in 56 runs. With 2.5 s, about 20 rows were lost in 2 of 16. Up to v0.8.3, the new app began at once, and rows were lost in every run, up to 101. **With `sync=strict`, none is lost,** however slow it is.
 
 **Up to v0.8.3, `run` had only a lease of its own.** A server that was cut off went on saying OK for up to 30 s beside the new one, and an app was ended after 2.5 to 30 s without the bucket, also if there was no other server.
