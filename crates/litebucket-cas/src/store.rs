@@ -68,6 +68,10 @@ pub trait BlockingObjectStore: Send + Sync {
     fn answers_in(&self) -> std::time::Duration {
         std::time::Duration::ZERO
     }
+    /// How long somebody has waited since then without an answer.
+    fn waited_in_vain(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
     /// `put_if_none_match` bounded by a per-request `timeout` that overrides the client-wide
@@ -197,6 +201,9 @@ impl BlockingObjectStore for BlockingS3Client {
     }
     fn answers_in(&self) -> std::time::Duration {
         BlockingS3Client::answers_in(self)
+    }
+    fn waited_in_vain(&self) -> std::time::Duration {
+        BlockingS3Client::waited_in_vain(self)
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         BlockingS3Client::put_object(self, key, body)

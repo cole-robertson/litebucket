@@ -2282,6 +2282,7 @@ pub struct BlockingS3Client {
     http_1: Arc<AtomicBool>,
     /// How long it took for its last answer, in ms.
     answers_in: Arc<AtomicU64>,
+    waited_in_vain: Arc<AtomicU64>,
     metrics: Arc<S3Metrics>,
     creds: CredentialProvider,
     made_in: MadeIn,
@@ -2307,6 +2308,7 @@ impl BlockingS3Client {
             http,
             http_1,
             answers_in: Arc::default(),
+            waited_in_vain: Arc::default(),
             metrics: Arc::new(S3Metrics::default()),
             creds,
             made_in: MadeIn::this_process(),
@@ -2328,18 +2330,32 @@ impl BlockingS3Client {
     fn heard(&self, version: reqwest::Version, began: Instant) {
         self.http_1.store(version < reqwest::Version::HTTP_2, Ordering::Relaxed);
         self.answers_in.store(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.waited_in_vain.store(0, Ordering::Relaxed);
+    }
+
+    fn heard_nothing(&self, began: Instant) {
+        self.waited_in_vain.fetch_max(began.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
 
     fn send(&self, request: reqwest::blocking::RequestBuilder) -> reqwest::Result<reqwest::blocking::Response> {
         let began = Instant::now();
-        let answer = request.send()?;
-        self.heard(answer.version(), began);
-        Ok(answer)
+        let answer = request.send();
+        match &answer {
+            Ok(answer) => self.heard(answer.version(), began),
+            Err(e) if e.is_timeout() => self.heard_nothing(began),
+            Err(_) => {}
+        }
+        answer
     }
 
     /// How long the bucket took for the beginning of its last answer.
     pub fn answers_in(&self) -> Duration {
         Duration::from_millis(self.answers_in.load(Ordering::Relaxed))
+    }
+
+    /// How long somebody has waited for an answer since then, and got none. It can be silent, or have become slow.
+    pub fn waited_in_vain(&self) -> Duration {
+        Duration::from_millis(self.waited_in_vain.load(Ordering::Relaxed))
     }
 
     pub fn config(&self) -> &S3Config {
@@ -2872,6 +2888,9 @@ impl BlockingS3Client {
         let (status, headers, answer) = match answer {
             Ok(answer) => answer,
             Err(e) => {
+                if e.is_no_answer() {
+                    self.heard_nothing(began);
+                }
                 let gave_up = matches!(&e, S3Error::Http(e) if e.is_timeout() && !e.is_connect());
                 if let (true, Some(uploader), Some(on_the_way)) = (gave_up, uploader, on_the_way) {
                     on_the_way.keep(uploader, timeout);
@@ -5072,6 +5091,35 @@ mod tests {
         assert!(client.answers_in() < Duration::from_millis(300), "{:?}", client.answers_in());
         client.put_if_none_match("k", vec![7; SMALL_UPLOAD_BYTES + 1]).unwrap();
         assert!(client.answers_in() >= Duration::from_millis(700), "{:?}", client.answers_in());
+    }
+
+    /// Whoever asks or uploads, also on a connection of its own. After the next answer, only that one counts.
+    #[test]
+    fn who_has_waited_in_vain_says_so_until_the_next_answer() {
+        let silent = Arc::new(AtomicBool::new(false));
+        let says_nothing = Arc::clone(&silent);
+        let (client, _) = client_of(28_000, move |_, _, sock, len| {
+            take(sock, len, 1024, 0);
+            if says_nothing.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_secs(3));
+            } else {
+                say_ok(sock);
+            }
+        });
+        let limit = Duration::from_millis(600);
+        let in_vain = || (&client as &dyn crate::BlockingObjectStore).waited_in_vain();
+        for upload in [None, Some(1), Some(SMALL_UPLOAD_BYTES + 1)] {
+            silent.store(false, Ordering::SeqCst);
+            client.get_object("k").unwrap();
+            assert_eq!(in_vain(), Duration::ZERO, "{upload:?}");
+            silent.store(true, Ordering::SeqCst);
+            let said = match upload {
+                None => client.get_within("k", None, None, limit, Instant::now() + Duration::from_secs(20)).map(drop),
+                Some(bytes) => client.put_if_none_match_with_timeout("k", vec![7; bytes], limit).map(drop),
+            };
+            assert!(said.unwrap_err().is_no_answer() && (590..2_000).contains(&in_vain().as_millis()), "{upload:?}: {:?}", in_vain());
+            assert!(client.answers_in() < Duration::from_millis(300), "{upload:?}: {:?}", client.answers_in());
+        }
     }
 
     /// There, an upload that's given up ends, and the next request only gets through after all that was on its way already.

@@ -2221,19 +2221,19 @@ const LOOK_FOR_OWN_UPLOAD: Duration = Duration::from_secs(2);
 const PAUSE_WHILE_BUSY: Duration = Duration::from_millis(500);
 /// So long a question to a silent bucket waits for its answer, before it's asked again.
 const ASKS_FOR: Duration = Duration::from_secs(2);
+const ASKS_FOR_AT_MOST: Duration = Duration::from_secs(10);
 
 /// But a bucket that always takes longer isn't silent. (Its last answer can also have been the one after a large upload, or after a silence.)
 fn asks_for(s3: &dyn BlockingObjectStore) -> Duration {
-    (s3.answers_in() * 2).clamp(ASKS_FOR, Duration::from_secs(10))
+    (s3.answers_in() * 2).clamp(ASKS_FOR, ASKS_FOR_AT_MOST)
 }
 
 /// Asks until the bucket answers, but not after `until`. A single request into a silence waits for the client's 30 s, also if the bucket is back after
-/// three. If it has only just become slow, nobody knows that yet, so each one waits a fifth of the time that has gone by. An error is an answer: the
-/// client has asked again by itself then.
+/// three. But it can also have become slow. So after an upload or a question that has waited in vain, the next one may take twice as long. An error is an
+/// answer: the client has asked again by itself then.
 fn until_it_answers<T>(s3: &dyn BlockingObjectStore, until: Instant, ask: impl Fn(Duration) -> Result<T, S3Error>) -> Result<T, S3Error> {
-    let began = Instant::now();
     loop {
-        let limit = asks_for(s3).max(began.elapsed() / 5).min(until.saturating_duration_since(Instant::now()));
+        let limit = asks_for(s3).max((s3.waited_in_vain() * 2).min(ASKS_FOR_AT_MOST)).min(until.saturating_duration_since(Instant::now()));
         if limit.is_zero() {
             return Err(S3Error::TooSlow("no answer in time".into()));
         }
