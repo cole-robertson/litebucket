@@ -239,6 +239,8 @@ Two limits:
 
 Run the migration on both sides, then merge. The easiest way is to merge first and migrate afterwards.
 
+**With Prisma, and every other tool that makes a table anew to change it, always merge first and migrate afterwards.** If a field gets another name, such a tool can write a new, empty column in the place of the old one. That looks exactly like a renamed column, so `merge` refuses all rows whose values differ there.
+
 | Where the migration ran | What `merge` does |
 |---|---|
 | On both sides, with the same statements | After `ADD COLUMN` or one `RENAME COLUMN` it merges, see below. After anything else it refuses a table whose rows differ |
