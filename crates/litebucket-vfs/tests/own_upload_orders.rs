@@ -247,6 +247,11 @@ fn lease_runs_out() {
     std::thread::sleep(Duration::from_millis(TTL_MS as u64 + 100));
 }
 
+/// Whoever has just claimed the lease keeps it for a quarter of a second, although somebody waits.
+fn its_turn_is_over() {
+    std::thread::sleep(Duration::from_millis(260));
+}
+
 /// A has a table, and everything is uploaded.
 fn first(refresh: Option<u64>) -> (Arc<Bucket>, Arc<Node>, S3SqliteDb) {
     let bucket = Arc::new(Bucket::default());
@@ -423,8 +428,10 @@ fn a_handover_that_stops_halfway() {
                 if refused {
                     node.rule("put", ltx(n + 2), 1, Act::Refuse);
                 }
+                its_turn_is_over();
                 let handed_over = a.poll_write_lease_once();
                 let early = format!("handed over: {handed_over}, holds lease: {}, fenced: {}", a.holds_write_lease(), a.was_fenced());
+                assert_eq!((handed_over, a.holds_write_lease()), (false, refused), "the handover never got as far as the upload");
                 if !refused {
                     println!("\nRESULT s2 control refresh={refresh:?}: {early}");
                     return None;
@@ -465,9 +472,16 @@ fn a_handover_that_breaks_off_at_any_request() {
                     let c = open(&Node::new(&bucket, "c"), None);
                     insert(c.conn(), "from c").unwrap_err();
                     *node.until_refusal.lock().unwrap() = Some(nth);
+                    its_turn_is_over();
                     let handed_over = a.poll_write_lease_once();
                     let refused = node.until_refusal.lock().unwrap().take() > Some(usize::MAX / 2);
                     let what = format!("handover others={others} on_top={on_top} request {nth} refused: {refused}, handed over: {handed_over}");
+                    // It begins, and without a refusal it gets through. Except for a commit on top of a state that B has written on: that one is lost.
+                    match nth {
+                        0 => assert!(refused && !handed_over, "{what}"),
+                        13 => assert_eq!((refused, handed_over), (false, others == 0 || !on_top), "{what}"),
+                        _ => {}
+                    }
                     let first_try = insert(a.conn(), "c");
                     let old = if first_try.is_ok() { bucket.others_after("a", a.current_txid()) } else { vec![] };
                     let wrote = if first_try.is_ok() { (1, old) } else { write_on(&bucket, &a, "c") };
