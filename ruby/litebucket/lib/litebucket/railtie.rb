@@ -107,6 +107,7 @@ module LiteBucket
         LiteBucket.cloud_mode? || LiteBucket.rails_config_uses_litebucket?(app)
       )
       LiteBucket.register!(required: need_vfs)
+      ActiveSupport.on_load(:active_record_sqlite3adapter) { LiteBucket::CutOffStatements.install!(self) }
       at_exit { LiteBucket.begin_shutdown_drain! }
     end
 
