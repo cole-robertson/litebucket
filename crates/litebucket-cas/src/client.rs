@@ -1064,6 +1064,11 @@ impl S3Error {
         matches!(self, S3Error::PreconditionFailed(_) | S3Error::Status { status: 409, .. })
     }
 
+    /// Its time was over before the answer was through.
+    pub fn is_no_answer(&self) -> bool {
+        matches!(self, S3Error::TooSlow(_)) || matches!(self, S3Error::Http(e) if e.is_timeout())
+    }
+
     /// True for transient network or 5xx/429/409/408/307 errors safe to retry with backoff.
     /// NEVER true for `PreconditionFailed (412)`, `NotFound (404)`, `301`, or `403`.
     ///
@@ -2275,6 +2280,8 @@ pub struct BlockingS3Client {
     http: reqwest::blocking::Client,
     /// Whether the bucket's last answer came with HTTP/1.1. Without TLS, there is nothing else.
     http_1: Arc<AtomicBool>,
+    /// How long it took for its last answer, in ms.
+    answers_in: Arc<AtomicU64>,
     metrics: Arc<S3Metrics>,
     creds: CredentialProvider,
     made_in: MadeIn,
@@ -2299,6 +2306,7 @@ impl BlockingS3Client {
             config,
             http,
             http_1,
+            answers_in: Arc::default(),
             metrics: Arc::new(S3Metrics::default()),
             creds,
             made_in: MadeIn::this_process(),
@@ -2321,9 +2329,16 @@ impl BlockingS3Client {
     }
 
     fn send(&self, request: reqwest::blocking::RequestBuilder) -> reqwest::Result<reqwest::blocking::Response> {
+        let began = Instant::now();
         let answer = request.send()?;
         self.heard(answer.version());
+        self.answers_in.store(began.elapsed().as_millis() as u64, Ordering::Relaxed);
         Ok(answer)
+    }
+
+    /// How long the bucket took for the beginning of its last answer.
+    pub fn answers_in(&self) -> Duration {
+        Duration::from_millis(self.answers_in.load(Ordering::Relaxed))
     }
 
     pub fn config(&self) -> &S3Config {
@@ -2533,15 +2548,17 @@ impl BlockingS3Client {
         got.map(|got| (got.body, got.etag)).ok_or_else(|| S3Error::NotFound(key.to_string()))
     }
 
-    /// `get_object`, `get_object_if_none_match` or `get_range_with_etag`, but it's over after `timeout`. It asks again after an error, too.
+    /// `get_object`, `get_object_if_none_match` or `get_range_with_etag`, but if there's no answer within `limit`, that's an error. One that has begun
+    /// goes on until `until`: on a slow line, a large object needs longer. It asks again after an error, too.
     pub fn get_within(
         &self,
         key: &str,
         range: Option<(u64, u64)>,
         if_none_match: Option<&str>,
-        timeout: Duration,
+        limit: Duration,
+        until: Instant,
     ) -> Result<Option<ObjectData>, S3Error> {
-        self.get_until(key, range, if_none_match, Some(Instant::now() + timeout))
+        self.get_until(key, range, if_none_match, Some((limit, until)))
     }
 
     /// Every download but `get_range_once`. `None` is the answer "304 Not Modified".
@@ -2559,15 +2576,18 @@ impl BlockingS3Client {
         key: &str,
         range: Option<(u64, u64)>,
         if_none_match: Option<&str>,
-        until: Option<Instant>,
+        within: Option<(Duration, Instant)>,
     ) -> Result<Option<ObjectData>, S3Error> {
-        let left = || until.map(|until| until.saturating_duration_since(Instant::now()));
+        let left = || within.map(|(_, until)| until.saturating_duration_since(Instant::now()));
         let mut got = Partial::default();
+        // An answer has begun, but wasn't through in time. So the bucket isn't silent, and the rest gets all the time there is.
+        let mut has_begun = false;
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
             let before = got.body.len();
-            match self.get_once(key, range, if_none_match, left(), &mut got) {
+            let limit = within.zip(left()).map(|((limit, _), left)| if has_begun { left } else { limit.min(left) });
+            match self.get_once(key, range, if_none_match, limit, &mut got) {
                 Ok(data) => return Ok(data),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                     token_refreshed = true;
@@ -2576,6 +2596,13 @@ impl BlockingS3Client {
                 Err(e) if e.is_retryable() => {
                     // On a slow network, each request brings a part. It has only failed if that's too little, or if it stopped.
                     let came = got.body.len().saturating_sub(before) as u64;
+                    if within.is_some() && e.is_no_answer() {
+                        if came == 0 || left().is_none_or(|left| left.is_zero()) {
+                            return Err(e);
+                        }
+                        has_begun = true;
+                        continue;
+                    }
                     let failed = !matches!(e, S3Error::TooSlow(_)) || came <= got.len() / 16;
                     let pause = retry_backoff(attempt);
                     if failed && attempt >= self.config.max_retries || left().is_some_and(|left| left <= pause) {
@@ -5263,7 +5290,7 @@ mod tests {
         // The first request hears that the token has expired.
         let key = "prod/ltx/0000000000000001.ltx";
         goes_on_with_a_new_token(|_| ());
-        goes_on_with_a_new_token(|client| assert!(matches!(client.get_within(key, None, None, Duration::from_secs(5)), Err(S3Error::NotFound(_)))));
+        goes_on_with_a_new_token(|client| assert!(matches!(client.get_within(key, None, None, Duration::from_secs(5), Instant::now() + Duration::from_secs(5)), Err(S3Error::NotFound(_)))));
     }
 
     fn goes_on_with_a_new_token(first: impl Fn(&BlockingS3Client)) {
@@ -5460,20 +5487,38 @@ mod tests {
             let counts = Arc::clone(&asked);
             let endpoint = crate::answer::tests::server(move |_: &str| if counts.fetch_add(1, Ordering::SeqCst) < errors { (503, String::new()) } else { (200, "it".into()) });
             let client = retrying(BlockingS3Client::new(cfg(&endpoint, true)).unwrap(), 3);
-            let said = client.get_within("k", None, None, Duration::from_secs(20));
+            let said = client.get_within("k", None, None, Duration::from_secs(20), Instant::now() + Duration::from_secs(20));
             assert_eq!((said.is_ok(), asked.load(Ordering::SeqCst)), (works, 4), "{errors} errors: {said:?}");
         }
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = retrying(BlockingS3Client::new(cfg(&format!("http://{}", silent.local_addr().unwrap()), true)).unwrap(), 3);
         let began = Instant::now();
-        let e = client.get_within("k", Some((0, 9)), None, Duration::from_millis(400)).unwrap_err();
+        let e = client.get_within("k", Some((0, 9)), None, Duration::from_millis(400), Instant::now() + Duration::from_secs(20)).unwrap_err();
         assert!(e.is_retryable() && (Duration::from_millis(390)..Duration::from_secs(2)).contains(&began.elapsed()), "{e} after {:?}", began.elapsed());
         // It doesn't wait for another try that would come too late.
         let busy = crate::answer::tests::server(|_: &str| (503, String::new()));
         let client = retrying(BlockingS3Client::new(cfg(&busy, true)).unwrap(), 8);
         let began = Instant::now();
-        client.get_within("k", None, None, Duration::from_millis(400)).unwrap_err();
+        client.get_within("k", None, None, Duration::from_secs(20), Instant::now() + Duration::from_millis(400)).unwrap_err();
         assert!(began.elapsed() < Duration::from_millis(900), "after {:?}", began.elapsed());
+    }
+
+    /// Each connection needs 1.7 s for all of it, and nobody waits longer than 0.6 s for the beginning of an answer.
+    #[test]
+    fn an_answer_that_has_begun_goes_on_after_its_limit() {
+        let object = an_object(0);
+        let served = object.clone();
+        let (client, heads) = client_of(29_000, move |_, head, sock, _| {
+            std::thread::sleep(Duration::from_millis(100));
+            give(head, sock, &served, "\"v1\"", MB / 32, 50);
+        });
+        let ask = |ends: u64| client.get_within("k", None, None, Duration::from_millis(600), Instant::now() + Duration::from_millis(ends));
+        assert!(ask(20_000).unwrap().unwrap().body == object);
+        let heads = heads.lock().unwrap().len();
+        assert_eq!(heads, 2, "requests");
+        assert!((100..600).contains(&client.answers_in().as_millis()), "{:?}", client.answers_in());
+        let began = Instant::now();
+        assert!(ask(900).unwrap_err().is_no_answer() && (800..1_400).contains(&began.elapsed().as_millis()), "{:?}", began.elapsed());
     }
 
     /// Whatever is asked, and whatever comes back: S3's own error, the same with a 200, a page from a proxy that repeats what it got, and half of one.

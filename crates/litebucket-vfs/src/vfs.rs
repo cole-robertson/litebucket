@@ -330,8 +330,7 @@ impl SeenSnapshot {
     ) -> Result<Option<SnapshotManifest>, VfsError> {
         let etag = seen.as_ref().map(|seen| seen.etag.as_str()).filter(|etag| !etag.is_empty());
         let found = match (until, etag) {
-            // On a slow line, a large one needs longer than two seconds.
-            (Some(until), _) => until_it_answers(until, ASKS_FOR, |time| s3.get_within(manifest_key, None, etag, time)),
+            (Some(until), _) => until_it_answers(s3, until, |limit| s3.get_within(manifest_key, None, etag, limit, until)),
             (None, Some(etag)) => s3.get_object_if_none_match(manifest_key, etag),
             (None, None) => s3.get_object(manifest_key).map(Some),
         };
@@ -2223,18 +2222,23 @@ const PAUSE_WHILE_BUSY: Duration = Duration::from_millis(500);
 /// So long a question to a silent bucket waits for its answer, before it's asked again.
 const ASKS_FOR: Duration = Duration::from_secs(2);
 
+/// But a bucket that always takes longer isn't silent. (Its last answer can also have been the one after a large upload, or after a silence.)
+fn asks_for(s3: &dyn BlockingObjectStore) -> Duration {
+    (s3.answers_in() * 2).clamp(ASKS_FOR, Duration::from_secs(10))
+}
+
 /// Asks until the bucket answers, but not after `until`. A single request into a silence waits for the client's 30 s, also if the bucket is back after
-/// three. Each one waits `longer` than the one before. An error is an answer: the client has asked again by itself then.
-fn until_it_answers<T>(until: Instant, longer: Duration, ask: impl Fn(Duration) -> Result<T, S3Error>) -> Result<T, S3Error> {
-    let mut time = ASKS_FOR;
+/// three. If it has only just become slow, nobody knows that yet, so each one waits a fifth of the time that has gone by. An error is an answer: the
+/// client has asked again by itself then.
+fn until_it_answers<T>(s3: &dyn BlockingObjectStore, until: Instant, ask: impl Fn(Duration) -> Result<T, S3Error>) -> Result<T, S3Error> {
+    let began = Instant::now();
     loop {
-        let began = Instant::now();
-        let limit = time.min(until.saturating_duration_since(began));
+        let limit = asks_for(s3).max(began.elapsed() / 5).min(until.saturating_duration_since(Instant::now()));
         if limit.is_zero() {
             return Err(S3Error::TooSlow("no answer in time".into()));
         }
         match ask(limit) {
-            Err(e) if e.is_retryable() && began.elapsed() >= limit / 10 * 9 => time += longer,
+            Err(e) if e.is_no_answer() => {}
             said => return said,
         }
     }
@@ -9787,7 +9791,7 @@ impl ReplacedDb {
             return Err(overtaken());
         }
         // This is the commit: only one writer can create the frame of a txid.
-        let until = Instant::now() + commit_time(ltx_bytes.len());
+        let until = Instant::now() + commit_time(s3.as_ref(), ltx_bytes.len());
         match put_commit(s3.as_ref(), ps, ltx_key, ltx_bytes, until) {
             Ok(_) => {}
             Err(S3Error::PreconditionFailed(_)) => return Err(overtaken()),
@@ -10714,7 +10718,8 @@ fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) ->
         say_soon(&line);
         return true;
     }
-    let found = s3.get_within(lock_key, None, None, ASKS_FOR);
+    let limit = asks_for(s3);
+    let found = s3.get_within(lock_key, None, None, limit, Instant::now() + limit);
     if found.as_ref().is_err_and(S3Error::is_retryable) && in_vain < 2 {
         looked().insert(lock_key.to_string(), Some(in_vain + 1));
         return false;
@@ -11406,7 +11411,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
         let tag = LtxHeader::decode(&ltx_bytes)?.tag();
         let mut seen = None;
         // Its pieces are there already.
-        let (until, mut sent) = (Instant::now() + commit_time(ltx_bytes.len()), false);
+        let (until, mut sent) = (Instant::now() + commit_time(s3.as_ref(), ltx_bytes.len()), false);
         let verified_res = settle_first_key(inner, Some(own_key), until).and_then(|()| {
             sent = true;
             let new = crate::ops::written_for(&manifest);
@@ -11809,7 +11814,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
         // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
         // Then the upload has to turn out to be part of the history, whatever the write lease says.
         // All of it together has one time limit.
-        let until = Instant::now() + commit_time(ltx_bytes.len());
+        let until = Instant::now() + commit_time(s3.as_ref(), ltx_bytes.len());
         let (mut etag, mut sent) = (ETag::default(), false);
         let verified_res = settle_first_key(inner, Some(own_key), until).and_then(|()| {
             sent = true;
@@ -11943,12 +11948,12 @@ fn commit_put_timeout(ltx_len: usize) -> Duration {
 
 /// How long a `COMMIT` that uploads itself may take in all, for `bytes` of upload: 30 s and a second more for each 128 KB. Other writers wait for it
 /// meanwhile. There's always time for all tries, also if somebody gives each of them more.
-fn commit_time(bytes: usize) -> Duration {
-    time_for_all_tries(commit_put_timeout(bytes), bytes)
+fn commit_time(s3: &dyn BlockingObjectStore, bytes: usize) -> Duration {
+    time_for_all_tries(commit_put_timeout(bytes) + asks_for(s3), bytes)
 }
 
 fn time_for_all_tries(one: Duration, bytes: usize) -> Duration {
-    Duration::from_secs(30 + bytes as u64 / (128 * 1024)).max((one + ASKS_FOR) * COMMIT_PUT_MAX_ATTEMPTS)
+    Duration::from_secs(30 + bytes as u64 / (128 * 1024)).max(one * COMMIT_PUT_MAX_ATTEMPTS)
 }
 
 /// Before the first upload of a new encrypted database, `manifest.json` says which key it has: one of its own, wrapped, or none,
@@ -11989,7 +11994,7 @@ fn settle_first_key(inner: &Arc<Mutex<DbInner>>, used: Option<Option<WrappedDek>
         Ok(_) => {}
         Err(S3Error::PreconditionFailed(_)) => {
             // It is our own if an earlier commit has failed after this step. And the main key is the same for everybody.
-            let same = match until_it_answers(until, ASKS_FOR, |time| s3.get_within(&mkey, None, None, time)) {
+            let same = match until_it_answers(s3.as_ref(), until, |limit| s3.get_within(&mkey, None, None, limit, until)) {
                 Ok(there) => there.is_some_and(|there| {
                     serde_json::from_slice::<SnapshotManifest>(&there.body).is_ok_and(|m| m.wrapped_dek == seed.wrapped_dek)
                 }),
@@ -12033,7 +12038,7 @@ fn put_commit_within(
 ) -> Result<ETag, S3Error> {
     let began = Instant::now();
     // The time after that belongs to the last look.
-    let last_try = until - ASKS_FOR.min(until.saturating_duration_since(began) / 4);
+    let last_try = until - asks_for(s3).min(until.saturating_duration_since(began) / 4);
     // The header of a commit has a mark of its own.
     let ours = if file.starts_with(LTX_MAGIC) { &file[..file.len().min(LTX_HEADER_SIZE)] } else { &file[..] };
     let refused = || S3Error::PreconditionFailed(key.to_string());
@@ -12073,8 +12078,8 @@ fn put_commit_within(
             // Before the last look. Otherwise one could get through after it, and we would say that it has failed.
             on_the_way.end();
         }
-        let look = |time| s3.get_within(key, Some((0, ours.len() as u64 - 1)), None, time);
-        match until_it_answers(if is_last { until } else { last_try }, Duration::ZERO, look) {
+        let end = if is_last { until } else { last_try };
+        match until_it_answers(s3, end, |limit| s3.get_within(key, Some((0, ours.len() as u64 - 1)), None, limit, end)) {
             Ok(Some(there)) if there.body == ours => {
                 info!(%prefix, %key, attempt, error = %err, "commit PUT reported an error but landed");
                 return Ok(ETag::new(&there.etag));
@@ -12347,7 +12352,8 @@ fn flush_staged_unlocked_impl(
     }
 
     // If this fails, the commits wait. If somebody else has created the database, they are lost (below).
-    let key_saved = match settle_first_key(inner, None, Instant::now() + commit_time(0)) {
+    let s3 = Arc::clone(&inner.lock().s3);
+    let key_saved = match settle_first_key(inner, None, Instant::now() + commit_time(s3.as_ref(), 0)) {
         Err(e) if !matches!(e, VfsError::Fenced) => return Err(e),
         saved => saved,
     };
@@ -27974,8 +27980,9 @@ mod tests {
         assert_eq!(commit_put_timeout(4 * 1024), Duration::from_secs(5));
         assert_eq!(commit_put_timeout(3 * 1024 * 1024 + 7), Duration::from_secs(8));
         // And all of it has an end.
-        assert_eq!([4 * 1024, 1 << 20, 15 << 20].map(commit_time), [30, 38, 150].map(Duration::from_secs));
-        assert_eq!(time_for_all_tries(Duration::from_secs(20), 4 * 1024), Duration::from_secs(88));
+        let quick = MemStore::default();
+        assert_eq!([4 * 1024, 1 << 20, 15 << 20].map(|bytes| commit_time(&quick, bytes)), [30, 38, 150].map(Duration::from_secs));
+        assert_eq!(time_for_all_tries(Duration::from_secs(22), 4 * 1024), Duration::from_secs(88));
     }
 
     #[test]
@@ -28029,7 +28036,7 @@ mod tests {
             inner: MemStore::default(),
             seen: Mutex::new(Vec::new()),
         };
-        put_commit(&store, "p", "p/ltx/1.ltx", vec![7u8; 4096], Instant::now() + commit_time(4096)).unwrap();
+        put_commit(&store, "p", "p/ltx/1.ltx", vec![7u8; 4096], Instant::now() + commit_time(&store, 4096)).unwrap();
         assert_eq!(*store.seen.lock(), vec![Duration::from_secs(5)]);
     }
 

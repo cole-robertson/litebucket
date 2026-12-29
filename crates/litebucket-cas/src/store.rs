@@ -45,14 +45,15 @@ pub trait BlockingObjectStore: Send + Sync {
     ) -> Result<(Bytes, Option<String>), S3Error> {
         self.get_range_with_etag(key, start, end_inclusive)
     }
-    /// `get_object`, `get_object_if_none_match` or `get_range_with_etag`, but it's over after `timeout`. It asks again after an error, too. The default has no
-    /// limit.
+    /// `get_object`, `get_object_if_none_match` or `get_range_with_etag`, but if there's no answer within `limit`, that's an error (`TooSlow`, or `Http` with
+    /// `is_timeout`). An answer that has begun goes on until `until`. It asks again after an error, too. The default has no limits.
     fn get_within(
         &self,
         key: &str,
         range: Option<(u64, u64)>,
         if_none_match: Option<&str>,
-        _timeout: std::time::Duration,
+        _limit: std::time::Duration,
+        _until: std::time::Instant,
     ) -> Result<Option<ObjectData>, S3Error> {
         match (range, if_none_match) {
             (Some((start, end)), _) => {
@@ -62,6 +63,10 @@ pub trait BlockingObjectStore: Send + Sync {
             (None, Some(etag)) => self.get_object_if_none_match(key, etag),
             (None, None) => self.get_object(key).map(Some),
         }
+    }
+    /// How long the bucket took for its last answer. Zero if nobody knows.
+    fn answers_in(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
@@ -185,9 +190,13 @@ impl BlockingObjectStore for BlockingS3Client {
         key: &str,
         range: Option<(u64, u64)>,
         if_none_match: Option<&str>,
-        timeout: std::time::Duration,
+        limit: std::time::Duration,
+        until: std::time::Instant,
     ) -> Result<Option<ObjectData>, S3Error> {
-        BlockingS3Client::get_within(self, key, range, if_none_match, timeout)
+        BlockingS3Client::get_within(self, key, range, if_none_match, limit, until)
+    }
+    fn answers_in(&self) -> std::time::Duration {
+        BlockingS3Client::answers_in(self)
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         BlockingS3Client::put_object(self, key, body)

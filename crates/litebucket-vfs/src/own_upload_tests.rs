@@ -61,7 +61,7 @@ impl BlockingObjectStore for Node {
         let end = (end_inclusive as usize + 1).min(body.len());
         Ok(body.slice((start as usize).min(end)..end))
     }
-    fn get_within(&self, key: &str, range: Option<(u64, u64)>, _: Option<&str>, limit: Duration) -> Result<Option<ObjectData>, S3Error> {
+    fn get_within(&self, key: &str, range: Option<(u64, u64)>, _: Option<&str>, limit: Duration, _: Instant) -> Result<Option<ObjectData>, S3Error> {
         if key.ends_with("/write_lock.json") {
             self.asked_for_the_lease.fetch_add(1, Ordering::SeqCst);
             if self.hides_the_lease.load(Ordering::SeqCst) {

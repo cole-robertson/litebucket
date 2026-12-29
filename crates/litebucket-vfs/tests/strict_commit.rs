@@ -55,6 +55,8 @@ enum Next {
     /// After so many seconds, it arrives, or hears that something is there. Then somebody else cleans it up.
     IsCleanedUp(u64),
     Refused(u16),
+    /// Another server has written its own commit there just before.
+    OthersAreFaster,
     /// It arrives twice. The answer is the one to the second.
     ArrivesTwice,
     /// It arrives, and says so if `answers`, after four seconds. From then on, nothing gets an answer.
@@ -83,6 +85,9 @@ struct Node {
     is_busy: Arc<AtomicBool>,
     /// So many uploads of a `manifest.json` hear a 409.
     conflicts: AtomicUsize,
+    /// How long each answer takes, and the last one that somebody has heard, in ms.
+    answers_after: AtomicU64,
+    answered_after: AtomicU64,
 }
 
 impl Node {
@@ -90,7 +95,17 @@ impl Node {
     fn no_answer(&self, key: &str, limit: Duration) -> S3Error {
         let over = self.over.0.lock().unwrap();
         drop(self.over.1.wait_timeout_while(over, limit, |over| !*over).unwrap());
-        S3Error::Status { status: 504, key: key.into(), body: "no answer".into() }
+        S3Error::TooSlow(format!("{key}: no answer"))
+    }
+    /// A bucket that's slow, but healthy.
+    fn takes_its_time(&self, key: &str, limit: Duration) -> Result<(), S3Error> {
+        let takes = Duration::from_millis(self.answers_after.load(SeqCst));
+        if takes > limit {
+            return Err(self.no_answer(key, limit));
+        }
+        std::thread::sleep(takes);
+        self.answered_after.store(takes.as_millis() as u64, SeqCst);
+        Ok(())
     }
     fn end(&self) {
         *self.over.0.lock().unwrap() = true;
@@ -123,14 +138,18 @@ impl BlockingObjectStore for Node {
         let end = (end_inclusive as usize + 1).min(body.len());
         Ok(body.slice((start as usize).min(end)..end))
     }
-    fn get_within(&self, key: &str, range: Option<(u64, u64)>, if_none_match: Option<&str>, limit: Duration) -> Result<Option<ObjectData>, S3Error> {
+    fn get_within(&self, key: &str, range: Option<(u64, u64)>, if_none_match: Option<&str>, limit: Duration, _: Instant) -> Result<Option<ObjectData>, S3Error> {
         if self.silent.load(SeqCst) {
             return Err(self.no_answer(key, limit));
         }
+        self.takes_its_time(key, limit)?;
         if let Some((start, end)) = range {
             return Ok(Some(ObjectData { body: self.get_range(key, start, end)?, etag: String::new() }));
         }
         self.get_object(key).map(|found| Some(found).filter(|found| if_none_match != Some(found.etag.as_str())))
+    }
+    fn answers_in(&self) -> Duration {
+        Duration::from_millis(self.answered_after.load(SeqCst))
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         self.bucket.put(key, &body, |_| true)
@@ -237,6 +256,10 @@ impl BlockingObjectStore for Node {
                 put()
             }),
             Some(Next::Refused(status)) => Err(S3Error::Status { status, key: key.into(), body: "slow down".into() }),
+            Some(Next::OthersAreFaster) => {
+                insert(&open(&self.bucket, true).1, "theirs");
+                put()
+            }
             Some(Next::Late(go_on, tell)) => {
                 let (bucket, name) = (Arc::clone(&self.bucket), key.to_string());
                 std::thread::spawn(move || {
@@ -247,6 +270,9 @@ impl BlockingObjectStore for Node {
             }
         };
         self.on_their_way.fetch_sub(1, SeqCst);
+        if !said.as_ref().is_err_and(S3Error::is_no_answer) {
+            self.takes_its_time(key, limit)?;
+        }
         said
     }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
@@ -402,6 +428,51 @@ fn a_strict_commit_sends_its_upload_again() {
             });
         }
     });
+}
+
+/// Each answer takes 2.5 s, and that's longer than a look waits in a silence. So a look has to know how slow this bucket is. If it has only just become
+/// slow, that turns out after a while.
+#[test]
+fn a_slow_bucket_is_not_a_silent_one() {
+    let cases = [
+        ("healthy", 2_500, vec![], true, 50..56),
+        ("a 503", 2_500, vec![Next::Refused(503)], true, 100..110),
+        ("a lost answer", 2_500, vec![Next::ArrivesUnanswered], true, 100..110),
+        ("somebody else was faster", 2_500, vec![Next::OthersAreFaster], false, 50..56),
+        ("a 503, and it was fast before", 20, vec![Next::Refused(503)], true, 100..110),
+        ("no answer, and it was fast before", 20, vec![Next::Vanishes], true, 180..290),
+    ];
+    std::thread::scope(|all| {
+        for (what, known, next, saved, takes) in cases {
+            all.spawn(move || {
+                let (bucket, node, db) = start_strict();
+                node.answers_after.store(2_500, SeqCst);
+                node.answered_after.store(known, SeqCst);
+                let (ok, took, why) = a_strict_commit(&node, &db, 0, false, next);
+                assert!(ok == saved && takes.contains(&(took.as_millis() / 100)), "{what}: {ok} after {took:?}, {why}");
+                assert!(ok || !why.contains("may have been saved"), "{what}: {why}");
+                node.answers_after.store(0, SeqCst);
+                node.end();
+                assert_eq!(rows(&bucket), if ok { ["a"] } else { ["theirs"] }, "{what}");
+            });
+        }
+    });
+}
+
+/// The last answer took a minute, for example after a large upload. That says nothing about a silence.
+#[test]
+fn after_a_very_slow_answer_a_silent_bucket_is_still_asked_again() {
+    let (bucket, node, db) = start_strict();
+    node.answered_after.store(60_000, SeqCst);
+    let back = Arc::clone(&node);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(8));
+        back.silent.store(false, SeqCst);
+    });
+    let (ok, took, why) = a_strict_commit(&node, &db, 0, true, vec![]);
+    assert!(ok && (14..17).contains(&took.as_secs()), "{ok} after {took:?}, {why}");
+    node.end();
+    assert_eq!(rows(&bucket), ["a"]);
 }
 
 /// The bucket answers everything else, so after the fourth try, there's no reason to wait any longer.
