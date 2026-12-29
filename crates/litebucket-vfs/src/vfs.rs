@@ -1606,6 +1606,8 @@ enum FetchedRemoteFrame {
         hdr: LtxHeader,
         pgnos: Vec<u32>,
         etag: ETag,
+        /// All of it, if it is small: see [`INLINE_LTX_TOTAL_BUDGET`].
+        body: Option<bytes::Bytes>,
     },
     ChunkCommit {
         max_txid: u64,
@@ -1647,6 +1649,27 @@ impl PendingRemoteRefresh {
                 .unwrap_or(0),
             Self::Snapshot(snap) => snap.current_txid,
             Self::NeedsReload => u64::MAX,
+        }
+    }
+
+    /// Whether all pages that are new are here, so that it can be read without the bucket as well as the version before it.
+    fn brings_all_pages(&self) -> bool {
+        match self {
+            // Of a page that several of them have, the last one counts.
+            Self::Frames(frames) => {
+                let mut here = HashSet::new();
+                frames.iter().rev().all(|frame| match frame {
+                    FetchedRemoteFrame::Standard { pgnos, body: Some(_), .. } => {
+                        here.extend(pgnos.iter().copied());
+                        true
+                    }
+                    FetchedRemoteFrame::Standard { pgnos, .. } => pgnos.iter().all(|pgno| here.contains(pgno)),
+                    FetchedRemoteFrame::ChunkCommit { .. } => false,
+                })
+            }
+            // All pages in memory go with it.
+            Self::Snapshot(snap) => snap.warm_pages.len() >= snap.commit_pages as usize,
+            Self::NeedsReload => false,
         }
     }
 }
@@ -2038,6 +2061,8 @@ struct DbInner {
     /// Pre-fetched remote refresh deferred because `shared_readers` was non-empty when the
     /// background refresh finished; applied in ~1 µs as soon as `shared_readers` becomes empty.
     pending_refresh: Option<PendingRemoteRefresh>,
+    /// New readers wait for a moment, so that `pending_refresh` gets its turn.
+    making_way: MakingWay,
     /// How many of our own commits have failed.
     failed_commits: u64,
     /// True during the brief in-memory commit-publish window so new `SHARED` readers wait for the
@@ -2339,14 +2364,60 @@ impl DbInner {
         self.sync_fast_read();
     }
 
+    /// What a refresh has fetched along with the list of new pages, for memory and disk.
+    fn keep_pages_of(&mut self, touched_pages: HashSet<u32>, inline_bodies: &HashMap<String, bytes::Bytes>) {
+        if inline_bodies.is_empty() || self.mutant_hooks.skip_cache_invalidation {
+            return;
+        }
+        let mut l2_guard = self.disk_cache.as_ref().map(|l2| l2.lock());
+        for pgno in touched_pages {
+            let Some(loc) = self.page_index.get(pgno) else {
+                continue;
+            };
+            let Some(raw) = inline_bodies.get(loc.key.as_ref()) else {
+                continue;
+            };
+            let start = loc.start as usize;
+            let end = loc.end as usize;
+            if end < raw.len()
+                && start <= end
+                && let Ok(plain) = decode_stored_page(
+                    &raw[start..=end],
+                    self.page_size,
+                    &loc,
+                    pgno,
+                    self.encryption_key.as_ref(),
+                    self.allow_plaintext_read,
+                )
+            {
+                if pgno == 1 {
+                    self.last_committed_change_counter = page1_change_counter(&plain);
+                }
+                if let Some(ref mut l2) = l2_guard {
+                    let l2_k = l2_scoped_key(&self.s3_bucket, &loc.key, loc.file, &self.object_tags);
+                    l2.insert_with_key(&l2_k, loc.start, &plain, self.encryption_key.as_ref());
+                }
+                self.cache.insert_main(pgno, plain);
+            }
+        }
+        drop(l2_guard);
+        self.sync_fast_read();
+    }
+
     fn apply_fetched_frames(&mut self, frames: Vec<FetchedRemoteFrame>) -> u64 {
         let mut applied = 0u64;
+        let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
+        let mut touched_pages: HashSet<u32> = HashSet::new();
         for frame in frames {
             match frame {
-                FetchedRemoteFrame::Standard { key, hdr, pgnos, etag } => {
+                FetchedRemoteFrame::Standard { key, hdr, pgnos, etag, body } => {
                     if hdr.max_txid > self.current_txid {
                         self.apply_index_to_map(&key, &hdr, &pgnos, etag);
                         self.shift_schema_if_whole(&hdr, &pgnos);
+                        if let Some(body) = body {
+                            touched_pages.extend(pgnos);
+                            inline_bodies.insert(key, body);
+                        }
                         applied += 1;
                     }
                 }
@@ -2363,6 +2434,7 @@ impl DbInner {
                 }
             }
         }
+        self.keep_pages_of(touched_pages, &inline_bodies);
         if applied > 0 {
             self.refreshed();
         }
@@ -2596,6 +2668,33 @@ impl DbInner {
                 }
             }
         }
+    }
+
+    /// What a look has fetched, by name, and waits until nobody reads. Without those that replace whole pieces of the database.
+    fn waiting_commits(&self) -> HashMap<String, FetchedLtxEntry> {
+        let Some(PendingRemoteRefresh::Frames(frames)) = &self.pending_refresh else { return HashMap::new() };
+        let of = |frame: &FetchedRemoteFrame| match frame {
+            FetchedRemoteFrame::Standard { key, hdr, pgnos, etag, body } => Some((key.clone(), (*hdr, pgnos.clone(), body.clone(), Some(*etag)))),
+            FetchedRemoteFrame::ChunkCommit { .. } => None,
+        };
+        frames.iter().filter_map(of).collect()
+    }
+
+    /// Whether a new reader has to wait for a moment. A refresh needs one in which nobody reads, and if enough
+    /// connections read without a pause, there is none: they would see what others write only much later, or never.
+    fn makes_way_for_refresh(&mut self) -> bool {
+        if self.pending_refresh.is_none() {
+            self.making_way = MakingWay::default();
+            return false;
+        }
+        // Somebody needed a page that others have cleaned up. Without the refresh, hardly anybody gets any further.
+        let pages_are_gone = self.making_way.pages_are_gone && matches!(self.pending_refresh, Some(PendingRemoteRefresh::NeedsReload));
+        let only_readers_in_the_way = !self.shared_readers.is_empty()
+            && self.writer_owner.is_none()
+            && !self.has_staged()
+            && self.flushing_pages.is_empty();
+        let brings_all_pages = || self.pending_refresh.as_ref().is_some_and(PendingRemoteRefresh::brings_all_pages);
+        only_readers_in_the_way && self.making_way.waits(Instant::now(), self.shared_readers.len(), pages_are_gone, brings_all_pages)
     }
 
     /// Apply any deferred remote refresh in-memory (~1 µs, zero S3 I/O) once no readers or writers
@@ -3496,37 +3595,7 @@ impl DbInner {
                     }
                 }
             }
-            if !inline_bodies.is_empty() && !self.mutant_hooks.skip_cache_invalidation {
-                let mut l2_guard = self.disk_cache.as_ref().map(|l2| l2.lock());
-                for pgno in touched_pages {
-                    let Some(loc) = self.page_index.get(pgno) else {
-                        continue;
-                    };
-                    let Some(raw) = inline_bodies.get(loc.key.as_ref()) else {
-                        continue;
-                    };
-                    let start = loc.start as usize;
-                    let end = loc.end as usize;
-                    if end < raw.len() && start <= end
-                        && let Ok(plain) = decode_stored_page(
-                            &raw[start..=end],
-                            self.page_size,
-                            &loc,
-                            pgno,
-                            self.encryption_key.as_ref(),
-                            self.allow_plaintext_read,
-                        ) {
-                            if pgno == 1 {
-                                self.last_committed_change_counter = page1_change_counter(&plain);
-                            }
-                            if let Some(ref mut l2) = l2_guard {
-                                let l2_k = l2_scoped_key(&self.s3_bucket, &loc.key, loc.file, &self.object_tags);
-                                l2.insert_with_key(&l2_k, loc.start, &plain, self.encryption_key.as_ref());
-                            }
-                            self.cache.insert_main(pgno, plain);
-                        }
-                }
-            }
+            self.keep_pages_of(touched_pages, &inline_bodies);
             self.fenced = false;
         } else if check_manifest {
             // Verified against both `ltx/` and `manifest.json` that we are at S3 head.
@@ -3592,6 +3661,7 @@ impl DbInner {
                 && self.flushing_pages.is_empty()
             {
                 self.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
+                self.making_way.pages_are_gone = true;
             }
             self.fenced = true;
             self.fenced_events += 1;
@@ -12372,6 +12442,65 @@ fn fetch_the_real_ones(
     Ok(Some(fetched))
 }
 
+/// When new readers wait, so that the ones before them come to an end and a refresh gets its turn: 0.1, 0.4 and 1.6 seconds
+/// after it was ready, and then every five seconds. A quarter of a second at most, or one if it is urgent.
+///
+/// Often that is no use: somebody keeps a transaction open for long, or nobody else can go on while one waits. That is so in
+/// Ruby with a `busy_timeout`, and in Node. Then nobody comes to an end, and after 50 ms it is over until the next time.
+///
+/// If the bucket has gone away meanwhile, the old version is worth more than a new one whose pages nobody can fetch. So a refresh
+/// that doesn't bring all of them asks the bucket once more when its turn comes, and the turn begins with the answer.
+#[derive(Default)]
+struct MakingWay {
+    since: Option<Instant>,
+    /// When the bucket last answered all that a refresh asked.
+    answered: Option<Instant>,
+    /// The next one who begins to read asks it again.
+    ask: bool,
+    /// The turn that waits for that answer: its beginning after `since`.
+    asked: Option<Duration>,
+    /// Somebody needed a page that others have cleaned up. `fenced` alone can also be a refused commit.
+    pages_are_gone: bool,
+    /// Of the last wait: its beginning after `since`, how many still read, and when that was last fewer than before.
+    last: Option<(Duration, usize, Instant)>,
+}
+
+impl MakingWay {
+    fn waits(&mut self, now: Instant, readers: usize, urgent: bool, brings_all_pages: impl Fn() -> bool) -> bool {
+        let ms = Duration::from_millis;
+        let since = *self.since.get_or_insert(now);
+        let waited = now - since;
+        let (from, long) = match waited {
+            w if w < ms(400) => (ms(100), 50),
+            w if w < ms(1_600) => (ms(400), 200),
+            w => (ms(1_600 + (w - ms(1_600)).as_secs() / 5 * 5_000), 250),
+        };
+        if !(from..from + ms(if urgent { long * 4 } else { long })).contains(&waited) {
+            return false;
+        }
+        if !urgent && self.answered.is_none_or(|at| at < since + from) && !brings_all_pages() {
+            self.ask |= self.asked != Some(from);
+            self.asked = Some(from);
+            return false;
+        }
+        let (_, still, fewer) = self.last.filter(|(begun, ..)| *begun == from).unwrap_or((from, readers, now));
+        let (still, fewer) = if readers < still { (readers, now) } else { (still, fewer) };
+        let in_vain = !urgent && now - fewer >= ms(50);
+        // Nobody starts it again: there are never fewer than none.
+        self.last = Some((from, if in_vain { 0 } else { still }, fewer));
+        !in_vain
+    }
+
+    /// It can have taken long, or the bucket was away. Then the turn that waited for it begins now.
+    fn bucket_has_answered(&mut self, now: Instant) {
+        self.answered = Some(now);
+        if let Some(from) = self.asked.take() {
+            self.since = now.checked_sub(from);
+            self.last = None;
+        }
+    }
+}
+
 /// Fail when commits between `current_txid` and the frame at `key` are missing. The manifest and the
 /// listing are read at different moments, and another node's cleanup can land in between.
 pub(crate) fn check_follows(key: &str, hdr: &LtxHeader, current_txid: u64) -> Result<(), VfsError> {
@@ -12894,6 +13023,7 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
                 force_full_reload,
                 failed_commits,
                 starts_over,
+                mut here,
             ) = {
                 let g = inner.lock();
                 if g.has_staged() || !g.flushing_pages.is_empty() {
@@ -12916,6 +13046,7 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
                     force_reload,
                     g.failed_commits,
                     g.starts_over(),
+                    g.waiting_commits(),
                 )
             };
             if starts_over {
@@ -12940,24 +13071,40 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
             }
             let mut has_gap = force_full_reload || starts_over;
             let mut items = Vec::new();
-            let mut listed = Vec::new();
             let mut fetched = Vec::new();
             if !has_gap {
                 let Ok(objects) = list_own_files_after(s3.as_ref(), &ltx_prefix, start_after.as_deref()) else {
                     return Some(false);
                 };
                 match frames_after(objects, base_txid, pin_txid) {
+                    // The newest first: of a page that several of them have, only the last one is read.
                     Some(newer) => {
-                        listed.extend(newer.iter().map(|obj| ETag::new(&obj.etag)));
-                        items.extend(newer.into_iter().map(|obj| (obj.key, None)));
+                        let mut left = INLINE_LTX_TOTAL_BUDGET;
+                        for obj in newer.into_iter().rev() {
+                            let small = obj.size > 0 && obj.size <= INLINE_LTX_MAX_BYTES.min(left);
+                            left -= if small { obj.size } else { 0 };
+                            let etag = ETag::new(&obj.etag);
+                            // While somebody reads, they wait, and each look finds them again. The same file under the same name was a real one
+                            // when it was fetched, and stays it.
+                            let waits = here.remove(&obj.key).filter(|(.., known)| !obj.etag.is_empty() && known.as_ref() == Some(&etag));
+                            fetched.push(waits.map(|(hdr, pgnos, body, etag)| (hdr, pgnos, body.filter(|_| small), etag)));
+                            items.push((obj.key, small.then_some(obj.size), etag));
+                        }
+                        items.reverse();
+                        fetched.reverse();
                     }
                     None => has_gap = true,
                 }
-                if !items.is_empty() {
-                    let found = fetch_the_real_ones(&s3, &manifest_key, &items, &listed, &mut seen);
+                let (missing, listed): (Vec<_>, Vec<_>) =
+                    items.iter().zip(&fetched).filter(|(_, here)| here.is_none()).map(|((key, small, etag), _)| ((key.clone(), *small), *etag)).unzip();
+                if !missing.is_empty() {
+                    let found = fetch_the_real_ones(&s3, &manifest_key, &missing, &listed, &mut seen);
                     inner.lock().seen_snapshot = seen;
                     match found {
-                        Ok(Some(real)) => fetched = real,
+                        Ok(Some(real)) => {
+                            let mut real = real.into_iter();
+                            fetched.iter_mut().filter(|here| here.is_none()).for_each(|here| *here = real.next());
+                        }
                         Ok(None) => has_gap = true,
                         Err(_) => return Some(false),
                     }
@@ -13022,6 +13169,7 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
                     g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
                     return Some(true);
                 }
+                g.making_way.bucket_has_answered(Instant::now());
                 if g.shared_readers.is_empty() && g.writer_owner.is_none() {
                     g.pending_refresh = None;
                     let prev_tx = g.current_txid;
@@ -13047,7 +13195,7 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
             // Pre-fetch any `LTX_FLAG_CHUNK_COMMIT` manifests OFF-LOCK so we never block readers
             // and never skip applying chunked manifests (>16 MB txns, restores, or rekeys)!
             let mut frames = Vec::with_capacity(items.len());
-            for ((key, _), (hdr, pgnos, _, etag)) in items.into_iter().zip(fetched) {
+            for ((key, ..), (hdr, pgnos, body, etag)) in items.into_iter().zip(fetched.into_iter().flatten()) {
                 let etag = etag.unwrap_or_default();
                 if hdr.is_chunk_commit() {
                     let Ok(body) = read_file(s3.as_ref(), &key, 0, hdr.chunk_commit_len() - 1, Some(FileId::new(&hdr, etag))) else {
@@ -13064,7 +13212,7 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
                         manifest: Box::new(manifest),
                     });
                 } else {
-                    frames.push(FetchedRemoteFrame::Standard { key, hdr, pgnos, etag });
+                    frames.push(FetchedRemoteFrame::Standard { key, hdr, pgnos, etag, body });
                 }
             }
             let mut g = inner.lock();
@@ -13075,6 +13223,7 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
                 g.stash_pending_refresh(PendingRemoteRefresh::NeedsReload);
                 return Some(true);
             }
+            g.making_way.bucket_has_answered(Instant::now());
             // Drop any frames already superseded by a local commit that landed while this
             // background refresh was in flight, so we never stash a no-op pending refresh.
             let frames: Vec<FetchedRemoteFrame> = frames
@@ -15537,6 +15686,7 @@ impl DbInner {
             gone_pages: HashMap::new(),
             own_commit_loaded: false,
             pending_refresh: None,
+            making_way: MakingWay::default(),
             failed_commits: 0,
             publishing_commit: false,
             readers_drained: Arc::new(Condvar::new()),
@@ -16640,6 +16790,27 @@ struct S3MainFile {
     user: *const *mut ffi::sqlite3,
     /// This connection is in [`overtaken_connections`] because of this file.
     overtaken: Option<usize>,
+    /// SQLite's own way to wait for others, with its argument, and `busy_timeout` behind it. SQLite hands it over right
+    /// after it has opened the file.
+    busy_handler: Option<(unsafe extern "C" fn(*mut c_void) -> c_int, *mut c_void)>,
+}
+
+/// In Ruby, nobody may wait for others while SQLite has the connection. The busy handler lets other threads go on, and if
+/// one of them uses the same connection, it waits for that and keeps Ruby's global lock, which the handler needs to come
+/// back: the process stands still for good. A handler that lets nobody go on is no use, either.
+fn is_ruby() -> bool {
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::AtomicU8;
+        static RUBY: AtomicU8 = AtomicU8::new(0);
+        if RUBY.load(Ordering::Relaxed) == 0 {
+            let here = unsafe { !libc::dlsym(libc::RTLD_DEFAULT, c"rb_thread_wait_for".as_ptr()).is_null() };
+            RUBY.store(if here { 2 } else { 1 }, Ordering::Relaxed);
+        }
+        RUBY.load(Ordering::Relaxed) == 2
+    }
+    #[cfg(not(unix))]
+    false
 }
 
 /// These have a transaction open that others have overtaken: they have written into one of its databases since it began. Nothing of it may be
@@ -17590,6 +17761,22 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
         if prev == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
             let (bg_refresh_arc, snap_commits, snap_reset_gen, is_empty_db) = {
                 let mut g = wait_for_a_look(&state.inner, state.inner.lock());
+                // Not with `SQLITE_BUSY`: a connection without a `busy_timeout` would fail.
+                while !is_ruby() && g.makes_way_for_refresh() {
+                    // The connection's own way to wait, if it has one: its owner may want to give up.
+                    let waited = if let Some((wait, arg)) = f.busy_handler {
+                        drop(g);
+                        let waited = unsafe { wait(arg) } != 0;
+                        g = state.inner.lock();
+                        waited
+                    } else {
+                        false
+                    };
+                    if !waited {
+                        let drained = Arc::clone(&g.readers_drained);
+                        g = drained.wait_for(g, Duration::from_millis(10));
+                    }
+                }
                 // Reject new SHARED locks while another connection holds PENDING (draining
                 // existing readers before EXCLUSIVE) or is in its brief commit-publish window;
                 // allow non-blocking MVCC reads while a writer is inside a slow off-lock S3 PUT!
@@ -17646,8 +17833,9 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                         // until all readers unlock!
                         Some(Arc::clone(&state.inner))
                     } else {
+                        let ask = std::mem::take(&mut g.making_way.ask);
                         let due = g.last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_millis(g.refresh_interval_ms));
-                        if start_over || due && !g.starts_over() {
+                        if start_over || ask || due && !g.starts_over() {
                             g.last_refresh = Some(Instant::now());
                             Some(Arc::clone(&state.inner))
                         } else {
@@ -17793,6 +17981,16 @@ unsafe extern "C" fn main_file_control(
             && unsafe { &*f.state }.is_inherited()
         {
             return ffi::SQLITE_MISUSE;
+        }
+        if op == ffi::SQLITE_FCNTL_BUSYHANDLER && !p_arg.is_null() {
+            #[repr(C)]
+            struct Handler {
+                wait: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+                arg: *mut c_void,
+            }
+            let Handler { wait, arg } = unsafe { std::ptr::read(p_arg as *const Handler) };
+            f.busy_handler = wait.map(|wait| (wait, arg));
+            return ffi::SQLITE_OK;
         }
         if op == ffi::SQLITE_FCNTL_PDB && !p_arg.is_null() {
             f.user = p_arg.cast();
@@ -19375,6 +19573,7 @@ fn open_dynamic_uri_state(
         gone_pages: HashMap::new(),
         own_commit_loaded: false,
         pending_refresh: None,
+        making_way: MakingWay::default(),
         failed_commits: 0,
         publishing_commit: false,
         readers_drained: Arc::new(Condvar::new()),
@@ -19781,6 +19980,7 @@ unsafe extern "C" fn vfs_open(
                 f.exclusive = false;
                 f.sqlite = sqlite_for(vfs);
                 f.unclear = ptr::null_mut();
+                f.busy_handler = None;
                 f.synced_after_failure = false;
                 f.taken_for_rollback = false;
                 f.since_the_size = SinceTheSize::NotAsked;
@@ -19858,6 +20058,7 @@ unsafe extern "C" fn vfs_open(
                     f.exclusive = false;
                     f.sqlite = sqlite_for(vfs);
                     f.unclear = unclear.map_or(ptr::null_mut(), |name| Box::into_raw(Box::new(name)));
+                    f.busy_handler = None;
                     f.synced_after_failure = false;
                     f.taken_for_rollback = false;
                     f.since_the_size = SinceTheSize::NotAsked;
@@ -23363,6 +23564,96 @@ mod tests {
         }
     }
 
+    /// When a new reader would have waited in the first twelve seconds, asked every ms. `readers`: how many still read.
+    fn waits(urgent: bool, from: u64, readers: impl Fn(u64) -> usize) -> Vec<(u64, u64)> {
+        let (start, mut way, mut found) = (Instant::now(), MakingWay::default(), Vec::<(u64, u64)>::new());
+        way.waits(start, 1, urgent, || true);
+        for ms in from..12_000 {
+            if way.waits(start + Duration::from_millis(ms), readers(ms), urgent, || true) {
+                match found.last_mut() {
+                    Some((_, end)) if *end == ms => *end += 1,
+                    _ => found.push((ms, ms + 1)),
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn new_readers_wait_shortly_and_seldom() {
+        let some_leave = |ms: u64| 100_000 - ms as usize / 10;
+        let all = vec![(100, 150), (400, 600), (1_600, 1_850), (6_600, 6_850), (11_600, 11_850)];
+        assert_eq!(waits(false, 0, some_leave), all);
+        // Nobody comes to an end, so there is no use in it.
+        let in_vain = vec![(100, 150), (400, 450), (1_600, 1_650), (6_600, 6_650), (11_600, 11_650)];
+        assert_eq!(waits(false, 0, |_| 3), in_vain);
+        // One does after 30 ms, and another one when it is over: that doesn't start it again.
+        let one_leaves = |ms: u64| if ms < 1_630 { 3 } else if ms < 1_700 { 2 } else { 1 };
+        assert_eq!(waits(false, 1_000, one_leaves), [(1_600, 1_680), (6_600, 6_650), (11_600, 11_650)]);
+        // The first one comes late.
+        assert_eq!(waits(false, 1_700, |_| 3)[0], (1_700, 1_750));
+        let urgent = vec![(100, 300), (400, 1_200), (1_600, 2_600), (6_600, 7_600), (11_600, 12_000)];
+        assert_eq!(waits(true, 0, |_| 3), urgent);
+    }
+
+    /// The bucket can have gone away since the refresh has fetched its list of new pages.
+    #[test]
+    fn a_refresh_without_its_pages_needs_a_new_answer() {
+        let (start, mut way) = (Instant::now(), MakingWay::default());
+        let waits = |way: &mut MakingWay, ms: u64, urgent: bool, all: bool| way.waits(start + Duration::from_millis(ms), 3, urgent, || all);
+        way.answered = Some(start);
+        assert!(!waits(&mut way, 0, false, false) && !way.ask);
+        assert!(!waits(&mut way, 410, false, false) && std::mem::take(&mut way.ask), "the answer is from before");
+        assert!(waits(&mut way, 411, false, true) && waits(&mut way, 412, true, false) && !way.ask);
+        assert!(!waits(&mut way, 420, false, false) && !way.ask, "it asks once for each turn");
+        // An answer in time, and the turn has all of its 200 ms from there.
+        way.bucket_has_answered(start + Duration::from_millis(500));
+        assert!(waits(&mut way, 501, false, false) && !way.ask && !waits(&mut way, 701, false, false));
+        // The next turn is 1.2 s after the beginning of that one. This time the bucket needs 3 s for its answer.
+        assert!(!waits(&mut way, 1_699, false, false) && !way.ask);
+        assert!(!waits(&mut way, 1_701, false, false) && std::mem::take(&mut way.ask), "the next turn needs another answer");
+        assert!(!waits(&mut way, 4_000, false, false) && !way.ask);
+        way.bucket_has_answered(start + Duration::from_millis(4_700));
+        assert!(waits(&mut way, 4_701, false, false), "the answer came late, and the turn with it");
+        // An answer that nobody has waited for moves nothing.
+        way.bucket_has_answered(start + Duration::from_millis(6_000));
+        assert!(!waits(&mut way, 6_001, false, false) && !waits(&mut way, 9_699, false, false) && !way.ask);
+        assert!(!waits(&mut way, 9_701, false, false) && way.ask);
+    }
+
+    #[test]
+    fn new_readers_wait_only_if_that_can_help() {
+        let db = S3SqliteDb::open_with_store(Arc::new(MemStore::default()), S3VfsOptions::new("way")).unwrap();
+        // `after`: how many ms the refresh has been waiting.
+        let waits = |after: u64, change: fn(&mut DbInner)| {
+            let mut g = db.state.inner.lock();
+            let before = (g.fenced, g.writer_owner);
+            g.pending_refresh = Some(PendingRemoteRefresh::Frames(Vec::new()));
+            g.shared_readers = [1, 2].into();
+            g.making_way = MakingWay { since: Instant::now().checked_sub(Duration::from_millis(after)), ..Default::default() };
+            change(&mut g);
+            let waits = g.makes_way_for_refresh();
+            (g.fenced, g.writer_owner) = before;
+            (g.pending_refresh, g.staged_commit_pages) = (None, None);
+            g.staged_pages.clear();
+            g.flushing_pages.clear();
+            g.shared_readers.clear();
+            waits
+        };
+        assert!(waits(1_601, |_| ()));
+        assert!(!waits(1_601, |g| g.pending_refresh = None));
+        assert!(!waits(1_601, |g| g.shared_readers.clear()));
+        assert!(!waits(1_601, |g| g.writer_owner = Some(1)));
+        assert!(!waits(1_601, |g| g.staged_commit_pages = Some(1)));
+        assert!(!waits(1_601, |g| drop(g.flushing_pages.insert(1, Vec::new()))));
+        // Longer only if the pages are gone, and that needs the reload.
+        assert!(!waits(2_000, |_| ()));
+        assert!(!waits(2_000, |g| g.making_way.pages_are_gone = true));
+        assert!(!waits(2_000, |g| g.pending_refresh = Some(PendingRemoteRefresh::NeedsReload)));
+        assert!(!waits(2_000, |g| (g.fenced, g.pending_refresh) = (true, Some(PendingRemoteRefresh::NeedsReload)))); // a refused commit
+        assert!(waits(2_000, |g| (g.making_way.pages_are_gone, g.pending_refresh) = (true, Some(PendingRemoteRefresh::NeedsReload))));
+    }
+
     #[test]
     fn concurrent_background_refresh_never_tears_active_reader_across_compaction() {
         let store = Arc::new(MemStore::default());
@@ -25640,6 +25931,7 @@ mod tests {
                                     hdr,
                                     pgnos,
                                     etag: ETag::default(),
+                                    body: None,
                                 });
                             }
                         }
@@ -29061,5 +29353,37 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} of 32: {wrong:#?}", wrong.len());
+    }
+
+    /// Small commits that wait for the readers are kept whole. No matter how many there are: together, they are never more than 1 MB.
+    #[test]
+    fn what_waits_for_the_readers_never_needs_more_than_the_limit() {
+        let store = Arc::new(MemStore::default());
+        let open = |refresh| {
+            let mut opts = S3VfsOptions::new("waits");
+            (opts.auto_refresh_on_lock, opts.refresh_interval_ms, opts.sync_mode) = (refresh, 1, SyncMode::Strict);
+            S3SqliteDb::open_with_store(store.clone(), opts).unwrap()
+        };
+        let other = open(false);
+        other.conn().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, x)").unwrap();
+        let app = open(true);
+        let idle = app.open_pooled_conn().unwrap();
+        idle.execute_batch("BEGIN; SELECT count(*) FROM t").unwrap();
+        for commits in 1..=20 {
+            other.conn().execute_batch("INSERT INTO t (x) VALUES (randomblob(100000))").unwrap();
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                app.conn().query_row("SELECT count(*) FROM t", [], |_| Ok(())).unwrap();
+                let whole: Vec<usize> = app.state.inner.lock().waiting_commits().values().map(|(.., body, _)| body.as_ref().map_or(0, |b| b.len())).collect();
+                if whole.len() == commits {
+                    let sum: usize = whole.iter().sum();
+                    assert!(sum <= INLINE_LTX_TOTAL_BUDGET as usize, "{sum} bytes after {commits} commits");
+                    assert!(sum >= 100_000 * commits.min(9), "{sum} bytes after {commits} commits");
+                    break;
+                }
+                assert!(Instant::now() < end, "{} of {commits} commits wait", whole.len());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
     }
 }
