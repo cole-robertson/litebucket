@@ -2622,13 +2622,21 @@ impl DbInner {
         let before = LoadedIndex::take(self);
         let had_prior_state = before.current_txid > 0 || before.commit_pages > 0;
         let began = Instant::now();
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if self.load_index_retrying(had_prior_state)? {
                 self.stop_if_mixed()?;
             }
             Ok(())
         }));
         self.looked(began, matches!(res, Ok(Ok(()))));
+        if let Ok(Err(VfsError::Ltx(LtxError::Crypto(e)))) = &mut res {
+            let why = match &self.encryption_key {
+                None => KeyTrouble::NoKey,
+                Some(_) if e.contains("unencrypted") => KeyTrouble::NotEncrypted("a part of it"),
+                Some(_) => KeyTrouble::OwnKey,
+            };
+            say_that_it_is_the_key(self.s3.as_ref(), &self.prefix, why, e);
+        }
         if matches!(res, Ok(Ok(()))) {
             // Anything fetched before this reload is older than it.
             self.pending_refresh = None;
@@ -4817,6 +4825,83 @@ enum PageLookup {
     Err(VfsError),
 }
 
+enum KeyTrouble<'a> {
+    NoKey,
+    /// A key is set, and this file isn't encrypted.
+    NotEncrypted(&'a str),
+    /// A page of this file can't be decrypted.
+    Page(&'a str),
+    /// The database's own key in `manifest.json` can't.
+    OwnKey,
+}
+
+/// SQLite only says `disk I/O error` then, and people look for a broken disk. So stderr says once per database and process that it's the
+/// key, and `last_vfs_error` every time. Only if that is certain: the checksum of a file covers the encrypted bytes. If that is wrong, the
+/// file is damaged, and it may be the right key. The own key in `manifest.json` has no checksum, so there the line leaves it open.
+#[cold]
+fn say_that_it_is_the_key(s3: &dyn BlockingObjectStore, db: &str, why: KeyTrouble<'_>, error: &mut String) {
+    /// For each database: the last trouble with the line about it, and the files that were checked and are damaged.
+    type Said = HashMap<String, (Option<(&'static str, String)>, Vec<String>)>;
+    static SAID: PerProcess<Mutex<Said>> = PerProcess::new();
+    /// The check reads a whole file, and an app asks again and again.
+    const CHECKS: usize = 4;
+    const RIGHT_KEY: &str = "Set LITEBUCKET_ENCRYPTION_KEY to the key that it was made with, and tenant_key_id, if each customer has a key";
+    let db = db.trim_matches('/');
+    let what = match why {
+        KeyTrouble::NoKey => "no key",
+        KeyTrouble::NotEncrypted(_) => "not encrypted",
+        KeyTrouble::Page(_) => "another key",
+        KeyTrouble::OwnKey => "own key",
+    };
+    let mut said = SAID.get_or_init(Mutex::default).lock();
+    let (before, damaged) = said.entry(db.to_string()).or_default();
+    // One file that is whole and has another key is enough for all others.
+    if let KeyTrouble::Page(file) = why
+        && before.as_ref().is_none_or(|(then, _)| *then != what)
+    {
+        if damaged.len() >= CHECKS || damaged.iter().any(|name| name == file) {
+            return;
+        }
+        damaged.push(file.to_string());
+        drop(said);
+        if !s3.get_object(file).is_ok_and(|file| verify_full_ltx(&file.body).is_ok()) {
+            return;
+        }
+        said = SAID.get_or_init(Mutex::default).lock();
+        said.entry(db.to_string()).or_default().1.retain(|name| name != file);
+    }
+    let before = &mut said.entry(db.to_string()).or_default().0;
+    let first = before.is_none();
+    let line = match before {
+        Some((then, line)) if *then == what => line.clone(),
+        _ => {
+            let why = match why {
+                KeyTrouble::NoKey => format!("it is encrypted, and no key is set here. {RIGHT_KEY}"),
+                KeyTrouble::NotEncrypted(file) => format!(
+                    "a key is set here, and {file} isn't encrypted. Either this database was made without LITEBUCKET_ENCRYPTION_KEY, or \
+                     somebody has written to it without that"
+                ),
+                KeyTrouble::Page(file) => format!(
+                    "{file} is encrypted with another key than the one that is set here, and it isn't damaged. {RIGHT_KEY}. While the key \
+                     is being changed, every process needs both, the second one as LITEBUCKET_PREVIOUS_ENCRYPTION_KEY"
+                ),
+                KeyTrouble::OwnKey => {
+                    format!("the key that is set here doesn't open this database's own key, or its manifest.json is damaged. {RIGHT_KEY}")
+                }
+            };
+            let line = format!("'{db}' can't be read: {why}.");
+            *before = Some((what, line.clone()));
+            line
+        }
+    };
+    drop(said);
+    if first {
+        let line = format!("{line} SQLite only says \"disk I/O error\" or \"unable to open database file\" about this.");
+        say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+    }
+    *error = format!("{line} ({error})");
+}
+
 fn decode_cold_page_batch(
     plan: &ColdPageFetchPlan,
     bytes: &[u8],
@@ -4830,15 +4915,24 @@ fn decode_cold_page_batch(
         } else {
             &[]
         };
-        let page = decode_stored_page(
+        let mut page = decode_stored_page(
             raw_slice,
             plan.page_size,
             &plan.loc,
             b_pgno,
             plan.encryption_key.as_ref(),
             plan.allow_plaintext_read,
-        )?;
-        out.push((b_pgno, b_start, page));
+        );
+        if let Err(VfsError::Ltx(LtxError::Crypto(e))) = &mut page {
+            let file: &str = &plan.loc.key;
+            let why = match &plan.encryption_key {
+                _ if !plan.loc.encrypted => KeyTrouble::NotEncrypted(file),
+                None => KeyTrouble::NoKey,
+                Some(_) => KeyTrouble::Page(file),
+            };
+            say_that_it_is_the_key(plan.s3.as_ref(), crate::ops::database_of(file).unwrap_or(file), why, e);
+        }
+        out.push((b_pgno, b_start, page?));
     }
     if let Some(ref l2) = plan.disk_cache {
         l2.lock().insert_batch_with_key(
