@@ -4,6 +4,8 @@
 //! one `BEGIN IMMEDIATE` stopped a whole web server for four minutes. Now the first one waits for 3 seconds, and then this list knows. As long as
 //! a bucket is in it, writes say `database is locked` at once. The app's own `timeout` does the waiting, and there the others get their turn.
 //!
+//! After ten seconds, nobody waits any more. Three orders that wait are all the threads that Puma has by default, and then nobody gets a page.
+//!
 //! S3 can also slow down the requests for one database and serve all others. So whoever is told to wait because of another one is the next to be
 //! asked for. With a good answer, only those have to wait on that got none themselves.
 
@@ -15,7 +17,7 @@ use litebucket_cas::fork::PerProcess;
 use litebucket_cas::{BlockingObjectStore, S3Error, with_patience};
 
 use crate::sync::Mutex;
-use crate::vfs::{DbInner, say_what_waits};
+use crate::vfs::{DbInner, say_on_stderr, say_what_waits};
 
 /// Between two questions whether it answers again.
 const PAUSE: Duration = Duration::from_millis(250);
@@ -23,9 +25,12 @@ const PAUSE: Duration = Duration::from_millis(250);
 /// Then stderr says which commits aren't saved yet. Before anybody loses patience: Docker kills after 10 s.
 pub(crate) const SAYS_SO_AFTER: Duration = Duration::from_secs(5);
 
+/// After that, a write fails at once instead of waiting for its `timeout`. By then, batched commits don't say OK from memory any more, either.
+const NOBODY_WAITS_AFTER: Duration = Duration::from_secs(10);
+
 struct Away {
-    /// As far as we know, nobody gets an answer, since then.
-    for_all: Option<Instant>,
+    /// As far as we know, nobody gets an answer. Since when, and whether stderr has said that nobody waits any more.
+    for_all: Option<(Instant, bool)>,
     /// These wanted to write. The first one is asked for next. Never empty for long: without anybody, the thread ends.
     waiting: VecDeque<Waits>,
 }
@@ -37,17 +42,18 @@ struct Waits {
     since: Instant,
     /// It has asked for itself, and got no answer. The others only wait because of these.
     refused: bool,
+    said: bool,
 }
 
 impl Away {
     fn since(&self, key: &str) -> Option<Instant> {
-        self.waiting.iter().find(|w| w.key == key).map(|w| w.since).or(self.for_all)
+        self.waiting.iter().find(|w| w.key == key).map(|w| w.since).or(self.for_all.map(|(since, _)| since))
     }
 
     fn next_is(&mut self, key: &str, db: &Arc<Mutex<DbInner>>, since: Instant, refused: bool) {
         match self.waiting.iter_mut().find(|w| w.key == key) {
             Some(this) => this.refused |= refused,
-            None => self.waiting.push_front(Waits { key: key.into(), db: Arc::downgrade(db), since, refused }),
+            None => self.waiting.push_front(Waits { key: key.into(), db: Arc::downgrade(db), since, refused, said: false }),
         }
     }
 }
@@ -73,6 +79,11 @@ pub(crate) fn for_how_long(s3: &dyn BlockingObjectStore, key: &str) -> Option<Du
     if buckets.is_empty() { None } else { buckets.get(&s3.bucket_scope()?)?.since(key).map(|since| since.elapsed()) }
 }
 
+/// For how long, if waiting is of no use any more. `timeout`: what the app wants to wait, if we know it. Whoever wants to wait for longer may.
+pub(crate) fn nobody_waits(s3: &dyn BlockingObjectStore, key: &str, timeout: Duration) -> Option<Duration> {
+    for_how_long(s3, key).filter(|away| *away >= NOBODY_WAITS_AFTER.max(timeout))
+}
+
 /// Nobody has answered the question for `key` within `patience`. One thread for all databases asks on until somebody does, or until those that
 /// wait are closed.
 pub(crate) fn begins(s3: Arc<dyn BlockingObjectStore>, key: &str, patience: Duration, db: &Arc<Mutex<DbInner>>) {
@@ -82,7 +93,7 @@ pub(crate) fn begins(s3: Arc<dyn BlockingObjectStore>, key: &str, patience: Dura
         let is_known = buckets.contains_key(&bucket);
         let away = buckets.entry(bucket.clone()).or_insert_with(|| Away { for_all: None, waiting: VecDeque::new() });
         // Until somebody else gets an answer.
-        away.for_all.get_or_insert(now);
+        away.for_all.get_or_insert((now, false));
         away.next_is(key, db, now, true);
         is_known
     };
@@ -111,12 +122,35 @@ fn asks_for_the_next(bucket: &str, s3: &dyn BlockingObjectStore, patience: Durat
     {
         let mut buckets = buckets().lock();
         let Some(away) = buckets.get_mut(bucket) else { return false };
-        let Some(this) = away.waiting.iter().position(|w| w.key == key).and_then(|at| away.waiting.remove(at)) else { return true };
+        let Some(mut this) = away.waiting.iter().position(|w| w.key == key).and_then(|at| away.waiting.remove(at)) else { return true };
+        let (name, db) = (bucket.rsplit('|').next().unwrap_or(bucket), key.trim_end_matches("/write_lock.json"));
+        // It doesn't wait for a full stderr. Then it says so in a moment.
+        let say = |line: String| say_on_stderr(&line, Instant::now());
         if answers {
-            if away.for_all.take().is_some() {
+            let for_all = away.for_all.take();
+            if let Some((since, _)) = for_all {
                 away.waiting.retain(|w| w.refused);
+                // These few are asked for right away. Until then, their `timeout` helps again.
+                away.waiting.iter_mut().filter(|w| w.since >= since).for_each(|w| w.since = Instant::now());
+            }
+            if for_all.is_some_and(|(_, said)| said) {
+                say(format!("the bucket \"{name}\" answers again"));
+            } else if this.said {
+                say(format!("{db}: the bucket answers again"));
             }
         } else if is_open {
+            let fails = "Until it does, writes fail at once with \"database table is locked\"";
+            match &mut away.for_all {
+                Some((since, said)) if !*said && since.elapsed() >= NOBODY_WAITS_AFTER => {
+                    let seconds = since.elapsed().as_secs();
+                    *said = say(format!("the bucket \"{name}\" hasn't answered for {seconds} s, or only with errors. {fails}"));
+                }
+                None if !this.said && this.since.elapsed() >= NOBODY_WAITS_AFTER => {
+                    let seconds = this.since.elapsed().as_secs();
+                    this.said = say(format!("{db}: the bucket hasn't answered for {seconds} s, or only with errors, but others get answers. {fails}"));
+                }
+                _ => {}
+            }
             away.waiting.push_back(this);
         }
     }
