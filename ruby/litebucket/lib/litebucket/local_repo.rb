@@ -278,7 +278,7 @@ module LiteBucket
       )
     end
 
-    def revert_revisions(from_rev_id:, to_rev_id:, target: "main", granularity: "column", on_conflict: "fail", validate_sql: nil, dry_run: false)
+    def revert_revisions(from_rev_id:, to_rev_id:, target: "main", granularity: "column", on_conflict: "fail", conflict_overrides: nil, validate_sql: nil, dry_run: false)
       req = {
         op: "revert_revisions",
         db_path: @db_path,
@@ -289,6 +289,7 @@ module LiteBucket
         on_conflict: on_conflict,
         dry_run: dry_run
       }
+      req[:conflict_overrides] = conflict_overrides if conflict_overrides
       req[:validate_sql] = validate_sql if validate_sql
       LiteBucket.local_op(req)
     end

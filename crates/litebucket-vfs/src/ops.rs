@@ -21,7 +21,7 @@ pub use crate::logical::{
 };
 use crate::logical::{
     DirtyScopeHint, apply_merge_plan_atomic, compute_dirty_scope_from_modified_pages,
-    diff_connections_scoped, merge_dirty_scopes, plan_three_way_merge,
+    NOT_IN_A_COPY, diff_connections_scoped, merge_dirty_scopes, plan_three_way_merge,
 };
 use crate::ltx::{
     LTX_FLAG_INCREMENTAL, LTX_HEADER_SIZE, LtxHeader, decode_chunk_commit_payload, encode_chunk_commit_ltx,
@@ -4069,7 +4069,11 @@ pub fn merge_branch_with_store_opts(
     }
 
     let target_conn_ro = target_ro_db.as_ref().unwrap_or(&base_db).conn();
-    let plan = plan_three_way_merge(base_db.conn(), target_conn_ro, branch_db.conn(), &plan_opts)?;
+    let mut plan = plan_three_way_merge(base_db.conn(), target_conn_ro, branch_db.conn(), &plan_opts)?;
+    // The bucket has the target's older commits, and `checkpoint` is for local databases.
+    for detail in plan.conflicts.iter_mut().filter_map(|c| c.detail.as_mut()) {
+        *detail = detail.replace(NOT_IN_A_COPY, "");
+    }
     ensure_same_life(store.as_ref(), &branch_ps, branch_manifest_opt.as_ref())?;
     let tables_created = plan.tables_created_names();
     let policy_str = merge_opts.policy.as_str().to_string();

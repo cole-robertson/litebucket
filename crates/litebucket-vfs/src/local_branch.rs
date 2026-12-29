@@ -32,10 +32,10 @@ use crate::logical::{
     LogicalMergeOptions, LogicalMergePlan, MergeConflict, MergeRowOp, PageMerkleIndex,
     PageMerkleStats, SqliteSandboxMode, SqliteTableAccessPolicy, TableDiffEntry, TableRowDiff,
     apply_merge_plan_body_and_validate,
-    build_logical_changeset, check_virtual_table_changes, compute_dirty_scope_from_modified_pages, refuse_schema_changes, schema_left,
+    NO_SIDE, build_logical_changeset, check_virtual_table_changes, compute_dirty_scope_from_modified_pages, refuse_schema_changes, schema_left,
     diff_connections_scoped, diff_open_sqlite_files, install_query_budget,
     install_sqlite_authorizer, install_sqlite_authorizer_with_policy, invert_logical_changeset,
-    merge_dirty_scopes, only_write_the_plan, plan_changeset_against_target, plan_three_way_merge,
+    merge_dirty_scopes, only_write_the_plan, plan_changeset_since, plan_three_way_merge,
     plan_three_way_merge_inner, quote_sql_ident, read_full_or_eof, read_sqlite_file_page, read_sqlite_header,
     widen_non_rowid_pk_scopes,
 };
@@ -4211,8 +4211,18 @@ impl LocalBranchRepo {
             crate::vfs::say_on_stderr(&line, std::time::Instant::now() + Duration::from_secs(1));
         }
 
+        let plan_it = |target: &Connection| {
+            let mut plan = plan_changeset_since(target, Some(&c_to), &inv, opts)?;
+            let db = crate::ops::in_quotes(&self.main_path.display().to_string());
+            for conflict in &mut plan.conflicts {
+                let another_table = conflict.kind == "schema_conflict" && !inv.tables_to_drop.contains(&conflict.table);
+                let Some(detail) = conflict.detail.as_mut().filter(|detail| another_table || detail.ends_with(NO_SIDE)) else { continue };
+                detail.push_str(&format!(". Nothing was changed. This shows what the rows had before, so that you can write it back yourself: litebucket diff {db} --from {from_rev_id} --to {to_rev_id} --rows"));
+            }
+            Ok::<_, VfsError>(plan)
+        };
         if opts.dry_run {
-            let plan = plan_changeset_against_target(&target_conn, &inv, opts)?;
+            let plan = plan_it(&target_conn)?;
             let mode = if plan.has_schema_conflict || plan.has_unresolved_conflict {
                 "conflict"
             } else {
@@ -4246,7 +4256,7 @@ impl LocalBranchRepo {
             .unwrap_or(0);
         only_write_the_plan(&target_conn)?;
         target_conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let plan = match plan_changeset_against_target(&target_conn, &inv, opts) {
+        let plan = match plan_it(&target_conn) {
             Ok(p) => p,
             Err(e) => {
                 let _ = target_conn.execute_batch("ROLLBACK;");

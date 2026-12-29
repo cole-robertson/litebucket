@@ -870,7 +870,7 @@ export class LocalBranchRepo {
   revertRevisions(
     fromRevId,
     toRevId,
-    { target = 'main', granularity = 'column', onConflict = 'fail', validateSql = null, dryRun = false } = {}
+    { target = 'main', granularity = 'column', onConflict = 'fail', conflictOverrides = null, validateSql = null, dryRun = false } = {}
   ) {
     return localOp({
       op: 'revert_revisions',
@@ -880,6 +880,7 @@ export class LocalBranchRepo {
       target,
       granularity,
       on_conflict: onConflict,
+      conflict_overrides: conflictOverrides,
       validate_sql: validateSql,
       dry_run: dryRun,
     });

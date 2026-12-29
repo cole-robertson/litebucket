@@ -75,6 +75,10 @@ test('every changing local operation runs once', (t) => {
   update(repo, 'main', 'unwanted');
   const newer = repo.checkpoint('main', { label: 'new' });
   update(repo, 'main', 'even later');
+  const look = (options) => repo.revertRevisions(older.rev_id, newer.rev_id, { ...options, dryRun: true }).conflicts;
+  const key = look()[0].conflict_key;
+  const decided = look({ conflictOverrides: { [key]: 'theirs' } }).filter((c) => c.resolution !== 'unresolved');
+  assert.deepEqual(decided.map((c) => c.conflict_key), [key]);
   const reverted = runsOnce(repo, 'revert', () =>
     repo.revertRevisions(older.rev_id, newer.rev_id, { onConflict: 'theirs' })
   );

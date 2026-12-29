@@ -1176,6 +1176,7 @@ class LocalBranchRepo:
         target: str = "main",
         granularity: str = "column",
         on_conflict: str = "fail",
+        conflict_overrides: Mapping[str, str] | None = None,
         validate_sql: list[str] | tuple[str, ...] | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
@@ -1189,6 +1190,8 @@ class LocalBranchRepo:
             "on_conflict": on_conflict,
             "dry_run": bool(dry_run),
         }
+        if conflict_overrides:
+            payload["conflict_overrides"] = dict(conflict_overrides)
         if validate_sql:
             payload["validate_sql"] = list(validate_sql)
         return local_op(payload)

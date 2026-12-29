@@ -89,6 +89,12 @@ class JsonOnceTest(unittest.TestCase):
         update(repo, "main", "unwanted")
         new = repo.checkpoint(label="new")
         update(repo, "main", "even later")
+        def look(**options):
+            return repo.revert_revisions(old["rev_id"], new["rev_id"], dry_run=True, **options)["conflicts"]
+
+        key = look()[0]["conflict_key"]
+        decided = [c["conflict_key"] for c in look(conflict_overrides={key: "theirs"}) if c["resolution"] != "unresolved"]
+        self.assertEqual(decided, [key])
         reverted = self.runs_once(
             repo, "revert", lambda: repo.revert_revisions(old["rev_id"], new["rev_id"], on_conflict="theirs")
         )
