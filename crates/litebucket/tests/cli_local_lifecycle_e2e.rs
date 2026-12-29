@@ -718,10 +718,13 @@ fn a_change_that_went_live_before_a_kill_is_never_done_twice() {
             let writing = || std::fs::read_dir(&copies).unwrap().any(|f| f.unwrap().file_name().to_str().unwrap().starts_with(".wip-"));
 
             let mut child = Command::new(env!("CARGO_BIN_EXE_litebucket")).args(way(first)).stdout(std::process::Stdio::null()).spawn().unwrap();
-            // `pr merge` also copies the branch before that, in another folder.
-            while !writing() && child.try_wait().unwrap().is_none() {
+            // The copy of the database comes after the change is live. `pr merge` also makes one of the branch before that, so the file alone says nothing.
+            let looks = Connection::open(&db).unwrap();
+            let live = || looks.query_row("SELECT count(*) FROM _litebucket_applied_changesets", [], |r| r.get::<_, i64>(0)).is_ok_and(|n| n > 0);
+            while !(live() && writing()) && child.try_wait().unwrap().is_none() {
                 std::thread::sleep(std::time::Duration::from_micros(200));
             }
+            drop(looks);
             // While it's still running, the change is live, too.
             let meanwhile = run(&["changeset", "inspect", db_s, "--id", id]);
             assert_eq!(meanwhile["status"], "applied", "{first}: {meanwhile}");
