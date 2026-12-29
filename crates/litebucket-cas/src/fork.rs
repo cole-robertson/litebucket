@@ -241,30 +241,37 @@ mod tests {
     }
 
     /// A process that can't fork any more would be worse than a child that hangs.
+    ///
+    /// In a process of its own: its child lives for five seconds. Here, it would keep every connection open that another test has just then.
     #[test]
     fn a_fork_doesnt_wait_forever_for_a_start_that_is_stuck() {
-        // In a process of its own: here, the other tests fork at the same time.
+        if std::env::var_os("LB_FORKS_ALONE").is_none() {
+            let mut alone = std::process::Command::new(std::env::current_exe().unwrap());
+            alone.args(["--exact", "fork::tests::a_fork_doesnt_wait_forever_for_a_start_that_is_stuck", "--nocapture"]).env("LB_FORKS_ALONE", "1");
+            let out = alone.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("IT FORKED"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        static STUCK: Once = Once::new();
+        static HAS_BEGUN: AtomicBool = AtomicBool::new(false);
+        std::thread::spawn(|| {
+            call_once(&STUCK, || {
+                HAS_BEGUN.store(true, Ordering::Release);
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            });
+        });
+        while !HAS_BEGUN.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let since = std::time::Instant::now();
         assert!(passes_in_child(|| {
-            static STUCK: Once = Once::new();
-            static HAS_BEGUN: AtomicBool = AtomicBool::new(false);
-            std::thread::spawn(|| {
-                call_once(&STUCK, || {
-                    HAS_BEGUN.store(true, Ordering::Release);
-                    std::thread::sleep(std::time::Duration::from_secs(3600));
-                });
-            });
-            // On a Mac, a thread that has forked can't wait for another one with a channel.
-            while !HAS_BEGUN.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            let since = std::time::Instant::now();
-            let works = passes_in_child(|| {
-                static ANOTHER: Once = Once::new();
-                call_once(&ANOTHER, || ());
-                ANOTHER.is_completed()
-            });
-            works && (4..60).contains(&since.elapsed().as_secs())
+            static ANOTHER: Once = Once::new();
+            call_once(&ANOTHER, || ());
+            ANOTHER.is_completed()
         }));
+        assert!((4..60).contains(&since.elapsed().as_secs()), "{:?}", since.elapsed());
+        println!("IT FORKED");
     }
 
     #[test]
