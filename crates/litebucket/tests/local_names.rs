@@ -436,6 +436,8 @@ fn app() {
             let attached = std::thread::spawn(move || {
                 while std::time::Instant::now() < end {
                     let _ = Connection::open(":memory:").unwrap().execute_batch("ATTACH 'queue.db' AS x");
+                    // Both need the same locks. Without a pause, this thread gets them again and again, and on a busy machine the other one opened its database only 4 times in 6 s.
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             });
             // SQLite itself can empty the list of tables that both threads share: an ordinary opening sets it up under SQLite's lock, ATTACH
