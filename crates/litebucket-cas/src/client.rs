@@ -4975,6 +4975,18 @@ mod tests {
         assert!(Uploader::wait_after(6) <= 4);
     }
 
+    /// At Amazon, the address begins with https, so only the first answer says that it's HTTP/1.1.
+    #[test]
+    fn after_an_answer_with_http_1_an_upload_goes_its_own_way() {
+        let (client, _) = client_of(28_000, |_, _, sock, len| {
+            take(sock, len, 1024, 0);
+            say_ok(sock);
+        });
+        client.http_1.store(false, Ordering::Relaxed); // as with https
+        client.get_object("k").unwrap();
+        assert!(client.http_1.load(Ordering::Relaxed));
+    }
+
     /// There, an upload that's given up ends, and the next request only gets through after all that was on its way already.
     #[test]
     fn with_http_2_an_upload_takes_the_connection_of_all_others() {
