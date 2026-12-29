@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use litebucket_cas::settings::yes_or_no;
 use litebucket_cas::{BlockingS3Client, FencedLease, LeaseSnapshot, LeaseState, S3Client, S3Config, S3Error};
+use litebucket_vfs::wal_replicator::{HAD_NO_TURN, MakesWay};
 use litebucket_vfs::{
     EncryptionKey, GivenFiles, LocalBranchRepo, LogicalMergeOptions, MergeConflictPolicy, MergeGranularity,
     PushIntegrityCheck, PushOptions, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb,
@@ -3488,9 +3489,10 @@ async fn open_port(port: tokio::net::TcpSocket, app: Option<&mut Child>) -> std:
 /// uploaded is left. So from the fifth second on, this uploads without a pause. Not before: most apps have ended by then, and if the bucket is
 /// silent for a moment, an upload that hangs holds up the last one, after the app. None begins that would make that one come too late.
 /// Whoever is still alive after 10 s has more time, and it goes on.
+/// Once the app has ended, only the last upload counts. One that is still under way then makes way for it if it takes much longer than usual.
 async fn uploads_until(
     all_have_ended: impl Future<Output = ()>,
-    pass: &(impl Fn(bool) -> Result<bool, VfsError> + Clone + Send + 'static),
+    pass: &(impl Fn(bool, Option<&MakesWay>) -> Result<bool, VfsError> + Clone + Send + 'static),
     pass_ms: &std::sync::atomic::AtomicU64,
     asked: Instant,
 ) {
@@ -3506,9 +3508,20 @@ async fn uploads_until(
         if asked.elapsed() < DOCKER_WAITS && asked.elapsed() + two > DOCKER_WAITS {
             continue;
         }
-        let pass = pass.clone();
+        let (pass, makes_way) = (pass.clone(), MakesWay::default());
         // What goes wrong is on stderr, and the last pass comes after this.
-        let _ = tokio::task::spawn_blocking(move || pass(false)).await;
+        let mut under_way = tokio::task::spawn_blocking({
+            let makes_way = makes_way.clone();
+            move || pass(false, Some(&makes_way))
+        });
+        tokio::select! {
+            _ = &mut under_way => {}
+            _ = &mut all_have_ended => {
+                makes_way.now(Duration::from_secs(2));
+                let _ = under_way.await;
+                return;
+            }
+        }
     }
 }
 
@@ -3978,10 +3991,10 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
     let run_pool_pass = {
         let (pool, status, refusals) = (Arc::clone(&pool), Arc::clone(&status), Arc::new(std::sync::Mutex::new(Refusals::default())));
         let (pass_ms, all_uploaded) = (Arc::clone(&pass_ms), Arc::clone(&all_uploaded));
-        move |emit_noop: bool| -> Result<bool, VfsError> {
+        move |emit_noop: bool, makes_way: Option<&MakesWay>| -> Result<bool, VfsError> {
             let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
             let began = Instant::now();
-            let outcomes = guard.sync_pass();
+            let outcomes = guard.sync_pass_that(makes_way);
             pass_ms.store(began.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
             *status.lock().unwrap_or_else(|e| e.into_inner()) = guard.status();
             let mut single_fenced = false;
@@ -4014,7 +4027,9 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
                     Err((pfx, e)) => {
                         had_error = true;
                         let why = e.to_string();
-                        if !Refusals::is_one(&why) {
+                        if why.contains(HAD_NO_TURN) {
+                            // The last pass is next, and all of them have their turn there.
+                        } else if !Refusals::is_one(&why) {
                             warn!(prefix = %pfx, error = %e, "WAL replication pass failed; will retry");
                         } else if refusals.lock().unwrap_or_else(|e| e.into_inner()).is_due(&pfx, &why, Instant::now()) {
                             error!(prefix = %pfx, error = %e, "WAL replication pass failed; will retry");
@@ -4056,7 +4071,7 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
     if once {
         let pass = run_pool_pass.clone();
         let all_ok = tokio::task::spawn_blocking(move || {
-            let all_ok = pass(single_explicit_mode);
+            let all_ok = pass(single_explicit_mode, None);
             litebucket_vfs::wait_for_comparisons(Duration::from_secs(5));
             all_ok
         })
@@ -4070,7 +4085,7 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
     }
     {
         let pass = run_pool_pass.clone();
-        if let Err(VfsError::Fenced) = tokio::task::spawn_blocking(move || pass(false)).await? {
+        if let Err(VfsError::Fenced) = tokio::task::spawn_blocking(move || pass(false, None)).await? {
             return Ok(1);
         }
     }
@@ -4134,7 +4149,7 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
                 };
                 for attempt in 0..3 {
                     let final_pass = run_pool_pass.clone();
-                    match tokio::task::spawn_blocking(move || final_pass(false)).await {
+                    match tokio::task::spawn_blocking(move || final_pass(false, None)).await {
                         Ok(Ok(true)) => {
                             if given.missing(with_backup()).is_empty() {
                                 info!("final WAL drain to S3/R2 completed cleanly");
@@ -4173,7 +4188,7 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
                 }
                 for attempt in 0..3 {
                     let final_pass = run_pool_pass.clone();
-                    match tokio::task::spawn_blocking(move || final_pass(false)).await {
+                    match tokio::task::spawn_blocking(move || final_pass(false, None)).await {
                         Ok(Ok(true)) => break,
                         Ok(Ok(false)) if attempt < 2 => {
                             tokio::time::sleep(Duration::from_millis(250 * (attempt + 1))).await;
@@ -4193,7 +4208,7 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
             }
             _ = ticker.tick() => {
                 let pass = run_pool_pass.clone();
-                match tokio::task::spawn_blocking(move || pass(false)).await? {
+                match tokio::task::spawn_blocking(move || pass(false, None)).await? {
                     Ok(_) => given.look(with_backup()),
                     Err(VfsError::Fenced) => {
                         error!("SPLIT-BRAIN FENCED (412 Precondition Failed); terminating supervised process");
@@ -4618,7 +4633,7 @@ mod tests {
             tokio::spawn(async move {
                 let (done, began) = (Arc::new(std::sync::atomic::AtomicU64::new(0)), Instant::now());
                 let count = Arc::clone(&done);
-                let pass = move |_: bool| {
+                let pass = move |_: bool, _: Option<&MakesWay>| {
                     std::thread::sleep(Duration::from_secs(takes));
                     count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Ok(true)
@@ -4633,6 +4648,25 @@ mod tests {
         for case in all {
             case.await.unwrap();
         }
+    }
+
+    /// Whoever kills the app after 25 s has to do that also while an upload hangs. And once the app has ended, that one is asked to make way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_that_hangs_never_holds_up_the_end_of_the_app() {
+        let (began, ended) = (Instant::now(), std::sync::OnceLock::new());
+        let pass = |_: bool, makes_way: Option<&MakesWay>| {
+            let waits_until = Instant::now() + Duration::from_secs(20);
+            while !makes_way.unwrap().is_asked() && Instant::now() < waits_until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(false)
+        };
+        let app = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _ = ended.set(began.elapsed());
+        };
+        uploads_until(app, &pass, &Default::default(), began - Duration::from_secs(5)).await;
+        assert!(*ended.get().unwrap() < Duration::from_secs(3) && began.elapsed() < Duration::from_secs(4), "{ended:?}, {:?}", began.elapsed());
     }
 
     #[tokio::test]

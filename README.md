@@ -477,6 +477,11 @@ At a stop, `litebucket run` and `litebucket replicate` let your app end, and upl
 - **An image that stops with another signal.** `php:apache` does that with `SIGWINCH`, and `litebucket` doesn't hear it. Put `STOPSIGNAL SIGTERM` into your Dockerfile, or `stop_signal: SIGTERM` into `compose.yaml`. **That has a price:** at `SIGTERM`, Apache cuts off the requests that are under way. Without that line, they're cut off as well, only 10 seconds later, when Docker kills everything.
 - **The images of `php-fpm` and nginx stop with `SIGQUIT`,** and your app gets that one from `litebucket`, too. nginx finishes its requests then. `php-fpm` only does if you set `process_control_timeout`, for example to `8s`: by default it's 0, and they're cut off. **Up to v0.8.3, `litebucket` doesn't hear `SIGQUIT`,** so these images need the line from above as well.
 
+**Give it 30 seconds to stop, not Docker's 10,** if your app needs more than 5 seconds to end behind `litebucket replicate -- ./your-app`. It uploads while your app ends, and once more after that, and Docker kills everything after 10 seconds. If the bucket becomes slow only at the stop, with 2 to 4 seconds for each request, and your app needs 6 to 8 seconds to end, the newest rows are only on the server's disk then: 49 to 149 of them in our tests, and none with 30 seconds. A bucket that has always been that slow isn't affected.
+
+- **Docker:** `--stop-timeout 30`, and `stop_grace_period: 30s` in `compose.yaml`.
+- **Kamal:** `stop-timeout: 30` under `options:` for the `web` role in `config/deploy.yml`, or `stop_timeout: 30` from Kamal 2.12 on. Without it, everything behind the proxy has 10 seconds. The other roles have `drain_timeout`, which is 30.
+
 ### Is the database there?
 
 **Opening a database that isn't in the bucket doesn't fail: you get a new, empty one, and the app writes on in it.** That's right for a new customer. For one that you already have, it hides a wrong name, a wrong prefix or deleted files. `mode=rw` and `mode=ro` don't change that, unlike with a file. So if each customer has a database of their own, ask before you open it:

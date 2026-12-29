@@ -1172,9 +1172,16 @@ impl Drop for Looking {
     }
 }
 
+/// A larger commit goes on until it's through: on a slow line, that takes long, and it's no silence.
+const MAKES_WAY_UP_TO: usize = 64 * 1024;
+
 /// Hardened incremental SQLite WAL-frame replicator shipping native LiteBucket `LTX1` frames to S3/R2.
 pub struct WalReplicator {
     store: Arc<dyn BlockingObjectStore>,
+    /// Only for this turn.
+    makes_way: Option<MakesWay>,
+    /// How long the last small upload took. Before the first one: the look for the backup at the start.
+    small_took: std::time::Duration,
     /// As we were given it. It may be a link.
     given_path: PathBuf,
     /// What [`real_path`] says about it, looked up once per pass, so that one pass never mixes two files.
@@ -1416,6 +1423,8 @@ impl WalReplicator {
         let given_path = db_path.into();
         Self {
             store,
+            makes_way: None,
+            small_took: std::time::Duration::ZERO,
             db_path: real_path(&given_path),
             given_path,
             prefix: crate::ops::real_prefix(&prefix.into()),
@@ -1786,7 +1795,8 @@ impl WalReplicator {
     /// minute, nobody can read it.
     fn is_ours(&mut self, own: Option<OwnCommit>) -> Result<bool, VfsError> {
         let Some(own) = own else { return Ok(true) };
-        let found = own.look(self.store.as_ref(), &prefix_slash(&self.prefix));
+        let ps = prefix_slash(&self.prefix);
+        let found = self.asks(move |store| own.look(store, &ps));
         if found.as_ref().is_err_and(|e| !nobody_can_read(e))
             && self.no_answer.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(60)
         {
@@ -2406,10 +2416,27 @@ impl WalReplicator {
         Ok(header)
     }
 
+    /// A small request. Within a pass that makes way, nobody waits for it any more once the last one is due.
+    fn asks<T: Send + 'static, E: From<S3Error> + Send + 'static>(&self, ask: impl FnOnce(&dyn BlockingObjectStore) -> Result<T, E> + Send + 'static) -> Result<T, E> {
+        match &self.makes_way {
+            Some(makes_way) => makes_way.ask(&self.store, 4 * self.small_took, ask),
+            None => ask(self.store.as_ref()),
+        }
+    }
+
     /// Uploads a commit. If its time runs out, the next pass sends it again, and this one goes on beside it.
     fn upload_commit(&mut self, key: &str, ltx: Vec<u8>) -> Result<String, S3Error> {
         self.end_others_than(key);
-        let said = self.store.put_if_none_match_again(key, ltx, None, &mut self.on_the_way.1);
+        let (is_small, began) = (ltx.len() <= MAKES_WAY_UP_TO, Instant::now());
+        let said = if self.makes_way.is_some() && is_small {
+            let key = key.to_string();
+            self.asks(move |store| store.put_if_none_match(&key, ltx))
+        } else {
+            self.store.put_if_none_match_again(key, ltx, None, &mut self.on_the_way.1)
+        };
+        if is_small && said.is_ok() {
+            self.small_took = began.elapsed();
+        }
         if matches!(said, Ok(_) | Err(S3Error::PreconditionFailed(_))) {
             self.on_the_way.1.end();
         }
@@ -2446,7 +2473,10 @@ impl WalReplicator {
             return Ok(NextTransaction::Missing);
         }
         let key = format!("{}ltx/{next_txid:016x}.ltx", prefix_slash(&self.prefix));
-        let header = match self.store.get_range(&key, 0, (LTX_HEADER_SIZE - 1) as u64) {
+        let header = match self.asks({
+            let key = key.clone();
+            move |store| store.get_range(&key, 0, (LTX_HEADER_SIZE - 1) as u64)
+        }) {
             Ok(bytes) => LtxHeader::decode(&bytes)?,
             Err(S3Error::NotFound(_)) => {
                 if self.mutants.forget_unanswered_puts {
@@ -2791,7 +2821,12 @@ impl WalReplicator {
         // Discover existing remote head in O(1) S3 calls if we haven't bootstrapped yet (NEVER
         // swallow S3 errors here or a transient network blip could attempt to bootstrap at txid=1!)
         if self.current_txid == 0 {
-            match discover_remote_head_with_store(&self.store, &self.prefix, self.encryption_key.as_ref()) {
+            let began = Instant::now();
+            let head = discover_remote_head_with_store(&self.store, &self.prefix, self.encryption_key.as_ref());
+            if head.is_ok() {
+                self.small_took = began.elapsed();
+            }
+            match head {
                 Ok(Some(_)) if self.config.only_a_new_name => return Err(VfsError::Fenced),
                 Ok(Some(RemoteHead { txid, commit_pages, compacted, cannot_be_restored, first_piece })) => {
                     let last = read_persisted_position(&self.position_file_path()).filter(|pos| pos.prefix == self.prefix.trim_matches('/'));
@@ -4390,6 +4425,44 @@ impl Default for ReplicatePoolConfig {
     }
 }
 
+/// The pass ended before it got to this database, because another one waits: see [`MakesWay`].
+pub const HAD_NO_TURN: &str = "another pass waits, and this database has its turn there";
+
+/// For a pass that may hang although another one is more important. Until somebody calls [`Self::now`], everything is as in any other pass. After that, no database begins its turn, and a
+/// small request that has been under way for long has failed. The next pass looks whether it has arrived after all.
+#[derive(Clone, Default)]
+pub struct MakesWay(Arc<std::sync::OnceLock<(Instant, std::time::Duration)>>);
+
+impl MakesWay {
+    /// Whatever takes longer than `long` makes way, or longer than four times what the last small upload of its database took: a bucket that has always been slow isn't silent.
+    /// Whoever begins later has no more time than that either, counted from now. A database that goes up in pieces, or a large commit, never makes way: it would begin anew.
+    pub fn now(&self, long: std::time::Duration) {
+        let _ = self.0.set((Instant::now(), long));
+    }
+
+    pub fn is_asked(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    fn is_over(&self, began: Instant, at_least: std::time::Duration) -> bool {
+        self.0.get().is_some_and(|(asked, long)| began.min(*asked).elapsed() >= at_least.max(*long))
+    }
+
+    /// The request goes on beside us if nobody waits for it any more.
+    fn ask<T: Send + 'static, E: From<S3Error> + Send + 'static>(&self, store: &Arc<dyn BlockingObjectStore>, at_least: std::time::Duration, ask: impl FnOnce(&dyn BlockingObjectStore) -> Result<T, E> + Send + 'static) -> Result<T, E> {
+        let (began, (says, answer), store) = (Instant::now(), channel(), Arc::clone(store));
+        std::thread::Builder::new().name("litebucket-asks".into()).spawn(move || drop(says.send(ask(store.as_ref())))).map_err(|e| S3Error::Config(format!("no thread for a request: {e}")))?;
+        loop {
+            match answer.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(answer) => return answer,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(S3Error::Config("a request has crashed".into()).into()),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if self.is_over(began, at_least) => return Err(S3Error::TooSlow(format!("no answer after {} s, and the last upload waits", began.elapsed().as_secs())).into()),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
 /// Live telemetry snapshot of a [`WalReplicatorPool`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplicatePoolSnapshot {
@@ -4952,6 +5025,11 @@ impl WalReplicatorPool {
     /// Discover new explicit/tenant DBs, prune deleted dynamic tenant DBs, and execute one parallel
     /// replication pass (up to `config.max_workers` concurrent HTTP/2 workers).
     pub fn sync_pass(&mut self) -> Vec<Result<WalSyncReport, (String, VfsError)>> {
+        self.sync_pass_that(None)
+    }
+
+    /// [`Self::sync_pass`], but with [`MakesWay`], somebody can end it before it's through.
+    pub fn sync_pass_that(&mut self, makes_way: Option<&MakesWay>) -> Vec<Result<WalSyncReport, (String, VfsError)>> {
         let errors_before = self.total_errors;
         // 1. Register explicit DB targets once their local files exist
         for target in &self.config.dbs {
@@ -5109,6 +5187,11 @@ impl WalReplicatorPool {
                 handles.push((theirs, beside(s, move || {
                     let mut local_out = Vec::with_capacity(chunk.len());
                     for (pfx, rep) in chunk.iter_mut() {
+                        if makes_way.is_some_and(MakesWay::is_asked) {
+                            local_out.push(Err((pfx.clone(), VfsError::S3(S3Error::TooSlow(HAD_NO_TURN.into())))));
+                            continue;
+                        }
+                        rep.makes_way = makes_way.cloned();
                         let new = usize::from(rep.read_mark_conn.is_none());
                         let result = rep.sync_once();
                         if too_few && rep.read_mark_conn.is_some() {
@@ -5517,6 +5600,8 @@ mod tests {
         /// An upload on its way: its sender gets no answer. It arrives when the next one for the same name does.
         on_its_way: RwLock<Objects>,
         no_answer: AtomicBool,
+        /// So many uploads have found their name taken.
+        refused: AtomicU64,
         no_credentials: AtomicBool,
         takes_no_commits: AtomicBool,
         /// The same for one database only.
@@ -5529,6 +5614,8 @@ mod tests {
         before_a_commit: RwLock<Option<Objects>>,
         /// What arrives instead of this object: a status, or other bytes. It gets how often somebody has asked before.
         instead: RwLock<Option<Instead>>,
+        /// What happens while somebody looks into the next object.
+        during_a_look: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// What the app does while the next commit is on its way.
         during_an_upload: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
@@ -5560,6 +5647,8 @@ mod tests {
             })
         }
         fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
+            let during = self.during_a_look.lock().unwrap().take();
+            during.into_iter().for_each(|act| act());
             if let Some(objs) = self.before_a_range.write().take() {
                 *self.objs.write() = objs;
             }
@@ -5601,6 +5690,7 @@ mod tests {
                 g.append(&mut self.on_its_way.write());
             }
             if g.contains_key(key) {
+                self.refused.fetch_add(1, Ordering::SeqCst);
                 return Err(S3Error::PreconditionFailed(key.into()));
             }
             let etag = format!("\"e{}\"", self.seq.fetch_add(1, Ordering::Relaxed) + 1);
@@ -7725,6 +7815,22 @@ mod tests {
             let [result] = &self.pool.sync_pass()[..] else { panic!("one database") };
             result.as_ref().map(|report| report.mode.clone()).map_err(|(_, e)| e.to_string())
         }
+        /// The next upload takes so long. 100 ms after it has begun, somebody asks it to make way, and has so much patience.
+        fn pass_that_is_asked_to_make_way(&mut self, takes_ms: u64, patience_ms: u64) -> Result<WalSyncReport, (String, VfsError)> {
+            let (ms, makes_way, (is_under_way, under_way)) = (std::time::Duration::from_millis, &MakesWay::default(), channel());
+            *self.store.during_an_upload.lock().unwrap() = Some(Box::new(move || {
+                is_under_way.send(()).unwrap();
+                std::thread::sleep(ms(takes_ms));
+            }));
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    under_way.recv_timeout(ms(10_000)).expect("nothing is uploaded");
+                    std::thread::sleep(ms(100));
+                    makes_way.now(ms(patience_ms));
+                });
+                self.pool.sync_pass_that(Some(makes_way)).remove(0)
+            })
+        }
         fn replicator(&mut self) -> &mut WalReplicator {
             self.pool.replicators.get_mut("t").unwrap()
         }
@@ -8180,6 +8286,152 @@ mod tests {
             let count = |what| said.matches(what).count();
             assert_eq!((count("[litebucket] t: DON'T STOP OR RESTART ANYTHING YET"), count("VACUUM INTO")), (lines, commands), "{test}: {said}");
         }
+    }
+
+    /// It isn't cut off, only nobody waits for it any more. Whenever it arrives, it's ours: the pool must not take it for another writer, and every row has to be there once.
+    #[test]
+    fn an_upload_that_has_made_way_can_still_arrive() {
+        // And so many uploads find their name taken.
+        let moments = [("before the last one looks", 0), ("after its look", 1), ("after it", 1), ("after two more", 1)];
+        for ((when, refused), more) in moments.into_iter().flat_map(|moment| [(moment, 0), (moment, 1)]) {
+            let mut watched = Watched::new(false);
+            let commit = format!("t/ltx/{:016x}.ltx", watched.replicator().current_txid + 1);
+            let ((is_under_way, under_way), (goes_on, may_go_on)) = (channel(), channel());
+            watched.row();
+            *watched.store.during_an_upload.lock().unwrap() = Some(Box::new(move || {
+                is_under_way.send(()).unwrap();
+                let _ = may_go_on.recv_timeout(std::time::Duration::from_secs(20));
+            }));
+            let makes_way = MakesWay::default();
+            let result = std::thread::scope(|s| {
+                let makes_way = &makes_way;
+                s.spawn(move || {
+                    under_way.recv_timeout(std::time::Duration::from_secs(10)).expect("nobody asks");
+                    makes_way.now(std::time::Duration::ZERO);
+                });
+                watched.pool.sync_pass_that(Some(makes_way)).remove(0)
+            });
+            assert!(matches!(result, Err((_, VfsError::S3(S3Error::TooSlow(_))))), "{when}: {result:?}");
+            (0..more).for_each(|_| watched.row());
+            let store = Arc::clone(&watched.store);
+            let arrives = move || {
+                goes_on.send(()).unwrap();
+                let began = Instant::now();
+                while !store.objs.read().contains_key(&commit) {
+                    assert!(began.elapsed().as_secs() < 10);
+                    std::thread::yield_now();
+                }
+            };
+            let mut passes = vec![];
+            match when {
+                "before the last one looks" => arrives(),
+                "after its look" => *watched.store.during_an_upload.lock().unwrap() = Some(Box::new(arrives)),
+                _ => {
+                    passes.push(watched.pass());
+                    if when == "after two more" {
+                        watched.row();
+                        passes.push(watched.pass());
+                    }
+                    arrives();
+                }
+            }
+            passes.extend([watched.pass(), watched.pass()]);
+            let began = Instant::now();
+            while watched.store.refused.load(Ordering::SeqCst) < refused {
+                assert!(began.elapsed().as_secs() < 10, "{when}, {more} more: it has never arrived");
+                std::thread::yield_now();
+            }
+            assert_eq!(watched.store.refused.load(Ordering::SeqCst), refused, "{when}, {more} more");
+            let rows = watched.app.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+            assert_eq!((passes.iter().all(Result::is_ok), passes.last().unwrap().as_deref()), (true, Ok("noop")), "{when}, {more} more: {passes:?}");
+            assert_eq!((watched.backup(), watched.pool.fenced_prefixes().len()), (rows, 0), "{when}, {more} more: {passes:?}");
+        }
+    }
+
+    /// If the bucket is silent, a question gets no answer either: what has become of the last upload, or whether the commit below is still ours.
+    #[test]
+    fn a_question_makes_way_too() {
+        for what in ["the last upload", "the commit below"] {
+            let mut watched = Watched::new(false);
+            if what == "the last upload" {
+                watched.row();
+                watched.store.no_answer.store(true, Ordering::Relaxed);
+                assert!(watched.pass().is_err());
+                watched.row();
+            } else {
+                // The second time, it knows the pages, and uploads only those that have changed.
+                watched.write_and_close();
+                watched.pass().unwrap();
+                watched.write_and_close();
+            }
+            let ((is_under_way, under_way), (goes_on, may_go_on), makes_way) = (channel(), channel::<()>(), MakesWay::default());
+            *watched.store.during_a_look.lock().unwrap() = Some(Box::new(move || {
+                is_under_way.send(()).unwrap();
+                let _ = may_go_on.recv_timeout(std::time::Duration::from_secs(10));
+            }));
+            let began = Instant::now();
+            let result = std::thread::scope(|s| {
+                let makes_way = &makes_way;
+                s.spawn(move || {
+                    under_way.recv_timeout(std::time::Duration::from_secs(10)).expect("nobody asks");
+                    makes_way.now(std::time::Duration::ZERO);
+                });
+                watched.pool.sync_pass_that(Some(makes_way)).remove(0)
+            });
+            assert!(matches!(result, Err((_, VfsError::S3(S3Error::TooSlow(_))))) && began.elapsed().as_secs() < 5, "{what}: {result:?} after {:?}", began.elapsed());
+            drop(goes_on);
+            let rows = open_local_sqlite(&watched.path).unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+            assert!(watched.pass().is_ok(), "{what}");
+            assert_eq!((watched.backup(), watched.pool.fenced_prefixes().len()), (rows, 0), "{what}");
+        }
+    }
+
+    /// Only once somebody asks, and only what is small. A large one would begin anew, and on a slow line that takes long. And it depends on what is usual here.
+    #[test]
+    fn an_upload_makes_way_only_if_it_has_to() {
+        // The one before took so long, and this one takes so long. Is it through?
+        for (large, before, takes, patience, is_through) in
+            [(false, 0, 500, 0, false), (false, 0, 500, 300, false), (false, 0, 500, 5_000, true), (false, 400, 800, 0, true), (false, 100, 1_500, 0, false), (true, 0, 500, 0, true)]
+        {
+            let mut watched = Watched::new(false);
+            watched.row();
+            *watched.store.during_an_upload.lock().unwrap() = Some(Box::new(move || std::thread::sleep(std::time::Duration::from_millis(before))));
+            watched.pass().unwrap();
+            // Without anything to upload, a pass is quick, and says nothing about the bucket.
+            assert_eq!(watched.pass().unwrap(), "noop");
+            if large { watched.app.execute_batch("INSERT INTO t VALUES (hex(randomblob(40000)))").unwrap() } else { watched.row() }
+            let result = watched.pass_that_is_asked_to_make_way(takes, patience);
+            assert_eq!(result.is_ok(), is_through, "large: {large}, before {before}, takes {takes}, {patience}: {result:?}");
+            // That was only for this one pass.
+            assert!(watched.pass().is_ok());
+        }
+    }
+
+    /// Without a small upload since the start, nobody would know that this bucket has always been slow.
+    #[test]
+    fn before_the_first_small_upload_the_look_at_the_start_says_what_is_usual() {
+        for (look, is_through) in [(0, false), (400, true)] {
+            let mut watched = Watched::before_the_first_pass(false);
+            // So the first upload isn't a small one.
+            watched.app.execute_batch("INSERT INTO t VALUES (hex(randomblob(40000)))").unwrap();
+            *watched.store.meanwhile.write() = Some(Box::new(move || std::thread::sleep(std::time::Duration::from_millis(look))));
+            assert_eq!(watched.pass().unwrap(), "bootstrap");
+            *watched.store.meanwhile.write() = None;
+            watched.row();
+            let result = watched.pass_that_is_asked_to_make_way(800, 0);
+            assert_eq!(result.is_ok(), is_through, "{look}: {result:?}");
+        }
+    }
+
+    /// Two requests of the same pass have no more time together than one.
+    #[test]
+    fn whoever_begins_after_that_has_no_more_time_either() {
+        let (store, makes_way): (Arc<dyn BlockingObjectStore>, _) = (Arc::new(MemStore::default()), MakesWay::default());
+        let takes = |ms| makes_way.ask(&store, std::time::Duration::ZERO, move |_| -> Result<(), S3Error> { std::thread::sleep(std::time::Duration::from_millis(ms)); Ok(()) });
+        assert!(takes(400).is_ok(), "nobody has asked yet");
+        makes_way.now(std::time::Duration::from_millis(500));
+        assert!(takes(300).is_ok());
+        assert!(takes(400).is_err());
     }
 
     /// An earlier upload of ours got no answer, and arrives just before the whole upload. That isn't another writer, so the pool must not
