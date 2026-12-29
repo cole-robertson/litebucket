@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -10,11 +10,13 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::answer;
+use crate::clients::{Uploader, new_blocking_http_client};
 use crate::credentials::{
     AwsCredentials, CredentialProvider, DYNAMIC_IAM_ACCESS_KEY_SENTINEL, DynamicCredentialSource,
     detect_dynamic_source_from_lookup, is_expired_token_error,
 };
 use crate::fork::{MadeIn, PerProcess};
+use crate::on_the_way::StillOnTheWay;
 use crate::settings::yes_or_no;
 use crate::sigv4::{sign_request, uri_encode};
 use crate::threads::{Names, beside};
@@ -2264,33 +2266,7 @@ fn shared_blocking_http_client(
     if let Some(existing) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(existing.clone());
     }
-    // Note: `reqwest 0.12`'s `blocking::ClientBuilder` does not expose `http2_keep_alive_*`
-    // (added in `reqwest 0.13`), so we configure aggressive TCP keepalive probes alongside
-    // `pool_idle_timeout` to detect dead NAT/CDN connections quickly.
-    let build = move || {
-        reqwest::blocking::Client::builder()
-            .dns_resolver(Arc::new(Names))
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(64)
-            .pool_idle_timeout(Duration::from_secs(20))
-            .tcp_nodelay(true)
-            .tcp_keepalive(Some(Duration::from_secs(15)))
-            .tcp_keepalive_interval(Some(Duration::from_secs(5)))
-            .tcp_keepalive_retries(3)
-            .http2_adaptive_window(true)
-            .connect_timeout(Duration::from_millis(connect_timeout_ms))
-            .timeout(Duration::from_millis(request_timeout_ms))
-            .build()
-    };
-    let client = if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::Builder::new()
-            .spawn(build)
-            .map_err(|e| S3Error::Config(format!("the system gives no thread for the HTTP client: {e}")))?
-            .join()
-            .map_err(|_| S3Error::Config("blocking HTTP client builder thread panicked".into()))??
-    } else {
-        build()?
-    };
+    let client = new_blocking_http_client(connect_timeout_ms, request_timeout_ms)?;
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = guard.get(&key) {
         return Ok(existing.clone());
@@ -2301,11 +2277,16 @@ fn shared_blocking_http_client(
     Ok(client)
 }
 
+/// What is larger gets an [`Uploader`]. The system takes in a smaller one at once.
+const SMALL_UPLOAD_BYTES: usize = 64 * 1024;
+
 /// Blocking S3/R2 client for synchronous SQLite VFS callbacks (no Tokio nesting hazard).
 #[derive(Clone)]
 pub struct BlockingS3Client {
     config: S3Config,
     http: reqwest::blocking::Client,
+    /// Whether the bucket's last answer came with HTTP/1.1. Without TLS, there is nothing else.
+    http_1: Arc<AtomicBool>,
     metrics: Arc<S3Metrics>,
     creds: CredentialProvider,
     made_in: MadeIn,
@@ -2325,9 +2306,11 @@ impl BlockingS3Client {
     ) -> Result<Self, S3Error> {
         config.validate()?;
         let http = shared_blocking_http_client(config.connect_timeout_ms, config.request_timeout_ms)?;
+        let http_1 = Arc::new(AtomicBool::new(config.parse_endpoint()?.0 == "http"));
         Ok(Self {
             config,
             http,
+            http_1,
             metrics: Arc::new(S3Metrics::default()),
             creds,
             made_in: MadeIn::this_process(),
@@ -2343,6 +2326,16 @@ impl BlockingS3Client {
             ));
         }
         self.creds.get_blocking()
+    }
+
+    fn heard(&self, version: reqwest::Version) {
+        self.http_1.store(version < reqwest::Version::HTTP_2, Ordering::Relaxed);
+    }
+
+    fn send(&self, request: reqwest::blocking::RequestBuilder) -> reqwest::Result<reqwest::blocking::Response> {
+        let answer = request.send()?;
+        self.heard(answer.version());
+        Ok(answer)
     }
 
     pub fn config(&self) -> &S3Config {
@@ -2419,7 +2412,7 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             head_req = head_req.header("x-amz-security-token", tok);
         }
-        let head_resp = head_req.send()?;
+        let head_resp = self.send(head_req)?;
         let head_status = head_resp.status().as_u16();
         let head_headers = head_resp.headers().clone();
         if head_status == 200 {
@@ -2496,7 +2489,7 @@ impl BlockingS3Client {
                 .header("content-type", "application/xml")
                 .body(create_body);
         }
-        let resp = req.send()?;
+        let resp = self.send(req)?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         if status == 200 {
@@ -2640,7 +2633,7 @@ impl BlockingS3Client {
         if let Some(timeout) = timeout {
             req = req.timeout(timeout);
         }
-        let resp = req.send()?;
+        let resp = self.send(req)?;
         let status = resp.status().as_u16();
         if status == 304 && if_none_match.is_some() && have == 0 {
             let _ = resp.bytes();
@@ -2745,10 +2738,10 @@ impl BlockingS3Client {
         // transport/5xx errors: retrying a winning write turns it into a false 412 fence!
         // Surface the error immediately so callers can run CRC/lease recovery safely.
         if if_none_match.is_some() || if_match.is_some() {
-            match self.put_once(key, &body, if_none_match, if_match, None) {
+            match self.put_once(key, &body, if_none_match, if_match, None, None) {
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) => {
                     let _ = self.creds.force_refresh_blocking()?;
-                    return self.put_once(key, &body, if_none_match, if_match, None);
+                    return self.put_once(key, &body, if_none_match, if_match, None, None);
                 }
                 other => return other,
             }
@@ -2756,7 +2749,7 @@ impl BlockingS3Client {
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
-            match self.put_once(key, &body, if_none_match, if_match, None) {
+            match self.put_once(key, &body, if_none_match, if_match, None, None) {
                 Ok(etag) => return Ok(etag),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                     token_refreshed = true;
@@ -2780,6 +2773,7 @@ impl BlockingS3Client {
         if_none_match: Option<&str>,
         if_match: Option<&str>,
         timeout: Option<Duration>,
+        on_the_way: Option<&mut StillOnTheWay>,
     ) -> Result<String, S3Error> {
         let creds = self.request_creds()?;
         let path = self.config.object_path(key)?;
@@ -2807,51 +2801,65 @@ impl BlockingS3Client {
         let url = self.config.full_url(&path, &[])?;
         let body_len = body.len() as u64;
         self.metrics.put_requests.fetch_add(1, Ordering::Relaxed);
-        let mut req = self
-            .http
-            .put(url)
-            .header("x-amz-date", signed.amz_date)
-            .header("x-amz-content-sha256", signed.content_sha256)
-            .header(AUTHORIZATION, signed.authorization)
-            .body(body.to_vec());
-        if let Some(ref tok) = creds.session_token {
-            req = req.header("x-amz-security-token", tok);
-        }
-        if let Some(v) = if_none_match {
-            req = req.header(IF_NONE_MATCH, v);
-        }
-        if let Some(v) = if_match {
-            req = req.header(IF_MATCH, v);
-        }
+        let mut headers = vec![
+            ("x-amz-date", signed.amz_date),
+            ("x-amz-content-sha256", signed.content_sha256),
+            ("authorization", signed.authorization),
+        ];
+        headers.extend(creds.session_token.clone().map(|token| ("x-amz-security-token", token)));
+        headers.extend(if_none_match.map(|etag| ("if-none-match", etag.to_string())));
+        headers.extend(if_match.map(|etag| ("if-match", etag.to_string())));
         let timeout = timeout.unwrap_or_else(|| {
             Duration::from_millis(self.config.request_timeout_ms)
                 + Duration::from_secs(body_len / SLOWEST_UPLOAD_BYTES_PER_SEC)
         });
-        let resp = req.timeout(timeout).send()?;
-        let status = resp.status().as_u16();
+        // With HTTP/2, an upload that's given up ends by itself, so it goes the way of all others. Whoever looks for it is behind it there, and hears
+        // whether what was on its way already was all of it. A large upload is hardly ever the first request. If it is, it goes that way, too.
+        // Without a thread for one of its own, it goes on in the background.
+        let of_its_own = body.len() > SMALL_UPLOAD_BYTES && self.http_1.load(Ordering::Relaxed);
+        let uploader = if of_its_own { Uploader::get(&self.config).ok() } else { None };
+        let answer = match &uploader {
+            Some(uploader) => uploader.put(url, &headers, body.to_vec(), timeout).map(|(version, answer)| {
+                self.heard(version);
+                answer
+            }),
+            None => {
+                let request = headers.iter().fold(self.http.put(url), |request, (name, value)| request.header(*name, value));
+                let answer = self.send(request.body(body.to_vec()).timeout(timeout));
+                answer.map(|answer| (answer.status().as_u16(), answer.headers().clone(), answer.bytes().unwrap_or_default())).map_err(S3Error::from)
+            }
+        };
+        let (status, headers, answer) = match answer {
+            Ok(answer) => answer,
+            Err(e) => {
+                let gave_up = matches!(&e, S3Error::Http(e) if e.is_timeout() && !e.is_connect());
+                if let (true, Some(uploader), Some(on_the_way)) = (gave_up, uploader, on_the_way) {
+                    on_the_way.keep(uploader, timeout);
+                }
+                return Err(e);
+            }
+        };
         // Not a 409, see `is_retryable`.
         if status == 412 {
-            let _ = resp.bytes();
             self.metrics
                 .precondition_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err(S3Error::PreconditionFailed(key.to_string()));
         }
         if status != 200 && status != 201 {
-            let headers = resp.headers().clone();
-            let err_body = resp.text().unwrap_or_default();
-            return Err(self.config.status_error(&creds, status, key, &headers, &err_body));
+            return Err(self.config.status_error(&creds, status, key, &headers, &String::from_utf8_lossy(&answer)));
         }
         self.metrics
             .bytes_uploaded
             .fetch_add(body_len, Ordering::Relaxed);
-        let etag = resp
-            .headers()
+        let etag = headers
             .get(ETAG)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let _ = resp.bytes();
+        if let Some(uploader) = uploader {
+            uploader.waits_for_the_next();
+        }
         Ok(etag)
     }
 
@@ -2873,10 +2881,19 @@ impl BlockingS3Client {
         body: Vec<u8>,
         timeout: Duration,
     ) -> Result<String, S3Error> {
-        match self.put_once(key, &body, Some("*"), None, Some(timeout)) {
+        self.put_new(key, &body, Some(timeout), None)
+    }
+
+    /// For whoever sends the same file again if its time runs out. The upload goes on then, for as long as `on_the_way` is there.
+    pub fn put_if_none_match_again(&self, key: &str, body: Vec<u8>, timeout: Option<Duration>, on_the_way: &mut StillOnTheWay) -> Result<String, S3Error> {
+        self.put_new(key, &body, timeout, Some(on_the_way))
+    }
+
+    fn put_new(&self, key: &str, body: &[u8], timeout: Option<Duration>, mut on_the_way: Option<&mut StillOnTheWay>) -> Result<String, S3Error> {
+        match self.put_once(key, body, Some("*"), None, timeout, on_the_way.as_deref_mut()) {
             Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) => {
                 let _ = self.creds.force_refresh_blocking()?;
-                self.put_once(key, &body, Some("*"), None, Some(timeout))
+                self.put_once(key, body, Some("*"), None, timeout, on_the_way)
             }
             other => other,
         }
@@ -2953,7 +2970,7 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
-        let resp = req.body(Vec::new()).send()?;
+        let resp = self.send(req.body(Vec::new()))?;
         let status = resp.status();
         let headers = resp.headers().clone();
         if !status.is_success() {
@@ -3020,7 +3037,7 @@ impl BlockingS3Client {
         if let Some(timeout) = timeout {
             req = req.timeout(timeout);
         }
-        let resp = req.send()?;
+        let resp = self.send(req)?;
         let status = resp.status().as_u16();
         if status == 204 || status == 200 || status == 404 {
             Ok(())
@@ -3195,7 +3212,7 @@ impl BlockingS3Client {
         if let Some(timeout) = timeout {
             req = req.timeout(timeout);
         }
-        let resp = req.body(xml_body).send()?;
+        let resp = self.send(req.body(xml_body))?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         let resp_body = resp.text().unwrap_or_default();
@@ -3325,7 +3342,7 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
-        let resp = req.send()?;
+        let resp = self.send(req)?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         if status != 200 {
@@ -4863,6 +4880,133 @@ mod tests {
         let body = vec![7; MB / 2];
         assert_eq!(client.put_object("chunk", body.clone()).unwrap(), "\"v1\"");
         assert_eq!(client.put_if_none_match("chunk", body).unwrap(), "\"v1\"");
+    }
+
+    /// On a slow line, the first try can be through before the next one is. So it goes on for as long as somebody keeps it, and no longer.
+    #[test]
+    fn an_upload_whose_time_is_over_goes_on_for_as_long_as_it_is_kept() {
+        for kept in [true, false] {
+            let (ended, waits) = std::sync::mpsc::channel();
+            let ended = std::sync::Mutex::new(ended);
+            // 16 MB in 1.3 s
+            let (client, _) = client_of(30_000, move |_, _, sock, len| {
+                let _ = ended.lock().unwrap().send(take(sock, len, 64 * 1024, 5));
+            });
+            let mut on_the_way = StillOnTheWay::default();
+            let e = crate::BlockingObjectStore::put_if_none_match_again(&client, "k", vec![7; 16 * MB], Some(Duration::from_millis(300)), &mut on_the_way).unwrap_err();
+            assert!(e.is_retryable(), "{e}");
+            if !kept {
+                on_the_way.end();
+            }
+            assert_eq!(waits.recv_timeout(Duration::from_secs(30)).unwrap(), kept, "whether all of it arrives");
+        }
+    }
+
+    /// Its time is over, or the answer is a no. Then we stop sending. What is on its way already goes on, so only a large file is cut off.
+    #[test]
+    fn we_stop_sending_an_upload_that_was_given_up() {
+        let whole = Arc::new(AtomicU64::new(0));
+        for status in [None, Some(503)] {
+            let (ended, waits) = std::sync::mpsc::channel();
+            let (whole, ended) = (whole.clone(), std::sync::Mutex::new(ended));
+            let (client, _) = client_of(30_000, move |_, _, sock, len| {
+                if let Some(status) = status {
+                    let _ = std::io::Write::write_all(sock.get_mut(), format!("HTTP/1.1 {status} X\r\ncontent-length: 0\r\n\r\n").as_bytes());
+                }
+                // 32 MB in 2.5 s
+                whole.fetch_add(u64::from(take(sock, len, 64 * 1024, 5)), Ordering::SeqCst);
+                let _ = ended.lock().unwrap().send(());
+            });
+            let e = client.put_if_none_match_with_timeout("k", vec![7; 32 * MB], Duration::from_millis(300)).unwrap_err();
+            assert!(e.is_retryable(), "{e}");
+            waits.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        assert_eq!(whole.load(Ordering::SeqCst), 0, "32 MB arrived although they were given up at the beginning");
+    }
+
+    #[test]
+    fn a_no_before_the_end_of_an_upload_is_heard_at_once() {
+        for (status, reads_on) in [(412, true), (412, false), (403, true), (403, false)] {
+            let (client, _) = client_of(30_000, move |_, _, sock, len| {
+                let _ = std::io::Write::write_all(sock.get_mut(), format!("HTTP/1.1 {status} X\r\nconnection: close\r\ncontent-length: 0\r\n\r\n").as_bytes());
+                if reads_on {
+                    take(sock, len, 64 * 1024, 20);
+                } else {
+                    std::thread::sleep(Duration::from_secs(20));
+                }
+            });
+            let began = Instant::now();
+            let e = client.put_if_none_match("k", vec![7; 16 * MB]).unwrap_err();
+            let is_right = if status == 412 { matches!(e, S3Error::PreconditionFailed(_)) } else { matches!(e, S3Error::Status { status: 403, .. }) };
+            assert!(is_right && began.elapsed() < Duration::from_secs(3), "{status}, reads on: {reads_on}: {e} after {:?}", began.elapsed());
+        }
+    }
+
+    /// A new connection for each would cost several round trips.
+    #[test]
+    fn the_next_upload_takes_the_same_connection() {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = cfg(&format!("http://{}", listener.local_addr().unwrap()), true);
+        config.request_timeout_ms = 29_000; // nobody else has these
+        let connections = Arc::new(AtomicU64::new(0));
+        let counts = connections.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                counts.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut sock = std::io::BufReader::new(sock.unwrap());
+                    loop {
+                        let mut head = String::new();
+                        while sock.read_line(&mut head).unwrap_or(0) > 2 {}
+                        let Ok(len) = field(&head.to_lowercase(), "content-length").parse() else { return };
+                        let _ = sock.read_exact(&mut vec![0; len]);
+                        let _ = sock.get_mut().write_all(b"HTTP/1.1 200 OK\r\netag: \"v1\"\r\ncontent-length: 0\r\n\r\n");
+                    }
+                });
+            }
+        });
+        let client = BlockingS3Client::new(config).unwrap();
+        for _ in 0..5 {
+            assert_eq!(client.put_if_none_match("k", vec![7; MB]).unwrap(), "\"v1\"");
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        // All tests share the ones that wait, so this one comes last here: it pushes out those of others.
+        assert!(Uploader::wait_after(6) <= 4);
+    }
+
+    /// There, an upload that's given up ends, and the next request only gets through after all that was on its way already.
+    #[test]
+    fn with_http_2_an_upload_takes_the_connection_of_all_others() {
+        use std::io::{Read, Write};
+        let bucket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = BlockingS3Client::new(cfg(&format!("http://{}", bucket.local_addr().unwrap()), true)).unwrap();
+        client.http = reqwest::blocking::Client::builder().http2_prior_knowledge().build().unwrap();
+        let connections = Arc::new(AtomicU64::new(0));
+        let counts = connections.clone();
+        std::thread::spawn(move || {
+            for sock in bucket.incoming() {
+                counts.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut sock = sock.unwrap();
+                    // It may send everything: SETTINGS_INITIAL_WINDOW_SIZE, and a WINDOW_UPDATE for the connection.
+                    sock.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0x7f, 0xff, 0xff, 0xff]).unwrap();
+                    sock.write_all(&[0, 0, 4, 8, 0, 0, 0, 0, 0, 0x7f, 0, 0, 0]).unwrap();
+                    let mut frame = [0; 9];
+                    let _ = sock.read_exact(&mut [0; 24]); // PRI * HTTP/2.0 ...
+                    while sock.read_exact(&mut frame).is_ok() {
+                        let _ = sock.read_exact(&mut vec![0; u32::from_be_bytes([0, frame[0], frame[1], frame[2]]) as usize]);
+                        // The last DATA or HEADERS of a request. The answer: HEADERS with `:status: 200`, and that's all.
+                        if frame[3] <= 1 && frame[4] & 1 == 1 {
+                            let _ = sock.write_all(&[&[0, 0, 1, 1, 5], &frame[5..], &[0x88]].concat());
+                        }
+                    }
+                });
+            }
+        });
+        client.get_object("k").unwrap();
+        client.put_if_none_match("k", vec![7; MB]).unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
 
     #[test]

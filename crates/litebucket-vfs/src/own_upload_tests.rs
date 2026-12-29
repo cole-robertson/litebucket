@@ -360,3 +360,25 @@ fn our_own_upload_is_recognised() {
         }
     }
 }
+
+/// It may still arrive while a `COMMIT` looks for it. But not after the last look, when `COMMIT` says that it has failed.
+#[test]
+fn an_upload_is_sent_no_further_than_until_the_last_look() {
+    struct Upload(Arc<AtomicBool>);
+    impl Drop for Upload {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let ltx = crate::ltx::encode_ltx(crate::ltx::LTX_FLAG_INCREMENTAL, 4096, 1, 2, 2, 1000, &BTreeMap::from([(1, vec![0; 4096])])).unwrap();
+    let (ended, mut on_the_way) = (Arc::new(AtomicBool::new(false)), StillOnTheWay::default());
+    on_the_way.keep(Upload(Arc::clone(&ended)), Duration::from_secs(5));
+    let meanwhile = Arc::clone(&ended);
+    let has_ended_at_first = spawn(move || {
+        sleep(Duration::from_millis(100));
+        meanwhile.load(Ordering::SeqCst)
+    });
+    let found = find_own_upload(&Node::default(), "app/manifest.json", "app/ltx/0000000000000002.ltx", &ltx, &mut None, &mut on_the_way);
+    assert!(found.is_none());
+    assert_eq!((has_ended_at_first.join().unwrap(), ended.load(Ordering::SeqCst)), (false, true));
+}

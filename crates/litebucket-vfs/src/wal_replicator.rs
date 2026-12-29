@@ -33,7 +33,7 @@ use aes_gcm::aead::rand_core::RngCore;
 use chrono::Utc;
 use litebucket_cas::fork::PerProcess;
 use litebucket_cas::threads::beside;
-use litebucket_cas::{BlockingObjectStore, S3Config, S3Error};
+use litebucket_cas::{BlockingObjectStore, S3Config, S3Error, StillOnTheWay};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{EncryptionKey, sanitize_tenant_id};
@@ -51,11 +51,10 @@ use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 use crate::side_files::{SideFiles, exchanged_line, has_another_shm};
 use crate::sync::Mutex;
 use crate::vfs::{
-    DEFAULT_HOTLIST_MAX_PAGES, GrowingBucket, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
-    build_and_upload_boot_pack, encode_hot_page_ranges, hotlist_enabled_from_env,
+    DEFAULT_HOTLIST_MAX_PAGES, FirstCommit, GrowingBucket, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
+    build_and_upload_boot_pack, encode_hot_page_ranges, first_commit_counts, hotlist_enabled_from_env,
     is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite_ro, open_own_sqlite,
-    is_truthy_flag, parse_txid_from_key_pub, push_sqlite_file_with_store_opts, restore_sqlite_file, say_on_stderr,
-    key_is_empty, say_that_it_is_in_clear_text,
+    is_truthy_flag, key_is_empty, parse_txid_from_key_pub, push_first_backup, restore_sqlite_file, say_on_stderr, say_that_it_is_in_clear_text,
 };
 
 /// How much of an older commit a start fetches at first.
@@ -1208,6 +1207,8 @@ pub struct WalReplicator {
     /// arrive, at any time, until that transaction is there. Then we must know our own one from a
     /// competing writer's.
     unanswered_puts: Vec<PendingAmbiguousPut>,
+    /// The ones of them that we still send, and under which name. Until it's settled whose file is there.
+    on_the_way: (String, StillOnTheWay),
     /// For a file without a [`mark_of`] its own: until the next start.
     random_mark: u32,
     txids_since_compact: u64,
@@ -1433,6 +1434,7 @@ impl WalReplicator {
             last_main_mtime_and_len: None,
             last_synced_change_counter: None,
             unanswered_puts: Vec::new(),
+            on_the_way: Default::default(),
             random_mark: OsRng.next_u32().max(1),
             txids_since_compact: 0,
             from_before: 0,
@@ -2404,6 +2406,22 @@ impl WalReplicator {
         Ok(header)
     }
 
+    /// Uploads a commit. If its time runs out, the next pass sends it again, and this one goes on beside it.
+    fn upload_commit(&mut self, key: &str, ltx: Vec<u8>) -> Result<String, S3Error> {
+        self.end_others_than(key);
+        let said = self.store.put_if_none_match_again(key, ltx, None, &mut self.on_the_way.1);
+        if matches!(said, Ok(_) | Err(S3Error::PreconditionFailed(_))) {
+            self.on_the_way.1.end();
+        }
+        said
+    }
+
+    fn end_others_than(&mut self, key: &str) {
+        if self.on_the_way.0 != key {
+            self.on_the_way = (key.to_string(), StillOnTheWay::default());
+        }
+    }
+
     fn remember_unanswered_put(&mut self, put: PendingAmbiguousPut) {
         // An outage can last for hours. One that is older than this many attempts has long arrived,
         // or never will.
@@ -2438,9 +2456,13 @@ impl WalReplicator {
             }
             Err(e) => return Err(VfsError::S3(e)),
         };
+        // Somebody else can have created the database meanwhile, and their cleanup has freed the number again. Then ours is there, but nobody reads it.
+        let counts = next_txid != 1 || first_commit_counts(self.store.as_ref(), &prefix_slash(&self.prefix), header.tag())?;
+        // Something is there, so none of ours can get through any more.
+        self.on_the_way.1.end();
         let mut ours = std::mem::take(&mut self.unanswered_puts)
             .into_iter()
-            .filter(|put| header.is_the_same_upload(&put.sent));
+            .filter(|put| counts && header.is_the_same_upload(&put.sent));
         // Attempts with the same content are the same transaction. The newest knows most.
         match ours.next_back() {
             Some(landed) => {
@@ -3095,7 +3117,7 @@ impl WalReplicator {
         let sent = self.mark_as_ours(&mut ltx_bytes)?;
         let key = format!("{}ltx/{:016x}.ltx", prefix_slash(&self.prefix), next_txid);
         let bytes_uploaded = ltx_bytes.len();
-        if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
+        if let Err(e) = self.upload_commit(&key, ltx_bytes) {
             if !matches!(e, S3Error::PreconditionFailed(_)) {
                 let hash_update = self.synced_page_hashes.as_ref().map(|_| {
                     AmbiguousPageHashUpdate::Delta {
@@ -3265,7 +3287,7 @@ impl WalReplicator {
     ) -> Result<WalSyncReport, VfsError> {
         // For initial txid=1 without an active WAL overlay, reuse our streaming chunked pusher
         // (supports multi-GB files with 4-worker parallel upload!).
-        // Never use this shortcut in `passive_shadow` mode because `push_sqlite_file_with_store_opts`
+        // Never use this shortcut in `passive_shadow` mode because `push_first_backup`
         // issues `PRAGMA wal_checkpoint(TRUNCATE)`; fall through to the 100% read-only `BEGIN DEFERRED`
         // streaming snapshot uploader instead.
         if !self.config.passive_shadow
@@ -3274,13 +3296,30 @@ impl WalReplicator {
         {
             self.release_read_mark();
             let pre_upload_stamp = self.settled_stamp();
-            let rep = push_sqlite_file_with_store_opts(
-                Arc::clone(&self.store),
-                &self.prefix,
-                &self.db_path,
-                false,
-                self.encryption_key.clone(),
-            )?;
+            let change_counter = read_change_counter(&self.db_path);
+            self.end_others_than(&format!("{}ltx/{target_txid:016x}.ltx", prefix_slash(&self.prefix)));
+            let mut first = FirstCommit { on_the_way: std::mem::take(&mut self.on_the_way.1), sent: None };
+            let pushed = push_first_backup(Arc::clone(&self.store), &self.prefix, &self.db_path, self.encryption_key.clone(), &mut first);
+            self.on_the_way.1 = first.on_the_way;
+            match (&pushed, first.sent) {
+                (Ok(_) | Err(VfsError::Fenced), _) => self.on_the_way.1.end(),
+                (Err(_), Some(sent)) => self.remember_unanswered_put(PendingAmbiguousPut {
+                    txid: target_txid,
+                    sent,
+                    commit_pages: sent.commit_pages,
+                    next_wal_header: parsed_wal.map(|(h, _, _)| h.clone()),
+                    next_synced_wal_frames: 0,
+                    next_running_wal_cksum: parsed_wal.map_or((0, 0), |(_, _, c)| *c),
+                    next_main_stamp: pre_upload_stamp,
+                    next_cc: change_counter,
+                    next_cleanly_truncated: parsed_wal.is_none(),
+                    is_full_sync: true,
+                    is_delta_reset: false,
+                    hash_update: None,
+                }),
+                (Err(_), None) => {}
+            }
+            let rep = pushed?;
             self.current_txid = rep.txid;
             self.last_commit_pages = rep.commit_pages;
             self.last_wal_header = parsed_wal.map(|(h, _, _)| h.clone());
@@ -3420,7 +3459,7 @@ impl WalReplicator {
                 let sent = self.mark_as_ours(&mut ltx_bytes)?;
                 let key = format!("{pfx}ltx/{target_txid:016x}.ltx");
                 let len = ltx_bytes.len();
-                if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
+                if let Err(e) = self.upload_commit(&key, ltx_bytes) {
                     if !matches!(e, S3Error::PreconditionFailed(_)) {
                         self.remember_unanswered_put(PendingAmbiguousPut {
                             txid: target_txid,
@@ -3534,7 +3573,7 @@ impl WalReplicator {
             let sent = self.mark_as_ours(&mut ltx_bytes)?;
             let key = format!("{pfx}ltx/{target_txid:016x}.ltx");
             let len = ltx_bytes.len();
-            if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
+            if let Err(e) = self.upload_commit(&key, ltx_bytes) {
                 if !matches!(e, S3Error::PreconditionFailed(_)) {
                     let hash_update = built_hashes.map(|hashes| {
                         AmbiguousPageHashUpdate::Full(SyncedPageHashes {
@@ -5339,6 +5378,7 @@ impl ReplicatePoolStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::push_sqlite_file_with_store_opts;
 
     #[test]
     fn after_a_comparison_that_crashes_the_next_one_has_its_turn() {

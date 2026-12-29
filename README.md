@@ -607,6 +607,7 @@ LiteBucket uses one unified **RAM-first** cache & warmup model:
 - **`disk_cache_mb` / `LITEBUCKET_DISK_CACHE_MB`** (default `0` on ephemeral cloud pods, `64` on persistent hosts): process-wide shared L2 NVMe ring, auto-clamped by `statvfs` free-space headroom.
 - **`warmup=auto|full|hotlist|off` / `LITEBUCKET_WARMUP`** (default `auto`): only uses *free* L1 RAM headroom (never evicts live hot pages from other open DBs/tenants) — hydrates a compacted **1-RTT B-tree spine & hot-set `.lbp` `boot_pack`** (LZ4 + optional AES-256-GCM) in a single Wave 2 GET on multi-chunk cold opens, runs two-phase priority warmup when the DB fits in free headroom, and falls back to selective `hot_page_ranges` warmup for multi-GB DBs.
 - **`hotlist=1|0` / `LITEBUCKET_HOTLIST`** (default `1`): persists page 1 + hottest S3-FIFO `Main` working-set pages (priority, immune to scan pollution) + B-tree interior pages into `manifest.json` (`hot_page_ranges` + `boot_pack_key`) on `litebucket push`, compaction, and graceful shutdown.
+- **`LITEBUCKET_COMMIT_PUT_TIMEOUT_MS`** (default `5000`): how long a strict `COMMIT` waits for its upload before it sends it again, plus 1 s for each MiB. It sends it four times at most.
 
 ### Measured 40 ms WAN Benchmark (`examples/wan_bench.rs`, release)
 

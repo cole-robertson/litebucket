@@ -12,6 +12,9 @@ pub const PER_DATABASE: u64 = 6;
 /// For the bucket, the endpoints, a command that we start, and the databases that are being uploaded. That was 52 at most with 8 uploads
 /// at a time, and 16 are possible.
 const FOR_THE_REST: u64 = 200;
+/// Uploads that were given up can go on for a while, see `StillOnTheWay`: at most four for each database. Each has a connection, and three more files for
+/// its runtime. If the bucket is silent, it's one for each, and on a slow line, it can be all four.
+const FOR_UPLOADS_THAT_GO_ON: u64 = 4 * 4;
 /// Enough for 16,000 databases. Some programs go through every possible file number when they start, and need minutes with a billion.
 #[cfg(unix)]
 const MOST: u64 = 65_536;
@@ -71,9 +74,10 @@ pub(crate) fn connections() -> usize {
     usize::MAX
 }
 
-/// What to say if there are more databases than [`connections`].
+/// What to say if there are more databases than [`connections`]. `connections` leaves out the uploads that go on: without a file for one of those, it goes
+/// over the connection that all others use.
 pub(crate) fn too_few_for(databases: usize) -> String {
-    let needed = databases as u64 * PER_DATABASE + FOR_THE_REST;
+    let needed = databases as u64 * (PER_DATABASE + FOR_UPLOADS_THAT_GO_ON) + FOR_THE_REST;
     format!(
         "TOO FEW OPEN FILES ARE ALLOWED HERE for {databases} databases: enough for {}, and all of them need {needed} files. They are still \
          backed up, but many writes upload a whole database instead of only the new rows. Raise the limit and restart: \

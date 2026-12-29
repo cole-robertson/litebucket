@@ -1,6 +1,7 @@
 use bytes::Bytes;
 
 use crate::client::{BlockingS3Client, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
+use crate::on_the_way::StillOnTheWay;
 
 /// Storage-backend trait for S3/R2 conditional writes and Range reads.
 /// Production uses `BlockingS3Client` (real HTTP/SigV4); deterministic simulation uses
@@ -55,6 +56,19 @@ pub trait BlockingObjectStore: Send + Sync {
         _timeout: std::time::Duration,
     ) -> Result<String, S3Error> {
         self.put_if_none_match(key, body)
+    }
+    /// `put_if_none_match` for whoever sends the same file again if its time runs out, see [`StillOnTheWay`]. `timeout`: if it isn't the usual one.
+    fn put_if_none_match_again(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        timeout: Option<std::time::Duration>,
+        _on_the_way: &mut StillOnTheWay,
+    ) -> Result<String, S3Error> {
+        match timeout {
+            Some(timeout) => self.put_if_none_match_with_timeout(key, body, timeout),
+            None => self.put_if_none_match(key, body),
+        }
     }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error>;
     fn delete_object(&self, key: &str) -> Result<(), S3Error>;
@@ -154,6 +168,15 @@ impl BlockingObjectStore for BlockingS3Client {
         timeout: std::time::Duration,
     ) -> Result<String, S3Error> {
         BlockingS3Client::put_if_none_match_with_timeout(self, key, body, timeout)
+    }
+    fn put_if_none_match_again(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        timeout: Option<std::time::Duration>,
+        on_the_way: &mut StillOnTheWay,
+    ) -> Result<String, S3Error> {
+        BlockingS3Client::put_if_none_match_again(self, key, body, timeout, on_the_way)
     }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
         BlockingS3Client::put_if_match(self, key, body, etag)
