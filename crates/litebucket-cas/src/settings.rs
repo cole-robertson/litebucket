@@ -99,6 +99,7 @@ const KNOWN: &[(&str, Takes)] = &[
     ("TENANTS_DIR", Text),
     ("TENANTS_PREFIX", Text),
     ("TENANT_KEY_ID", Text),
+    ("WAIT_OUTSIDE_SQLITE", YesOrNo),
     ("WARMUP", Word(&["auto", "full", "hotlist", "off", "0", "false", "none"])),
     ("WORKER_PATH", Ours),
     ("WRITE_FORWARDING", YesOrNo),

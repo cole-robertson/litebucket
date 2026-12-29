@@ -16,7 +16,7 @@ module LiteBucket
       return if ActiveRecord.version < Gem::Version.new("8.0") || !LiteBucket.waits_outside?
       # Ruby moves its threads between those of the system then, and the engine tells threads apart by the system's.
       return if ENV["RUBY_MN_THREADS"].to_i.positive?
-      return if %w[0 false no off].include?(ENV["LITEBUCKET_WAIT_OUTSIDE_SQLITE"].to_s.strip.downcase)
+      return if LiteBucket.yes_or_no(ENV["LITEBUCKET_WAIT_OUTSIDE_SQLITE"]) == false
 
       adapter.prepend(fits?(adapter) ? self : UnknownRails)
     end
