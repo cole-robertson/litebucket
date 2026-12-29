@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use bytes::Bytes;
 
 use crate::client::{BlockingS3Client, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
@@ -8,6 +10,14 @@ use crate::on_the_way::StillOnTheWay;
 /// an in-memory fault-injecting `SimulatedS3` so the exact same VFS, LTX codec, and lease
 /// state machine run under seeded DST without mocks or rewrites.
 pub trait BlockingObjectStore: Send + Sync {
+    /// The stopwatch of this server, for everything about the write lease. In the simulator, each server has a stopwatch and a clock of its own.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    /// The clock of this server, in milliseconds since 1970.
+    fn unix_ms(&self) -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
     fn ensure_bucket(&self) -> Result<(), S3Error>;
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error>;
     /// Conditional GET with `If-None-Match: <etag>`. Returns `Ok(None)` when the object's ETag

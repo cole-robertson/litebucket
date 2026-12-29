@@ -1278,7 +1278,7 @@ pub struct VfsMutantHooks {
     pub disable_branch_pin_protection: bool,
     /// Take the `xSync` at the end of a rollback for a commit.
     pub take_rollback_for_commit: bool,
-    /// No mutant: the simulator has one thread, so a load in the background takes its turn, and no clock says when. Otherwise the same seed gives another run each time.
+    /// No mutant: the simulator has one thread, so a load or an upload in the background takes its turn, and no clock says when. Otherwise the same seed gives another run each time.
     pub loads_in_turn: bool,
 }
 
@@ -1449,10 +1449,9 @@ struct Wait {
 
 impl Wait {
     /// It goes on. `true` once: it has become so long that people should know. Until then, it's an ordinary deploy.
-    fn goes_on(wait: &mut Option<Wait>, ttl_ms: i64) -> bool {
-        let now = Instant::now();
+    fn goes_on(wait: &mut Option<Wait>, ttl_ms: i64, now: Instant) -> bool {
         let wait = match wait {
-            Some(wait) if !wait.is_over() => wait,
+            Some(wait) if !wait.is_over(now) => wait,
             _ => wait.insert(Wait { since: now, last: now, told: false, insisted: now }),
         };
         wait.last = now;
@@ -1461,19 +1460,19 @@ impl Wait {
     }
 
     /// Whether to write our wish over somebody else's: not at first, and then once per quarter of the lease's time.
-    fn insists(wait: &mut Option<Wait>, ttl_ms: i64) -> bool {
+    fn insists(wait: &mut Option<Wait>, ttl_ms: i64, now: Instant) -> bool {
         let pause = Duration::from_millis(ttl_ms.max(0) as u64 / 4);
-        let wait = wait.as_mut().filter(|wait| !wait.is_over() && wait.insisted.elapsed() >= pause);
-        wait.map(|wait| wait.insisted = Instant::now()).is_some()
+        let wait = wait.as_mut().filter(|wait| !wait.is_over(now) && now - wait.insisted >= pause);
+        wait.map(|wait| wait.insisted = now).is_some()
     }
 
     /// Nobody has tried for a while.
-    fn is_over(&self) -> bool {
-        self.last.elapsed() > Duration::from_secs(5)
+    fn is_over(&self, now: Instant) -> bool {
+        now - self.last > Duration::from_secs(5)
     }
 
-    fn ms(wait: &Option<Wait>) -> u64 {
-        wait.filter(|wait| !wait.is_over()).map_or(0, |wait| wait.since.elapsed().as_millis() as u64)
+    fn ms(wait: &Option<Wait>, now: Instant) -> u64 {
+        wait.filter(|wait| !wait.is_over(now)).map_or(0, |wait| (now - wait.since).as_millis() as u64)
     }
 }
 
@@ -1494,8 +1493,8 @@ struct NoUpload {
 }
 
 impl NoUpload {
-    fn from_now() -> Self {
-        NoUpload { since: Instant::now(), failed: None }
+    fn from(now: Instant) -> Self {
+        NoUpload { since: now, failed: None }
     }
 }
 
@@ -2519,7 +2518,7 @@ impl DbInner {
         let after_a_pause = self.auto_refresh_on_lock
             && self.refresh_interval_ms > 0
             && self.looked_at.is_some_and(|t| t.elapsed() >= pause)
-            && !self.lease_held_until.is_some_and(|t| t > Instant::now()); // then nobody else has written
+            && !self.has_the_lease(); // then nobody else has written
         (after_a_pause || self.no_answer && self.fenced && self.looked_at.is_none())
             && self.pin_txid.is_none()
             && !self.look_failed
@@ -3453,7 +3452,7 @@ impl DbInner {
         if let Some(obj) = lock_obj_opt
             && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
         {
-            let now = Utc::now().timestamp_millis();
+            let now = self.s3.unix_ms();
             if !rec.owner.is_empty() && rec.owner != self.node_id && rec.expires_at_ms > now {
                 self.known_owner_id = Some(rec.owner);
                 self.known_owner_addr = sanitize_owner_addr(rec.owner_addr);
@@ -4387,7 +4386,7 @@ impl DbInner {
         }
         let fate = Arc::new(AtomicU8::new(COMMIT_PENDING));
         self.unsettled_commits.push((self.commits, 1, Arc::clone(&fate), Instant::now()));
-        self.no_upload.get_or_insert_with(NoUpload::from_now);
+        self.no_upload.get_or_insert_with(|| NoUpload::from(self.s3.now()));
         fate
     }
 
@@ -4395,7 +4394,7 @@ impl DbInner {
     /// the app when they are uploaded, unless one has failed.
     fn time_without_uploads(&self) -> Duration {
         let counts = |none: &&NoUpload| self.write_lease_enabled && (none.failed.is_some() || self.flush_interval_ms > 0);
-        self.no_upload.as_ref().filter(counts).map_or(Duration::ZERO, |none| none.since.elapsed())
+        self.no_upload.as_ref().filter(counts).map_or(Duration::ZERO, |none| self.s3.now() - none.since)
     }
 
     /// None of our uploads gets through any more.
@@ -4403,8 +4402,13 @@ impl DbInner {
         self.time_without_uploads() >= OK_WITHOUT_UPLOADS
     }
 
+    /// Our time isn't over yet, so nobody else can have written.
+    fn has_the_lease(&self) -> bool {
+        self.lease_held_until.is_some_and(|until| until > self.s3.now())
+    }
+
     fn lease_is_shared(&self) -> bool {
-        self.lease_shared_at.is_some_and(|at| at.elapsed() < SHARED_FOR)
+        self.lease_shared_at.is_some_and(|at| self.s3.now() - at < SHARED_FOR)
     }
 
     /// An upload succeeded: every commit is in the bucket except those staged since it started.
@@ -4422,7 +4426,7 @@ impl DbInner {
             say_soon(&format!("{}: its commits are saved now", self.prefix.trim_matches('/')));
         }
         // One got through. If others wait, their time begins now.
-        self.no_upload = (!self.unsettled_commits.is_empty()).then(NoUpload::from_now);
+        self.no_upload = (!self.unsettled_commits.is_empty()).then(|| NoUpload::from(self.s3.now()));
     }
 
     /// Another writer took over, and every staged commit counted after `kept` was dropped from RAM.
@@ -10652,7 +10656,7 @@ fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) {
         && let Ok(obj) = s3.get_object(lock_key)
         && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
         && !rec.owner.is_empty()
-        && rec.expires_at_ms > Utc::now().timestamp_millis()
+        && rec.expires_at_ms > s3.unix_ms()
     {
         let db = lock_key.trim_end_matches("/write_lock.json");
         let line = format!(
@@ -11548,13 +11552,13 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
                 && !g.mutant_hooks.acknowledge_over_failed_commit)
             || g.unclean_takeover
             // It was there when the transaction got its lock, which SQLite asks for only once.
-            || (g.write_lease_enabled && g.lease_held_until.is_none_or(|t| t <= Instant::now()))
+            || (g.write_lease_enabled && !g.has_the_lease())
             // They get the lease as soon as they ask for it, and if this upload failed then, it would have no place any more.
             || g.lease_is_shared()
             || g.slow_lease
             // Or the bucket has only just become slow: the check that would renew the lease hasn't come back for too long.
             || (g.lease_poll_in_flight.load(Ordering::SeqCst)
-                && g.last_lease_poll.is_some_and(|at| is_too_slow(g.write_lease_ttl_ms, at, SLOW_RENEWAL)))
+                && g.last_lease_poll.is_some_and(|at| is_too_slow(g.write_lease_ttl_ms, g.s3.now() - at, SLOW_RENEWAL)))
             // Whatever the lease says: the app must not go on hearing OK while nothing gets out of here.
             || g.is_stuck()
             || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages)
@@ -12161,7 +12165,9 @@ fn flush_staged_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<bool, VfsError> 
 fn flush_staged_once(inner: &Arc<Mutex<DbInner>>, lease_already_verified: bool, own_commit: bool) -> Result<bool, VfsError> {
     let res = flush_staged_unlocked_impl(inner, lease_already_verified, own_commit);
     if let Err(e) = &res {
-        inner.lock().no_upload.get_or_insert_with(NoUpload::from_now).failed = Some(waits::in_a_few_words(e));
+        let mut g = inner.lock();
+        let now = g.s3.now();
+        g.no_upload.get_or_insert_with(|| NoUpload::from(now)).failed = Some(waits::in_a_few_words(e));
     }
     res
 }
@@ -12187,10 +12193,7 @@ fn flush_staged_unlocked_impl(
             return Ok(false);
         }
         let lapsed = !lease_already_verified
-            && !g
-                .lease_held_until
-                .map(|t| t > Instant::now())
-                .unwrap_or(false);
+            && !g.has_the_lease();
         if g.write_lease_enabled && (lapsed || g.fenced || g.look_again) {
             let next_txid = g.current_txid + 1;
             let key = g.ltx_key(next_txid);
@@ -13624,7 +13627,7 @@ fn try_claim_or_request_yield(
     unclean: impl FnOnce(Option<&WriteLockRecord>),
 ) -> LeaseClaim {
     let Claimant { node_id, advertise_addr, ttl_ms, last_epoch, insist, stuck } = claimant;
-    let now = Utc::now().timestamp_millis();
+    let now = s3.unix_ms();
     let addr_opt = advertise_addr.map(|s| s.to_string());
     match s3.get_object(lock_key) {
         Err(S3Error::NotFound(_)) => {
@@ -13762,8 +13765,8 @@ const SLOW_CLAIM: u32 = 65;
 const SLOW_RENEWAL: u32 = 40;
 
 /// It took so long that the next renewal can come too late.
-fn is_too_slow(ttl_ms: i64, since: Instant, percent: u32) -> bool {
-    since.elapsed() > lease_use(ttl_ms) * percent / 100
+fn is_too_slow(ttl_ms: i64, took: Duration, percent: u32) -> bool {
+    took > lease_use(ttl_ms) * percent / 100
 }
 
 /// While somebody waits, there is none: with it, the next check would only say "unchanged", and miss them.
@@ -13781,8 +13784,8 @@ fn renew_claim(
     (rec, etag): &mut (WriteLockRecord, String),
 ) -> Option<Instant> {
     for _ in 0..2 {
-        let req_started = Instant::now();
-        rec.expires_at_ms = Utc::now().timestamp_millis() + ttl_ms;
+        let req_started = s3.now();
+        rec.expires_at_ms = s3.unix_ms() + ttl_ms;
         match s3.put_if_match(lock_key, serde_json::to_vec(rec).unwrap(), etag) {
             Ok(new) => {
                 *etag = new;
@@ -13815,10 +13818,11 @@ const RENEWAL_TRIES: u32 = 8;
 
 /// Renews the lease in time. `Some`: another container waits for it, and the handover has to run.
 fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
-    let started = Instant::now();
-    let (held, epoch, prev_held_until, prev_etag, s3, lock_key, node_id, advertise_addr, ttl_ms) = {
+    let called = Instant::now();
+    let (started, held, epoch, prev_held_until, prev_etag, s3, lock_key, node_id, advertise_addr, ttl_ms) = {
         let g = arc.lock();
         (
+            g.s3.now() - called.elapsed(), // the lock can take a while, too
             g.lease_held_until.is_some(),
             g.lease_epoch,
             g.lease_held_until,
@@ -13837,7 +13841,7 @@ fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
     // Fast path: when our lease still has > half of its TTL left and we know the last ETag,
     // send `If-None-Match: <etag>` so an unchanged lease returns HTTP `304 Not Modified` (0 bytes!).
     let needs_renewal = prev_held_until
-        .is_none_or(|until| until.saturating_duration_since(Instant::now()) <= Duration::from_millis((ttl_ms.max(1_000) / 2) as u64));
+        .is_none_or(|until| until.saturating_duration_since(s3.now()) <= Duration::from_millis((ttl_ms.max(1_000) / 2) as u64));
     let mut obj = if !needs_renewal
         && let Some(ref etag) = prev_etag
     {
@@ -13905,14 +13909,14 @@ fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
         // uploaded yet: a transaction that is still open must not keep them out for good, and neither must uploads that never
         // get through. For those commits, begin earlier: it
         // can take several tries.
-        let now = Utc::now().timestamp_millis();
+        let now = s3.unix_ms();
         let (unsaved, tell, stuck) = {
             let mut g = arc.lock();
             // One that uploads itself hasn't said OK. Its app hears whether it got through, so nobody has to wait for that.
             let unsaved = g.commits_that_wait();
-            let long = asked.is_some() && Wait::goes_on(&mut g.lease_wanted, ttl_ms);
+            let long = asked.is_some() && Wait::goes_on(&mut g.lease_wanted, ttl_ms, s3.now());
             if asked.is_some() {
-                g.lease_shared_at = Some(Instant::now());
+                g.lease_shared_at = Some(s3.now());
             }
             (unsaved, long && (unsaved > 0 || g.writer_owner.is_some()), g.is_stuck())
         };
@@ -13944,11 +13948,11 @@ fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
             }
             // Not `now`: the lock and the line on stderr can have taken a second, and that is all there is between our time
             // and the one in the bucket.
-            let req_started = Instant::now();
+            let req_started = s3.now();
             let renewed = WriteLockRecord {
                 owner: node_id.clone(),
                 epoch: rec.epoch,
-                expires_at_ms: Utc::now().timestamp_millis() + ttl_ms,
+                expires_at_ms: s3.unix_ms() + ttl_ms,
                 yield_to: asked.clone(),
                 owner_addr: advertise_addr.clone(),
                 unsaved: asked.as_ref().map(|_| unsaved),
@@ -13963,7 +13967,7 @@ fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
                         // It can be over by the time the answer is here. In the bucket the lease is still ours, so the next
                         // check has to go on from there.
                         g.lease_held_until = Some(req_started + lease_use(ttl_ms));
-                        g.slow_lease = is_too_slow(ttl_ms, started, SLOW_RENEWAL);
+                        g.slow_lease = is_too_slow(ttl_ms, s3.now() - started, SLOW_RENEWAL);
                         // With the ETag, the next check would only say "unchanged", and forget who waits.
                         g.lease_etag = asked.is_none().then(|| etag.clone());
                     }
@@ -13989,7 +13993,7 @@ fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
         let mut g = arc.lock();
         // Whoever has just claimed it has to load what others wrote, and SQLite asks again only up to 100 ms later. If it
         // were gone by then, that was no turn at all.
-        if g.lease_unused_since.is_some_and(|since| since.elapsed() < Duration::from_millis(250)) {
+        if g.lease_unused_since.is_some_and(|since| s3.now() - since < Duration::from_millis(250)) {
             return None;
         }
         if std::mem::replace(&mut g.yielding, true) {
@@ -14103,7 +14107,7 @@ impl Handover {
                     Err(_) => continue,
                 }
             }
-            let now = Utc::now().timestamp_millis();
+            let now = s3.unix_ms();
             let handoff = WriteLockRecord {
                 // In doubt: let it expire under our name, as in `release_write_lease_unlocked`.
                 owner: if in_doubt { node_id.clone() } else { cur_target.clone() },
@@ -14234,7 +14238,7 @@ fn give_lease_back(s3: &dyn BlockingObjectStore, lock_key: &str, node_id: &str, 
         // In doubt: let it expire under our name, so the next owner sees an unclean takeover.
         let has_yield = rec.yield_to.is_some() && !in_doubt;
         let next_owner = if in_doubt { node_id.to_string() } else { rec.yield_to.unwrap_or_default() };
-        let now = Utc::now().timestamp_millis();
+        let now = s3.unix_ms();
         let released = WriteLockRecord {
             owner: next_owner,
             epoch: rec.epoch.saturating_add(1),
@@ -14267,7 +14271,7 @@ pub(crate) fn with_write_lease<T>(
     // A claim would ask the owner to hand it over, and we don't wait for that.
     let taken = match s3.get_object(&lock_key) {
         Ok(obj) => serde_json::from_slice::<WriteLockRecord>(&obj.body)
-            .is_ok_and(|rec| !rec.owner.is_empty() && rec.expires_at_ms > Utc::now().timestamp_millis()),
+            .is_ok_and(|rec| !rec.owner.is_empty() && rec.expires_at_ms > s3.unix_ms()),
         Err(S3Error::NotFound(_)) => false,
         Err(e) => return Err(VfsError::S3(e)),
     };
@@ -14363,7 +14367,7 @@ fn ensure_write_lease_unlocked(
             g.lease_unused_since = None;
             return Ok(());
         }
-        let lease_is_valid = g.lease_held_until.is_some_and(|t| t > Instant::now());
+        let lease_is_valid = g.has_the_lease();
         if !g.fenced && !g.look_again && lease_is_valid {
             g.writer_owner = Some(file_id);
             g.writer_lock_level = g.writer_lock_level.max(ffi::SQLITE_LOCK_RESERVED);
@@ -14376,7 +14380,9 @@ fn ensure_write_lease_unlocked(
             // Must drop SHARED so `main_lock(SHARED)` catches up cleanly before writing. It doesn't while commits wait here that have lost their
             // place to somebody else's. An upload settles that, and without the uploader (`flush_interval_ms` 0), nobody else begins one.
             release_tentative_writer(&mut g);
-            if g.has_staged() {
+            if g.has_staged() && g.mutant_hooks.loads_in_turn {
+                g.bg_flush_queued.store(true, Ordering::SeqCst); // see `upload_once`
+            } else if g.has_staged() {
                 enqueue_global_flush(inner, &g.bg_flush_queued, usize::MAX);
             }
             return Err(ffi::SQLITE_BUSY);
@@ -14388,7 +14394,8 @@ fn ensure_write_lease_unlocked(
         }
         let look_again = g.look_again && prev_lock >= ffi::SQLITE_LOCK_SHARED;
         let ttl_ms = g.write_lease_ttl_ms;
-        let insist = Wait::insists(&mut g.lease_wait, ttl_ms);
+        let now = g.s3.now();
+        let insist = Wait::insists(&mut g.lease_wait, ttl_ms, now);
         // Reserve local writer slot while acquiring remote lease lock-free.
         g.writer_owner = Some(file_id);
         g.writer_lock_level = g.writer_lock_level.max(ffi::SQLITE_LOCK_RESERVED);
@@ -14461,7 +14468,7 @@ fn ensure_write_lease_unlocked(
         return Err(ffi::SQLITE_BUSY);
     }
 
-    let req_started = Instant::now();
+    let req_started = s3.now();
     let claimant = Claimant { node_id: &node_id, advertise_addr: advertise_addr.as_deref(), ttl_ms, last_epoch, insist, stuck };
     let claim = match held {
         Some(epoch) => LeaseClaim::Claimed { written: None, epoch, shared: false },
@@ -14489,7 +14496,7 @@ fn ensure_write_lease_unlocked(
             {
                 let mut g = inner.lock();
                 if shared {
-                    g.lease_shared_at = Some(Instant::now());
+                    g.lease_shared_at = Some(s3.now());
                 }
                 g.lease_wait = None;
                 g.no_answer = false;
@@ -14497,7 +14504,7 @@ fn ensure_write_lease_unlocked(
                 // would keep the lease from them for good.
                 g.lease_epoch = epoch;
                 if held.is_none() {
-                    g.lease_unused_since = Some(Instant::now());
+                    g.lease_unused_since = Some(s3.now());
                     // Whoever waits has begun to only now: they may have had it in between.
                     g.lease_wanted = None;
                 }
@@ -14514,18 +14521,18 @@ fn ensure_write_lease_unlocked(
                 let remote_unchanged = look();
                 let mut candidate = req_started + lease_use(ttl_ms);
                 if remote_unchanged.is_some()
-                    && candidate <= Instant::now()
+                    && candidate <= s3.now()
                     && let Some(written) = &mut written
                     && let Some(until) = renew_claim(s3.as_ref(), &lock_key, ttl_ms, written)
                 {
                     candidate = until;
                 }
                 let mut g = inner.lock();
-                if g.yielding || (held.is_none() && candidate <= Instant::now()) {
+                if g.yielding || (held.is_none() && candidate <= s3.now()) {
                     if !held_reserved_before {
                         release_tentative_writer(&mut g);
                     }
-                    if held.is_none() && candidate <= Instant::now() {
+                    if held.is_none() && candidate <= s3.now() {
                         g.lease_held_until = None;
                         g.lease_etag = None;
                     }
@@ -14535,12 +14542,12 @@ fn ensure_write_lease_unlocked(
                     // Record the newly claimed lease so the immediate retry after `SHARED` unlocks
                     // catches up via `force_fence_catchup` and re-enters `RESERVED` in ~50 ns!
                     g.lease_held_until = Some(candidate);
-                    g.slow_lease = is_too_slow(ttl_ms, req_started, SLOW_CLAIM);
+                    g.slow_lease = is_too_slow(ttl_ms, s3.now() - req_started, SLOW_CLAIM);
                     g.lease_etag = etag_to_ask_with(written);
                     g.lease_epoch = epoch;
                     g.known_owner_id = Some(g.node_id.clone());
                     g.known_owner_addr = g.advertise_addr.clone();
-                } else if g.lease_epoch != epoch || g.lease_held_until.is_none_or(|t| t <= Instant::now()) {
+                } else if g.lease_epoch != epoch || !g.has_the_lease() {
                     // Gone during the look, so others may have written since.
                     release_tentative_writer(&mut g);
                     return Err(ffi::SQLITE_BUSY);
@@ -14637,7 +14644,7 @@ fn ensure_write_lease_unlocked(
                 g.sync_fast_read();
             }
             let candidate = req_started + lease_use(ttl_ms);
-            if candidate <= Instant::now() {
+            if candidate <= s3.now() {
                 // Claim + catch-up took longer than our lease safety margin; force a clean retry!
                 release_tentative_writer(&mut g);
                 g.lease_held_until = None;
@@ -14646,7 +14653,7 @@ fn ensure_write_lease_unlocked(
             }
             g.lease_held_until = Some(candidate);
             // Loading what others wrote takes more than four requests. Rather upload once too often.
-            g.slow_lease = is_too_slow(ttl_ms, req_started, SLOW_CLAIM);
+            g.slow_lease = is_too_slow(ttl_ms, s3.now() - req_started, SLOW_CLAIM);
             g.lease_etag = etag_to_ask_with(written);
             g.lease_epoch = epoch;
             g.known_owner_id = Some(g.node_id.clone());
@@ -14684,9 +14691,9 @@ fn ensure_write_lease_unlocked(
             let mut line = None;
             if let Some(owner) = owner_id {
                 if owner != node_id {
-                    g.lease_shared_at = Some(Instant::now());
+                    g.lease_shared_at = Some(s3.now());
                 }
-                if owner != node_id && Wait::goes_on(&mut g.lease_wait, ttl_ms) {
+                if owner != node_id && Wait::goes_on(&mut g.lease_wait, ttl_ms, s3.now()) {
                     let why = match unsaved {
                         _ if given => "it was given the lease and hasn't used it yet".to_string(),
                         Some(n) if n > 0 => format!("commits that said OK there aren't uploaded yet ({n})"),
@@ -14880,7 +14887,7 @@ fn ensure_global_bg_workers_started() {
                                 && let Ok(rec) =
                                     serde_json::from_slice::<WriteLockRecord>(&obj.body)
                             {
-                                let now = Utc::now().timestamp_millis();
+                                let now = s3_p.unix_ms();
                                 let mut g = arc.lock();
                                 if !rec.owner.is_empty()
                                     && rec.owner != my_id
@@ -15012,10 +15019,8 @@ fn ensure_global_scheduler_started() {
                                 } else {
                                     Duration::from_millis(max_poll_ms)
                                 };
-                                let due = g
-                                    .last_lease_poll
-                                    .map(|t| t.elapsed() >= poll_interval)
-                                    .unwrap_or(true);
+                                let now = g.s3.now();
+                                let due = g.last_lease_poll.is_none_or(|t| now - t >= poll_interval);
                                 let poll_flag = if due
                                     && g.lease_poll_in_flight
                                         .compare_exchange(
@@ -15026,7 +15031,7 @@ fn ensure_global_scheduler_started() {
                                         )
                                         .is_ok()
                                 {
-                                    g.last_lease_poll = Some(Instant::now());
+                                    g.last_lease_poll = Some(now);
                                     Some(Arc::clone(&g.lease_poll_in_flight))
                                 } else {
                                     None
@@ -15744,10 +15749,7 @@ pub fn all_open_dbs_prometheus_metrics() -> String {
 pub fn current_write_owner_addr(prefix_filter: Option<&str>) -> Option<String> {
     for arc in open_dbs_with(prefix_filter) {
         let g = arc.lock();
-        if g.lease_held_until
-            .map(|t| t > Instant::now())
-            .unwrap_or(false)
-        {
+        if g.has_the_lease() {
             return None; // We own the write lease locally!
         }
         if let Some(ref addr) = g.known_owner_addr
@@ -15840,7 +15842,7 @@ pub fn current_write_owner_addr_or_probe_with_store(
     }
 
     let lock_key = format!("{clean}/write_lock.json");
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = store.unix_ms();
     let discovered = match store.get_object(&lock_key) {
         Ok(obj) => serde_json::from_slice::<WriteLockRecord>(&obj.body)
             .ok()
@@ -15909,8 +15911,8 @@ fn stats_from_inner(g: &DbInner) -> VfsStats {
         fenced_events: g.fenced_events,
         stale_pcache_blocks: g.stale_pcache_blocks,
         lease_handoffs: g.lease_handoffs,
-        lease_wait_ms: Wait::ms(&g.lease_wait),
-        lease_wanted_ms: Wait::ms(&g.lease_wanted),
+        lease_wait_ms: Wait::ms(&g.lease_wait, g.s3.now()),
+        lease_wanted_ms: Wait::ms(&g.lease_wanted, g.s3.now()),
         batched_fences: g.batched_fences,
         s3: g.s3.metrics_snapshot(),
     }
@@ -16354,6 +16356,15 @@ impl S3SqliteDb {
         poll_write_lease_unlocked(&self.state.inner)
     }
 
+    /// What an upload thread does, for the simulator: always, as with the uploader, or only if a write has asked for it. Unlike [`Self::flush`],
+    /// nobody gets an answer: a loss is reported at the next flush.
+    pub fn upload_once(&self, always: bool) {
+        let was_asked = self.state.inner.lock().bg_flush_queued.swap(false, Ordering::SeqCst);
+        if always || was_asked {
+            let _ = flush_staged_unlocked(&self.state.inner);
+        }
+    }
+
     /// Explicitly release `{prefix}/write_lock.json` if held by this handle (graceful shutdown).
     pub fn release_write_lease(&self) {
         release_write_lease_unlocked(&self.state.inner);
@@ -16361,22 +16372,14 @@ impl S3SqliteDb {
 
     /// Returns whether this handle currently believes it owns the distributed write lease.
     pub fn holds_write_lease(&self) -> bool {
-        self.state
-            .inner
-            .lock()
-            .lease_held_until
-            .map(|t| t > Instant::now())
-            .unwrap_or(false)
+        self.state.inner.lock().has_the_lease()
     }
 
     /// Returns the advertised private LAN HTTP URL of the current write-lease owner if it is a
     /// *different* replica (used by write-forwarding middleware to route mutations with zero ping-pong).
     pub fn remote_write_owner_addr(&self) -> Option<String> {
         let g = self.state.inner.lock();
-        if g.lease_held_until
-            .map(|t| t > Instant::now())
-            .unwrap_or(false)
-        {
+        if g.has_the_lease() {
             return None;
         }
         if let Some(ref addr) = g.known_owner_addr
@@ -16391,10 +16394,7 @@ impl S3SqliteDb {
     pub fn discover_write_owner_addr(&self) -> Option<String> {
         let (s3, lock_key, my_id, my_addr) = {
             let g = self.state.inner.lock();
-            if g.lease_held_until
-                .map(|t| t > Instant::now())
-                .unwrap_or(false)
-            {
+            if g.has_the_lease() {
                 return None;
             }
             (
@@ -16406,7 +16406,7 @@ impl S3SqliteDb {
         };
         let obj = s3.get_object(&lock_key).ok()?;
         let rec = serde_json::from_slice::<WriteLockRecord>(&obj.body).ok()?;
-        let now = Utc::now().timestamp_millis();
+        let now = s3.unix_ms();
         let mut g = self.state.inner.lock();
         if !rec.owner.is_empty() && rec.owner != my_id && rec.expires_at_ms > now {
             let safe_addr = sanitize_owner_addr(rec.owner_addr);

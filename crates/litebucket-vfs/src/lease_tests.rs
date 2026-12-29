@@ -337,11 +337,11 @@ fn a_turn_lasts_long_enough_to_begin() {
     inner.lock().lease_unused_since = Instant::now().checked_sub(Duration::from_millis(260));
     std::thread::sleep(Duration::from_millis(20));
     let handover = poll_write_lease(&inner).expect("it keeps the lease for good");
-    assert!(Wait::ms(&inner.lock().lease_wanted) >= 20);
+    assert!(Wait::ms(&inner.lock().lease_wanted, Instant::now()) >= 20);
     assert!(handover.run());
     let lease = store.lease();
     assert_eq!((lease.owner.as_str(), lease.given, lease.takes_turn), ("other", true, true));
-    assert_eq!(Wait::ms(&inner.lock().lease_wanted), 0, "nobody waits for ours any more");
+    assert_eq!(Wait::ms(&inner.lock().lease_wanted, Instant::now()), 0, "nobody waits for ours any more");
 }
 
 /// Who waits, and how they write it down.
@@ -398,10 +398,11 @@ fn a_wish_for_the_lease() {
     assert!(matches!(claim, LeaseClaim::Claimed { .. }) && unclean, "it was taken for a lease that was given back");
     // Now and then: not at first, then once per quarter of the lease's time.
     let mut wait = None;
-    Wait::goes_on(&mut wait, 40_000);
-    assert!(!Wait::insists(&mut wait, 40_000));
-    wait.as_mut().unwrap().insisted = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
-    assert!(Wait::insists(&mut wait, 40_000) && !Wait::insists(&mut wait, 40_000));
+    let now = Instant::now();
+    Wait::goes_on(&mut wait, 40_000, now);
+    assert!(!Wait::insists(&mut wait, 40_000, now));
+    wait.as_mut().unwrap().insisted = now.checked_sub(Duration::from_secs(10)).unwrap();
+    assert!(Wait::insists(&mut wait, 40_000, now) && !Wait::insists(&mut wait, 40_000, now));
 }
 
 /// Somebody waited, got the lease when it had run out, and has it no more. Now they wait again: that is a new wait, and not one of
@@ -415,7 +416,7 @@ fn a_wait_ends_when_the_lease_was_away() {
     inner.lock().lease_held_until = Instant::now().checked_sub(Duration::from_millis(1));
     db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
     assert!(insert(&db, 2));
-    assert!(Wait::ms(&inner.lock().lease_wanted) < 4_000, "it goes on counting");
+    assert!(Wait::ms(&inner.lock().lease_wanted, Instant::now()) < 4_000, "it goes on counting");
 }
 
 /// A process that ends gives the lease to whoever waits. It says that it was given, so nobody asks an older version for it back at once.
