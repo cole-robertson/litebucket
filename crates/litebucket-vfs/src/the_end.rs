@@ -79,7 +79,7 @@ fn say_what_waits(dbs: &[Arc<Mutex<DbInner>>], why: &str, goes_on_until: Instant
     for db in dbs {
         let Some(mut g) = db.try_lock_until(Instant::now() + Duration::from_millis(20)) else { continue };
         let commits = g.commits_that_wait();
-        if commits <= g.said_that_wait {
+        if commits <= g.said_that_wait.0 {
             continue;
         }
         let (n, are) = if commits == 1 { ("1 commit".into(), "isn't") } else { (format!("{commits} commits"), "aren't") };
@@ -92,7 +92,7 @@ fn say_what_waits(dbs: &[Arc<Mutex<DbInner>>], why: &str, goes_on_until: Instant
         if !say(&line) {
             return;
         }
-        g.said_that_wait = commits;
+        g.said_that_wait = (commits, g.commits);
     }
 }
 

@@ -1,0 +1,248 @@
+//! Whoever wants to write asks the bucket for the write lease. While it didn't answer, one `BEGIN IMMEDIATE` waited for four minutes, and in Ruby the
+//! whole process stood still meanwhile. With the real client, because the waiting is in there, and a small S3 server that can fall silent.
+
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use rusqlite::{Connection, ErrorCode};
+use silent_server::*;
+
+#[allow(dead_code)]
+#[path = "common/silent_server.rs"]
+mod silent_server;
+
+/// How long it took, and whether we could have written.
+fn begin(c: &Connection) -> (Duration, bool) {
+    let began = Instant::now();
+    let good = match c.execute_batch("BEGIN IMMEDIATE") {
+        Ok(()) => {
+            c.execute_batch("ROLLBACK").unwrap();
+            true
+        }
+        Err(e) => {
+            assert_eq!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy), "{e}");
+            false
+        }
+    };
+    (began.elapsed(), good)
+}
+
+fn fails_or_not(c: &Connection) -> bool {
+    let fails = c.execute_batch("BEGIN IMMEDIATE").is_err();
+    fails || c.execute_batch("ROLLBACK").is_err()
+}
+
+fn until_it_works(c: &Connection, most: Duration) -> Duration {
+    let began = Instant::now();
+    while fails_or_not(c) {
+        assert!(began.elapsed() < most, "nobody can write after {:?}", began.elapsed());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    began.elapsed()
+}
+
+/// How many threads of this process ask on whether a bucket answers again.
+#[cfg(target_os = "linux")]
+fn who_ask() -> usize {
+    let tasks = std::fs::read_dir("/proc/self/task").unwrap().map_while(Result::ok);
+    tasks.filter(|task| std::fs::read_to_string(task.path().join("comm")).is_ok_and(|name| name.starts_with("litebucket-sile"))).count()
+}
+#[cfg(not(target_os = "linux"))]
+fn who_ask() -> usize {
+    1
+}
+
+/// A thread has its name only a moment after its start.
+#[cfg(target_os = "linux")]
+fn until_so_many_ask(n: usize) {
+    let began = Instant::now();
+    while who_ask() != n {
+        assert!(began.elapsed() < Duration::from_secs(5), "{} ask instead of {n}", who_ask());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The threads are counted, so one test after the other.
+fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+const AT_ONCE: Duration = Duration::from_millis(250);
+
+/// The lease of 4 s is over, nobody answers, and 21 databases want to write, five of them at the same moment. Their questions wait for 3 s. After
+/// that everybody knows.
+#[test]
+fn a_silent_bucket_holds_up_one_write_for_three_seconds() {
+    let _alone = alone();
+    let (server, other_server) = (Server::start(), Server::start());
+    let mut dbs: Vec<_> = (0..21).map(|i| server.open(&format!("a{i}/db"))).collect();
+    let elsewhere = other_server.open("b/db");
+    server.silent.store(true, SeqCst);
+    std::thread::sleep(Duration::from_millis(3_500));
+
+    std::thread::scope(|threads| {
+        for db in &mut dbs[..5] {
+            threads.spawn(move || {
+                let (took, good) = begin(db.conn());
+                assert!(!good && took < Duration::from_millis(3_700), "one of the first took {took:?}");
+            });
+        }
+    });
+    for db in &dbs {
+        let (took, good) = begin(db.conn());
+        assert!(!good && took < AT_ONCE, "a later one took {took:?}");
+        let began = Instant::now();
+        assert_eq!(db.conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert!(began.elapsed() < AT_ONCE, "a read took {:?}", began.elapsed());
+    }
+    until_it_works(elsewhere.conn(), Duration::from_secs(1)); // another bucket has nothing to do with it
+    assert_eq!(who_ask(), 1, "for all databases together");
+
+    server.delay_ms.store(20, SeqCst);
+    server.silent.store(false, SeqCst);
+    // The last one to ask is the next one to be asked for.
+    until_it_works(dbs[20].conn(), Duration::from_secs(5));
+    for db in &dbs {
+        until_it_works(db.conn(), Duration::from_secs(1));
+    }
+    if cfg!(target_os = "linux") {
+        assert_eq!(who_ask(), 0, "it has its answer");
+    }
+}
+
+/// With errors, the tries take less than a second. After them, nobody asks again for nothing, and once the errors are over, it goes on soon.
+#[test]
+fn a_bucket_with_a_fault_is_asked_by_one_thread_only() {
+    let _alone = alone();
+    let server = Server::start();
+    let db = server.open("a/db");
+    server.fails.store(503, SeqCst);
+    std::thread::sleep(Duration::from_millis(3_500));
+    let (took, good) = begin(db.conn());
+    assert!(!good && took < Duration::from_secs(1), "the first one took {took:?}");
+    let took = begin(db.conn()).0;
+    assert!(took < Duration::from_millis(30), "the second one took {took:?}");
+    server.fails.store(0, SeqCst);
+    until_it_works(db.conn(), Duration::from_secs(2));
+
+    // "No" is an answer. Whoever wants to write asks for themselves, as before.
+    server.fails.store(403, SeqCst);
+    std::thread::sleep(Duration::from_millis(3_500));
+    assert!(!begin(db.conn()).1);
+    std::thread::sleep(Duration::from_millis(100)); // its name would come a moment after its start
+    if cfg!(target_os = "linux") {
+        assert_eq!(who_ask(), 0);
+    }
+    server.fails.store(0, SeqCst);
+    assert!(until_it_works(db.conn(), Duration::from_secs(1)) < AT_ONCE);
+}
+
+/// Everything but the claim itself is tried four times. So one 503 for that is no outage, and the next try gets the lease.
+#[test]
+fn a_single_error_is_no_outage() {
+    let _alone = alone();
+    let server = Server::start();
+    let db = server.open("a/db");
+    db.release_write_lease();
+    server.delay_ms.store(100, SeqCst);
+    server.refuses_a_claim.store(true, SeqCst);
+    assert!(!begin(db.conn()).1);
+    assert!(!server.refuses_a_claim.load(SeqCst), "nobody has claimed anything, so this tests nothing");
+    assert!(begin(db.conn()).1);
+}
+
+/// S3 can refuse or slow down the requests for one database, and serve all others. Those have to wait for a moment at most, and only once. "No"
+/// (403) was never an outage: whoever gets it waits for their `timeout`, as before.
+#[test]
+fn one_database_without_answers_holds_up_no_other() {
+    let _alone = alone();
+    std::thread::scope(|threads| {
+        for what in ["503", "403", "silent"] {
+            threads.spawn(move || {
+                let server = Server::start();
+                let (hot, fine) = (server.open("hot/db"), server.open("fine/db"));
+                *server.only.lock().unwrap() = "hot".into(); // in a listing, it's "hot%2Fdb"
+                server.fails.store(what.parse().unwrap_or(0), SeqCst);
+                server.silent.store(what == "silent", SeqCst);
+                std::thread::sleep(Duration::from_millis(3_500));
+                let (began, mut waited) = (Instant::now(), Vec::new());
+                assert!(!begin(hot.conn()).1, "{what}");
+                while began.elapsed() < Duration::from_secs(12) {
+                    fine.release_write_lease(); // so that it has to ask again
+                    let before = Instant::now();
+                    while fails_or_not(fine.conn()) {
+                        assert!(before.elapsed() < Duration::from_secs(5), "{what}: it waits for another database");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    waited.push(before.elapsed());
+                    assert!(!begin(hot.conn()).1, "{what}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                // In a silence, the question that is on its way takes 3 s. After that, only the look after a pause can take a second, now and then.
+                let first = if what == "silent" { 4_900 } else { 2_000 };
+                assert!(waited[0] < Duration::from_millis(first), "{what}: the first time it waited for {:?}", waited[0]);
+                let long: Vec<_> = waited[1..].iter().filter(|w| **w >= AT_ONCE).collect();
+                assert!(long.len() <= 3 && waited.len() > 100, "{what}: again and again, {} times in {}: {long:?}", long.len(), waited.len());
+                *server.only.lock().unwrap() = "nobody".into();
+                until_it_works(hot.conn(), Duration::from_secs(5));
+            });
+        }
+        std::thread::sleep(Duration::from_secs(12));
+        if cfg!(target_os = "linux") {
+            assert_eq!(who_ask(), 2, "one for each bucket with a database that gets no answer");
+        }
+    });
+}
+
+/// Nobody has a database open there any more, so nobody asks on.
+#[test]
+#[cfg(target_os = "linux")]
+fn nobody_asks_for_a_database_that_is_closed() {
+    let _alone = alone();
+    let server = Server::start();
+    let db = server.open("a/db");
+    server.fails.store(503, SeqCst);
+    std::thread::sleep(Duration::from_millis(3_500));
+    assert!(!begin(db.conn()).1);
+    until_so_many_ask(1);
+    drop(db);
+    until_so_many_ask(0);
+}
+
+/// Each answer takes 0.9 s, so a claim takes longer than 3 s. That's slow, but not silent.
+#[test]
+fn a_slow_bucket_still_lets_us_write() {
+    let _alone = alone();
+    let server = Server::start();
+    let db = server.open("a/db");
+    server.delay_ms.store(900, SeqCst);
+    std::thread::sleep(Duration::from_millis(5_000));
+    db.conn().busy_timeout(Duration::from_secs(20)).unwrap();
+    db.conn().execute("INSERT INTO t VALUES (2)", []).unwrap();
+    server.delay_ms.store(0, SeqCst);
+    db.flush().unwrap();
+    assert_eq!(db.conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+}
+
+/// We have given up, but our claim has arrived. The lease is ours then, and we don't know it. The next try takes it, and nobody else has to
+/// wait for longer than a lease lasts.
+#[test]
+fn a_claim_that_arrives_after_we_have_given_up_is_still_ours() {
+    let _alone = alone();
+    let server = Server::start();
+    let db = server.open("a/db");
+    let lease = || -> serde_json::Value { serde_json::from_slice(&server.objects.lock().unwrap()["a/db/write_lock.json"].0).unwrap() };
+    db.release_write_lease();
+    let before = lease();
+    server.loses_a_claim.store(true, SeqCst);
+    let now = chrono::Utc::now().timestamp_millis();
+    let (took, good) = begin(db.conn());
+    assert!(!good && took < Duration::from_millis(3_700), "it took {took:?}");
+    let ours = lease();
+    assert!(ours["epoch"].as_u64() > before["epoch"].as_u64(), "the claim hasn't arrived, so this tests nothing");
+    assert!(ours["expires_at_ms"].as_i64().unwrap() <= now + TTL + 100, "others would wait for longer than for any lease");
+    until_it_works(db.conn(), Duration::from_secs(1));
+    assert_eq!(lease()["owner"], ours["owner"]);
+}

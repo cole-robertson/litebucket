@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::hash::{Hash, Hasher};
@@ -13,7 +14,7 @@ use chrono::Utc;
 use rusqlite::ffi;
 use rusqlite::{Connection, OpenFlags};
 use litebucket_cas::fork::{MadeIn, PerProcess, call_once};
-use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error, S3MetricsSnapshot};
+use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error, S3MetricsSnapshot, with_patience};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
@@ -33,6 +34,7 @@ use crate::local_snapshot::main_file;
 use crate::ops::{list_own_files, list_own_files_after, name_in_bucket, own_files_and_others};
 use crate::restore_base::{self, Runs};
 use crate::side_files::{SideFiles, has_another_shm};
+use crate::silence;
 use crate::wal_replicator::normalize_page1_for_vfs;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
@@ -68,6 +70,9 @@ thread_local! {
 pub fn set_last_vfs_error(msg: impl Into<String>) {
     let _ = LAST_VFS_ERROR.try_with(|slot| slot.replace(Some(msg.into())));
 }
+
+/// "database is locked" sends people looking for another process.
+const NO_ANSWER_FOR_THE_LEASE: &str = "the bucket doesn't answer, or only with errors, so nobody gets the write lease";
 
 fn clear_last_vfs_error() {
     let _ = LAST_VFS_ERROR.try_with(|slot| slot.take());
@@ -1890,7 +1895,7 @@ impl LoadedIndex {
     }
 }
 
-struct DbInner {
+pub(crate) struct DbInner {
     local: Option<overlay::LocalLayer>,
     s3: Arc<dyn BlockingObjectStore>,
     s3_bucket: String,
@@ -1906,6 +1911,10 @@ struct DbInner {
     looked_at: Option<Instant>,
     /// The last look had no answer, or it took too long.
     look_failed: bool,
+    /// No claim has got a good answer from the bucket since then, and so many of them although something else did.
+    refused: Option<(Instant, u32)>,
+    /// Nothing came back the last time an app waited for the newest state, not even an error. See [`Self::loads_in_time`].
+    loads_in_vain: bool,
     /// When the look in the background began. `None`: it waits in the queue.
     look_began: Option<Instant>,
     standby_unchanged_polls: u32,
@@ -1985,8 +1994,8 @@ struct DbInner {
     /// Fates of the commits in `staged_pages` and `flushing_pages`, oldest first, each with the
     /// `commits` count of its newest commit, how many share it, and since when the first waits. Empty exactly when both buffers are.
     unsettled_commits: Vec<(u64, u64, CommitFate, Instant)>,
-    /// Stderr has said that so many wait. Whoever reads it has to hear what becomes of them.
-    said_that_wait: u64,
+    /// Stderr has said that so many wait, the newest with this `commits` count. Whoever reads it has to hear what becomes of them.
+    said_that_wait: (u64, u64),
     no_upload: Option<NoUpload>,
     /// The batched commits that each open connection answers for, by `S3MainFile` address.
     connection_commits: HashMap<usize, OwnCommits>,
@@ -3394,6 +3403,25 @@ impl DbInner {
         self.catch_up_inner_opts(self.fenced)
     }
 
+    /// An app waits while we load what others have written. With the lease, an answer that takes longer than a claim may is of no use. If nothing comes
+    /// back at all, nobody asks again while the bucket is away. (An error comes back at once, so then everybody asks for themselves, and sees the
+    /// newest state as soon as there is one.) If it fails, we stay `fenced`: nothing is written before one of the next transactions has loaded it.
+    ///
+    /// The limit counts for each question, as in a claim, and not for the whole call: a bucket that needs 2.9 s for each answer can be written to,
+    /// and in a silence, the first question without an answer ends it anyway.
+    fn loads_in_time<T>(&mut self, who: &silence::Asker, silent: &Cell<bool>, load: impl FnOnce(&mut Self) -> Result<T, VfsError>) -> Result<T, VfsError> {
+        if !self.write_lease_enabled || self.sync_mode != SyncMode::Batched {
+            return load(self);
+        }
+        if self.loads_in_vain && silence::is_away(who) {
+            return Err(VfsError::S3(silence::silence()));
+        }
+        let loaded = with_patience(lease_use(self.write_lease_ttl_ms), || load(self));
+        silent.set(matches!(&loaded, Err(VfsError::S3(e)) if silence::no_answer(e)));
+        self.loads_in_vain = matches!(&loaded, Err(VfsError::S3(e)) if silence::took_too_long(e));
+        loaded
+    }
+
     /// When this fails, the handle still has its last good version.
     fn catch_up_inner_opts(&mut self, check_manifest: bool) -> Result<u64, VfsError> {
         let began = Instant::now();
@@ -4313,8 +4341,9 @@ impl DbInner {
             }
             waiting
         });
-        if self.said_that_wait > 0 && self.commits_that_wait() == 0 {
-            self.said_that_wait = 0;
+        // The newest can have been one that uploaded itself, and was rolled back.
+        if self.said_that_wait.0 > 0 && (self.said_that_wait.1 <= uploaded || self.commits_that_wait() == 0) {
+            self.said_that_wait = (0, 0);
             the_end::say(&format!("{}: its commits are saved now", self.prefix.trim_matches('/')));
         }
         // One got through. If others wait, their time begins now.
@@ -4339,7 +4368,7 @@ impl DbInner {
             keep
         });
         if lost > 0 {
-            self.said_that_wait = 0;
+            self.said_that_wait = (0, 0);
             self.batched_fences += 1;
             // An app that never flushes learns it from nobody else.
             let db = self.prefix.trim_matches('/');
@@ -4441,10 +4470,15 @@ impl DbInner {
         }
     }
 
+    fn asker(&self, this: &Arc<Mutex<DbInner>>) -> silence::Asker {
+        let lease = self.write_lease_enabled.then(|| lease_use(self.write_lease_ttl_ms));
+        silence::Asker { s3: Arc::clone(&self.s3), key: self.write_lock_key(), lease, db: Arc::downgrade(this) }
+    }
+
     /// Nobody has it open, and no commit that said OK still waits for its upload. Only work in the background holds it: a look at
     /// the lease, a refresh, a page that is being loaded, a compaction. None of it needs the lease. A handover that is about to write
     /// the lease's file gives it back itself.
-    fn is_left_behind(&self) -> bool {
+    pub(crate) fn is_left_behind(&self) -> bool {
         Arc::strong_count(&self.connections) == 1 && self.unsettled_commits.is_empty() && !self.has_unflushed() && !self.handing_over
     }
 
@@ -10512,6 +10546,34 @@ fn open_dbs_with(prefix: Option<&str>) -> Vec<Arc<Mutex<DbInner>>> {
     list.iter().filter(wanted).filter_map(OpenDb::upgrade).collect()
 }
 
+/// This bucket has given no answer for a while. Whoever ends the process now has to be able to know what that costs. At its end it can be too
+/// late to say so: Puma first works off all customers that wait, and is killed meanwhile. Once for each database, and again if there are more
+/// commits by then. It waits for nobody: a database that is locked, or a full stderr, gets its turn in a moment.
+pub(crate) fn say_what_waits(bucket: &str) {
+    for db in open_dbs_with(None) {
+        let Some(mut g) = db.try_lock() else { continue };
+        let commits = g.commits_that_wait();
+        if commits <= g.said_that_wait.0 || g.s3.bucket_scope().as_deref() != Some(bucket) {
+            continue;
+        }
+        let Some(away) = silence::for_how_long(g.s3.as_ref(), &g.write_lock_key()).filter(|away| *away >= silence::SAYS_SO_AFTER) else {
+            continue;
+        };
+        let which = if commits == 1 { "1 commit that said OK isn't".into() } else { format!("{commits} commits that said OK aren't") };
+        let line = format!(
+            "{}: the bucket hasn't answered for {} s, or only with errors, and {which} saved yet. They are uploaded as soon as it answers. If \
+             this process ends before that, they are lost.",
+            g.prefix.trim_matches('/'),
+            away.as_secs()
+        );
+        // Until then they can't be saved, so the line about that comes after this one.
+        if !say_on_stderr(&line, Instant::now()) {
+            return;
+        }
+        g.said_that_wait = (commits, g.commits);
+    }
+}
+
 fn unsaved() -> &'static Mutex<Vec<Arc<Mutex<DbInner>>>> {
     UNSAVED.get_or_init(Mutex::default)
 }
@@ -12393,7 +12455,7 @@ fn looks_fail() -> &'static Mutex<HashMap<Option<String>, Instant>> {
 /// first. Not in the queue: that has a few threads for all databases, and all of them can be asked at once after a quiet night.
 fn wait_for_a_look<'a>(inner: &'a Arc<Mutex<DbInner>>, mut g: MutexGuard<'a, DbInner>) -> MutexGuard<'a, DbInner> {
     let mut arrived = None;
-    while g.look_is_overdue() {
+    while g.look_is_overdue() && !silence::is_away(&g.asker(inner)) {
         let now = Instant::now();
         let arrived = *arrived.get_or_insert(now);
         // One that hangs holds up nobody who comes later.
@@ -13235,7 +13297,10 @@ enum LeaseClaim {
         /// It was given the lease and hasn't claimed it yet.
         given: bool,
     },
-    Error,
+    Error {
+        /// It isn't worth asking again now, see [`silence`].
+        silent: bool,
+    },
 }
 
 /// Who wants the write lease.
@@ -13283,7 +13348,7 @@ fn try_claim_or_request_yield(
                     unsaved: None,
                     given: false,
                 },
-                Err(_) => LeaseClaim::Error,
+                Err(e) => LeaseClaim::Error { silent: silence::took_too_long(&e) },
             }
         }
         Ok(obj) => {
@@ -13308,7 +13373,7 @@ fn try_claim_or_request_yield(
                         unsaved: None,
                         given: false,
                     },
-                    Err(_) => LeaseClaim::Error,
+                    Err(e) => LeaseClaim::Error { silent: silence::took_too_long(&e) },
                 };
             };
 
@@ -13348,7 +13413,7 @@ fn try_claim_or_request_yield(
                         unsaved: None,
                         given: false,
                     },
-                    Err(_) => LeaseClaim::Error,
+                    Err(e) => LeaseClaim::Error { silent: silence::took_too_long(&e) },
                 }
             } else if rec.owner == node_id {
                 // Another peer wrote `yield_to = Some(peer)` onto our lease: DO NOT overwrite
@@ -13380,7 +13445,7 @@ fn try_claim_or_request_yield(
                 }
             }
         }
-        Err(_) => LeaseClaim::Error,
+        Err(e) => LeaseClaim::Error { silent: silence::no_answer(&e) },
     }
 }
 
@@ -13915,7 +13980,7 @@ pub(crate) fn with_write_lease<T>(
     let epoch = match try_claim_or_request_yield(s3, &lock_key, claimant, |_| {}) {
         LeaseClaim::Claimed { epoch, .. } => epoch,
         LeaseClaim::Busy { .. } => return Ok(None),
-        LeaseClaim::Error => return Err(VfsError::S3(S3Error::Config(format!("no answer about {lock_key}. Try again")))),
+        LeaseClaim::Error { .. } => return Err(VfsError::S3(S3Error::Config(format!("no answer about {lock_key}. Try again")))),
     };
     let done = write(until);
     give_lease_back(s3.as_ref(), &lock_key, &node_id, epoch, done.is_err());
@@ -13934,6 +13999,39 @@ fn ensure_write_lease_unlocked(
     shared_commits: u64,
     shared_reset_gen: u64,
     last_seen_reset_gen: u64,
+) -> Result<(), c_int> {
+    // After that, an answer is of no use any more: the lease would be over.
+    let (patience, began) = (lease_use(inner.lock().write_lease_ttl_ms), Instant::now());
+    let silent = Cell::new(false);
+    let claimed = with_patience(patience, || {
+        claim_unlocked(inner, file_id, prev_lock, shared_commits, shared_reset_gen, last_seen_reset_gen, &silent)
+    });
+    if silent.get() {
+        gets_no_answer(inner, began);
+    }
+    claimed
+}
+
+/// Whoever wants to write next doesn't have to find out for themselves.
+fn gets_no_answer(inner: &Arc<Mutex<DbInner>>, began: Instant) {
+    let (who, (since, times)) = {
+        let mut g = inner.lock();
+        (g.asker(inner), *g.refused.get_or_insert((began, 0)))
+    };
+    set_last_vfs_error(NO_ANSWER_FOR_THE_LEASE);
+    let others_do = silence::begins(&who, began, since, times);
+    inner.lock().refused = Some((since, times + u32::from(others_do)));
+}
+
+/// `silent`: the bucket gave no answer.
+fn claim_unlocked(
+    inner: &Arc<Mutex<DbInner>>,
+    file_id: usize,
+    prev_lock: c_int,
+    shared_commits: u64,
+    shared_reset_gen: u64,
+    last_seen_reset_gen: u64,
+    silent: &Cell<bool>,
 ) -> Result<(), c_int> {
     let held_reserved_before = prev_lock >= ffi::SQLITE_LOCK_RESERVED;
     let release_tentative_writer = |g: &mut DbInner| {
@@ -14018,6 +14116,11 @@ fn ensure_write_lease_unlocked(
         if g.yielding {
             return Err(ffi::SQLITE_BUSY);
         }
+        if silence::is_away(&g.asker(inner)) {
+            set_last_vfs_error(NO_ANSWER_FOR_THE_LEASE);
+            release_tentative_writer(&mut g);
+            return Err(ffi::SQLITE_BUSY);
+        }
         let look_again = g.look_again && prev_lock >= ffi::SQLITE_LOCK_SHARED;
         let ttl_ms = g.write_lease_ttl_ms;
         let insist = Wait::insists(&mut g.lease_wait, ttl_ms);
@@ -14077,14 +14180,20 @@ fn ensure_write_lease_unlocked(
                                 .map(|m| m.snapshot_txid <= base_txid)
                                 .unwrap_or(false),
                         ),
-                        Err(_) => None,
+                        Err(e) => {
+                            silent.set(silence::no_answer(&e));
+                            None
+                        }
                     }
                 }
             } else {
                 Some(true)
             }
         }
-        Err(_) => None,
+        Err(e) => {
+            silent.set(silence::no_answer(&e));
+            None
+        }
     };
     // The last look didn't settle it. Look before we ask for the lease: while we get no answer, we couldn't use it, and
     // others would have to wait for it.
@@ -14201,6 +14310,7 @@ fn ensure_write_lease_unlocked(
                     return Err(ffi::SQLITE_BUSY);
                 }
                 g.fenced = false;
+                g.refused = None;
                 g.last_write_at = Some(Instant::now());
                 g.writer_base_commits = Some(g.commits);
                 g.writer_base_reset_gen = Some(g.pager_reset_gen);
@@ -14313,6 +14423,7 @@ fn ensure_write_lease_unlocked(
             given,
         } => {
             let mut g = inner.lock();
+            g.refused = None;
             let mut line = None;
             if let Some(owner) = owner_id {
                 if owner != node_id {
@@ -14341,7 +14452,8 @@ fn ensure_write_lease_unlocked(
             }
             Err(ffi::SQLITE_BUSY)
         }
-        LeaseClaim::Error => {
+        LeaseClaim::Error { silent: nobody_answers } => {
+            silent.set(nobody_answers);
             let mut g = inner.lock();
             release_tentative_writer(&mut g);
             Err(ffi::SQLITE_BUSY)
@@ -15567,6 +15679,8 @@ impl DbInner {
             last_refresh: None,
             looked_at: None,
             look_failed: false,
+            refused: None,
+            loads_in_vain: false,
             look_began: None,
             standby_unchanged_polls: 0,
             sync_mode: opts.sync_mode,
@@ -15646,7 +15760,7 @@ impl DbInner {
             staged_commits: 0,
             staged_since: None,
             unsettled_commits: Vec::new(),
-            said_that_wait: 0,
+            said_that_wait: (0, 0),
             no_upload: None,
             connection_commits: HashMap::new(),
             loss_unreported: false,
@@ -17737,8 +17851,10 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
         }
 
         if prev == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
-            let (bg_refresh_arc, snap_commits, snap_reset_gen, is_empty_db) = {
+            let silent = Cell::new(false);
+            let (began, bg_refresh_arc, snap_commits, snap_reset_gen, is_empty_db) = {
                 let mut g = wait_for_a_look(&state.inner, state.inner.lock());
+                let (who, began) = (g.asker(&state.inner), Instant::now());
                 // Reject new SHARED locks while another connection holds PENDING (draining
                 // existing readers before EXCLUSIVE) or is in its brief commit-publish window;
                 // allow non-blocking MVCC reads while a writer is inside a slow off-lock S3 PUT!
@@ -17760,10 +17876,14 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     let new_key = g.starts_over() && g.has_open_key();
                     if needs_reload_sync && g.pin_txid.is_none() && (new_key || !g.starts_over()) {
                         g.pending_refresh = None;
-                        if let Err(e) = g.load_initial_index() {
+                        if let Err(e) = g.loads_in_time(&who, &silent, DbInner::load_initial_index) {
                             set_last_vfs_error(format!("refresh before read failed: {e}"));
                             g.pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
                             g.sync_fast_read();
+                            drop(g);
+                            if silent.get() {
+                                gets_no_answer(&state.inner, began);
+                            }
                             return ffi::SQLITE_BUSY;
                         }
                         g.fenced &= !new_key;
@@ -17783,10 +17903,14 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     let at_once = force_fence_catchup || (g.auto_refresh_on_lock && g.refresh_interval_ms == 0);
                     if at_once && idle_for_swap {
                         if !needs_reload_sync
-                            && let Err(e) = g.catch_up_inner_opts(force_fence_catchup)
+                            && let Err(e) = g.loads_in_time(&who, &silent, |g| g.catch_up_inner_opts(force_fence_catchup))
                             && g.pending_refresh.is_some()
                         {
                             set_last_vfs_error(format!("refresh before read failed: {e}"));
+                            drop(g);
+                            if silent.get() {
+                                gets_no_answer(&state.inner, began);
+                            }
                             return ffi::SQLITE_BUSY;
                         }
                         start_over.then(|| Arc::clone(&state.inner))
@@ -17814,8 +17938,11 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     g.connection_commits.remove(&file_id);
                 }
                 g.shared_readers.insert(file_id);
-                (bg, g.commits, g.pager_reset_gen, is_empty_db)
+                (began, bg, g.commits, g.pager_reset_gen, is_empty_db)
             };
+            if silent.get() {
+                gets_no_answer(&state.inner, began);
+            }
             f.lock_level = e_lock;
             f.shared_commits = snap_commits;
             f.shared_reset_gen = snap_reset_gen;
@@ -19409,6 +19536,8 @@ fn open_dynamic_uri_state(
         last_refresh: None,
         looked_at: None,
         look_failed: false,
+        refused: None,
+        loads_in_vain: false,
         look_began: None,
         standby_unchanged_polls: 0,
         sync_mode,
@@ -19488,7 +19617,7 @@ fn open_dynamic_uri_state(
         staged_commits: 0,
         staged_since: None,
         unsettled_commits: Vec::new(),
-        said_that_wait: 0,
+        said_that_wait: (0, 0),
         no_upload: None,
         connection_commits: HashMap::new(),
         loss_unreported: false,
@@ -28075,6 +28204,8 @@ mod tests {
         mem: Arc<MemStore>,
         gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
         down: AtomicBool,
+        /// Keys with this in them still get their answer.
+        but_for: Mutex<Option<&'static str>>,
         /// How long each LIST takes, in ms.
         slow: AtomicU64,
         lists: AtomicUsize,
@@ -28082,7 +28213,7 @@ mod tests {
 
     impl SlowRefreshStore {
         fn new(mem: Arc<MemStore>) -> Arc<Self> {
-            Arc::new(Self { mem, gate: Mutex::new(None), down: AtomicBool::new(false), slow: AtomicU64::new(0), lists: AtomicUsize::new(0) })
+            Arc::new(Self { mem, gate: Mutex::new(None), down: AtomicBool::new(false), but_for: Mutex::new(None), slow: AtomicU64::new(0), lists: AtomicUsize::new(0) })
         }
 
         fn takes(&self, ms: u64) {
@@ -28090,7 +28221,7 @@ mod tests {
         }
 
         fn up(&self, key: &str) -> Result<&MemStore, S3Error> {
-            if self.down.load(Ordering::SeqCst) {
+            if self.down.load(Ordering::SeqCst) && !self.but_for.lock().is_some_and(|this| key.contains(this)) {
                 return Err(S3Error::Status { status: 503, key: key.into(), body: "down".into() });
             }
             if key.contains("/ltx/0")
@@ -28506,6 +28637,39 @@ mod tests {
         assert!(g.lease_held_until.is_some() && !g.look_is_overdue());
         g.lease_held_until = None;
         assert!(g.look_is_overdue());
+    }
+
+    /// One got no answer, and the other two only wait because of it. One good answer frees them all, not only the one that was asked for. If one
+    /// gets none while others do, only that one waits.
+    #[test]
+    fn a_good_answer_ends_the_guess_that_nobody_gets_one() {
+        let bucket = SlowRefreshStore::new(Arc::new(MemStore::default()));
+        let dbs = ["refused", "other", "asked"].map(|name| S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new(name)).unwrap());
+        let [refused, other, asked] = dbs.each_ref().map(|db| db.state.inner.lock().asker(&db.state.inner));
+        let are_away = || [&refused, &other, &asked].map(silence::is_away);
+        let until = |are: [bool; 3]| {
+            let began = Instant::now();
+            while are_away() != are {
+                assert!(began.elapsed() < Duration::from_secs(5), "{:?} instead of {are:?}", are_away());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        bucket.down.store(true, Ordering::SeqCst);
+        silence::begins(&refused, Instant::now(), Instant::now(), 0);
+        assert_eq!(are_away(), [true; 3]);
+        *bucket.but_for.lock() = Some("asked/");
+        until([false; 3]);
+        let began = Instant::now() - Duration::from_secs(1);
+        silence::begins(&refused, began, began, 0);
+        assert_eq!(are_away(), [true, false, false]);
+        // Now all of them are. When that's over, it's over for the first one, too.
+        *bucket.but_for.lock() = None;
+        silence::begins(&other, Instant::now(), Instant::now(), 0);
+        assert_eq!(are_away(), [true; 3]);
+        *bucket.but_for.lock() = Some("asked/");
+        until([false; 3]);
+        bucket.down.store(false, Ordering::SeqCst);
+        until([false; 3]);
     }
 
     /// A forked child gets the parent's lock as it was, and nobody there gives it back. SQLite has such

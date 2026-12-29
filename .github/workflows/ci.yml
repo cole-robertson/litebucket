@@ -62,6 +62,7 @@ jobs:
       - name: Run the unit tests that fork or start programs, each one alone
         run: |
           for test in vfs::tests::an_inherited_connection_never_waits_for_a_lock_of_the_parent \
+                      silence::tests::a_forked_child_forgets \
                       sync::tests::a_child_is_woken_up_at_every_lock_although_threads_of_its_parent_were_waiting \
                       wal_replicator::tests::a_line_on_stderr_says_it_once \
                       wal_replicator::tests::the_command_in_the_line_copies_every_row; do
@@ -144,6 +145,7 @@ jobs:
           --test shutdown_drain
           --test small_branch_mark
           --test status_never_waits
+          --test silent_bucket --test in_a_silence
           --test stderr_lines
           --test stray_upload
           --test synchronous_off

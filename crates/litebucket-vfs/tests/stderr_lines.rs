@@ -17,6 +17,10 @@ use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, BlockingS3Client, ListedObject, ObjectData, S3Config, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, begin_shutdown_drain, flush_prefix};
 
+#[allow(dead_code)]
+#[path = "common/silent_server.rs"]
+mod silent_server;
+
 const WORKS: u8 = 0;
 /// Commits get a 503, and are not stored.
 const UPLOADS_FAIL: u8 = 1;
@@ -215,6 +219,9 @@ impl BlockingObjectStore for Folder {
         litebucket_cas::S3Metrics::default().snapshot()
     }
     fn reset_metrics(&self) {}
+    fn bucket_scope(&self) -> Option<String> {
+        Some(format!("{}|shop", self.path.display()))
+    }
 }
 
 fn open(bucket: &Arc<Folder>, db: &str, flush_interval_ms: u64) -> S3SqliteDb {
@@ -302,8 +309,68 @@ fn child() {
         "no old lists, in the background" => compacts(&bucket, NO_OLD_LISTS_LATER, Duration::MAX),
         "snapshots stay" => compacts(&bucket, SNAPSHOTS_STAY, Duration::MAX),
         "asks for a WAL" => asks_for_a_wal(&bucket),
+        "goes on in an outage" => goes_on_in_an_outage(&bucket),
+        "loses what it has warned about" => loses_what_it_has_warned_about(&bucket),
+        "beside a refused one" => beside_a_refused_one(false),
+        "beside a silent one" => beside_a_refused_one(true),
         _ => ends_with_commits_that_wait(&bucket, &what),
     }
+}
+
+/// During the outage, another process has written.
+fn loses_what_it_has_warned_about(bucket: &Arc<Folder>) {
+    let mut opts = S3VfsOptions::new("app");
+    opts.sync_mode = SyncMode::Strict;
+    let db = open(bucket, "app", 0);
+    db.conn().execute_batch("PRAGMA busy_timeout = 0; INSERT INTO t VALUES(1)").unwrap();
+    db.release_write_lease();
+    let other = S3SqliteDb::open_with_store(Folder::new(&bucket.path) as _, opts).unwrap();
+    bucket.state.store(DOWN, SeqCst);
+    db.conn().execute_batch("BEGIN IMMEDIATE").unwrap_err();
+    std::thread::sleep(Duration::from_secs(7));
+    other.conn().execute_batch("INSERT INTO t VALUES(2)").unwrap();
+    bucket.state.store(WORKS, SeqCst);
+    db.flush().unwrap_err();
+    db.conn().execute_batch("PRAGMA busy_timeout = 10000; INSERT INTO t VALUES(3)").unwrap();
+    db.flush().unwrap();
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// `hot` gets no good answer. Two threads write to `fine` all the time, and its uploads get through.
+fn beside_a_refused_one(silent: bool) {
+    let server = silent_server::Server::start();
+    let (hot, fine) = (server.open("hot"), server.open("fine"));
+    *server.only.lock().unwrap() = "hot".into();
+    server.silent.store(silent, SeqCst);
+    server.fails.store(if silent { 0 } else { 503 }, SeqCst);
+    let until = Instant::now() + Duration::from_secs(16);
+    std::thread::scope(|threads| {
+        for writer in 0..2 {
+            let c = fine.open_pooled_conn().unwrap();
+            threads.spawn(move || {
+                c.execute_batch("PRAGMA busy_timeout = 5000").unwrap();
+                for id in 0.. {
+                    if Instant::now() > until { break }
+                    c.execute_batch(&format!("INSERT INTO t VALUES ({})", 10 + id * 2 + writer)).unwrap();
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            });
+        }
+        let c = hot.open_pooled_conn().unwrap();
+        threads.spawn(move || {
+            while Instant::now() < until {
+                let _ = c.execute_batch("INSERT INTO t(id) VALUES (NULL)");
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+    });
+    server.silent.store(false, SeqCst);
+    server.fails.store(0, SeqCst);
+    std::thread::sleep(Duration::from_secs(1));
+    drop((hot, fine));
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
 }
 
 /// Twice for each database, on two connections. Only with exclusive locking, SQLite would really use one.
@@ -493,6 +560,26 @@ fn loses_commits_that_have_waited(bucket: &Arc<Folder>) {
     db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
     db.conn().execute_batch("INSERT INTO t VALUES(4)").unwrap();
     db.flush().unwrap();
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// Two commits of `app` wait, and none of `more`. The bucket is away for a moment, and then for longer. Somebody wants to write each time.
+fn goes_on_in_an_outage(bucket: &Arc<Folder>) {
+    let [app, _more] = ["app", "more"].map(|db| open(bucket, db, 0));
+    let is_locked = || app.conn().execute_batch("BEGIN IMMEDIATE").is_err();
+    app.conn().busy_timeout(Duration::ZERO).unwrap();
+    (1..3).for_each(|id| app.conn().execute_batch(&format!("INSERT INTO t VALUES({id})")).unwrap());
+    app.release_write_lease();
+    for seconds in [2, 7] {
+        bucket.state.store(DOWN, SeqCst);
+        assert!(is_locked());
+        std::thread::sleep(Duration::from_secs(seconds));
+        assert!(is_locked());
+        bucket.state.store(WORKS, SeqCst);
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    app.flush().unwrap();
     tell("ends");
     std::process::exit(ITS_OWN_CODE);
 }
@@ -796,6 +883,52 @@ fn a_process_that_ends_waits_for_the_bucket_and_says_so() {
                     assert!(*at < Duration::from_secs(first_line), "{what}: only after {at:?}");
                     assert_eq!(*last, format!("[litebucket] {db}: its commits are saved now"));
                 }
+            });
+        }
+    });
+}
+
+/// Before anybody restarts it, and not because of something that was over soon. And whoever has read that also has to hear when it's over.
+#[test]
+fn a_process_says_what_an_outage_puts_at_risk_while_it_goes_on() {
+    let mut process = Process::start("goes on in an outage", Pipe::IsRead);
+    let said = process.said();
+    let (before, after) = said.split_once(" s, or").unwrap_or_else(|| panic!("{said}"));
+    let seconds = before.strip_prefix("[litebucket] app: the bucket hasn't answered for ").and_then(|s| s.parse::<u64>().ok());
+    assert!(seconds.is_some_and(|s| (5..9).contains(&s)), "{said}");
+    assert_eq!(
+        after,
+        " only with errors, and 2 commits that said OK aren't saved yet. They are uploaded as soon as it answers. If this process ends \
+         before that, they are lost.\n[litebucket] app: its commits are saved now\n"
+    );
+    process.ends();
+    assert_eq!(process.rows("app"), [1, 2]);
+}
+
+/// "Its commits are saved now" would be a lie then.
+#[test]
+fn commits_that_were_lost_after_a_warning_are_not_called_saved() {
+    let mut process = Process::start("loses what it has warned about", Pipe::IsRead);
+    process.is_about_to_end();
+    let said = process.said();
+    process.ends();
+    assert_eq!(process.rows("app"), [2, 3]);
+    let lines: Vec<_> = said.lines().collect();
+    assert!(lines[0].contains("1 commit that said OK isn't saved yet") && lines[1].contains("commits that had not reached the bucket yet are lost"), "{said}");
+    assert!(!said.contains("are saved now"), "{said}");
+}
+
+/// Not a word about `fine`, and none of its writes fails: the child would end with another code.
+#[test]
+fn a_refused_database_is_no_trouble_for_a_busy_one() {
+    std::thread::scope(|threads| {
+        for what in ["beside a refused one", "beside a silent one"] {
+            threads.spawn(move || {
+                let mut process = Process::start(what, Pipe::IsRead);
+                let said = process.said();
+                process.ends();
+                let of = |start: &str| said.lines().filter(|line| line.starts_with(&format!("[litebucket] {start}"))).count();
+                assert!(of("fine") == 0 && of("the bucket") == 0, "{what}: {said}");
             });
         }
     });
