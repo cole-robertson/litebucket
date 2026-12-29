@@ -55,7 +55,7 @@ use crate::vfs::{
     build_and_upload_boot_pack, encode_hot_page_ranges, hotlist_enabled_from_env,
     is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite_ro, open_own_sqlite,
     is_truthy_flag, parse_txid_from_key_pub, push_sqlite_file_with_store_opts, restore_sqlite_file, say_on_stderr,
-    say_that_it_is_in_clear_text,
+    key_is_empty, say_that_it_is_in_clear_text,
 };
 
 /// How much of an older commit a start fetches at first.
@@ -2729,7 +2729,7 @@ impl WalReplicator {
             if self.encryption_key.is_none() && result.as_ref().is_ok_and(|done| done.bytes_uploaded > 0) {
                 let envelope = std::env::var("LITEBUCKET_ENCRYPTION_ENVELOPE").is_ok_and(|on| is_truthy_flag(&on));
                 let bucket = self.store.bucket_scope().unwrap_or_default();
-                say_that_it_is_in_clear_text(&bucket, &self.prefix, self.tenant_key_id.as_deref(), envelope, false);
+                say_that_it_is_in_clear_text(&bucket, &self.prefix, self.tenant_key_id.as_deref(), envelope, key_is_empty(), false);
             }
             return result;
         }
