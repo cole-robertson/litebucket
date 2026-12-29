@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use litebucket_vfs::rusqlite::types::{FromSql, Value};
 use litebucket_vfs::rusqlite::{Connection, Row};
 use litebucket_vfs::{
-    LocalBranchRepo, LogicalMergeOptions, MergeBarrierHooks, MergeConflictPolicy, apply_merge_plan_atomic, build_logical_changeset,
+    ChangesetApplyMode, LocalBranchRepo, LogicalMergeOptions, MergeBarrierHooks, MergeConflictPolicy, apply_merge_plan_atomic, build_logical_changeset,
     plan_three_way_merge,
 };
 
@@ -827,4 +827,26 @@ fn a_merge_misses_nothing_next_to_sqlite_sequence() {
     }
     assert!(narrow > 0, "every merge has read everything");
     println!("{seeds}: {narrow} merges didn't read everything");
+}
+
+/// The hash of the target needs a copy of the whole database. Only `exact` mode compares it, so only that one makes it. If the target is gone,
+/// both say so.
+#[test]
+fn only_exact_mode_pays_for_a_hash_of_the_target() {
+    for (mode, length, still_applies) in [(ChangesetApplyMode::Exact, 64, false), (ChangesetApplyMode::Reconcile, 0, true)] {
+        let (_dir, db, repo, _) = app("UPDATE users SET n = 5 WHERE id = 1", "");
+        let create = || repo.create_changeset_with_binding("work", "main", None, mode, &LogicalMergeOptions::default(), None);
+        let made = create().unwrap();
+        assert_eq!(made.changeset.binding.as_ref().unwrap().target_head_sha256.len(), length, "{mode:?}");
+        assert!(made.changeset.verify_digest() && repo.validate_changeset(&made.id, &LogicalMergeOptions::default()).unwrap().valid, "{mode:?}");
+        exec(&db, "UPDATE users SET n = 9 WHERE id = 2");
+        assert_eq!(repo.validate_changeset(&made.id, &LogicalMergeOptions::default()).unwrap().valid, still_applies, "{mode:?}");
+        assert_eq!(repo.apply_changeset(&made.id, &LogicalMergeOptions::default()).is_ok_and(|m| m.applied), still_applies, "{mode:?}");
+        assert_eq!(one::<String>(&db, "SELECT group_concat(n) FROM users"), if still_applies { "5,9" } else { "1,9" }, "{mode:?}");
+
+        std::fs::rename(&db, db.with_extension("away")).unwrap();
+        let error = create().unwrap_err().to_string();
+        assert!(error.contains("app.sqlite3' is missing"), "{mode:?}: {error}");
+        assert!(!db.exists(), "{mode:?}: an empty database was made");
+    }
 }

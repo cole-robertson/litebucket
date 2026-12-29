@@ -2504,7 +2504,7 @@ impl LocalBranchRepo {
     }
 
     /// Create an immutable, content-addressed [`LogicalChangeset`] whose SHA-256 digest
-    /// cryptographically binds `target_branch`, live target state hash (`target_head_sha256`),
+    /// cryptographically binds `target_branch`, live target state hash (`target_head_sha256`, only for `Exact`),
     /// `apply_mode` (`Exact` vs `Reconcile`), conflict `policy`, `granularity`, `allowed_tables`,
     /// `validate_sql`, and permitted `conflict_overrides` (P0-03).
     pub fn create_changeset_with_binding(
@@ -2605,8 +2605,14 @@ impl LocalBranchRepo {
         let base_path = PathBuf::from(&base_rev.snapshot_path);
         let source_path = PathBuf::from(&source_rev.snapshot_path);
 
-        // Capture target branch's exact live state hash at review time (used for Exact mode!).
-        let target_head_sha256 = self.branch_state_fingerprint(target_branch)?;
+        // Only `Exact` mode compares the target with what it was. The hash needs a copy of the whole database, so nobody else pays for it.
+        let target_head_sha256 = match apply_mode {
+            ChangesetApplyMode::Exact => self.branch_state_fingerprint(target_branch)?,
+            ChangesetApplyMode::Reconcile => {
+                self.check_branch_file(&self.branch_path(target_branch)?)?;
+                String::new()
+            }
+        };
 
         let c_base = Connection::open_with_flags(&base_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let c_src = Connection::open_with_flags(&source_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
