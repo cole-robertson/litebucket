@@ -11571,21 +11571,21 @@ fn put_commit_ltx_resolving_ambiguity(
     ltx_bytes: Vec<u8>,
 ) -> Result<ETag, S3Error> {
     let timeout = commit_put_timeout(ltx_bytes.len());
-    resolving_ambiguity(s3, prefix, key, ltx_bytes, |body| s3.put_if_none_match_with_timeout(key, body, timeout))
+    put_commit_ltx_within(timeout, s3, prefix, key, ltx_bytes)
 }
 
-fn resolving_ambiguity(
+fn put_commit_ltx_within(
+    timeout: Duration,
     s3: &dyn BlockingObjectStore,
     prefix: &str,
     key: &str,
     ltx_bytes: Vec<u8>,
-    put: impl Fn(Vec<u8>) -> Result<String, S3Error>,
 ) -> Result<ETag, S3Error> {
     let mut may_have_landed = false;
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
-        let err = match put(ltx_bytes.clone()) {
+        let err = match s3.put_if_none_match_with_timeout(key, ltx_bytes.clone(), timeout) {
             Ok(etag) => {
                 if attempt > 1 {
                     info!(%prefix, %key, attempt, "commit PUT succeeded after transient S3 error");
@@ -11640,11 +11640,12 @@ pub(crate) fn commit_version(
     let prefix = ps.trim_end_matches('/');
     let (key, mkey) = (format!("{ps}ltx/{txid:016x}.ltx"), format!("{ps}manifest.json"));
     let tag = LtxHeader::decode(&ltx)?.tag();
+    // No app waits for this one. So it has as long as every other upload of its size: over a slow line, a large one needs that.
+    let timeout = Duration::from_secs(30 + ltx.len() as u64 / (128 * 1024));
     // Others had the whole upload to write on. Before our commit, it is certain that nothing has changed.
     let put = match DbInner::snapshot_contains(s3, &mkey, txid)? {
         true => Err(S3Error::PreconditionFailed(key.clone())),
-        // No app waits for this one, so it has as long as every other upload of its size. Over a slow line, a large one needs that.
-        false => resolving_ambiguity(s3, prefix, &key, ltx, |body| s3.put_if_none_match(&key, body)),
+        false => put_commit_ltx_within(timeout, s3, prefix, &key, ltx),
     };
     if let Err(S3Error::PreconditionFailed(_)) = put {
         for key in uploaded {
