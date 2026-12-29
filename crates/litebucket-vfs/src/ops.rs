@@ -1727,6 +1727,12 @@ pub fn format_prometheus_metrics(stats: &[VfsStats]) -> String {
         let p = escape_prom_label(&s.prefix);
         out.push_str(&format!("litebucket_unflushed_age_ms{{prefix=\"{p}\"}} {}\n", s.unflushed_age_ms));
     }
+    out.push_str("# HELP litebucket_unsaved_commits Batched commits that said OK and aren't in S3/R2 yet.\n");
+    out.push_str("# TYPE litebucket_unsaved_commits gauge\n");
+    for s in stats {
+        let p = escape_prom_label(&s.prefix);
+        out.push_str(&format!("litebucket_unsaved_commits{{prefix=\"{p}\"}} {}\n", s.unsaved_commits));
+    }
     out.push_str("# HELP litebucket_commits_total Total committed SQLite write transactions.\n");
     out.push_str("# TYPE litebucket_commits_total counter\n");
     for s in stats {

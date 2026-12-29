@@ -40,6 +40,8 @@ use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 #[path = "the_end.rs"]
 mod the_end;
+#[path = "waits.rs"]
+mod waits;
 use the_end::SaysWhatWaits;
 
 #[path = "overlay.rs"]
@@ -1234,6 +1236,8 @@ pub struct VfsStats {
     pub staged_commits: u64,
     /// Since when the oldest commit waits that said OK and isn't in the bucket yet. 0: none does.
     pub unflushed_age_ms: u64,
+    /// How many of them wait.
+    pub unsaved_commits: u64,
     pub compactions: u64,
     pub gc_deleted_files: u64,
     pub fenced_events: u64,
@@ -1480,13 +1484,13 @@ const SHARED_FOR: Duration = Duration::from_secs(10);
 /// not hear OK for another ten seconds then.
 struct NoUpload {
     since: Instant,
-    /// One has failed, so they don't only wait for the app.
-    failed: bool,
+    /// The last one that has failed, and why. So they don't only wait for the app.
+    failed: Option<String>,
 }
 
 impl NoUpload {
     fn from_now() -> Self {
-        NoUpload { since: Instant::now(), failed: false }
+        NoUpload { since: Instant::now(), failed: None }
     }
 }
 
@@ -4376,7 +4380,7 @@ impl DbInner {
     /// For how long none of our uploads has got through since commits began to wait. Without a background uploader, it is up to
     /// the app when they are uploaded, unless one has failed.
     fn time_without_uploads(&self) -> Duration {
-        let counts = |none: &&NoUpload| self.write_lease_enabled && (none.failed || self.flush_interval_ms > 0);
+        let counts = |none: &&NoUpload| self.write_lease_enabled && (none.failed.is_some() || self.flush_interval_ms > 0);
         self.no_upload.as_ref().filter(counts).map_or(Duration::ZERO, |none| none.since.elapsed())
     }
 
@@ -12105,8 +12109,8 @@ fn flush_staged_unlocked(inner: &Arc<Mutex<DbInner>>) -> Result<bool, VfsError> 
 /// `own_commit`: a `COMMIT` that uploads itself does this for its own pages.
 fn flush_staged_once(inner: &Arc<Mutex<DbInner>>, lease_already_verified: bool, own_commit: bool) -> Result<bool, VfsError> {
     let res = flush_staged_unlocked_impl(inner, lease_already_verified, own_commit);
-    if res.is_err() {
-        inner.lock().no_upload.get_or_insert_with(NoUpload::from_now).failed = true;
+    if let Err(e) = &res {
+        inner.lock().no_upload.get_or_insert_with(NoUpload::from_now).failed = Some(waits::in_a_few_words(e));
     }
     res
 }
@@ -14854,10 +14858,7 @@ fn ensure_global_scheduler_started() {
                     list.retain(|w| w.strong_count() > 0);
                     list.iter().filter_map(|w| w.upgrade()).collect()
                 };
-                if arcs.is_empty() {
-                    continue;
-                }
-                let idle_limit = standby_idle_timeout();
+                let (idle_limit, mut look) = (standby_idle_timeout(), waits::Look::default());
                 for arc in arcs {
                     let (
                         needs_retry_flush,
@@ -14868,8 +14869,10 @@ fn ensure_global_scheduler_started() {
                         // One database that keeps its lock during a slow request must not hold up
                         // the lease renewals of all others. Its own turn comes with the next pass.
                         let Some(mut g) = arc.try_lock_until(Instant::now() + Duration::from_millis(1)) else {
+                            look.missed_one = true;
                             continue;
                         };
+                        look.at(&g);
                         if g.paused_bg.load(Ordering::SeqCst) {
                             continue;
                         }
@@ -14983,6 +14986,7 @@ fn ensure_global_scheduler_started() {
                         enqueue_global_bg_task(GlobalBgTask::LeasePoll(arc, flag));
                     }
                 }
+                look.says();
             });
     });
 }
@@ -15018,6 +15022,9 @@ fn track_open_db(
         // Nobody uploads what still waits now, or looks whether an upload without an answer has landed. An app that just
         // ends learns it from nobody else.
         let dbs: Vec<_> = open_dbs().lock().iter().filter_map(OpenDb::upgrade).collect();
+        let mut look = waits::Look::default();
+        dbs.iter().for_each(|db| look.at(&db.lock()));
+        look.says();
         let unconfirmed = dbs.iter().filter_map(|db| {
             let g = db.lock();
             let commits = g.commits_that_wait();
@@ -15829,6 +15836,7 @@ fn stats_from_inner(g: &DbInner) -> VfsStats {
         staged_pages: g.staged_pages.len(),
         staged_commits: g.staged_commits,
         unflushed_age_ms: g.waits_since().map_or(0, |since| since.elapsed().as_millis() as u64),
+        unsaved_commits: g.commits_that_wait(),
         compactions: g.compactions,
         gc_deleted_files: g.gc_deleted_files,
         fenced_events: g.fenced_events,
