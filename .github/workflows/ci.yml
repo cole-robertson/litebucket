@@ -38,12 +38,13 @@ jobs:
         run: |
           git ls-files crates/litebucket-{vfs,cas,ext}/src | xargs perl -0777 -ne '
             while (/\bstatic\s+(\w+):\s*(?:\w+::)*(?:(?:Once|Lazy)Lock<\s*)?(?:\w+::)*(?:Mutex<|RwLock<)/g) {
-              next if $1 =~ /^(COMMIT_PUSH_HOOK|DEFAULT_VFS_DEFAULTS|ENV_TEST_LOCK|HOST|REGISTERING)$/;
+              next if $1 =~ /^(COMMIT_PUSH_HOOK|DEFAULT_VFS_DEFAULTS|ENV_TEST_LOCK|HOST)$/;
               print "$ARGV: $1\n"; $bad = 1;
             }
             next if $ARGV =~ m{/fork\.rs$};
-            while (/\b(\w+)\s*\.\s*call_once(?:_force)?\b/g) {
-              print "$ARGV: $1.call_once\n"; $bad = 1;
+            while (/(\w+>?)\s*(?:\.|::)call_once(?:_force)?\b/g) {
+              next if $1 eq "fork";
+              print "$ARGV: call_once of $1\n"; $bad = 1;
             }
             END { exit $bad }'
       - name: Cargo.lock has every dependency
@@ -59,6 +60,8 @@ jobs:
           ! grep '^parking_lot' <<< "$tree"
       - name: Unit tests
         run: cargo test -p litebucket-vfs --lib
+      - name: Unit tests of the extension
+        run: cargo test -p litebucket-ext --lib
       - name: Run the unit tests that fork or start programs, each one alone
         run: |
           for test in vfs::tests::an_inherited_connection_never_waits_for_a_lock_of_the_parent \

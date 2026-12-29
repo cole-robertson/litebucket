@@ -1,15 +1,13 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::Write;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicI32, Ordering};
 
-use litebucket_cas::fork::PerProcess;
+use litebucket_cas::fork::{PerProcess, call_once};
 
 mod endpoints;
 mod worker;
 pub use worker::litebucket_worker_main;
-
-const SQLITE_OK_LOAD_PERMANENTLY: c_int = 256;
 
 unsafe extern "C" {
     fn litebucket_c_register_vfs(p_api: *const c_void, vfs_ptr: *mut c_void) -> c_int;
@@ -18,9 +16,9 @@ unsafe extern "C" {
     fn litebucket_c_host_txn_state(db: *mut litebucket_vfs::rusqlite::ffi::sqlite3, name: *const c_char) -> c_int;
 }
 
-static REGISTERED: AtomicBool = AtomicBool::new(false);
-/// Held only while registering for the first time, so that a later fork can't catch it locked.
-static REGISTERING: Mutex<()> = Mutex::new(());
+static REGISTER: Once = Once::new();
+/// What the app's SQLite has said to it.
+static REGISTERED: AtomicI32 = AtomicI32::new(1); // SQLITE_ERROR
 
 fn ffi_catch<T>(default: T, f: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(default)
@@ -42,26 +40,20 @@ pub unsafe extern "C" fn sqlite3_litebucket_init(
         return 1; // SQLITE_ERROR
     }
     ffi_catch(1, || {
-        if REGISTERED.load(Ordering::Acquire) {
-            return SQLITE_OK_LOAD_PERMANENTLY;
-        }
-        let _one_at_a_time = REGISTERING.lock().unwrap_or_else(|e| e.into_inner());
-        if REGISTERED.load(Ordering::Acquire) {
-            return SQLITE_OK_LOAD_PERMANENTLY;
-        }
-        let vfs_ptr = litebucket_vfs::alloc_raw_vfs();
-        let host = litebucket_vfs::HostSqlite {
-            text: litebucket_c_host_text,
-            db_filename: litebucket_c_host_db_filename,
-            txn_state: litebucket_c_host_txn_state,
-        };
-        litebucket_vfs::set_host_sqlite(vfs_ptr, host);
-        let _ = litebucket_vfs::CREATE_ELSEWHERE.set(worker::create_overlay);
-        let rc = unsafe { litebucket_c_register_vfs(p_api, vfs_ptr as *mut c_void) };
-        if rc == SQLITE_OK_LOAD_PERMANENTLY {
-            REGISTERED.store(true, Ordering::Release);
-        }
-        rc
+        // Another thread of the app may fork meanwhile.
+        call_once(&REGISTER, || {
+            let vfs_ptr = litebucket_vfs::alloc_raw_vfs();
+            let host = litebucket_vfs::HostSqlite {
+                text: litebucket_c_host_text,
+                db_filename: litebucket_c_host_db_filename,
+                txn_state: litebucket_c_host_txn_state,
+            };
+            litebucket_vfs::set_host_sqlite(vfs_ptr, host);
+            let _ = litebucket_vfs::CREATE_ELSEWHERE.set(worker::create_overlay);
+            let rc = unsafe { litebucket_c_register_vfs(p_api, vfs_ptr as *mut c_void) };
+            REGISTERED.store(rc, Ordering::Release);
+        });
+        REGISTERED.load(Ordering::Acquire)
     })
 }
 
@@ -2411,4 +2403,49 @@ pub unsafe extern "C" fn litebucket_merge_branch_opts(
         };
         write_c_string_to_buf(&json, out_buf, out_cap)
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use litebucket_vfs::rusqlite::ffi;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::Duration;
+
+    const SQLITE_OK_LOAD_PERMANENTLY: c_int = 256;
+    static HAS_BEGUN: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn registers_slowly(_: *mut ffi::sqlite3_vfs, _: c_int) -> c_int {
+        HAS_BEGUN.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(300));
+        ffi::SQLITE_OK
+    }
+
+    /// An app forks just while another thread loads the extension. The child would wait forever for a thread that it doesn't have.
+    #[test]
+    fn a_child_can_load_it_although_its_parent_was_at_it() {
+        // The app's SQLite is a table of functions. Its order never changes: new ones come at the end. Only this one is called.
+        const VFS_REGISTER: usize = 142;
+        static HOST: [AtomicUsize; 400] = [const { AtomicUsize::new(0) }; 400];
+        HOST[VFS_REGISTER].store(registers_slowly as *const () as usize, Ordering::Release);
+        // SAFETY: as the loader calls it.
+        let load = move || unsafe { sqlite3_litebucket_init(std::ptr::null_mut(), std::ptr::null_mut(), HOST.as_ptr().cast()) };
+        let loads = std::thread::spawn(load);
+        while !HAS_BEGUN.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // SAFETY: the child loads it and exits without unwinding or running exit handlers. The alarm ends one that hangs.
+        let status = unsafe {
+            let child = libc::fork();
+            if child == 0 {
+                libc::alarm(20);
+                libc::_exit(if load() == SQLITE_OK_LOAD_PERMANENTLY { 0 } else { 1 });
+            }
+            let mut status = -1;
+            assert_eq!(libc::waitpid(child, &mut status, 0), child);
+            status
+        };
+        assert_eq!(status, 0, "the child hung (14), or couldn't load it (256)");
+        assert_eq!(loads.join().unwrap(), SQLITE_OK_LOAD_PERMANENTLY);
+    }
 }
