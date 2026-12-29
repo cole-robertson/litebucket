@@ -49,6 +49,13 @@ thread_local! {
     /// Thread-local test fault-injection toggle to deterministically simulate `EIO` on durable
     /// `sync_all` without racing sibling parallel test threads.
     static FAIL_DURABLE_SYNC_FOR_TEST: Cell<bool> = const { Cell::new(false) };
+    /// Is told when a command has its revision, and the row that needs it doesn't exist yet. Tests stop the command there.
+    static AT_PLACE_FOR_TEST: Cell<fn(&str)> = const { Cell::new(|_| ()) };
+}
+
+#[doc(hidden)]
+pub fn set_at_place_for_test(at: fn(&str)) {
+    AT_PLACE_FOR_TEST.set(at);
 }
 
 #[doc(hidden)]
@@ -1191,6 +1198,7 @@ impl LocalBranchRepo {
         let dst_path = self.branch_file(clean);
         let (copy, strategy, bytes_copied) =
             clone_immutable_snapshot_to_writable(Path::new(&base_rev.snapshot_path), &self.branches_dir())?;
+        AT_PLACE_FOR_TEST.get()("branch copied");
 
         let now_ms = Utc::now().timestamp_millis();
         let ttl = ttl_secs.filter(|&s| s > 0);
@@ -2465,7 +2473,7 @@ impl LocalBranchRepo {
     }
 
     /// Create an immutable, content-addressed [`LogicalChangeset`] whose SHA-256 digest
-    /// cryptographically binds `target_branch`, live target state hash (`target_head_sha256`),
+    /// cryptographically binds `target_branch`, live target state hash (`target_head_sha256`, only for `Exact`),
     /// `apply_mode` (`Exact` vs `Reconcile`), conflict `policy`, `granularity`, `allowed_tables`,
     /// `validate_sql`, and permitted `conflict_overrides` (P0-03).
     pub fn create_changeset_with_binding(
@@ -2566,8 +2574,14 @@ impl LocalBranchRepo {
         let base_path = PathBuf::from(&base_rev.snapshot_path);
         let source_path = PathBuf::from(&source_rev.snapshot_path);
 
-        // Capture target branch's exact live state hash at review time (used for Exact mode!).
-        let target_head_sha256 = self.branch_state_fingerprint(target_branch)?;
+        // Only `Exact` mode compares the target with what it was. The hash needs a copy of the whole database, so nobody else pays for it.
+        let target_head_sha256 = match apply_mode {
+            ChangesetApplyMode::Exact => self.branch_state_fingerprint(target_branch)?,
+            ChangesetApplyMode::Reconcile => {
+                self.check_branch_file(&self.branch_path(target_branch)?)?;
+                String::new()
+            }
+        };
 
         let c_base = Connection::open_with_flags(&base_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let c_src = Connection::open_with_flags(&source_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -2604,6 +2618,7 @@ impl LocalBranchRepo {
         let payload_json = serde_json::to_string(&cs)
             .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
         let now_ms = Utc::now().timestamp_millis();
+        AT_PLACE_FOR_TEST.get()("changeset computed");
 
         let mut cat = self.open_catalog()?;
         let tx = cat.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3555,6 +3570,7 @@ impl LocalBranchRepo {
         let _cleanup = TempDirGuard(tmp_dir.clone());
         let snap = tmp_dir.join("fp.sqlite3");
         self.capture_branch_snapshot(&p, &snap, false)?;
+        AT_PLACE_FOR_TEST.get()("target copied");
         stream_sha256_file(&snap)
     }
 
