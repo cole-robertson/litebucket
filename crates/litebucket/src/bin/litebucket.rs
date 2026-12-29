@@ -76,6 +76,9 @@ LOCAL NATIVE BRANCHING (zero S3 credentials, zero sidecars — works on any .sql
   litebucket prune       <app.sqlite3> [--branch main] [--label <l>]... [--keep <N>] [--protect-rev <rev_id>]... [--dry-run]
   litebucket shred       <app.sqlite3> --branch <name> --yes
 
+  gc-branches also deletes the two copies of a change that is live, once its branch is deleted. Nobody can take that
+  change back then (revert). It says how many those are, with --dry-run as well.
+
 WRITABLE OVERLAYS (see each command's --help for options):
   litebucket overlay create --from <db|prefix> --out <file.lbo> [--at <ts>|--txid <N>]
   litebucket overlay status|inspect|verify|checkpoint|rewind|fork|reset|diff|push|materialize|gc <file.lbo> ...
@@ -2513,6 +2516,11 @@ async fn cmd_gc_branches(args: &[String]) -> Result<u8, Box<dyn std::error::Erro
         let repo = LocalBranchRepo::open(&db_path)?;
         let report = repo.gc_branches(None, dry_run)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
+        if let lost @ 1.. = report.without_a_way_back.len() {
+            let when = if dry_run { "After this without --dry-run, nobody" } else { "Nobody" };
+            let line = format!("{when} can take back {lost} change(s) that are live: their copies go with it. `without_a_way_back` names them");
+            litebucket_vfs::vfs::say_on_stderr(&line, std::time::Instant::now() + std::time::Duration::from_secs(1));
+        }
         return Ok(0);
     }
     let s3_cfg = S3Config::from_env()?;

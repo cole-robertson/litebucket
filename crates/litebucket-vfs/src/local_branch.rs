@@ -271,6 +271,9 @@ pub struct LocalGcReport {
     pub reaped_branches: Vec<String>,
     pub skipped_live_children: Vec<String>,
     pub reclaimed_revisions: usize,
+    /// Changes that are live and could be taken back until now. Their copies are among the reclaimed ones.
+    #[serde(default)]
+    pub without_a_way_back: Vec<String>,
     pub dry_run: bool,
 }
 
@@ -759,8 +762,7 @@ impl LocalBranchRepo {
         let snap_path = repo.revision_file(&rev_id);
         let copy = wip_copy_in(&repo.revisions_dir())?;
         let (strategy, bytes_copied) = capture_consistent_snapshot(&main_path, copy.path())?;
-        check_new_snapshot(copy.path())?;
-        let sha256 = stream_sha256_file(copy.path())?;
+        let sha256 = checksum_and_check(copy.path())?;
         let now_ms = Utc::now().timestamp_millis();
 
         cat.execute("BEGIN IMMEDIATE", [])?;
@@ -906,8 +908,7 @@ impl LocalBranchRepo {
         let copy = wip_copy_in(&self.revisions_dir())?;
         let (strategy, bytes_copied) =
             self.capture_branch_snapshot(&self.branch_file(branch_name), copy.path(), true)?;
-        let sha256 = stream_sha256_file(copy.path())?;
-        AT_PLACE_FOR_TEST.get()("revision hashed");
+        let sha256 = checksum_and_check(copy.path())?;
         let now_ms = Utc::now().timestamp_millis();
 
         cat.execute("BEGIN IMMEDIATE", [])?;
@@ -1005,6 +1006,7 @@ impl LocalBranchRepo {
         } else {
             PageMerkleIndex::compute_full(copy.path())?
         };
+        check_new_snapshot(copy.path())?;
         let merkle_path = self.revisions_dir().join(format!("{rev_id}.merkle.json"));
         if let Ok(bytes) = serde_json::to_vec(&merkle) {
             // raw open: not a database.
@@ -2163,13 +2165,17 @@ impl LocalBranchRepo {
         let mut pinned_revs: BTreeSet<String> = BTreeSet::new();
         {
             let mut s = cat.prepare(
-                "SELECT head_rev_id, fork_rev_id FROM branches WHERE status = 'active'",
+                "SELECT head_rev_id, fork_rev_id, name FROM branches WHERE status = 'active'",
             )?;
             let rows = s.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?))
             })?;
             for r in rows {
-                let (h, f) = r?;
+                let (h, f, name) = r?;
+                // Without `--dry-run`, these are deleted by now.
+                if dry_run && reaped_branches.contains(&name) {
+                    continue;
+                }
                 pinned_revs.insert(h);
                 if let Some(fv) = f {
                     pinned_revs.insert(fv);
@@ -2217,6 +2223,19 @@ impl LocalBranchRepo {
             }
         }
         let reclaimed_revisions = orphan_revs.len();
+        // An old `pr` has no changeset. If one of its two copies is gone already, there's no way back to lose.
+        let without_a_way_back = cat
+            .prepare(
+                "SELECT id, base, source FROM (SELECT id, base_rev_id AS base, source_rev_id AS source FROM changesets WHERE status = 'applied'
+                 UNION ALL SELECT id, base_rev_id, reviewed_rev_id FROM data_prs WHERE status = 'merged' AND changeset_id = '')
+                 WHERE base IN (SELECT rev_id FROM revisions) AND source IN (SELECT rev_id FROM revisions)",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, [r.get(1)?, r.get(2)?])))?
+            .filter_map(|change: rusqlite::Result<(String, [String; 2])>| match change {
+                Ok((id, copies)) => copies.iter().any(|copy| orphan_revs.contains(copy)).then_some(Ok(id)),
+                Err(e) => Some(Err(e)),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         if !dry_run {
             for rid in &orphan_revs {
                 cat.execute("DELETE FROM revisions WHERE rev_id = ?1", params![rid])?;
@@ -2238,6 +2257,7 @@ impl LocalBranchRepo {
             reaped_branches,
             skipped_live_children,
             reclaimed_revisions,
+            without_a_way_back,
             dry_run,
         })
     }
@@ -3748,12 +3768,7 @@ impl LocalBranchRepo {
         durable: bool,
     ) -> Result<(SnapshotStrategy, u64), VfsError> {
         self.check_branch_file(src)?;
-        let made =
-            capture_consistent_snapshot_inner(src, dst, durable, self.is_private_branch_path(src))?;
-        if durable {
-            check_new_snapshot(dst)?;
-        }
-        Ok(made)
+        capture_consistent_snapshot_inner(src, dst, durable, self.is_private_branch_path(src))
     }
 
     /// Fail if a branch has lost its file, or if the file has zero bytes although the branch was
@@ -5828,6 +5843,16 @@ fn copy_beside_writers(
     }
 }
 
+/// The checksum of a new copy, and then whether it's a whole database. In this order: the check follows the tables through the file, 4 KB at a time. If the
+/// copy isn't in memory any more, that's 270,000 reads per GB, and many a cloud disk allows 3,000 in a second. The checksum reads it from the beginning
+/// to the end, in large pieces, and then it's in memory for the check.
+fn checksum_and_check(copy: &Path) -> Result<String, VfsError> {
+    let sha256 = stream_sha256_file(copy)?;
+    AT_PLACE_FOR_TEST.get()("revision hashed");
+    check_new_snapshot(copy)?;
+    Ok(sha256)
+}
+
 /// A snapshot that is kept has to be a whole database, whatever may have gone wrong. This takes about
 /// a second per GB, and does not notice rows that are wrong but well-formed. `verify` also compares
 /// the indexes, which takes ten times as long.
@@ -6104,6 +6129,52 @@ pub use crate::logical::{
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// The check is the last one that looks at a new copy, see [`checksum_and_check`]. Nothing of a damaged one stays, and its checksum isn't written down.
+    #[test]
+    fn a_copy_is_checked_after_its_checksum() {
+        thread_local! {
+            static COPIES: RefCell<(PathBuf, &'static str)> = const { RefCell::new((PathBuf::new(), "")) };
+        }
+        let dir = std::env::temp_dir().join(format!("checksum-first-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let open = |name: &str| {
+            let db = dir.join(name);
+            Connection::open(&db).unwrap().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) INSERT INTO t SELECT i, zeroblob(500) FROM n").unwrap();
+            db
+        };
+        let (new, old) = (open("new.sqlite3"), open("old.sqlite3"));
+        let (repo, _) = LocalBranchRepo::init(&old).unwrap();
+        for (way, db, damaged_when) in [("init", &new, "revision hashed"), ("checkpoint", &old, "revision hashed"), ("merkle", &old, "copied")] {
+            let copies = dir.join(".litebucket").join(db.file_name().unwrap()).join("revisions");
+            let files = || fs::read_dir(&copies).map_or(Vec::new(), |dir| dir.map(|f| f.unwrap().path()).collect::<Vec<_>>());
+            let before = (files().len(), repo.log(None, 100).unwrap().len());
+            COPIES.set((copies.clone(), damaged_when));
+            AT_PLACE_FOR_TEST.set(|place| {
+                COPIES.with_borrow(|(dir, when)| {
+                    if place == *when {
+                        let copy = fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).max_by_key(|f| (f.file_name().unwrap().to_str().unwrap().starts_with(".wip-"), f.metadata().unwrap().len())).unwrap();
+                        let mut bytes = fs::read(&copy).unwrap();
+                        bytes[3 * 4096..4 * 4096].fill(0xA5);
+                        fs::write(&copy, bytes).unwrap();
+                    }
+                });
+            });
+            let make = || match way {
+                "init" => LocalBranchRepo::init(db).map(|_| ()),
+                "checkpoint" => repo.checkpoint("main", None).map(|_| ()),
+                _ => repo.checkpoint_with_merkle("main", None).map(|_| ()),
+            };
+            let error = make().expect_err(way).to_string();
+            AT_PLACE_FOR_TEST.set(|_| ());
+            assert!(error.contains("the snapshot is damaged, so it was not stored"), "{way}: {error}");
+            assert_eq!((files().len(), repo.log(None, 100).unwrap().len()), before, "{way} has left something");
+            make().unwrap_or_else(|e| panic!("{way}, without damage: {e}"));
+        }
+        let (repo, first) = LocalBranchRepo::init(&new).unwrap();
+        assert!(repo.verify(&first.initial_rev_id).unwrap().ok);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// On a full disk, SQLite can't open a copy, and the catalog can't be read. Neither says anything about the database or the revision.
     #[test]
