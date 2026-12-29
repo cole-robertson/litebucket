@@ -48,7 +48,7 @@ enum Next {
     CrawlsAlone(u64, bool),
     /// It arrives. After that, the key may not read `manifest.json` any more.
     TheKeyRunsOut,
-    /// It arrives. Before anybody looks, others have gone on from there, see [`others_go_on`]. It hears a 503, or `OK` after more than a second.
+    /// It arrives. Before anybody looks, others have gone on from there, see [`others_go_on`]. It hears a 503, or `OK`.
     OthersGoOn { retained: u64, says_ok: bool },
     /// It arrives twice. The second one hears that something is there, and whoever looks whose it is hears this status.
     ArrivesTwiceUnseen(u16),
@@ -208,7 +208,6 @@ impl BlockingObjectStore for Node {
             Some(Next::OthersGoOn { retained, says_ok }) => put().and_then(|etag| {
                 others_go_on(&self.bucket, retained);
                 if says_ok {
-                    std::thread::sleep(Duration::from_millis(1_100));
                     return Ok(etag);
                 }
                 Err(S3Error::Status { status: 503, key: key.into(), body: "no".into() })
@@ -560,7 +559,7 @@ fn others_compact_before_a_strict_commit_knows_that_it_is_saved() {
 }
 
 /// The same if it hears a 503 at once. Then its file is gone, and the next try takes the number that's free again. Or it's still there, but the snapshot
-/// is past it, and doesn't say whether it's in there. And the same if the good answer only comes when others have gone on already.
+/// is past it, and doesn't say whether it's in there. And the same after a good answer, however fast that was: others can be faster than our look.
 #[test]
 fn others_compact_right_after_a_strict_commit_has_arrived() {
     for (retained, says_ok) in [(1, false), (32, false), (1, true)] {

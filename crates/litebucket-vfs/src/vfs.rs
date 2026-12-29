@@ -12008,7 +12008,7 @@ fn settle_first_key(inner: &Arc<Mutex<DbInner>>, used: Option<Option<WrappedDek>
 }
 
 /// Uploads a commit that others wait for, or the first `manifest.json`, see [`put_commit_within`].
-fn put_commit(s3: &dyn BlockingObjectStore, prefix: &str, key: &str, file: Vec<u8>, until: Instant) -> Result<(ETag, bool), S3Error> {
+fn put_commit(s3: &dyn BlockingObjectStore, prefix: &str, key: &str, file: Vec<u8>, until: Instant) -> Result<ETag, S3Error> {
     put_commit_within(commit_put_timeout(file.len()), until, s3, prefix, key, file)
 }
 
@@ -12022,8 +12022,7 @@ fn put_commit(s3: &dyn BlockingObjectStore, prefix: &str, key: &str, file: Vec<u
 /// all: an upload into a silence is lost, and takes its whole limit. So the next one only goes out after an answer.
 ///
 /// `PreconditionFailed`: somebody else's file is there or on its way, and ours never will be. An error that `is_retryable`: ours may be there, or
-/// still arrive. Whoever hears "database is locked" writes the same row again, so never mix up those two. `true` beside the ETag: it may have been
-/// there for a while.
+/// still arrive. Whoever hears "database is locked" writes the same row again, so never mix up those two.
 fn put_commit_within(
     limit: Duration,
     until: Instant,
@@ -12031,7 +12030,7 @@ fn put_commit_within(
     prefix: &str,
     key: &str,
     file: Vec<u8>,
-) -> Result<(ETag, bool), S3Error> {
+) -> Result<ETag, S3Error> {
     let began = Instant::now();
     // The time after that belongs to the last look.
     let last_try = until - ASKS_FOR.min(until.saturating_duration_since(began) / 4);
@@ -12056,7 +12055,7 @@ fn put_commit_within(
                     if attempt > 0 {
                         info!(%prefix, %key, attempt = attempt + 1, "commit PUT succeeded after transient S3 error");
                     }
-                    return Ok((ETag::new(&etag), unclear.is_some() || began.elapsed() >= Duration::from_secs(1)));
+                    return Ok(ETag::new(&etag));
                 }
                 Err(e) => e,
             }
@@ -12078,7 +12077,7 @@ fn put_commit_within(
         match until_it_answers(if is_last { until } else { last_try }, Duration::ZERO, look) {
             Ok(Some(there)) if there.body == ours => {
                 info!(%prefix, %key, attempt, error = %err, "commit PUT reported an error but landed");
-                return Ok((ETag::new(&there.etag), true));
+                return Ok(ETag::new(&there.etag));
             }
             Ok(_) => return Err(refused()),
             // Something was there, and it's cleaned up already.
@@ -12101,8 +12100,8 @@ fn put_commit_within(
     }
 }
 
-/// And then it has to turn out to be part of the history. If others have used its number and compacted, it isn't. But if it may have arrived before
-/// its answer, they may just as well have gone on from there, and then it's saved. Nobody can tell, and the app hears that.
+/// And then it has to turn out to be part of the history. If others have compacted since, nobody can tell: they may have used its number before, or
+/// gone on from it, and then it's saved. However fast this look is, they can be faster. So the app hears that nobody knows, and never "locked".
 #[allow(clippy::too_many_arguments)]
 fn put_commit_and_look(
     s3: &dyn BlockingObjectStore,
@@ -12114,13 +12113,13 @@ fn put_commit_and_look(
     seen: &mut Option<SeenSnapshot>,
     until: Instant,
 ) -> Result<ETag, VfsError> {
-    let (etag, may_be_there) = match put_commit(s3, prefix, key, file, until) {
+    let etag = match put_commit(s3, prefix, key, file, until) {
         Ok(put) => put,
         Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
         Err(e) => return Err(VfsError::S3(e)),
     };
     match DbInner::check_not_behind_compacted_snapshot(s3, mkey, key, tag, pieces, seen, Some(until)) {
-        Err(VfsError::Fenced) if may_be_there => Err(VfsError::InDoubt("others have written and compacted since".into())),
+        Err(VfsError::Fenced) => Err(VfsError::InDoubt("others have written and compacted since".into())),
         // It's there. Also after a clear no, only this look has failed.
         Err(VfsError::S3(e)) if !e.is_retryable() => Err(VfsError::S3(S3Error::TooSlow(format!("it's uploaded, but nobody can look whether it counts: {e}")))),
         looked => looked.map(|()| etag),
