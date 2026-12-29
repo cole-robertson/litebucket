@@ -14,6 +14,7 @@ pub mod open_files;
 pub mod ops;
 pub mod overlay_logic;
 pub mod overlay_store;
+mod own_commit;
 pub mod page_index;
 mod restore_base;
 pub mod runner;

@@ -374,20 +374,26 @@ pub(crate) fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &
     }
 }
 
+/// The newest commit in the bucket.
+pub(crate) struct RemoteHead {
+    pub(crate) txid: u64,
+    /// How many pages the database has then. An error if that commit is there, and nobody can read it.
+    pub(crate) commit_pages: Result<u32, VfsError>,
+    /// The commits begin above 1 without a snapshot, or v0.8.1 or older has counted those of a database below `ltx/`, too.
+    pub(crate) cannot_be_restored: bool,
+}
+
 /// Discover only the latest remote `(txid, commit_pages)` in O(1) S3 calls (`manifest.json` +
 /// `list_prefix_after(manifest_txid)` + 1 Range GET on the highest LTX frame), avoiding an O(N)
 /// scan of retained PITR history on replicator cold start. An error if `key` doesn't fit, see [`check_backup_key`].
 ///
 /// `None`, or that something wasn't found, means that there is no backup, and a replicator begins a new one. So only a missing
 /// manifest without any commits may be that. If anything else is gone, a cleanup was faster, or the backup is damaged.
-///
-/// The last one is true if nobody can restore that: the commits begin above 1 without a snapshot, or v0.8.1 or older has counted
-/// those of a database below `ltx/`, too.
 pub(crate) fn discover_remote_head_with_store(
     store: &Arc<dyn BlockingObjectStore>,
     prefix: &str,
     key: Option<&EncryptionKey>,
-) -> Result<Option<(u64, u32, bool)>, VfsError> {
+) -> Result<Option<RemoteHead>, VfsError> {
     remote_head(store, prefix, key).map_err(|e| match e {
         VfsError::S3(S3Error::NotFound(object)) => VfsError::S3(S3Error::Config(format!(
             "NOTHING IS UPLOADED for '{prefix}': {object} is missing in the bucket. A cleanup may just have removed it, so the next \
@@ -401,7 +407,7 @@ fn remote_head(
     store: &Arc<dyn BlockingObjectStore>,
     prefix: &str,
     key: Option<&EncryptionKey>,
-) -> Result<Option<(u64, u32, bool)>, VfsError> {
+) -> Result<Option<RemoteHead>, VfsError> {
     let ps = canonical_prefix_slash(prefix, true)?;
     let mut head: Option<(u64, u32)> = None;
     let mut start_after: Option<String> = None;
@@ -432,7 +438,11 @@ fn remote_head(
     }
     let mut newest = None;
     if let Some(latest) = ltx_objs.pop() {
-        let (hdr, pgnos) = header(store, &latest.key)?;
+        // An answer can be cut off, or have wrong bytes. So nothing is damaged before the second one says so, too.
+        let (hdr, pgnos) = match header(store, &latest.key).or_else(|e| if nobody_can_read(&e) { header(store, &latest.key) } else { Err(e) }) {
+            Err(e) if nobody_can_read(&e) => return Ok(Some(RemoteHead { txid: next - 1, commit_pages: Err(e), cannot_be_restored: true })),
+            header => header?,
+        };
         head = Some((hdr.max_txid, hdr.commit_pages));
         if hdr.is_chunk_commit() {
             // It brings a whole snapshot. The manifest gets it right after, or never if that upload fails.
@@ -450,7 +460,7 @@ fn remote_head(
     check_backup_key(store, prefix, key, snapshot, &ltx_objs, newest)?;
     let below = |last| crate::vfs::one_below(store.as_ref(), &name_in_bucket(&format!("{ps}ltx/")), last).is_some();
     let cannot_be_restored = readable && gap.is_some_and(|(first, last)| first == 1 || below(last));
-    Ok(head.map(|(txid, commit_pages)| (txid, commit_pages, cannot_be_restored)))
+    Ok(head.map(|(txid, commit_pages)| RemoteHead { txid, commit_pages: Ok(commit_pages), cannot_be_restored }))
 }
 
 type Commit = (String, LtxHeader, Vec<u32>);
@@ -528,6 +538,14 @@ fn check_backup_key(
         ));
     }
     Ok(())
+}
+
+/// Damaged, or in an archive. If there was no answer, that says nothing, and the next pass asks again.
+pub(crate) fn nobody_can_read(e: &VfsError) -> bool {
+    match e {
+        VfsError::S3(e) => matches!(e, S3Error::Status { status: 400..500, .. }) && !e.is_retryable(),
+        _ => true,
+    }
 }
 
 fn header(store: &Arc<dyn BlockingObjectStore>, object: &String) -> Result<(LtxHeader, Vec<u32>), VfsError> {

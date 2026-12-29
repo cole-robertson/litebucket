@@ -41,7 +41,8 @@ use crate::ltx::{
     BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
     decode_ltx_pages_with_key, encode_chunk_commit_ltx, encode_ltx_entries_with_key, page_checksum,
 };
-use crate::ops::{discover_remote_head_with_store, in_quotes, list_own_files_after};
+use crate::ops::{RemoteHead, discover_remote_head_with_store, in_quotes, list_own_files_after, nobody_can_read};
+use crate::own_commit::{Found, OwnCommit};
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 use crate::side_files::SideFiles;
 use crate::sync::Mutex;
@@ -145,6 +146,8 @@ pub struct WalReplicatorMutantHooks {
     pub after_a_part: Option<fn(&Path)>,
     /// Called with the database path right after our connection has opened the `-wal` and the `-shm`, before we look which ones they were.
     pub after_opening: Option<fn(&Path)>,
+    /// Called with the database path before each piece that the comparison with the last upload reads.
+    pub while_comparing: Option<fn(&Path)>,
     /// Remember the modification time of the main file without waiting until the next write is
     /// sure to change it.
     pub trust_fresh_stamps: bool,
@@ -1216,6 +1219,12 @@ pub struct WalReplicator {
     look: Option<Receiver<Broken>>,
     looked: Option<(Instant, u64)>,
     broken: Broken,
+    /// Our last commit, if this process has uploaded it.
+    own: Option<OwnCommit>,
+    /// The commit below our last few pages, until the bucket has said whether it's ours.
+    below: Option<OwnCommit>,
+    /// Since when that question gets no answer.
+    no_answer: Option<Instant>,
     standstill: Standstill,
     /// All databases of a pool share this, and look one after the other: the passes come first.
     looking: Arc<AtomicBool>,
@@ -1234,9 +1243,8 @@ pub struct WalReplicator {
     resumed_from_position_count: u64,
     checkpoint_tail_flushes: u64,
     /// Per-page 128-bit content digests matching the exact normalized pages committed at
-    /// `current_txid`, used in `passive_shadow` mode to convert external WAL checkpoints
-    /// (e.g. Litestream's 1-minute checkpoint) into O(dirty pages) incremental LTX deltas
-    /// instead of re-uploading the entire database!
+    /// `current_txid`. With them, a database whose WAL is gone needs no whole upload. Only in memory, except in `passive_shadow` mode,
+    /// and only until we have a place in a WAL again.
     synced_page_hashes: Option<SyncedPageHashes>,
     warned_non_wal: bool,
     mutants: WalReplicatorMutantHooks,
@@ -1327,6 +1335,9 @@ impl WalReplicator {
             look: None,
             looked: None,
             broken: Broken::default(),
+            own: None,
+            below: None,
+            no_answer: None,
             // After a start, one look is enough. With `--once`, there is no second one.
             standstill: Standstill { looks: Standstill::LOOKS - 1, ..Default::default() },
             looking: Arc::default(),
@@ -1634,6 +1645,41 @@ impl WalReplicator {
         }
     }
 
+    /// Whether a few pages may go on top of this commit. If nobody can read it, they would help nobody. After a start, `--passive` still has its
+    /// hashes, and only knows the number.
+    ///
+    /// Without an answer, this is an error, and the next pass asks again. But there are servers that never give one for a damaged file. So after a
+    /// minute, nobody can read it.
+    fn is_ours(&mut self, own: Option<OwnCommit>) -> Result<bool, VfsError> {
+        let Some(own) = own else { return Ok(true) };
+        let found = own.look(self.store.as_ref(), &prefix_slash(&self.prefix));
+        if found.as_ref().is_err_and(|e| !nobody_can_read(e))
+            && self.no_answer.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(60)
+        {
+            return found.map(|_| false);
+        }
+        self.no_answer = None;
+        Ok(matches!(found, Ok(Found::Ours)))
+    }
+
+    /// Somebody can have made another database between our look and our upload, or while that one had no answer. `false`: then everything has to go up.
+    fn is_ours_below(&mut self) -> Result<bool, VfsError> {
+        let is_ours = self.is_ours(self.below)?;
+        self.below = None;
+        if !is_ours {
+            self.forget_what_is_uploaded();
+        }
+        Ok(is_ours)
+    }
+
+    /// Then the next upload is a whole one, and the next pass makes it, also if the app doesn't write.
+    fn forget_what_is_uploaded(&mut self) {
+        self.synced_page_hashes = None;
+        self.last_wal_header = None;
+        self.cleanly_truncated = false;
+        self.last_main_mtime_and_len = None;
+    }
+
     /// Whether our first commit counts, asked right before it and right after it (`committed`). This is the only place that decides that.
     ///
     /// Since we looked for the last time, somebody can have created a database here, and cleaned its first commit up. Then its name was
@@ -1875,12 +1921,12 @@ impl WalReplicator {
     }
 
     /// The backup is right each time, but with a large database this takes long, and a stop has to wait for it. So nobody should have to guess why
-    /// it happens. Not at a start, not for one that goes up in one piece, not with `--passive`, where often only the changed pages go up, and at
-    /// most once an hour: some apps close their database after each commit, and then every upload is a whole one.
+    /// it happens. Not at a start, not for one that goes up in one piece, not if its pages can be compared, where often only the changed ones go
+    /// up, and at most once an hour.
     fn say_whole_upload(&mut self, why: &str) {
         let is_first = self.full_sync_count + self.resumed_from_position_count == 0;
         let is_small = self.last_commit_pages <= self.chunk_pages();
-        if is_first || is_small || self.config.passive_shadow || self.said_whole.is_some_and(|at| at.elapsed() < Duration::from_secs(3600)) {
+        if is_first || is_small || self.synced_page_hashes.is_some() || self.said_whole.is_some_and(|at| at.elapsed() < Duration::from_secs(3600)) {
             return;
         }
         self.said_whole = Some(Instant::now());
@@ -2238,6 +2284,7 @@ impl WalReplicator {
         // Attempts with the same content are the same transaction. The newest knows most.
         match ours.next_back() {
             Some(landed) => {
+                self.below = self.own.replace(OwnCommit(header)).filter(|_| landed.is_delta_reset);
                 self.adopt_put(landed);
                 Ok(NextTransaction::Ours)
             }
@@ -2447,9 +2494,18 @@ impl WalReplicator {
     fn look_if_due(&mut self) {
         match self.look.as_ref().map(Receiver::try_recv) {
             Some(Err(TryRecvError::Empty)) => return,
-            Some(Ok(broken)) => self.broken = broken,
-            // It got no answer. That says nothing, neither good nor bad.
-            Some(Err(TryRecvError::Disconnected)) | None => {}
+            Some(Ok(broken)) => {
+                self.broken = broken;
+                // Only a few pages went up last, and the app may not write again for long. For a large database, a whole upload repairs it.
+                let is_large = self.last_commit_pages > self.chunk_pages();
+                let is_ours = |own: OwnCommit| matches!(own.look(self.store.as_ref(), &prefix_slash(&self.prefix)), Ok(Found::Ours));
+                if self.is_broken() && is_large && self.last_wal_header.is_none() && self.own.is_some_and(|own| !own.0.is_chunk_commit() && is_ours(own)) {
+                    self.forget_what_is_uploaded();
+                }
+            }
+            // It got no answer. That says nothing, neither good nor bad. So the next one is due in a minute, also if nobody writes until then.
+            Some(Err(TryRecvError::Disconnected)) => self.looked = self.looked.map(|(at, _)| (at, 0)),
+            None => {}
         }
         self.look = None;
         let every = self.config.look_every.unwrap_or(std::time::Duration::from_secs(60));
@@ -2545,6 +2601,7 @@ impl WalReplicator {
         if self.settle_unanswered_puts()? == NextTransaction::SomebodyElses {
             return Err(VfsError::Fenced);
         }
+        self.is_ours_below()?;
         self.found = which_file(&self.db_path);
 
         // Discover existing remote head in O(1) S3 calls if we haven't bootstrapped yet (NEVER
@@ -2552,7 +2609,15 @@ impl WalReplicator {
         if self.current_txid == 0 {
             match discover_remote_head_with_store(&self.store, &self.prefix, self.encryption_key.as_ref()) {
                 Ok(Some(_)) if self.config.only_a_new_name => return Err(VfsError::Fenced),
-                Ok(Some((txid, commit_pages, cannot_be_restored))) => {
+                Ok(Some(RemoteHead { txid, commit_pages, cannot_be_restored })) => {
+                    let last = read_persisted_position(&self.position_file_path()).filter(|pos| pos.prefix == self.prefix.trim_matches('/'));
+                    let commit_pages = match (commit_pages, &last) {
+                        (Ok(pages), _) => pages,
+                        // Nobody can read our last commit any more, but it was of this very file. So everything goes up once more.
+                        (Err(_), Some(pos)) if pos.txid == txid && pos.file.is_some() && pos.file == self.found => pos.commit_pages,
+                        // Otherwise, nobody knows what that would replace.
+                        (Err(e), _) => return Err(e),
+                    };
                     // Too many open files, or half a file. The next pass has to compare, not to go on.
                     let Some(local_pages) = local_db_committed_pages(&self.db_path) else {
                         return Err(VfsError::S3(S3Error::Config(format!(
@@ -2589,7 +2654,6 @@ impl WalReplicator {
                     }
                     self.current_txid = txid;
                     self.last_commit_pages = commit_pages;
-                    let last = read_persisted_position(&self.position_file_path()).filter(|pos| pos.prefix == self.prefix.trim_matches('/'));
                     // Whoever is killed right after an upload is behind by one as well. But then the file has that commit.
                     let is_behind = |pos: &PersistedWalPosition| pos.txid + 1 < txid || (pos.txid < txid && self.stands_at(pos, &wal_path));
                     self.behind = last.as_ref().filter(|pos| is_behind(pos)).map(|pos| pos.txid);
@@ -2851,7 +2915,7 @@ impl WalReplicator {
             &entries,
             self.encryption_key.as_ref(),
         )?;
-        let expected_crc = LtxHeader::decode(&ltx_bytes)?.payload_crc64;
+        let sent = LtxHeader::decode(&ltx_bytes)?;
         let key = format!("{}ltx/{:016x}.ltx", prefix_slash(&self.prefix), next_txid);
         let bytes_uploaded = ltx_bytes.len();
         if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
@@ -2869,7 +2933,7 @@ impl WalReplicator {
                 });
                 self.remember_unanswered_put(PendingAmbiguousPut {
                     txid: next_txid,
-                    expected_crc,
+                    expected_crc: sent.payload_crc64,
                     commit_pages,
                     next_wal_header: self.last_wal_header.clone(),
                     next_synced_wal_frames: self.synced_wal_frames + new_frames.len(),
@@ -2885,6 +2949,10 @@ impl WalReplicator {
             return Err(map_put_err(e));
         }
 
+        // From here on we keep our place in the WAL.
+        if !self.config.passive_shadow {
+            self.synced_page_hashes = None;
+        }
         if let Some(ref mut sp) = self.synced_page_hashes {
             if sp.txid + 1 == next_txid && sp.page_size == hdr.page_size as u32 {
                 let target_len = commit_pages as usize;
@@ -2906,6 +2974,7 @@ impl WalReplicator {
         }
 
         self.current_txid = next_txid;
+        self.own = Some(OwnCommit(sent));
         self.last_commit_pages = commit_pages;
         self.synced_wal_frames += new_frames.len();
         self.running_wal_cksum = new_cksum;
@@ -3083,17 +3152,19 @@ impl WalReplicator {
         let now_ms = Utc::now().timestamp_millis();
         let pfx = prefix_slash(&self.prefix);
 
-        // Passive shadow delta fast path: when an external checkpointer (e.g. Litestream)
-        // rotates the WAL salt, diff local pages against our exact per-page digests from
-        // `current_txid` so we upload ONLY changed pages (or 0 bytes if already synced!)
-        // instead of re-uploading the entire database every checkpoint cycle.
+        // Our place in the WAL is gone. An app that closes its database after each write takes the WAL along (PHP does that for each
+        // request), and with `--passive`, somebody else makes the checkpoints (Litestream). So compare each page with what was uploaded
+        // last, and upload only those that have changed.
+        let same_file = self.file == which_file(&self.db_path);
         let mut precomputed_hashes: Option<Vec<[u8; 16]>> = None;
-        if self.config.passive_shadow
-            && mode == "wal_reset_sync"
+        if mode == "wal_reset_sync"
+            // Another file can be another database, and a backup with a part missing only gets whole again with all pages.
+            && same_file
+            && !self.is_broken()
+            && self.synced_page_hashes.is_some()
+            && self.is_ours(self.own)?
             && let Some(ref prev_sp) = self.synced_page_hashes
-            && prev_sp.txid == self.current_txid
             && prev_sp.page_size == page_size as u32
-            && prev_sp.hashes.len() == self.last_commit_pages as usize
         {
             let mut new_hashes = Vec::with_capacity(commit_pages as usize);
             let mut changed_entries: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -3105,6 +3176,9 @@ impl WalReplicator {
             };
             const READ_PAGES: u32 = 256;
             for first in (1..=commit_pages).step_by(READ_PAGES as usize) {
+                if let Some(hook) = self.mutants.while_comparing {
+                    hook(&self.db_path);
+                }
                 let last = (first + READ_PAGES - 1).min(commit_pages);
                 for (pg, page) in snapshot.read_pages(first, last)? {
                     let h = page_content_hash16(&page);
@@ -3163,14 +3237,14 @@ impl WalReplicator {
                     &changed_entries,
                     self.encryption_key.as_ref(),
                 )?;
-                let expected_crc = LtxHeader::decode(&ltx_bytes)?.payload_crc64;
+                let sent = LtxHeader::decode(&ltx_bytes)?;
                 let key = format!("{pfx}ltx/{target_txid:016x}.ltx");
                 let len = ltx_bytes.len();
                 if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
                     if !matches!(e, S3Error::PreconditionFailed(_)) {
                         self.remember_unanswered_put(PendingAmbiguousPut {
                             txid: target_txid,
-                            expected_crc,
+                            expected_crc: sent.payload_crc64,
                             commit_pages,
                             next_wal_header: next_wal_header.clone(),
                             next_synced_wal_frames: next_synced_frames,
@@ -3191,6 +3265,7 @@ impl WalReplicator {
                 }
 
                 let pages_shipped = changed_entries.len();
+                self.below = self.own.replace(OwnCommit(sent));
                 self.current_txid = target_txid;
                 self.last_commit_pages = commit_pages;
                 self.last_wal_header = next_wal_header.clone();
@@ -3214,6 +3289,12 @@ impl WalReplicator {
                 });
                 self.save_position();
                 self.save_page_hashes();
+                if !self.is_ours_below()? {
+                    return self.upload_full_frame(self.current_txid + 1, None, "wal_reset_sync");
+                }
+                if self.last_wal_header.is_some() {
+                    self.pin_or_advance_read_mark();
+                }
                 let compacted = self.maybe_compact();
 
                 return Ok(WalSyncReport {
@@ -3229,16 +3310,15 @@ impl WalReplicator {
                 });
             }
 
-            // Too many pages changed (e.g., VACUUM): reuse the hashes we already computed
-            // while falling through to the chunked full-snapshot upload.
+            // Too many pages have changed (`VACUUM`). So everything goes up, and the hashes are the same.
             precomputed_hashes = Some(new_hashes);
         }
 
-        let compute_hashes_in_full_path = self.config.passive_shadow && precomputed_hashes.is_none();
+        // Most apps keep their database open after the first upload, and then nobody needs them.
+        let compute_hashes_in_full_path = (self.config.passive_shadow || self.current_txid > 0) && precomputed_hashes.is_none();
         let mut built_hashes: Option<Vec<[u8; 16]>> = precomputed_hashes;
         let pre_upload_stamp;
-        let same_file = self.file == which_file(&self.db_path);
-        let bytes_uploaded = if commit_pages <= chunk_pages && self.begin_anew_after.is_none() {
+        let (bytes_uploaded, sent) = if commit_pages <= chunk_pages && self.begin_anew_after.is_none() {
             let entries = snapshot.read_pages(1, commit_pages)?;
             if compute_hashes_in_full_path {
                 built_hashes = Some(
@@ -3268,7 +3348,7 @@ impl WalReplicator {
                 &entries,
                 self.encryption_key.as_ref(),
             )?;
-            let expected_crc = LtxHeader::decode(&ltx_bytes)?.payload_crc64;
+            let sent = LtxHeader::decode(&ltx_bytes)?;
             let key = format!("{pfx}ltx/{target_txid:016x}.ltx");
             let len = ltx_bytes.len();
             if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
@@ -3282,7 +3362,7 @@ impl WalReplicator {
                     });
                     self.remember_unanswered_put(PendingAmbiguousPut {
                         txid: target_txid,
-                        expected_crc,
+                        expected_crc: sent.payload_crc64,
                         commit_pages,
                         next_wal_header: next_wal_header.clone(),
                         next_synced_wal_frames: next_synced_frames,
@@ -3298,7 +3378,7 @@ impl WalReplicator {
                 return Err(map_put_err(e));
             }
             self.check_that_we_are_the_first(&pfx, true)?;
-            len
+            (len, sent)
         } else {
             // Stream 16 MB chunks (up to 4 parallel HTTP/2 workers when supported, bounded RAM
             // even on multi-GB live DBs!), emit 1-RTT `.lbp` boot_pack + `hot_page_ranges`, then
@@ -3550,7 +3630,7 @@ impl WalReplicator {
                 now_ms,
                 &manifest_json,
             );
-            let expected_crc = LtxHeader::decode(&ltx_bytes)?.payload_crc64;
+            let sent = LtxHeader::decode(&ltx_bytes)?;
             total_uploaded += ltx_bytes.len();
             let ltx_key = format!("{pfx}ltx/{target_txid:016x}.ltx");
             // The pieces may have taken minutes.
@@ -3566,7 +3646,7 @@ impl WalReplicator {
                     });
                     self.remember_unanswered_put(PendingAmbiguousPut {
                         txid: target_txid,
-                        expected_crc,
+                        expected_crc: sent.payload_crc64,
                         commit_pages,
                         next_wal_header: next_wal_header.clone(),
                         next_synced_wal_frames: next_synced_frames,
@@ -3602,12 +3682,15 @@ impl WalReplicator {
                 }
                 Err(_) => {}
             }
-            total_uploaded
+            // Whatever was missing, nobody needs it any more. And a look that is still running has begun before.
+            (self.broken, self.look) = (Broken::default(), None);
+            (total_uploaded, sent)
         };
 
         let pages_shipped = commit_pages as usize;
 
         self.current_txid = target_txid;
+        (self.own, self.no_answer) = (Some(OwnCommit(sent)), None);
         self.last_commit_pages = commit_pages;
         self.last_wal_header = next_wal_header.clone();
         self.synced_wal_frames = next_synced_frames;
@@ -3625,16 +3708,12 @@ impl WalReplicator {
         self.behind = None;
         self.full_sync_count += 1;
         self.txids_since_compact += 1;
-        if let Some(hashes) = built_hashes
-            && hashes.len() == commit_pages as usize
-        {
-            self.synced_page_hashes = Some(SyncedPageHashes {
-                txid: target_txid,
-                page_size: page_size as u32,
-                hashes,
-            });
-            self.save_page_hashes();
-        }
+        self.synced_page_hashes = built_hashes.filter(|hashes| hashes.len() == commit_pages as usize).map(|hashes| SyncedPageHashes {
+            txid: target_txid,
+            page_size: page_size as u32,
+            hashes,
+        });
+        self.save_page_hashes();
         self.save_position();
 
         let (checkpointed, tail_pages, tail_bytes) = if allow_post_checkpoint {
@@ -4980,6 +5059,8 @@ mod tests {
 
     type Objects = BTreeMap<String, (Vec<u8>, String)>;
 
+    type Instead = (String, usize, Box<dyn Fn(usize, &mut Vec<u8>) -> Result<(), u16> + Send + Sync>);
+
     #[derive(Default)]
     struct MemStore {
         objs: RwLock<BTreeMap<String, (Vec<u8>, String)>>,
@@ -4993,8 +5074,14 @@ mod tests {
         takes_no_commits: AtomicBool,
         /// The same for one database only.
         takes_none_of: RwLock<Option<String>>,
+        /// So many looks for something missing get no answer.
+        unanswered_looks: AtomicU64,
         /// What somebody else does whenever we ask for an object.
         meanwhile: RwLock<Option<Box<dyn Fn() + Send + Sync>>>,
+        /// What somebody else makes of it, right before the next commit arrives.
+        before_a_commit: RwLock<Option<Objects>>,
+        /// What arrives instead of this object: a status, or other bytes. It gets how often somebody has asked before.
+        instead: RwLock<Option<Instead>>,
     }
 
     impl MemStore {
@@ -5011,6 +5098,11 @@ mod tests {
         }
         fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
             self.meanwhile.read().iter().for_each(|act| act());
+            // There is only one look at a time.
+            if std::thread::current().name() == Some("litebucket-wal-look") && self.unanswered_looks.load(Ordering::SeqCst) > 0 {
+                self.unanswered_looks.fetch_sub(1, Ordering::SeqCst);
+                return Err(S3Error::Status { status: 503, key: key.into(), body: String::new() });
+            }
             let g = self.objs.read();
             let (b, e) = g.get(key).ok_or_else(|| S3Error::NotFound(key.into()))?;
             Ok(ObjectData {
@@ -5026,7 +5118,12 @@ mod tests {
             let (b, _) = g.get(key).ok_or_else(|| S3Error::NotFound(key.into()))?;
             let s = (start as usize).min(b.len());
             let e = ((end_inclusive as usize) + 1).min(b.len());
-            Ok(Bytes::copy_from_slice(&b[s..e]))
+            let mut there = b[s..e].to_vec();
+            if let Some((_, asked, instead)) = self.instead.write().as_mut().filter(|(name, ..)| name == key) {
+                *asked += 1;
+                instead(*asked - 1, &mut there).map_err(|status| S3Error::Status { status, key: key.into(), body: String::new() })?;
+            }
+            Ok(there.into())
         }
         fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
             let etag = format!("\"e{}\"", self.seq.fetch_add(1, Ordering::Relaxed) + 1);
@@ -5040,6 +5137,9 @@ mod tests {
             if key.contains("/ltx/") && self.no_answer.swap(false, Ordering::Relaxed) {
                 self.on_its_way.write().insert(key.into(), (body, "\"late\"".into()));
                 return Err(S3Error::Config("no answer".into()));
+            }
+            if key.contains("/ltx/") && let Some(objs) = self.before_a_commit.write().take() {
+                *self.objs.write() = objs;
             }
             let refuses_this_one = self.takes_none_of.read().as_ref().is_some_and(|prefix| key.starts_with(prefix));
             if (self.takes_no_commits.load(Ordering::Relaxed) || refuses_this_one) && key.contains("/ltx/") {
@@ -6777,8 +6877,9 @@ mod tests {
             let modes: Vec<_> = pool.sync_pass().into_iter().map(|r| r.unwrap().mode).collect();
             (modes, pool.replicators.values().filter(|r| r.read_mark_conn.is_some()).count())
         };
-        // Each time that an app closes its database costs a whole upload, as in v0.8.1. SQLite deletes the WAL then, and we keep no connection.
-        for expected in ["bootstrap", "wal_reset_sync", "wal_reset_sync"] {
+        // If an app closes its database, SQLite deletes the WAL, and we keep no connection. The first time costs a whole upload, and from then on
+        // the pages are compared.
+        for expected in ["bootstrap", "wal_reset_sync", "wal_reset_delta"] {
             (0..3).for_each(|n| drop(write(n)));
             assert_eq!(pass(&mut pool), (vec![expected.to_string(); 3], 0));
         }
@@ -6788,8 +6889,8 @@ mod tests {
             assert_eq!(pass(&mut pool), (vec!["incremental_wal".to_string(); 3], 3));
             apps.iter().for_each(|app| app.execute_batch("INSERT INTO t VALUES (4)").unwrap());
         }
-        // Too many: those without a WAL keep nothing, and pay with whole uploads.
-        for expected in ["bootstrap", "wal_reset_sync", "wal_reset_sync"] {
+        // Too many: those without a WAL keep nothing.
+        for expected in ["bootstrap", "wal_reset_sync", "wal_reset_delta"] {
             (3..7).for_each(|n| drop(write(n)));
             let (modes, open) = pass(&mut pool);
             assert_eq!((&modes[3..], open), ([expected; 4].map(String::from).as_slice(), 3));
@@ -6868,6 +6969,35 @@ mod tests {
         fn row(&self) {
             self.app.execute("INSERT INTO t VALUES (hex(randomblob(1500)))", []).unwrap();
         }
+        /// As PHP does it: the last one that closes it takes the WAL along.
+        fn write_and_close(&mut self) {
+            self.change_and_close("INSERT INTO t VALUES (hex(randomblob(1500)))");
+        }
+        fn change_and_close(&mut self, sql: &str) {
+            let nothing = || Connection::open_in_memory().unwrap();
+            self.app = nothing();
+            self.pool.replicators.values_mut().for_each(|r| r.read_mark_conn = None);
+            self.app = open_local_sqlite(&self.path).unwrap();
+            self.app.execute_batch(sql).unwrap();
+            self.app = nothing();
+        }
+        /// So many pages that a whole upload goes up in pieces, and the last commit has only a few pages.
+        fn large_and_closed(passive_shadow: bool) -> Self {
+            let mut watched = Self::new(passive_shadow);
+            watched.pool.config.replicator.snapshot_chunk_pages = 16;
+            watched.replicator().config.snapshot_chunk_pages = 16;
+            watched.change_and_close("WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO t SELECT hex(randomblob(1500)) FROM n");
+            for _ in 0..3 {
+                watched.write_and_close();
+                watched.pass().unwrap();
+            }
+            assert_eq!(watched.pass().unwrap(), "noop");
+            assert!(!watched.replicator().own.unwrap().0.is_chunk_commit());
+            watched
+        }
+        fn last_commit(&mut self) -> String {
+            format!("t/ltx/{:016x}.ltx", self.replicator().current_txid)
+        }
         fn pass(&mut self) -> Result<String, String> {
             let [result] = &self.pool.sync_pass()[..] else { panic!("one database") };
             result.as_ref().map(|report| report.mode.clone()).map_err(|(_, e)| e.to_string())
@@ -6888,6 +7018,329 @@ mod tests {
     impl Drop for Watched {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// PHP does that for each request. SQLite takes the WAL along then, so every write used to cost a whole upload.
+    #[test]
+    fn an_app_that_closes_its_database_uploads_only_the_pages_that_have_changed() {
+        for passive_shadow in [false, true] {
+            let mut watched = Watched::new(passive_shadow);
+            watched.app.execute_batch("WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO t SELECT hex(randomblob(1500)) FROM n").unwrap();
+            watched.pass().unwrap();
+            let mut rows = 202;
+            let mut expect = |watched: &mut Watched, mode: &str, why: &str| {
+                rows += 1;
+                watched.write_and_close();
+                assert_eq!(watched.pass().unwrap(), mode, "{why}, passive: {passive_shadow}");
+                assert_eq!(watched.backup(), rows, "{why}, passive: {passive_shadow}");
+            };
+            expect(&mut watched, if passive_shadow { "wal_reset_delta" } else { "wal_reset_sync" }, "nothing to compare with yet");
+            let stored = |watched: &Watched| watched.store.objs.read().values().map(|(object, _)| object.len()).sum::<usize>();
+            let before = stored(&watched);
+            (0..5).for_each(|_| expect(&mut watched, "wal_reset_delta", "each write"));
+            assert!(stored(&watched) - before < 5 * 10 * 4096, "{} bytes", stored(&watched) - before);
+
+            // In a large one, a whole upload is named on stderr. This isn't one.
+            watched.replicator().config.snapshot_chunk_pages = 16;
+            watched.replicator().said_whole = None;
+            expect(&mut watched, "wal_reset_delta", "a large one");
+            assert!(watched.replicator().said_whole.is_none());
+            watched.replicator().config.snapshot_chunk_pages = 0;
+
+            // Another file can be another database, also if most of its pages are the same.
+            let copy = watched.dir.join("copy");
+            std::fs::copy(&watched.path, &copy).unwrap();
+            std::fs::rename(&copy, &watched.path).unwrap();
+            expect(&mut watched, "wal_reset_sync", "another file");
+            expect(&mut watched, "wal_reset_delta", "the same one again");
+
+            // Some of it is missing in the bucket. More changes on top of that would help nobody.
+            watched.replicator().broken.looks = 2;
+            watched.replicator().config.look_every = Some(std::time::Duration::from_secs(1000));
+            expect(&mut watched, "wal_reset_sync", "a broken backup");
+            watched.replicator().broken.looks = 0;
+
+            // A backup that had to begin anew remembers its pages as well.
+            let everything = watched.replicator().current_txid;
+            watched.replicator().begin_anew_after = Some(everything);
+            expect(&mut watched, "bootstrap", "everything once more");
+            expect(&mut watched, "wal_reset_delta", "after everything once more");
+
+            // Another commit has the number of our last one, or nobody has it any more.
+            let name = watched.last_commit();
+            let (header, pages) = decode_ltx_pages_with_key(&watched.store.objs.read()[&name].0, None).unwrap();
+            let again = |pages: &[(u32, Vec<u8>)]| {
+                let txid = header.max_txid;
+                encode_ltx_entries_with_key(LTX_FLAG_INCREMENTAL, 4096, header.commit_pages, txid, txid, header.timestamp_ms, pages, None).unwrap()
+            };
+            watched.store.objs.write().insert(name, (again(&pages), "theirs".into()));
+            expect(&mut watched, "wal_reset_sync", "somebody else's commit");
+            assert_eq!(watched.replicator().current_txid, header.max_txid + 1, "nothing else has gone up on top of that");
+            expect(&mut watched, "wal_reset_delta", "ours again");
+            let name = watched.last_commit();
+            let ours = watched.store.objs.write().remove(&name).unwrap();
+            watched.write_and_close();
+            assert_eq!(watched.pass().unwrap(), "wal_reset_sync", "our last commit is gone");
+            watched.store.objs.write().insert(name, ours);
+
+            // It stays open now, so the WAL does, too. Then nobody needs the hashes, and each one costs 16 bytes.
+            watched.write_and_close();
+            watched.app = open_local_sqlite(&watched.path).unwrap();
+            watched.row();
+            assert_eq!(watched.pass().unwrap(), "wal_reset_delta");
+            assert_eq!(watched.replicator().read_mark_active, !passive_shadow, "we keep our place");
+            watched.row();
+            assert_eq!(watched.pass().unwrap(), "incremental_wal");
+            assert_eq!(watched.replicator().synced_page_hashes.is_some(), passive_shadow);
+            assert_eq!(watched.replicator().own.unwrap().0.max_txid, watched.replicator().current_txid);
+            assert_eq!(watched.backup(), count_rows(&watched.path));
+        }
+    }
+
+    /// A file in an archive, or on a broken disk. Whatever goes on top of it would help nobody. A new start only knows from its position that the
+    /// commit was ours, and of this very file.
+    #[test]
+    fn an_unreadable_last_commit_costs_a_whole_upload() {
+        for (passive_shadow, starts_again, is_empty) in (0..8).map(|n| (n & 1 > 0, n & 2 > 0, n & 4 > 0)) {
+            let what = format!("passive: {passive_shadow}, a new start: {starts_again}, empty: {is_empty}");
+            let mut watched = Watched::large_and_closed(passive_shadow);
+            let older = watched.dir.join("older");
+            std::fs::copy(&watched.path, &older).unwrap();
+            watched.write_and_close();
+            watched.pass().unwrap();
+            let name = watched.last_commit();
+            if is_empty {
+                watched.store.objs.write().get_mut(&name).unwrap().0.clear();
+            } else {
+                *watched.store.instead.write() = Some((name, 0, Box::new(|_, _| Err(403))));
+            }
+            if starts_again {
+                let (aside, position) = (watched.dir.join("aside"), wal_pos_path_for(&watched.path));
+                let (before, bookmark) = (watched.store.objs.read().len(), std::fs::read(&position).unwrap());
+                std::fs::rename(&watched.path, &aside).unwrap();
+                // A new server, empty or with some rows, and one that got an older copy, each with the position or without. Nobody knows what a
+                // whole upload would replace.
+                for (new_rows, has_position) in [None, Some(0), Some(200)].into_iter().flat_map(|rows| [(rows, false), (rows, true)]) {
+                    watched.pool.replicators.clear();
+                    let _ = std::fs::remove_file(&watched.path);
+                    match new_rows {
+                        Some(new_rows) => drop(rows(&watched.path, new_rows)),
+                        None => drop(std::fs::copy(&older, &watched.path).unwrap()),
+                    }
+                    if has_position {
+                        std::fs::write(&position, &bookmark).unwrap();
+                    } else {
+                        let _ = std::fs::remove_file(&position);
+                    }
+                    watched.pass().unwrap_err();
+                    assert_eq!(watched.store.objs.read().len(), before, "{what}: {new_rows:?} rows, a position: {has_position}");
+                }
+                watched.pool.replicators.clear();
+                std::fs::rename(&aside, &watched.path).unwrap();
+                std::fs::write(&position, &bookmark).unwrap();
+            }
+            watched.write_and_close();
+            assert_eq!(watched.pass().unwrap(), if starts_again { "bootstrap" } else { "wal_reset_sync" }, "{what}");
+            watched.write_and_close();
+            assert_eq!((watched.pass().unwrap().as_str(), watched.backup()), ("wal_reset_delta", count_rows(&watched.path)), "{what}");
+        }
+    }
+
+    /// Wherever `replicate` asks for our last commit: no answer says nothing about it, and neither does one that is cut off or has wrong bytes. A
+    /// 503 used to be taken for a damaged commit at a start, and everything went up for nothing.
+    #[test]
+    fn no_answer_never_costs_a_whole_upload() {
+        type Answer = fn(&mut Vec<u8>) -> Result<(), u16>;
+        let cut_off: Answer = |there| {
+            there.truncate(10);
+            Ok(())
+        };
+        let wrong_bytes: Answer = |there| {
+            there[0] ^= 1;
+            Ok(())
+        };
+        let another_number: Answer = |there| {
+            there[LTX_HEADER_SIZE - 1] ^= 1;
+            Ok(())
+        };
+        // How often it arrives in a row. A second question in the same pass helps against a bad connection, but not against a busy server.
+        let answers = [("503", (|_| Err(503)) as Answer, 1), ("503", |_| Err(503), 3), ("520", |_| Err(520), 2), ("cut off", cut_off, 1), ("wrong bytes", wrong_bytes, 1), ("another number", another_number, 1)];
+        for (when, asked_before) in [("a start", 0), ("before the pages", 0), ("after the pages", 1), ("after a late answer", 1)] {
+            for (answer, arrives, times) in answers {
+                let what = format!("{when}: {answer}, {times} times");
+                let mut watched = Watched::large_and_closed(false);
+                let (name, whole) = (watched.last_commit(), watched.replicator().full_sync_count);
+                *watched.store.instead.write() = Some((name, 0, Box::new(move |asked, there| if (asked_before..asked_before + times).contains(&asked) { arrives(there) } else { Ok(()) })));
+                let whole = if when == "a start" {
+                    watched.start_again();
+                    0
+                } else {
+                    watched.write_and_close();
+                    whole
+                };
+                if when == "after a late answer" {
+                    watched.store.no_answer.store(true, Ordering::Relaxed);
+                    watched.pass().unwrap_err();
+                    watched.store.arrives();
+                }
+                if arrives(&mut vec![0; LTX_HEADER_SIZE]).is_err() {
+                    for _ in 0..times {
+                        if when == "before the pages" {
+                            // In a long outage, every pass would read the whole database for nothing.
+                            watched.replicator().mutants.while_comparing = Some(|_| panic!("it already knows that there is no answer"));
+                        }
+                        assert!(watched.pass().unwrap_err().contains("s3 status 5"), "{what}");
+                    }
+                    if when != "a start" {
+                        watched.replicator().mutants.while_comparing = None;
+                    }
+                }
+                let mode = if when == "before the pages" || when == "after the pages" && arrives(&mut vec![0; LTX_HEADER_SIZE]).is_ok() { "wal_reset_delta" } else { "noop" };
+                assert_eq!((watched.pass().unwrap().as_str(), watched.replicator().full_sync_count), (mode, whole), "{what}");
+                assert!(watched.store.instead.read().as_ref().unwrap().1 >= asked_before + times, "{what}: it never arrived");
+                assert_eq!(watched.backup(), count_rows(&watched.path), "{what}");
+            }
+        }
+    }
+
+    /// Some servers answer like that for a file that is damaged on their disk, for as long as it is there. The backup has to go on.
+    #[test]
+    fn a_minute_without_an_answer_counts_as_unreadable() {
+        for asked_before in [0, 1] {
+            let mut watched = Watched::large_and_closed(false);
+            let name = watched.last_commit();
+            *watched.store.instead.write() = Some((name, 0, Box::new(move |asked, _| if asked < asked_before { Ok(()) } else { Err(503) })));
+            watched.write_and_close();
+            for _ in 0..3 {
+                watched.pass().unwrap_err();
+            }
+            watched.replicator().no_answer = watched.replicator().no_answer.map(|since| since - Duration::from_secs(60));
+            assert_eq!((watched.pass().unwrap().as_str(), watched.backup()), ("wal_reset_sync", count_rows(&watched.path)));
+            watched.write_and_close();
+            assert_eq!((watched.pass().unwrap().as_str(), watched.backup()), ("wal_reset_delta", count_rows(&watched.path)));
+
+            // The minute begins anew after a whole upload that had another reason.
+            let name = watched.last_commit();
+            *watched.store.instead.write() = Some((name, 0, Box::new(|_, _| Err(503))));
+            watched.write_and_close();
+            watched.pass().unwrap_err();
+            watched.replicator().broken.looks = 2;
+            assert_eq!(watched.pass().unwrap(), "wal_reset_sync");
+            assert!(watched.replicator().no_answer.is_none());
+        }
+    }
+
+    /// The app writes once, for example at night. That used to be a whole upload, which repaired it.
+    #[test]
+    fn a_large_backup_with_a_hole_is_repaired_without_another_write() {
+        for (passive_shadow, hole) in [false, true].into_iter().flat_map(|passive| ["a piece", "a commit", "all of it", "one wrong answer", "a commit, no answer", "a commit, slowly"].map(|hole| (passive, hole))) {
+            let mut watched = Watched::large_and_closed(passive_shadow);
+            // The first looks after the last write. Nobody writes again, but they have to go on.
+            watched.store.unanswered_looks.store(if hole == "a commit, no answer" { 3 } else { 0 }, Ordering::SeqCst);
+            if hole == "a commit, slowly" {
+                *watched.store.meanwhile.write() = Some(Box::new(|| {
+                    if std::thread::current().name() == Some("litebucket-wal-look") {
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                }));
+            }
+            if hole == "one wrong answer" {
+                // Exactly one look may see the hole. So none is on its way when it begins.
+                watched.replicator().config.look_every = Some(Duration::from_secs(1000));
+                while watched.replicator().look.is_some() {
+                    assert_eq!(watched.pass().unwrap(), "noop");
+                }
+                watched.replicator().config.look_every = Some(Duration::ZERO);
+            }
+            let last = watched.last_commit();
+            let gone = watched.store.objs.read().keys().rfind(|key| key.contains(if hole == "a piece" { "/snapshots/c" } else { "/ltx/" }) && **key != last).cloned().unwrap();
+            let there = watched.store.objs.write().remove(&gone).unwrap();
+            watched.write_and_close();
+            assert_eq!(watched.pass().unwrap(), "wal_reset_delta");
+            let until = Instant::now() + Duration::from_secs(20);
+            if hole == "one wrong answer" {
+                watched.replicator().config.look_every = Some(Duration::from_secs(1000));
+                while watched.replicator().broken.looks == 0 && Instant::now() < until {
+                    assert_eq!(watched.pass().unwrap(), "noop");
+                }
+                watched.store.objs.write().insert(gone, there);
+                watched.replicator().config.look_every = Some(Duration::ZERO);
+            }
+            if hole == "all of it" {
+                // `shred`. What somebody has deleted doesn't come back by itself.
+                watched.store.objs.write().clear();
+            }
+            // The looks have a thread of their own.
+            let (expected, mut passes, mut n) = (if hole.starts_with("a ") { vec!["wal_reset_sync"] } else { vec![] }, vec![], 0);
+            while n < 20 || passes.len() < expected.len() && Instant::now() < until {
+                n += 1;
+                passes.extend(Some(watched.pass().unwrap()).filter(|mode| mode != "noop"));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(passes, expected, "{hole}, passive: {passive_shadow}");
+            if hole == "all of it" {
+                assert!(watched.store.objs.read().is_empty());
+            } else {
+                assert_eq!((watched.backup(), watched.replicator().is_broken()), (count_rows(&watched.path), false), "{hole}, passive: {passive_shadow}");
+                // The next look can be a minute away. Until then, one whole upload is enough. And one look alone can be wrong.
+                watched.replicator().config.look_every = Some(Duration::from_secs(1000));
+                for (looks, mode) in [(1, "wal_reset_delta"), (2, "wal_reset_sync"), (0, "wal_reset_delta")] {
+                    if looks > 0 {
+                        watched.replicator().broken.looks = looks;
+                    }
+                    watched.write_and_close();
+                    assert_eq!(watched.pass().unwrap(), mode, "{looks} looks");
+                }
+            }
+        }
+    }
+
+    /// Between the look at our last commit and the upload, or while that one has no answer, somebody else gets the name.
+    #[test]
+    fn a_few_pages_never_stay_on_top_of_another_database() {
+        for no_answer in [false, true] {
+            let mut watched = Watched::large_and_closed(false);
+            let name = watched.last_commit();
+            let mut theirs = watched.store.objs.read().clone();
+            let last = LtxHeader::decode(&theirs[&name].0).unwrap();
+            let page = vec![(2, vec![7; 4096])];
+            let other = encode_ltx_entries_with_key(LTX_FLAG_INCREMENTAL, 4096, last.commit_pages, last.max_txid, last.max_txid, 0, &page, None).unwrap();
+            theirs.insert(name, (other, "theirs".into()));
+            *watched.store.before_a_commit.write() = (!no_answer).then(|| theirs.clone());
+            watched.write_and_close();
+            if no_answer {
+                watched.store.no_answer.store(true, Ordering::Relaxed);
+                watched.pass().unwrap_err();
+                *watched.store.objs.write() = theirs;
+                watched.store.arrives();
+            }
+            assert_eq!(watched.pass().unwrap(), "wal_reset_sync", "no answer: {no_answer}");
+            assert_eq!(watched.backup(), count_rows(&watched.path), "no answer: {no_answer}");
+        }
+    }
+
+    /// Pages of another size have nothing to be compared with. And a file can get shorter although none of the others has changed.
+    #[test]
+    fn a_comparison_needs_pages_of_the_same_size() {
+        let mut watched = Watched::new(false);
+        for _ in 0..2 {
+            watched.write_and_close();
+            watched.pass().unwrap();
+        }
+        watched.change_and_close("PRAGMA journal_mode = DELETE; PRAGMA page_size = 1024; VACUUM; PRAGMA journal_mode = WAL");
+        assert_eq!((watched.pass().unwrap().as_str(), watched.backup()), ("wal_reset_sync", 4));
+        watched.write_and_close();
+        assert_eq!((watched.pass().unwrap().as_str(), watched.backup()), ("wal_reset_delta", 5));
+
+        let pages = |watched: &mut Watched| watched.replicator().last_commit_pages;
+        let before = pages(&mut watched);
+        // raw open: nobody has it open. SQLite does that if it is killed while it makes the file larger.
+        let file = OpenOptions::new().write(true).open(&watched.path).unwrap();
+        for longer in [3, 0] {
+            file.set_len(u64::from(before + longer) * 1024).unwrap();
+            assert_eq!(watched.pass().unwrap(), "wal_reset_delta");
+            assert_eq!((pages(&mut watched), watched.backup()), (before + longer, 5));
         }
     }
 
@@ -9525,6 +9978,7 @@ mod tests {
         // Next tick resolves pending_ambiguous_put with matching CRC and updates synced_page_hashes!
         let r4 = rep.sync_once().unwrap();
         assert_eq!(r4.mode, "noop");
+        assert_eq!(rep.own.unwrap().0.max_txid, rep.current_txid);
 
         // External Litestream checkpoint rotates WAL salt -> MUST STILL use wal_reset_delta/noop!
         writer
@@ -10204,6 +10658,7 @@ mod tests {
                 rep.release_read_mark();
                 app.execute("INSERT INTO t VALUES (2)", []).unwrap();
                 app.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+                rep.synced_page_hashes = None; // or only the changed pages go up
                 rep.sync_once().unwrap();
                 assert_eq!((rep.full_sync_count(), said(&rep)), (whole, pages == 300), "{pages} pages");
                 rep.said_whole = rep.said_whole.map(|at| at - Duration::from_secs(1));
