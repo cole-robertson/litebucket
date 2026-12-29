@@ -250,6 +250,13 @@ async fn main() -> ExitCode {
     }
 }
 
+/// A list with `--status` leaves out those whose status nobody knows. They could belong there.
+fn say_what_is_unknown<'a>(left_out: impl Iterator<Item = (&'a String, &'a String)>) {
+    for (id, why) in left_out {
+        eprintln!("warning: {id} isn't in this list: {why}");
+    }
+}
+
 async fn cmd_doctor() -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let cfg = S3Config::from_env()?;
     let client = S3Client::new(cfg)?;
@@ -412,11 +419,12 @@ fn cmd_pr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync
         }
         "list" => {
             let db_path = extract_local_db_path(rest, &["--db", "--status"])
-                .ok_or("usage: litebucket pr list <app.sqlite3> [--status open|merged|closed]")?;
+                .ok_or("usage: litebucket pr list <app.sqlite3> [--status open|merged|unknown]")?;
             let status = flag_val(rest, "--status");
             let repo = LocalBranchRepo::open(&db_path)?;
-            let prs = repo.list_prs(status.as_deref())?;
+            let (prs, unknown) = repo.list_prs_and_unknown(status.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&prs)?);
+            say_what_is_unknown(unknown.iter().map(|pr| (&pr.id, &pr.status_from)));
             Ok(0)
         }
         "merge" => {
@@ -521,11 +529,12 @@ fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         }
         "list" => {
             let db_path = extract_local_db_path(rest, &["--db", "--status"])
-                .ok_or("usage: litebucket changeset list <app.sqlite3> [--status open|applied]")?;
+                .ok_or("usage: litebucket changeset list <app.sqlite3> [--status open|applied|unknown]")?;
             let status = flag_val(rest, "--status");
             let repo = LocalBranchRepo::open(&db_path)?;
-            let list = repo.list_changesets(status.as_deref())?;
+            let (list, unknown) = repo.list_changesets_and_unknown(status.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&list)?);
+            say_what_is_unknown(unknown.iter().map(|cs| (&cs.id, &cs.status_from)));
             Ok(0)
         }
         "inspect" => {
@@ -533,8 +542,18 @@ fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                 .ok_or("usage: litebucket changeset inspect <app.sqlite3> --id <cs-id>")?;
             let id = flag_val(rest, "--id").ok_or("missing --id <cs-id>")?;
             let repo = LocalBranchRepo::open(&db_path)?;
-            let cs = repo.get_changeset(&id)?;
+            let cs = repo.inspect_changeset(&id)?;
             println!("{}", serde_json::to_string_pretty(&cs)?);
+            if cs.status == "unknown" {
+                eprintln!("error: {}", cs.status_from);
+                return Ok(3);
+            }
+            if cs.status == "applying" {
+                eprintln!(
+                    "No `apply` is running, and the change isn't live. Run `changeset apply` again to make it live. \
+                     If it's never meant to go live, there's nothing to do: it can't go live by itself."
+                );
+            }
             Ok(0)
         }
         "validate" => {

@@ -39,10 +39,10 @@ use crate::logical::{
     plan_three_way_merge_inner, quote_sql_ident, read_sqlite_file_page, read_sqlite_header,
     widen_non_rowid_pk_scopes,
 };
-use crate::local_snapshot::borrow_main_file;
+use crate::local_snapshot::{borrow_main_file, committed_wal_frames};
 use crate::ops::format_ts_iso;
 use crate::vfs::VfsError;
-use crate::wal_replicator::wal_path_for;
+use crate::wal_replicator::{has_uncounted_commit, wal_path_for};
 use crate::wip_copy::WipCopy;
 
 thread_local! {
@@ -276,6 +276,10 @@ pub struct DataPullRequest {
     #[serde(default)]
     pub validate_sql: Vec<String>,
     pub status: String,
+    /// Where `status` is known from: `catalog`, or `live database` if the change is live and the catalog doesn't know yet. That is so while
+    /// `apply` still writes its copy of the database, and after it was stopped there. In a list, it can also say why nobody knows it.
+    #[serde(default)]
+    pub status_from: String,
     pub diff_summary: serde_json::Value,
     pub review_note: Option<String>,
     pub created_at_ms: i64,
@@ -302,6 +306,10 @@ pub struct LocalChangesetRecord {
     pub source_sha256: String,
     pub changeset_sha256: String,
     pub status: String,
+    /// Where `status` is known from: `catalog`, or `live database` if the change is live and the catalog doesn't know yet. That is so while
+    /// `apply` still writes its copy of the database, and after it was stopped there. In a list, it can also say why nobody knows it.
+    #[serde(default)]
+    pub status_from: String,
     pub invertible: bool,
     pub rows_inserted: usize,
     pub rows_updated: usize,
@@ -1582,7 +1590,7 @@ impl LocalBranchRepo {
             target_branch,
             &base_rev_id,
             opts,
-            None,
+            &[],
             None,
             hooks,
             &|| check_same_branch(&self.open_catalog()?, branch_name, created_at_ms),
@@ -1598,7 +1606,7 @@ impl LocalBranchRepo {
     /// - **P0-04 relational integrity:** enables `PRAGMA foreign_keys = ON` *outside* the
     ///   transaction, sets `PRAGMA defer_foreign_keys = ON` inside `BEGIN IMMEDIATE`, runs
     ///   `PRAGMA foreign_key_check` + `validate_sql` before `COMMIT`, and restores prior FK mode.
-    /// - **P0-01 crash-safe idempotency:** when `idempotency_key` is `Some(k)`, checks and writes
+    /// - **P0-01 crash-safe idempotency:** when there are `names` for the mark, checks and writes
     ///   `_litebucket_applied_changesets(changeset_id)` inside the SAME `BEGIN IMMEDIATE`
     ///   transaction as the merged rows so crashes between target `COMMIT` and catalog update can
     ///   NEVER double-apply!
@@ -1612,7 +1620,7 @@ impl LocalBranchRepo {
         target_branch: &str,
         base_rev_id: &str,
         opts: &LogicalMergeOptions,
-        idempotency_key: Option<&str>,
+        names: &[String],
         exact_target_sha256: Option<&str>,
         hooks: &MergeBarrierHooks<'_>,
         check_source: &dyn Fn() -> Result<(), VfsError>,
@@ -1810,57 +1818,15 @@ impl LocalBranchRepo {
         only_write_the_plan(&target_conn)?;
         target_conn.execute_batch("BEGIN IMMEDIATE;")?;
 
-        // Check in-target idempotency table FIRST inside BEGIN IMMEDIATE!
-        if let Some(idem_key) = idempotency_key {
-            let has_tbl: bool = target_conn
-                .query_row(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_litebucket_applied_changesets'",
-                    [],
-                    |_| Ok(true),
-                )
-                .optional()?
-                .unwrap_or(false);
-            if has_tbl {
-                let already: Option<String> = target_conn
-                    .query_row(
-                        "SELECT applied_rev_id FROM _litebucket_applied_changesets WHERE changeset_id = ?1",
-                        params![idem_key],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(existing_rev) = already {
-                    let _ = target_conn.execute_batch("ROLLBACK;");
-                    let _ = target_conn.execute_batch(&format!(
-                        "PRAGMA foreign_keys = {};",
-                        if prev_fk != 0 { "ON" } else { "OFF" }
-                    ));
-                    return Ok(LocalMergeReport {
-                        schema_changes: Vec::new(),
-                        schema_not_reverted: Vec::new(),
-                        branch: branch_label.to_string(),
-                        target: target_branch.to_string(),
-                        base_rev_id: base_rev_id.to_string(),
-                        new_target_rev_id: if existing_rev.is_empty() {
-                            None
-                        } else {
-                            Some(existing_rev)
-                        },
-                        mode: "idempotent_recovered".into(),
-                        applied: true,
-                        dry_run: false,
-                        policy: policy_str,
-                        granularity: gran_str,
-                        tables_created: Vec::new(),
-                        tables_dropped: Vec::new(),
-                        rows_inserted: 0,
-                        rows_updated: 0,
-                        rows_deleted: 0,
-                        columns_merged: 0,
-                        tables_skipped: 0,
-                        conflicts: Vec::new(),
-                    });
-                }
-            }
+        // Check in-target idempotency table FIRST inside BEGIN IMMEDIATE! Somebody can have made the same change live since we looked, also by
+        // its other name: `pr merge` and `changeset apply` know both.
+        if let Some(mark) = look_for_mark(&target_conn, names)? {
+            let _ = target_conn.execute_batch("ROLLBACK;");
+            let _ = target_conn.execute_batch(&format!(
+                "PRAGMA foreign_keys = {};",
+                if prev_fk != 0 { "ON" } else { "OFF" }
+            ));
+            return Ok(recovered(branch_label, target_branch, base_rev_id, opts, mark.rev));
         }
 
         // 4. P0-02 fence verification inside BEGIN IMMEDIATE:
@@ -1943,12 +1909,8 @@ impl LocalBranchRepo {
         }
 
         if plan.is_noop() {
-            if let Some(idem_key) = idempotency_key {
-                let _ = record_applied_changeset_marker(&target_conn, idem_key, "");
-                let _ = target_conn.execute_batch("COMMIT;");
-            } else {
-                let _ = target_conn.execute_batch("ROLLBACK;");
-            }
+            let marked = names.iter().try_for_each(|name| record_applied_changeset_marker(&target_conn, name, ""));
+            let _ = target_conn.execute_batch(if names.is_empty() || marked.is_err() { "ROLLBACK;" } else { "COMMIT;" });
             restore_fk(&target_conn);
             return Ok(LocalMergeReport {
                 schema_changes: Vec::new(),
@@ -1977,10 +1939,7 @@ impl LocalBranchRepo {
         //    transaction, plus record the idempotency marker atomically before COMMIT!
         let apply_res = (|| -> Result<(), VfsError> {
             apply_merge_plan_body_and_validate(&target_conn, &plan, &opts.validate_sql)?;
-            if let Some(idem_key) = idempotency_key {
-                record_applied_changeset_marker(&target_conn, idem_key, "")?;
-            }
-            Ok(())
+            names.iter().try_for_each(|name| record_applied_changeset_marker(&target_conn, name, ""))
         })();
         if let Err(e) = apply_res {
             let _ = target_conn.execute_batch("ROLLBACK;");
@@ -1995,14 +1954,16 @@ impl LocalBranchRepo {
         restore_fk(&target_conn);
         drop(target_conn);
 
-        let new_rev = self.checkpoint(target_branch, Some(&format!("merge:{branch_label}")))?;
-        if let Some(idem_key) = idempotency_key
+        let new_rev = self.checkpoint(target_branch, Some(&format!("merge:{branch_label}"))).map_err(|e| live_but("the change", target_branch, "the copy of the database after it couldn't be stored", e))?;
+        if !names.is_empty()
             && let Ok(c) = open_existing(&target_path)
         {
-            let _ = c.execute(
-                "UPDATE _litebucket_applied_changesets SET applied_rev_id = ?1 WHERE changeset_id = ?2",
-                params![new_rev.rev_id, idem_key],
-            );
+            for name in names {
+                let _ = c.execute(
+                    "UPDATE _litebucket_applied_changesets SET applied_rev_id = ?1 WHERE changeset_id = ?2",
+                    params![new_rev.rev_id, name],
+                );
+            }
         }
         self.record_audit(
             "local",
@@ -2010,7 +1971,7 @@ impl LocalBranchRepo {
             "merge",
             target_branch,
             Some(&new_rev.rev_id),
-            idempotency_key,
+            names.first().map(String::as_str),
             "allowed",
             Some(branch_label),
         );
@@ -2700,6 +2661,7 @@ impl LocalBranchRepo {
             source_sha256: source_rev.sha256,
             changeset_sha256: cs.changeset_sha256.clone(),
             status: "open".into(),
+            status_from: CATALOG.into(),
             invertible: cs.invertible,
             rows_inserted: cs.rows_inserted,
             rows_updated: cs.rows_updated,
@@ -2711,7 +2673,183 @@ impl LocalBranchRepo {
         })
     }
 
+    /// The changeset, and whether it's live. The catalog only hears of that when `apply` is all done, so the live database is asked.
+    /// Fails if that can't be read: then nobody knows. [`Self::inspect_changeset`] gives the rest of it all the same.
     pub fn get_changeset(&self, changeset_id: &str) -> Result<LocalChangesetRecord, VfsError> {
+        let rec = self.inspect_changeset(changeset_id)?;
+        if rec.status == UNKNOWN_STATUS {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(rec.status_from)));
+        }
+        Ok(rec)
+    }
+
+    /// As [`Self::get_changeset`]. If nobody knows whether it's live, the status is `unknown`, and `status_from` says why.
+    pub fn inspect_changeset(&self, changeset_id: &str) -> Result<LocalChangesetRecord, VfsError> {
+        let mut rec = self.stored_changeset(changeset_id)?;
+        self.look_up(&mut rec, &mut Asked::within(PATIENCE))?;
+        Ok(rec)
+    }
+
+    /// Puts the truth into a record from the catalog. What that calls applied needs no question.
+    fn look_up(&self, rec: &mut LocalChangesetRecord, asked: &mut Asked) -> Result<(), VfsError> {
+        if rec.status == "applied" {
+            return Ok(());
+        }
+        let known = match self.is_live(&rec.id, None, &rec.target_branch, asked)? {
+            Ok(None) if !self.is_the_same_database(rec, asked)? => Err("it has none of the tables of this change, so that may be another database".into()),
+            known => known,
+        };
+        match known {
+            Ok(Some(mark)) => (rec.status, rec.status_from, rec.applied_at_ms) = ("applied".into(), LIVE.into(), Some(mark.since)),
+            // An `apply` can have ended in the meantime.
+            Ok(None) => rec.status = self.open_catalog()?.query_row("SELECT status FROM changesets WHERE id = ?1", [&rec.id], |r| r.get(0))?,
+            Err(why) => (rec.status, rec.status_from) = (UNKNOWN_STATUS.into(), nobody_knows(&rec.target_branch, &why)),
+        }
+        Ok(())
+    }
+
+    /// Somebody can have put another database in the place of the target. That one has no mark of any change, and none of the tables of this one.
+    /// But a migration can also have renamed those, or dropped them. Then all the others that were there before are still there.
+    fn is_the_same_database(&self, rec: &LocalChangesetRecord, asked: &Asked) -> Result<bool, VfsError> {
+        let Some(Ok(target)) = asked.targets.get(&rec.target_branch) else { return Ok(true) };
+        let tables = |conn: &Connection| -> rusqlite::Result<BTreeSet<String>> {
+            conn.prepare("SELECT lower(name) FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")?.query_map([], |r| r.get(0))?.collect()
+        };
+        let there = tables(target)?;
+        // Those that the change makes itself aren't there yet.
+        let new: BTreeSet<&str> = rec.changeset.tables_to_create.iter().map(|(name, _)| name.as_str()).collect();
+        let changed: BTreeSet<String> = rec.changeset.table_changes.iter().map(|t| t.table.as_str()).filter(|t| !new.contains(t)).map(str::to_lowercase).collect();
+        if changed.is_empty() || there.contains("_litebucket_applied_changesets") || !there.is_disjoint(&changed) {
+            return Ok(true);
+        }
+        // The copy of the state before can have been cleared away.
+        let before = self.get_revision(&rec.base_rev_id).and_then(|base| Ok(tables(&Connection::open_with_flags(base.snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?)?));
+        let others: BTreeSet<String> = before.unwrap_or_default().difference(&changed).cloned().collect();
+        Ok(!others.is_empty() && others.is_subset(&there))
+    }
+
+    /// Is this change live? `Err` says why nobody knows. A `pr` merges its changeset, so both have the same answer.
+    ///
+    /// The mark is in the live database since the same transaction as the change, so it's the truth. Without one, the change isn't live, but it
+    /// can go live at any moment as long as an `apply` or a `pr merge` is running. One that was killed also counts until the system has let go of
+    /// its lock: the disk can still be busy with its COMMIT. So that's waited for.
+    fn is_live(&self, changeset_id: &str, pr_id: Option<&str>, target: &str, asked: &mut Asked) -> Result<Known, VfsError> {
+        loop {
+            // Before looking: one that ends after that has left its mark by then.
+            let running = self.is_claimed(changeset_id, pr_id);
+            let (names, begun) = self.names_of(changeset_id, pr_id)?;
+            let mark = self.find_mark(target, &names, begun, asked)?;
+            if matches!(mark, Ok(Some(_))) {
+                return Ok(mark);
+            }
+            match running {
+                Ok(true) if Instant::now() < asked.until => std::thread::sleep(Duration::from_millis(50)),
+                Ok(true) => return Ok(Err("an `apply` or `pr merge` of it is still running".into())),
+                Err(why) => return Ok(Err(format!("nobody can tell whether an `apply` of it is running, because its lock can't be opened ({why}). Ask as the user who has run it"))),
+                Ok(false) => return Ok(mark),
+            }
+        }
+    }
+
+    /// The names of a change in the live database, and whether anybody has begun to make it live. It has its own, and one of each `pr` for it.
+    fn names_of(&self, changeset_id: &str, pr_id: Option<&str>) -> Result<(Vec<String>, bool), VfsError> {
+        let cat = self.open_catalog()?;
+        let begun: Option<bool> = cat.query_row("SELECT status <> 'open' FROM changesets WHERE id = ?1", [changeset_id], |r| r.get(0)).optional()?;
+        let (mut names, mut begun) = (Vec::from_iter(begun.map(|_| changeset_id.to_string())), begun.unwrap_or(false));
+        // An old `pr` has no changeset.
+        let mut prs = cat.prepare("SELECT 'pr:' || id, status <> 'open' FROM data_prs WHERE id = ?2 OR changeset_id = ?1 AND ?1 <> ''")?;
+        for pr in prs.query_map(params![changeset_id, pr_id], |r| Ok((r.get(0)?, r.get::<_, bool>(1)?)))? {
+            let (name, has_begun) = pr?;
+            names.push(name);
+            begun |= has_begun;
+        }
+        Ok((names, begun))
+    }
+
+    fn claim_path(&self, changeset_id: &str, pr_id: Option<&str>) -> PathBuf {
+        let name = if changeset_id.is_empty() { pr_id.unwrap_or_default() } else { changeset_id };
+        self.catalog_dir.join(format!("apply-{}.lock", hex::encode(Sha256::digest(name))))
+    }
+
+    /// Is an `apply` or a `pr merge` of this change running? The system lets go of its lock when the process has really ended.
+    fn is_claimed(&self, changeset_id: &str, pr_id: Option<&str>) -> Result<bool, String> {
+        // raw open: a lock file.
+        let claim = match File::open(self.claim_path(changeset_id, pr_id)) {
+            Ok(claim) => claim,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        };
+        match claim.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
+        }
+    }
+
+    /// The catalog and the target are separate SQLite transactions. Whoever makes a change live holds an OS claim through the final catalog
+    /// update, so another caller cannot mistake a live writer in the COMMIT-to-catalog window for a crash. Process exit releases the lock,
+    /// allowing genuine marker recovery.
+    fn claim(&self, changeset_id: &str, pr_id: Option<&str>) -> Result<File, VfsError> {
+        let claim = crate::disk_cache::open_private_file(&self.claim_path(changeset_id, pr_id), false, false).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+        // Somebody who only asks holds it for a blink of an eye.
+        let patience = Instant::now() + Duration::from_millis(500);
+        while let Err(e) = claim.try_lock() {
+            if Instant::now() > patience {
+                let what = pr_id.map_or(format!("changeset '{changeset_id}'"), |pr| format!("Data PR '{pr}'"));
+                return Err(VfsError::S3(S3Error::PreconditionFailed(format!("cannot claim {what}, because somebody else is making it live: {e}"))));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(claim)
+    }
+
+    /// Is it live before we begin? Whoever can't be asked can't be written to either.
+    fn live_already(&self, target: &str, names: &[String]) -> Result<Option<Mark>, VfsError> {
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let mark = self.find_mark(target, names, false, &mut Asked::within(APPLY_PATIENCE))?;
+        mark.map_err(|why| VfsError::S3(S3Error::PreconditionFailed(nobody_knows(target, &why))))
+    }
+
+    /// The catalog hears that a change is live: its changeset, and each `pr` for it.
+    fn note_live(&self, changeset_id: &str, pr_id: Option<&str>, at_ms: i64) -> Result<(), VfsError> {
+        let mut cat = self.open_catalog()?;
+        let cat = cat.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        cat.execute("UPDATE changesets SET status = 'applied', applied_at_ms = ?1 WHERE id = ?2 AND status <> 'applied'", params![at_ms, changeset_id])?;
+        cat.execute(
+            "UPDATE data_prs SET status = 'merged', merged_at_ms = ?1 WHERE status IN ('open', 'merging') AND (id = ?3 OR changeset_id = ?2 AND ?2 <> '')",
+            params![at_ms, changeset_id, pr_id],
+        )?;
+        Ok(cat.commit()?)
+    }
+
+    /// The end of an `apply` or a `pr merge`: the catalog hears what is true now. If it can't, the error says that the change is live.
+    fn note_the_end(&self, done: Result<LocalMergeReport, VfsError>, changeset_id: &str, pr_id: Option<&str>, target: &str) -> Result<LocalMergeReport, VfsError> {
+        let noted = (|| match &done {
+            Ok(report) if report.applied => self.note_live(changeset_id, pr_id, Utc::now().timestamp_millis()),
+            _ => match self.find_mark(target, &self.names_of(changeset_id, pr_id)?.0, true, &mut Asked::within(APPLY_PATIENCE))? {
+                // It went live, and something failed after that: its copy, on a full disk for example.
+                Ok(Some(mark)) => self.note_live(changeset_id, pr_id, mark.since),
+                // A conflict, or a validation that said no. It can be tried again.
+                Ok(None) => {
+                    let cat = self.open_catalog()?;
+                    cat.execute("UPDATE changesets SET status = 'open' WHERE id = ?1 AND status = 'applying'", [changeset_id])?;
+                    cat.execute("UPDATE data_prs SET status = 'open' WHERE status = 'merging' AND (id = ?2 OR changeset_id = ?1 AND ?1 <> '')", params![changeset_id, pr_id])?;
+                    Ok(())
+                }
+                // Nobody knows. It stays as it is, and whoever asks looks again.
+                Err(_) => Ok(()),
+            },
+        })();
+        match (done, noted) {
+            (Ok(report), Err(e)) if report.applied => Err(live_but("the change", target, "the catalog couldn't be told", e)),
+            (done, _) => done,
+        }
+    }
+
+    /// As the catalog has it.
+    fn stored_changeset(&self, changeset_id: &str) -> Result<LocalChangesetRecord, VfsError> {
         let cat = self.open_catalog()?;
         cat.query_row(
             "SELECT id, branch_name, target_branch, base_rev_id, source_rev_id, source_sha256, changeset_sha256, status, invertible, rows_inserted, rows_updated, rows_deleted, payload_json, created_at_ms, applied_at_ms
@@ -2727,30 +2865,68 @@ impl LocalBranchRepo {
         })
     }
 
+    /// The changesets, newest first, with the status that [`Self::inspect_changeset`] would give.
     pub fn list_changesets(
         &self,
         status_filter: Option<&str>,
     ) -> Result<Vec<LocalChangesetRecord>, VfsError> {
+        Ok(self.list_changesets_and_unknown(status_filter)?.0)
+    }
+
+    /// The same, and those besides that aren't in the list, because nobody knows their status. They could belong there.
+    pub fn list_changesets_and_unknown(&self, status_filter: Option<&str>) -> Result<(Vec<LocalChangesetRecord>, Vec<LocalChangesetRecord>), VfsError> {
         let cat = self.open_catalog()?;
-        let sql = if status_filter.is_some() {
+        // What the catalog doesn't call applied can be, so the filter comes at the end.
+        let mut stmt = cat.prepare(
             "SELECT id, branch_name, target_branch, base_rev_id, source_rev_id, source_sha256, changeset_sha256, status, invertible, rows_inserted, rows_updated, rows_deleted, payload_json, created_at_ms, applied_at_ms
-             FROM changesets WHERE status = ?1 ORDER BY created_at_ms DESC"
-        } else {
-            "SELECT id, branch_name, target_branch, base_rev_id, source_rev_id, source_sha256, changeset_sha256, status, invertible, rows_inserted, rows_updated, rows_deleted, payload_json, created_at_ms, applied_at_ms
-             FROM changesets ORDER BY created_at_ms DESC"
-        };
-        let mut stmt = cat.prepare(sql)?;
-        let mut out = Vec::new();
-        if let Some(st) = status_filter {
-            for r in stmt.query_map(params![st], map_changeset_row)? {
-                out.push(r?);
-            }
-        } else {
-            for r in stmt.query_map([], map_changeset_row)? {
-                out.push(r?);
-            }
+             FROM changesets WHERE ?1 IS NULL OR status = ?1 OR status <> 'applied' ORDER BY created_at_ms DESC",
+        )?;
+        let mut all = stmt.query_map([status_filter], map_changeset_row)?.collect::<Result<Vec<_>, _>>()?;
+        let mut asked = Asked::within(PATIENCE);
+        for rec in &mut all {
+            self.look_up(rec, &mut asked)?;
         }
-        Ok(out)
+        let (listed, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|rec| status_filter.is_none_or(|wanted| rec.status == wanted));
+        Ok((listed, others.into_iter().filter(|rec| rec.status == UNKNOWN_STATUS).collect()))
+    }
+
+    /// Looks for the mark with one of these `names` in the target.
+    ///
+    /// With `begun`, an `apply` can have been killed in the middle of its COMMIT. Then the change can be complete in the WAL although nobody
+    /// sees it. It's lost with the next write, and live if there's none before all programs have ended. So nobody knows that either.
+    fn find_mark(&self, target: &str, names: &[String], begun: bool, asked: &mut Asked) -> Result<Known, VfsError> {
+        if !asked.targets.contains_key(target) {
+            let known: bool = self.open_catalog()?.query_row("SELECT EXISTS (SELECT 1 FROM branches WHERE name = ?1 AND status = 'active')", [target], |r| r.get(0))?;
+            if !known {
+                // The branch was deleted, and the change with it.
+                return Ok(Ok(None));
+            }
+            let path = self.branch_file(target);
+            asked.targets.insert(target.into(), self.check_branch_file(&path).and_then(|()| open_existing(&path)).map_err(reason));
+        }
+        let path = self.branch_file(target);
+        let left = asked.until.saturating_duration_since(Instant::now());
+        let found = asked.targets[target].as_ref().map_err(String::clone).and_then(|conn| {
+            let look = || -> Result<Known, VfsError> {
+                conn.busy_timeout(left)?;
+                let mark = look_for_mark(conn, names)?;
+                if mark.is_none() && begun {
+                    let encoding: String = conn.query_row("PRAGMA encoding", [], |r| r.get(0))?;
+                    let names: Vec<Vec<u8>> = names.iter().map(|name| text_in(&encoding, name)).collect();
+                    let counted = committed_wal_frames(&path)?;
+                    if has_uncounted_commit(&wal_path_for(&path), counted, &names).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))? {
+                        return Ok(Err("an `apply` or `pr merge` of it was stopped in the middle of its COMMIT. The next write to this database settles that".into()));
+                    }
+                }
+                Ok(Ok(mark))
+            };
+            look().map_err(reason)
+        });
+        // Whoever can't be asked once isn't asked again for the next change.
+        Ok(found.unwrap_or_else(|why| {
+            asked.targets.insert(target.into(), Err(why.clone()));
+            Err(why)
+        }))
     }
 
     /// Evaluate a persisted changeset against `target_branch` on an **isolated ephemeral copy**
@@ -2761,7 +2937,7 @@ impl LocalBranchRepo {
         changeset_id: &str,
         opts: &LogicalMergeOptions,
     ) -> Result<ChangesetValidationReport, VfsError> {
-        let rec = self.get_changeset(changeset_id)?;
+        let rec = self.stored_changeset(changeset_id)?;
         let digest_ok = rec.changeset.verify_digest()
             && rec.changeset.changeset_sha256 == rec.changeset_sha256;
         if !digest_ok {
@@ -2900,7 +3076,7 @@ impl LocalBranchRepo {
 
     /// Produce the logical inverse of a persisted changeset (for selective logical undo / revert).
     pub fn invert_changeset(&self, changeset_id: &str) -> Result<LogicalChangeset, VfsError> {
-        let rec = self.get_changeset(changeset_id)?;
+        let rec = self.stored_changeset(changeset_id)?;
         invert_logical_changeset(&rec.changeset)
     }
 
@@ -2928,7 +3104,7 @@ impl LocalBranchRepo {
         changeset_id: &str,
         dry_run: bool,
     ) -> Result<LocalMergeReport, VfsError> {
-        let rec = self.get_changeset(changeset_id)?;
+        let rec = self.stored_changeset(changeset_id)?;
         let opts = match rec.changeset.binding {
             Some(ref b) => LogicalMergeOptions {
                 policy: b.policy,
@@ -2953,7 +3129,7 @@ impl LocalBranchRepo {
         opts: &LogicalMergeOptions,
         hooks: &MergeBarrierHooks<'_>,
     ) -> Result<LocalMergeReport, VfsError> {
-        let rec = self.get_changeset(changeset_id)?;
+        let rec = self.stored_changeset(changeset_id)?;
         if !rec.changeset.verify_digest()
             || rec.changeset.changeset_sha256 != rec.changeset_sha256
         {
@@ -2973,6 +3149,33 @@ impl LocalBranchRepo {
             }
         });
 
+        let (mut _claim, mut status, mut names) = (None, String::new(), Vec::new());
+        if !opts.dry_run {
+            _claim = Some(self.claim(changeset_id, None)?);
+            status = self.open_catalog()?.query_row(
+                "SELECT status FROM changesets WHERE id = ?1",
+                [changeset_id],
+                |row| row.get(0),
+            )?;
+            if status == "applied" {
+                return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                    "changeset '{changeset_id}' is already applied"
+                ))));
+            }
+            if status != "open" && status != "applying" {
+                return Err(VfsError::S3(S3Error::Config(format!(
+                    "changeset '{changeset_id}' has status '{status}' (expected 'open')"
+                ))));
+            }
+            names = self.names_of(changeset_id, None)?.0;
+            // An earlier one was stopped after the change went live, or a `pr merge` has done it. Nothing of what follows is needed then: the
+            // copies can be gone, and in `exact` mode the target is another one, because of this very change.
+            if let Some(mark) = self.live_already(&rec.target_branch, &names)? {
+                self.note_live(changeset_id, None, mark.since)?;
+                return Ok(recovered(&rec.branch_name, &rec.target_branch, &rec.base_rev_id, opts, mark.rev));
+            }
+        }
+
         let source_rev = self.get_revision(&rec.source_rev_id)?;
         let source_path = PathBuf::from(&source_rev.snapshot_path);
         let actual_src_sha = stream_sha256_file(&source_path)?;
@@ -2991,53 +3194,9 @@ impl LocalBranchRepo {
         refuse_schema_changes(&read(&base_rev.snapshot_path)?, &target, &read(&source_rev.snapshot_path)?)?;
         drop(target);
 
-        // The catalog and the target are separate SQLite transactions. Hold an
-        // OS claim through the final catalog update so another caller cannot
-        // mistake a live writer in the COMMIT-to-catalog window for a crash.
-        // Process exit releases the lock, allowing genuine marker recovery.
-        let _claim = if !opts.dry_run {
-            let name = format!("apply-{}.lock", hex::encode(Sha256::digest(changeset_id)));
-            let claim =
-                crate::disk_cache::open_private_file(&self.catalog_dir.join(name), false, false)
-                    .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-            claim.try_lock().map_err(|e| {
-                VfsError::S3(S3Error::PreconditionFailed(format!(
-                    "cannot claim changeset '{changeset_id}': {e}"
-                )))
-            })?;
-            let cat = self.open_catalog()?;
-            let status: String = cat.query_row(
-                "SELECT status FROM changesets WHERE id = ?1",
-                [changeset_id],
-                |row| row.get(0),
-            )?;
-            if status == "applied" {
-                return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-                    "changeset '{changeset_id}' is already applied"
-                ))));
-            }
-            // Atomic claim: only ONE caller transitions 'open' -> 'applying'. If status was left in
-            // 'applying' from a previous crash, we allow crash-recovery ONLY via the in-target
-            // `_litebucket_applied_changesets` check inside `merge_from_snapshot_inner`!
-            if status == "open" {
-                let changed = cat.execute(
-                    "UPDATE changesets SET status = 'applying' WHERE id = ?1 AND status = 'open'",
-                    params![changeset_id],
-                )?;
-                if changed == 0 {
-                    return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-                        "changeset '{changeset_id}' is already claimed by a concurrent apply"
-                    ))));
-                }
-            } else if status != "applying" {
-                return Err(VfsError::S3(S3Error::Config(format!(
-                    "changeset '{changeset_id}' has status '{status}' (expected 'open')"
-                ))));
-            }
-            Some(claim)
-        } else {
-            None
-        };
+        if !opts.dry_run && status == "open" {
+            self.open_catalog()?.execute("UPDATE changesets SET status = 'applying' WHERE id = ?1 AND status = 'open'", params![changeset_id])?;
+        }
 
         let res = self.merge_from_snapshot_inner(
             &rec.branch_name,
@@ -3045,35 +3204,12 @@ impl LocalBranchRepo {
             &rec.target_branch,
             &rec.base_rev_id,
             opts,
-            if opts.dry_run {
-                None
-            } else {
-                Some(changeset_id)
-            },
+            &names,
             exact_target_sha.as_deref(),
             hooks,
             &|| Ok(()),
         );
-
-        if !opts.dry_run {
-            let cat = self.open_catalog()?;
-            match &res {
-                Ok(rep) if rep.applied => {
-                    cat.execute(
-                        "UPDATE changesets SET status = 'applied', applied_at_ms = ?1 WHERE id = ?2",
-                        params![Utc::now().timestamp_millis(), changeset_id],
-                    )?;
-                }
-                _ => {
-                    // Revert claim back to 'open' on clean conflict/validation rejection/error!
-                    let _ = cat.execute(
-                        "UPDATE changesets SET status = 'open' WHERE id = ?1 AND status = 'applying'",
-                        params![changeset_id],
-                    );
-                }
-            }
-        }
-        res
+        if opts.dry_run { res } else { self.note_the_end(res, changeset_id, None, &rec.target_branch) }
     }
 
     // -----------------------------------------------------------------------
@@ -3168,6 +3304,7 @@ impl LocalBranchRepo {
             granularity: gran_str,
             validate_sql: bound_opts.validate_sql.clone(),
             status: "open".into(),
+            status_from: CATALOG.into(),
             diff_summary: summary_val,
             review_note: None,
             created_at_ms: now_ms,
@@ -3176,15 +3313,30 @@ impl LocalBranchRepo {
         })
     }
 
+    /// The Data PRs, newest first. One that is live is `merged`, also if the catalog doesn't know yet: see [`Self::inspect_changeset`].
     pub fn list_prs(&self, status_filter: Option<&str>) -> Result<Vec<DataPullRequest>, VfsError> {
+        Ok(self.list_prs_and_unknown(status_filter)?.0)
+    }
+
+    /// The same, and those besides that aren't in the list, because nobody knows their status. They could belong there.
+    pub fn list_prs_and_unknown(&self, status_filter: Option<&str>) -> Result<(Vec<DataPullRequest>, Vec<DataPullRequest>), VfsError> {
+        let (mut all, mut asked) = (self.stored_prs()?, Asked::within(PATIENCE));
+        for pr in all.iter_mut().filter(|pr| pr.status == "open" || pr.status == "merging") {
+            match self.is_live(&pr.changeset_id, Some(&pr.id), &pr.target_branch, &mut asked)? {
+                Ok(Some(mark)) => (pr.status, pr.status_from, pr.merged_at_ms) = ("merged".into(), LIVE.into(), Some(mark.since)),
+                Ok(None) => pr.status = self.open_catalog()?.query_row("SELECT status FROM data_prs WHERE id = ?1", [&pr.id], |r| r.get(0))?,
+                Err(why) => (pr.status, pr.status_from) = (UNKNOWN_STATUS.into(), nobody_knows(&pr.target_branch, &why)),
+            }
+        }
+        let (listed, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|pr| status_filter.is_none_or(|wanted| pr.status == wanted));
+        Ok((listed, others.into_iter().filter(|pr| pr.status == UNKNOWN_STATUS).collect()))
+    }
+
+    /// As the catalog has them.
+    fn stored_prs(&self) -> Result<Vec<DataPullRequest>, VfsError> {
         let cat = self.open_catalog()?;
-        let sql = if status_filter.is_some() {
-            "SELECT id, title, author, branch_name, target_branch, base_rev_id, COALESCE(reviewed_rev_id, ''), COALESCE(changeset_id, ''), expected_branch_fingerprint, COALESCE(policy, 'fail'), COALESCE(granularity, 'column'), COALESCE(validate_sql_json, '[]'), status, diff_summary_json, review_note, created_at_ms, merged_at_ms
-             FROM data_prs WHERE status = ?1 ORDER BY created_at_ms DESC"
-        } else {
-            "SELECT id, title, author, branch_name, target_branch, base_rev_id, COALESCE(reviewed_rev_id, ''), COALESCE(changeset_id, ''), expected_branch_fingerprint, COALESCE(policy, 'fail'), COALESCE(granularity, 'column'), COALESCE(validate_sql_json, '[]'), status, diff_summary_json, review_note, created_at_ms, merged_at_ms
-             FROM data_prs ORDER BY created_at_ms DESC"
-        };
+        let sql = "SELECT id, title, author, branch_name, target_branch, base_rev_id, COALESCE(reviewed_rev_id, ''), COALESCE(changeset_id, ''), expected_branch_fingerprint, COALESCE(policy, 'fail'), COALESCE(granularity, 'column'), COALESCE(validate_sql_json, '[]'), status, diff_summary_json, review_note, created_at_ms, merged_at_ms
+             FROM data_prs ORDER BY created_at_ms DESC";
         let mut stmt = cat.prepare(sql)?;
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DataPullRequest> {
             let val_str: String = r.get(11)?;
@@ -3204,6 +3356,7 @@ impl LocalBranchRepo {
                 granularity: r.get(10)?,
                 validate_sql: serde_json::from_str(&val_str).unwrap_or_default(),
                 status: r.get(12)?,
+                status_from: CATALOG.into(),
                 diff_summary: serde_json::from_str(&diff_str)
                     .unwrap_or_else(|_| serde_json::json!({})),
                 review_note: r.get(14)?,
@@ -3212,17 +3365,7 @@ impl LocalBranchRepo {
                 merged_at_ms: r.get(16)?,
             })
         };
-        let mut out = Vec::new();
-        if let Some(st) = status_filter {
-            for row in stmt.query_map(params![st], map_row)? {
-                out.push(row?);
-            }
-        } else {
-            for row in stmt.query_map([], map_row)? {
-                out.push(row?);
-            }
-        }
-        Ok(out)
+        Ok(stmt.query_map([], map_row)?.collect::<Result<_, _>>()?)
     }
 
     /// Merge an open Data Pull Request (P0-01 hardened):
@@ -3231,8 +3374,9 @@ impl LocalBranchRepo {
     /// 3. Merges **directly from the immutable `reviewed_rev_id` snapshot** (verified via streaming
     ///    SHA-256), NEVER recapturing the mutable branch — so even a writer mutating the branch
     ///    *after* step 1 can NEVER inject unapproved rows into `target`!
-    /// 4. Records an in-target idempotency marker (`pr:<id>`) inside the same `BEGIN IMMEDIATE`
-    ///    transaction for crash-safe recovery between target commit and catalog status update.
+    /// 4. Records in-target idempotency markers (`pr:<id>` and its changeset's id) inside the same `BEGIN IMMEDIATE`
+    ///    transaction for crash-safe recovery between target commit and catalog status update. If one of them is there
+    ///    already, also from `changeset apply`, nothing is done twice.
     pub fn merge_pr(
         &self,
         pr_id: &str,
@@ -3252,15 +3396,45 @@ impl LocalBranchRepo {
         shred_after: bool,
         after_fingerprint_check_hook: Option<&dyn Fn()>,
     ) -> Result<LocalMergeReport, VfsError> {
-        let prs = self.list_prs(None)?;
-        let pr = prs.into_iter().find(|p| p.id == pr_id).ok_or_else(|| {
-            VfsError::S3(S3Error::NotFound(format!("Data PR '{pr_id}' not found")))
-        })?;
+        let stored = || -> Result<DataPullRequest, VfsError> {
+            self.stored_prs()?.into_iter().find(|p| p.id == pr_id).ok_or_else(|| VfsError::S3(S3Error::NotFound(format!("Data PR '{pr_id}' not found"))))
+        };
+        let mut pr = stored()?;
+        let mut _claim = None;
+        if !opts.dry_run {
+            _claim = Some(self.claim(&pr.changeset_id, Some(pr_id))?);
+            // Somebody can have merged it until now.
+            pr = stored()?;
+        }
         if pr.status != "open" && pr.status != "merging" {
             return Err(VfsError::S3(S3Error::Config(format!(
                 "Data PR '{pr_id}' is '{}' (expected 'open')",
                 pr.status
             ))));
+        }
+
+        let is_merged = |report: &LocalMergeReport| {
+            if shred_after {
+                let _ = self.shred_branch(&pr.branch_name);
+            }
+            self.record_audit(
+                &pr.author,
+                "pr",
+                "merge_pr",
+                &pr.target_branch,
+                report.new_target_rev_id.as_deref(),
+                Some(&pr.changeset_id),
+                "allowed",
+                Some(pr_id),
+            );
+        };
+        // As in `apply_changeset`: an earlier one was stopped after the change went live, or somebody has applied its changeset.
+        let names = if opts.dry_run { Vec::new() } else { self.names_of(&pr.changeset_id, Some(pr_id))?.0 };
+        if let Some(mark) = self.live_already(&pr.target_branch, &names)? {
+            self.note_live(&pr.changeset_id, Some(pr_id), mark.since)?;
+            let report = recovered(&pr.branch_name, &pr.target_branch, &pr.base_rev_id, opts, mark.rev);
+            is_merged(&report);
+            return Ok(report);
         }
 
         // Reject if live branch was already modified after review (only for fresh 'open' PRs).
@@ -3310,58 +3484,25 @@ impl LocalBranchRepo {
             }
         }
 
-        let idem_key = format!("pr:{pr_id}");
         let res = self.merge_from_snapshot_inner(
             &pr.branch_name,
             &reviewed_snap_path,
             &pr.target_branch,
             &pr.base_rev_id,
             &effective_opts,
-            if opts.dry_run { None } else { Some(&idem_key) },
+            &names,
             None,
             &MergeBarrierHooks::default(),
             &|| Ok(()),
         );
-
-        if !opts.dry_run {
-            let cat = self.open_catalog()?;
-            match &res {
-                Ok(rep) if rep.applied => {
-                    let now_ms = Utc::now().timestamp_millis();
-                    cat.execute(
-                        "UPDATE data_prs SET status = 'merged', merged_at_ms = ?1 WHERE id = ?2",
-                        params![now_ms, pr_id],
-                    )?;
-                    if !pr.changeset_id.is_empty() {
-                        let _ = cat.execute(
-                            "UPDATE changesets SET status = 'applied', applied_at_ms = ?1 WHERE id = ?2",
-                            params![now_ms, pr.changeset_id],
-                        );
-                    }
-                    drop(cat);
-                    if shred_after {
-                        let _ = self.shred_branch(&pr.branch_name);
-                    }
-                    self.record_audit(
-                        &pr.author,
-                        "pr",
-                        "merge_pr",
-                        &pr.target_branch,
-                        rep.new_target_rev_id.as_deref(),
-                        Some(&pr.changeset_id),
-                        "allowed",
-                        Some(pr_id),
-                    );
-                }
-                _ => {
-                    let _ = cat.execute(
-                        "UPDATE data_prs SET status = 'open' WHERE id = ?1 AND status = 'merging'",
-                        params![pr_id],
-                    );
-                }
-            }
+        if opts.dry_run {
+            return res;
         }
-        res
+        let report = self.note_the_end(res, &pr.changeset_id, Some(pr_id), &pr.target_branch)?;
+        if report.applied {
+            is_merged(&report);
+        }
+        Ok(report)
     }
 
     fn is_private_branch_path(&self, path: &Path) -> bool {
@@ -4013,7 +4154,8 @@ impl LocalBranchRepo {
         let new_rev = self.checkpoint(
             target_branch,
             Some(&format!("revert:{to_rev_id}..{from_rev_id}")),
-        )?;
+        )
+        .map_err(|e| live_but("the revert", target_branch, "the copy of the database after it couldn't be stored", e))?;
         self.record_audit(
             "local",
             "recovery",
@@ -4782,6 +4924,7 @@ fn map_changeset_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalChangesetRe
         source_sha256: r.get(5)?,
         changeset_sha256: r.get(6)?,
         status: r.get(7)?,
+        status_from: CATALOG.into(),
         invertible: r.get::<_, i64>(8)? != 0,
         rows_inserted: r.get::<_, i64>(9)?.max(0) as usize,
         rows_updated: r.get::<_, i64>(10)?.max(0) as usize,
@@ -4791,6 +4934,102 @@ fn map_changeset_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalChangesetRe
         created_at_iso: format_ts_iso(ts),
         applied_at_ms: r.get(14)?,
     })
+}
+
+/// A change in the live database. `rev` is the copy that `apply` made after it, or empty if it didn't get there.
+struct Mark {
+    since: i64,
+    rev: String,
+}
+
+/// Whether a change is live, or why nobody knows.
+type Known = Result<Option<Mark>, String>;
+
+/// How long somebody waits who only asks, for the whole command.
+const PATIENCE: Duration = Duration::from_secs(2);
+/// How long an `apply` waits for a database that somebody has locked.
+const APPLY_PATIENCE: Duration = Duration::from_secs(10);
+
+/// The live databases that one command has asked, or why one can't be, and until when it waits for answers.
+struct Asked {
+    until: Instant,
+    targets: BTreeMap<String, Result<Connection, String>>,
+}
+
+impl Asked {
+    fn within(patience: Duration) -> Self {
+        Self { until: Instant::now() + patience, targets: BTreeMap::new() }
+    }
+}
+
+/// The mark of a change under one of these names.
+fn look_for_mark(conn: &Connection, names: &[String]) -> rusqlite::Result<Option<Mark>> {
+    if names.is_empty() || !conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = '_litebucket_applied_changesets')", [], |r| r.get(0))? {
+        return Ok(None);
+    }
+    let mut mark = conn.prepare("SELECT applied_at_ms, applied_rev_id FROM _litebucket_applied_changesets WHERE changeset_id = ?1")?;
+    for name in names {
+        let found = mark.query_row([name], |r| Ok(Mark { since: r.get(0)?, rev: r.get(1)? })).optional()?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+/// The bytes of a text as a database with this `PRAGMA encoding` stores it.
+fn text_in(encoding: &str, text: &str) -> Vec<u8> {
+    match encoding {
+        "UTF-16le" => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        "UTF-16be" => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        _ => text.into(),
+    }
+}
+
+fn nobody_knows(target: &str, why: &str) -> String {
+    format!("nobody knows whether this change is live in '{target}': {why}. It may be. Ask again when that has changed, or look at the rows, before you discard it or propose it again")
+}
+
+/// Something failed after the COMMIT, on a full disk for example. Whoever reads only "failed" does it once more.
+fn live_but(what: &str, target: &str, failed: &str, error: VfsError) -> VfsError {
+    VfsError::S3(S3Error::Config(format!("{what} is live in '{target}'. Only {failed}: {}", reason(error))))
+}
+
+/// An error of ours as a person should read it: nothing here is about S3.
+fn reason(error: VfsError) -> String {
+    match error {
+        VfsError::S3(S3Error::PreconditionFailed(why) | S3Error::NotFound(why) | S3Error::Config(why)) => why,
+        other => other.to_string(),
+    }
+}
+
+const CATALOG: &str = "catalog";
+const LIVE: &str = "live database";
+const UNKNOWN_STATUS: &str = "unknown";
+
+/// The answer of an `apply` that finds its change live already.
+fn recovered(branch: &str, target: &str, base_rev_id: &str, opts: &LogicalMergeOptions, rev: String) -> LocalMergeReport {
+    LocalMergeReport {
+        schema_changes: Vec::new(),
+        schema_not_reverted: Vec::new(),
+        branch: branch.into(),
+        target: target.into(),
+        base_rev_id: base_rev_id.into(),
+        new_target_rev_id: Some(rev).filter(|rev| !rev.is_empty()),
+        mode: "idempotent_recovered".into(),
+        applied: true,
+        dry_run: false,
+        policy: opts.policy.as_str().into(),
+        granularity: opts.granularity.as_str().into(),
+        tables_created: Vec::new(),
+        tables_dropped: Vec::new(),
+        rows_inserted: 0,
+        rows_updated: 0,
+        rows_deleted: 0,
+        columns_merged: 0,
+        tables_skipped: 0,
+        conflicts: Vec::new(),
+    }
 }
 
 pub(crate) fn record_applied_changeset_marker(

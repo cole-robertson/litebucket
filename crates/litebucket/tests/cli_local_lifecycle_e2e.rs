@@ -619,3 +619,129 @@ fn what_a_refusal_after_a_migration_says_can_be_typed() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Somebody looks at the catalog where the live database isn't. Nobody knows then whether the change is live, but all the rest is there.
+#[test]
+fn a_changeset_whose_live_database_is_gone() {
+    let dir = std::env::temp_dir().join(format!("lb-gone-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("app.sqlite3");
+    let db_s = db.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_litebucket")).args(args).output().unwrap();
+        (out.status.code().unwrap(), serde_json::from_slice::<Value>(&out.stdout).unwrap_or(Value::Null), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    Connection::open(&db).unwrap().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT); INSERT INTO t VALUES (1, 'a')").unwrap();
+    run(&["init", db_s]);
+    let mut ids = Vec::new();
+    for name in ["one", "two", "three"] {
+        let branch = run(&["branch", db_s, "--to", name]).1;
+        Connection::open(branch["path"].as_str().unwrap()).unwrap().execute("UPDATE t SET x = ?1", [name]).unwrap();
+        ids.push(run(&["changeset", "create", db_s, "--from", name]).1["id"].as_str().unwrap().to_string());
+    }
+    assert!(run(&["changeset", "apply", db_s, "--id", &ids[0], "--bound"]).1["applied"].as_bool().unwrap());
+    let known = run(&["changeset", "inspect", db_s, "--id", &ids[1]]);
+    assert_eq!((known.0, known.1["status"].as_str(), known.2.as_str()), (0, Some("open"), ""));
+    let order = |list: &Value| list.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let before = order(&run(&["changeset", "list", db_s]).1);
+
+    // An `apply` that was killed before the change went live. Nothing makes it live but another one, and that's what a person has to know.
+    let catalog = |status: &str| Connection::open(dir.join(".litebucket/app.sqlite3/catalog.sqlite3")).unwrap().execute("UPDATE changesets SET status = ?1 WHERE id = ?2", [status, &ids[1]]).unwrap();
+    catalog("applying");
+    let (code, rec, said) = run(&["changeset", "inspect", db_s, "--id", &ids[1]]);
+    assert_eq!((code, rec["status"].as_str()), (0, Some("applying")));
+    assert!(said.contains("Run `changeset apply` again to make it live") && said.contains("it can't go live by itself"), "{said}");
+    catalog("open");
+
+    std::fs::rename(&db, dir.join("away")).unwrap();
+    let (code, mut rec, said) = run(&["changeset", "inspect", db_s, "--id", &ids[1]]);
+    assert_eq!((code, rec["status"].as_str()), (3, Some("unknown")), "{said}");
+    assert!(said.starts_with("error: nobody knows") && said.contains("app.sqlite3' is missing") && !said.contains("s3 error") && said.contains("before you discard it or propose it again"), "{said}");
+    // All the rest is as before.
+    for field in ["status", "status_from"] {
+        rec[field] = known.1[field].clone();
+    }
+    assert_eq!(rec, known.1);
+    assert_eq!(run(&["changeset", "inspect", db_s, "--id", &ids[0]]).0, 0, "what the catalog knows needs no question");
+
+    let (code, all, said) = run(&["changeset", "list", db_s]);
+    assert_eq!((code, order(&all), said.as_str()), (0, before, ""));
+    assert_eq!(all.as_array().unwrap().iter().map(|c| c["status"].as_str().unwrap()).collect::<Vec<_>>(), ["unknown", "unknown", "applied"]);
+    for (filter, there) in [("open", 0), ("applied", 1), ("unknown", 2)] {
+        let (code, list, said) = run(&["changeset", "list", db_s, "--status", filter]);
+        assert_eq!((code, list.as_array().unwrap().len()), (0, there), "{filter}");
+        assert_eq!(said.matches("isn't in this list").count(), if filter == "unknown" { 0 } else { 2 }, "{filter}: {said}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `changeset apply` or `pr merge` is killed with `kill -9` while it writes its copy of the database. The change is live by then, and everybody
+/// who asks is told so. Whoever comes next, by the same way or by the other one, does nothing twice.
+#[cfg(unix)]
+#[test]
+fn a_change_that_went_live_before_a_kill_is_never_done_twice() {
+    let dir = std::env::temp_dir().join(format!("lb-killed-apply-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut name = 0;
+    for (first, then) in [("apply", "apply"), ("apply", "merge"), ("merge", "apply"), ("merge", "merge")] {
+        let mut hit = 0;
+        for _ in 0..20 {
+            name += 1;
+            let db = dir.join(format!("{name}.sqlite3"));
+            let db_s = db.to_str().unwrap();
+            let sql = |path: &str, sql: &str| Connection::open(path).unwrap().execute_batch(sql).unwrap();
+            sql(db_s, "PRAGMA journal_mode = WAL; CREATE TABLE items (id INTEGER PRIMARY KEY, stock INTEGER, pad BLOB);
+                WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 10000) INSERT INTO items SELECT i, 10, randomblob(3000) FROM s");
+            let run = |args: &[&str]| {
+                let (ok, out, err) = run_cli(args);
+                assert!(ok, "{args:?}: {err}");
+                serde_json::from_str::<Value>(&out).unwrap()
+            };
+            run(&["init", db_s]);
+            let branch = run(&["branch", db_s, "--to", "work"]);
+            sql(branch["path"].as_str().unwrap(), "UPDATE items SET stock = stock - 5 WHERE id = 1");
+            let pr = run(&["pr", "create", db_s, "--from", "work", "--title", "less stock"]);
+            let (pr, id) = (pr["id"].as_str().unwrap(), pr["changeset_id"].as_str().unwrap());
+            let way = |way: &str| if way == "apply" { ["changeset", "apply", db_s, "--id", id].map(str::to_string) } else { ["pr", "merge", db_s, "--id", pr].map(str::to_string) };
+            let copies = dir.join(format!(".litebucket/{name}.sqlite3/revisions"));
+            let writing = || std::fs::read_dir(&copies).unwrap().any(|f| f.unwrap().file_name().to_str().unwrap().starts_with(".wip-"));
+
+            let mut child = Command::new(env!("CARGO_BIN_EXE_litebucket")).args(way(first)).stdout(std::process::Stdio::null()).spawn().unwrap();
+            // `pr merge` also copies the branch before that, in another folder.
+            while !writing() && child.try_wait().unwrap().is_none() {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            // While it's still running, the change is live, too.
+            let meanwhile = run(&["changeset", "inspect", db_s, "--id", id]);
+            assert_eq!(meanwhile["status"], "applied", "{first}: {meanwhile}");
+            child.kill().unwrap();
+            let killed = !child.wait().unwrap().success();
+
+            let inspected = run(&["changeset", "inspect", db_s, "--id", id]);
+            assert_eq!(inspected["status"], "applied", "{first}");
+            for (list, status, count) in [("changeset", "applied", 1), ("changeset", "open", 0), ("pr", "merged", 1), ("pr", "open", 0)] {
+                assert_eq!(run(&[list, "list", db_s, "--status", status]).as_array().unwrap().len(), count, "{first}: {list} {status}");
+            }
+            let stock = || Connection::open(&db).unwrap().query_row("SELECT stock FROM items WHERE id = 1", [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!(stock(), 5);
+            if killed && inspected["status_from"] == "live database" {
+                hit += 1;
+                // The shop has filled it up since.
+                sql(db_s, "UPDATE items SET stock = 10 WHERE id = 1");
+                let again = run(&way(then).each_ref().map(String::as_str));
+                assert_eq!((again["applied"].as_bool(), again["mode"].as_str(), stock()), (Some(true), Some("idempotent_recovered"), 10), "first {first}, then {then}");
+                assert_eq!(run(&["changeset", "inspect", db_s, "--id", id])["status_from"], "catalog");
+                assert_eq!(run(&["pr", "list", db_s])[0]["status_from"], "catalog");
+            }
+            for file in [db_s.to_string(), format!("{db_s}-wal"), format!("{db_s}-shm")] {
+                let _ = std::fs::remove_file(file);
+            }
+            let _ = std::fs::remove_dir_all(dir.join(format!(".litebucket/{name}.sqlite3")));
+            if hit == 2 {
+                break;
+            }
+        }
+        assert_eq!(hit, 2, "first {first}, then {then}: never killed at the right moment");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
