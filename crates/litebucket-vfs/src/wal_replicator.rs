@@ -342,6 +342,58 @@ pub(crate) fn parse_wal_header(buf: &[u8]) -> Option<WalHeader> {
     })
 }
 
+/// The page number of a frame, the size of the database if it ends a commit, and the checksum the next frame goes on from. `None` if it
+/// doesn't belong behind `running`: SQLite starts a WAL over, and the file keeps what was in it.
+fn check_frame(hdr: &WalHeader, frame: &[u8], running: (u32, u32)) -> Option<(u32, u32, (u32, u32))> {
+    let field = |at: usize| u32::from_be_bytes([frame[at], frame[at + 1], frame[at + 2], frame[at + 3]]);
+    let (pgno, db_size) = (field(0), field(4));
+    if (field(8), field(12)) != (hdr.salt1, hdr.salt2) || pgno == 0 {
+        return None;
+    }
+    let running = wal_checksum(&frame[0..8], running, hdr.big_endian);
+    let running = wal_checksum(&frame[WAL_FRAME_HEADER_SIZE..], running, hdr.big_endian);
+    (running == (field(16), field(20))).then_some((pgno, db_size, running))
+}
+
+/// Is there a complete commit behind the first `counted` frames, with one of these `texts` in its pages? See
+/// [`crate::local_snapshot::committed_wal_frames`]. One without is somebody else's, who may be writing it right now.
+/// It reads up to the first frame that doesn't belong there, and not to the end of the file.
+pub(crate) fn has_uncounted_commit(wal_path: &Path, counted: usize, texts: &[Vec<u8>]) -> std::io::Result<bool> {
+    let look = || -> std::io::Result<bool> {
+        let mut wal = std::io::BufReader::new(File::open(wal_path)?);
+        let mut header = [0u8; WAL_HEADER_SIZE];
+        wal.read_exact(&mut header)?;
+        let Some(hdr) = parse_wal_header(&header) else { return Ok(false) };
+        let mut frame = vec![0u8; WAL_FRAME_HEADER_SIZE + hdr.page_size];
+        let mut running = (hdr.cksum1, hdr.cksum2);
+        if counted > 0 {
+            wal.seek(SeekFrom::Start((WAL_HEADER_SIZE + (counted - 1) * frame.len()) as u64))?;
+            wal.read_exact(&mut frame)?;
+            let field = |at: usize| u32::from_be_bytes([frame[at], frame[at + 1], frame[at + 2], frame[at + 3]]);
+            running = (field(16), field(20));
+        }
+        let mut ours = false;
+        loop {
+            wal.read_exact(&mut frame)?;
+            let Some((_, db_size, next)) = check_frame(&hdr, &frame, running) else { return Ok(false) };
+            running = next;
+            ours |= texts.iter().any(|text| contains(&frame[WAL_FRAME_HEADER_SIZE..], text));
+            if ours && db_size > 0 {
+                return Ok(true);
+            }
+        }
+    };
+    match look() {
+        // No WAL, or its end.
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof) => Ok(false),
+        answer => answer,
+    }
+}
+
+fn contains(page: &[u8], text: &[u8]) -> bool {
+    text.split_first().is_some_and(|(first, rest)| page.iter().enumerate().any(|(at, byte)| byte == first && page[at + 1..].starts_with(rest)))
+}
+
 /// Parse valid, checksum-verified, committed frames from a WAL tail slice starting with `init_cksum`.
 /// Returns `(committed_frames, end_cksum_after_last_commit)`.
 fn parse_wal_tail(
@@ -358,27 +410,13 @@ fn parse_wal_tail(
     let mut offset = 0usize;
 
     while frames.len() < max_frames && offset + frame_size <= tail.len() {
-        let fh = &tail[offset..offset + WAL_FRAME_HEADER_SIZE];
-        let page = &tail[offset + WAL_FRAME_HEADER_SIZE..offset + frame_size];
-        let pgno = u32::from_be_bytes([fh[0], fh[1], fh[2], fh[3]]);
-        let db_size = u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]);
-        let f_salt1 = u32::from_be_bytes([fh[8], fh[9], fh[10], fh[11]]);
-        let f_salt2 = u32::from_be_bytes([fh[12], fh[13], fh[14], fh[15]]);
-        let f_cksum1 = u32::from_be_bytes([fh[16], fh[17], fh[18], fh[19]]);
-        let f_cksum2 = u32::from_be_bytes([fh[20], fh[21], fh[22], fh[23]]);
-
-        if f_salt1 != hdr.salt1 || f_salt2 != hdr.salt2 || pgno == 0 {
-            break;
-        }
-        running = wal_checksum(&fh[0..8], running, hdr.big_endian);
-        running = wal_checksum(page, running, hdr.big_endian);
-        if running != (f_cksum1, f_cksum2) {
-            break;
-        }
+        let frame = &tail[offset..offset + frame_size];
+        let Some((pgno, db_size, next)) = check_frame(hdr, frame, running) else { break };
+        running = next;
         frames.push(WalFrame {
             pgno,
             db_size_after_commit: db_size,
-            page: page.to_vec(),
+            page: frame[WAL_FRAME_HEADER_SIZE..].to_vec(),
         });
         if db_size > 0 {
             last_commit_len = frames.len();
@@ -4772,6 +4810,53 @@ mod tests {
         let lines: Vec<(u32, usize)> = (0..=130).map(|m| (m, broken.lines_due(start + minute * m))).filter(|(_, n)| *n > 0).collect();
         let expected: Vec<(u32, usize)> = (0..=130).step_by(5).map(|m| (m, if m % 60 == 0 { 3 } else { 1 })).collect();
         assert_eq!(lines, expected);
+    }
+
+    /// What an app leaves that is killed in its COMMIT: frames that are complete, and that don't count.
+    #[test]
+    fn a_commit_behind_the_frames_that_count() {
+        let dir = std::env::temp_dir().join(format!("lb-uncounted-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, wal) = (dir.join("app.db"), dir.join("app.db-wal"));
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (id INTEGER PRIMARY KEY, x)").unwrap();
+        let has_uncounted_commit = |wal: &Path, counted: usize| super::has_uncounted_commit(wal, counted, &[b"another name".to_vec(), b"ours".to_vec()]);
+        assert!(!has_uncounted_commit(&dir.join("none"), 0).unwrap());
+        let mut ends = vec![committed_wal_frames(&db).unwrap()];
+        // The second one has several pages, and only the last of them ends it. Our name is in the first of them.
+        for x in ["'ours'", "'ours' || hex(randomblob(15000))", "'ours'"] {
+            c.execute_batch(&format!("INSERT INTO t (x) VALUES ({x})")).unwrap();
+            ends.push(committed_wal_frames(&db).unwrap());
+        }
+        let last = ends[3];
+        assert!(ends[2] - ends[1] > 5, "{ends:?}");
+        for counted in 0..=last {
+            assert_eq!(has_uncounted_commit(&wal, counted).unwrap(), counted < last, "{counted} of {last}");
+        }
+        assert!(!has_uncounted_commit(&wal, last + 9).unwrap());
+        // Somebody else's commit isn't ours, however long it stays like that.
+        assert!(!super::has_uncounted_commit(&wal, 0, &[b"theirs".to_vec()]).unwrap() && !super::has_uncounted_commit(&wal, 0, &[]).unwrap());
+
+        let whole = std::fs::read(&wal).unwrap();
+        let frame = (whole.len() - WAL_HEADER_SIZE) / last;
+        let copy = dir.join("copy");
+        let ask = |raw: &[u8], counted: usize| {
+            std::fs::write(&copy, raw).unwrap();
+            has_uncounted_commit(&copy, counted).unwrap()
+        };
+        // Cut off before its last frame, or one page is another one: it isn't complete.
+        assert!(!ask(&whole[..WAL_HEADER_SIZE + (ends[2] - 1) * frame], ends[1]));
+        let mut torn = whole.clone();
+        torn[WAL_HEADER_SIZE + (ends[1] + 2) * frame + WAL_FRAME_HEADER_SIZE + 99] ^= 1;
+        assert!(!ask(&torn, ends[1]) && ask(&torn, ends[0]));
+
+        // SQLite starts over, and the file keeps the old frames behind the new ones.
+        c.execute_batch("PRAGMA wal_checkpoint(RESTART); INSERT INTO t (x) VALUES (4)").unwrap();
+        let now = committed_wal_frames(&db).unwrap();
+        assert!(now < last && std::fs::metadata(&wal).unwrap().len() as usize == whole.len());
+        assert!(!has_uncounted_commit(&wal, now).unwrap() && has_uncounted_commit(&wal, 0).unwrap());
+        drop(c);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A copy from beside a link would miss everything that is still in the WAL.

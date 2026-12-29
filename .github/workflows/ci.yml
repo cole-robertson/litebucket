@@ -98,6 +98,7 @@ jobs:
           --test live_upload_consistency
           --test local_branch_copied
           --test local_branch_force
+          --test live_or_not
           --test local_merge_state
           --test lost_commits
           --test merge_history

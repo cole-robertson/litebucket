@@ -944,8 +944,11 @@ fn active_changeset_claim_cannot_be_treated_as_crash_recovery() {
     let cs = repo.create_changeset("job", "main", None).unwrap();
     let opts = LogicalMergeOptions::default();
     let concurrent_call = || {
-        assert_eq!(repo.get_changeset(&cs.id).unwrap().status, "applying");
-        assert!(repo.apply_changeset(&cs.id, &opts).is_err());
+        // It can go live at any moment, so nobody is told that it isn't.
+        let asked = repo.get_changeset(&cs.id).unwrap_err().to_string();
+        assert!(asked.contains("an `apply` or `pr merge` of it is still running"), "{asked}");
+        assert_eq!(repo.list_changesets(None).unwrap()[0].status, "unknown");
+        assert!(repo.apply_changeset(&cs.id, &opts).unwrap_err().to_string().contains("cannot claim changeset"));
     };
     let report = repo
         .apply_changeset_with_hooks(
