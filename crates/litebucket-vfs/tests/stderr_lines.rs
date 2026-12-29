@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -880,7 +880,12 @@ impl Process {
         if stderr == Pipe::Full {
             command.env("STDERR_LINES_FULL", "1");
         }
+        // One at a time. On a Mac, Rust makes a pipe first, and only a moment later says that other processes don't get it. One that starts just then keeps a
+        // copy, and whoever reads this pipe to its end also waits for that one to be gone.
+        static STARTS: Mutex<()> = Mutex::new(());
+        let one_at_a_time = STARTS.lock().unwrap();
         let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        drop(one_at_a_time);
         if stderr == Pipe::HasNoReader {
             drop(child.stderr.take());
         }
