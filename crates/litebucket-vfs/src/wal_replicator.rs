@@ -37,9 +37,9 @@ use litebucket_cas::{BlockingObjectStore, S3Config, S3Error, StillOnTheWay};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{EncryptionKey, sanitize_tenant_id};
+use crate::disk_cache::available_disk_bytes;
 use crate::local_snapshot::{
-    LocalSnapshot, UNREADABLE, change_counter_of, committed_wal_frames, page_size_of, read_change_counter, read_db_header, read_up_to,
-    read_wal_up_to,
+    LocalSnapshot, UNREADABLE, change_counter_of, committed_and_copied, committed_wal_frames, page_size_of, read_change_counter, read_db_header, read_up_to,
 };
 use crate::ltx::{
     BOOT_PACK_MAX_PAGES, LTX_FLAG_INCREMENTAL, LTX_FLAG_SNAPSHOT, LTX_HEADER_SIZE, LtxHeader,
@@ -161,6 +161,16 @@ pub struct WalReplicatorMutantHooks {
     pub in_checkpoint_window: Option<fn(&Path)>,
     /// Called with the database path if our checkpoint hasn't copied everything, before the read-mark is taken again.
     pub after_a_part: Option<fn(&Path)>,
+    /// Uploads in smaller pieces than `PIECE_BYTES`.
+    pub piece_bytes: Option<usize>,
+    /// Called with the database path between two pieces, right before our mark in the WAL moves on.
+    pub before_the_mark_moves: Option<fn(&Path)>,
+    /// Uploads only one piece of what is new, for a reason of its own.
+    pub ends_after_a_piece: bool,
+    /// Instead of the time that an upload has really taken.
+    pub upload_took: Option<Duration>,
+    /// Instead of `WAL_BYTES`.
+    pub wal_bytes: Option<usize>,
     /// Called with the database path right after our connection has opened the `-wal` and the `-shm`, before we look which ones they were.
     pub after_opening: Option<fn(&Path)>,
     /// Called with the database path before each piece that the comparison with the last upload reads.
@@ -179,8 +189,44 @@ pub(crate) struct WalFrame {
     pub(crate) page: Vec<u8>,
 }
 
-/// Header, committed frames, and the running checksum after the last of them.
-pub(crate) type CommittedWal = (WalHeader, Vec<WalFrame>, (u32, u32));
+/// Whole commits from the WAL, and the running checksum after the last of them.
+type CommittedFrames = (Vec<WalFrame>, (u32, u32));
+
+/// What the committed frames of a WAL say, without the pages themselves: those can be a GB.
+pub(crate) struct WalPages {
+    pub(crate) header: WalHeader,
+    pub(crate) frames: usize,
+    /// The running checksum after the last of them.
+    pub(crate) cksum: (u32, u32),
+    /// In which frame the newest version of each page is.
+    pub(crate) newest: BTreeMap<u32, usize>,
+    pub(crate) commit_pages: Option<u32>,
+    pub(crate) page1: Option<Vec<u8>>,
+}
+
+/// Reads and checks the first `counted` frames of the WAL, piece by piece. If one of them can't be read, it ends at the commit before that.
+pub(crate) fn scan_wal(wal_path: &Path, counted: usize) -> Option<WalPages> {
+    let (header, _) = read_wal_header_and_len(wal_path)?;
+    let cksum = (header.cksum1, header.cksum2);
+    let mut wal = WalPages { header, frames: 0, cksum, newest: BTreeMap::new(), commit_pages: None, page1: None };
+    while let Some((frames, cksum)) = read_next_piece(wal_path, &wal.header, wal.frames, wal.cksum, counted, PIECE_BYTES) {
+        if frames.is_empty() {
+            break;
+        }
+        wal.cksum = cksum;
+        for frame in frames {
+            wal.newest.insert(frame.pgno, wal.frames);
+            wal.frames += 1;
+            if frame.db_size_after_commit > 0 {
+                wal.commit_pages = Some(frame.db_size_after_commit);
+            }
+            if frame.pgno == 1 {
+                wal.page1 = Some(frame.page);
+            }
+        }
+    }
+    Some(wal)
+}
 
 /// Configuration for [`WalReplicator`] controlling checkpointing, compaction, and PITR retention.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -328,7 +374,14 @@ fn wal_checksum(data: &[u8], init: (u32, u32), big_endian: bool) -> (u32, u32) {
     (s0, s1)
 }
 
-pub(crate) fn parse_wal_header(buf: &[u8]) -> Option<WalHeader> {
+impl WalHeader {
+    /// Every frame has the salts of its WAL. Those of an older one stay in the file until they are overwritten.
+    pub(crate) fn has_this_frame(&self, header: &[u8; WAL_FRAME_HEADER_SIZE]) -> bool {
+        header[8..12] == self.salt1.to_be_bytes() && header[12..16] == self.salt2.to_be_bytes()
+    }
+}
+
+fn parse_wal_header(buf: &[u8]) -> Option<WalHeader> {
     if buf.len() < WAL_HEADER_SIZE {
         return None;
     }
@@ -449,14 +502,6 @@ fn parse_wal_tail(
     (frames, last_commit_cksum)
 }
 
-/// Parse the valid, checksum-verified, committed frames from a SQLite `-wal` byte slice, `counted` at most: see [`committed_wal_frames`].
-pub(crate) fn parse_committed_wal_up_to(raw: &[u8], counted: usize) -> Option<CommittedWal> {
-    let hdr = parse_wal_header(raw)?;
-    let (frames, end_cksum) =
-        parse_wal_tail(&hdr, &raw[WAL_HEADER_SIZE..], (hdr.cksum1, hdr.cksum2), counted);
-    Some((hdr, frames, end_cksum))
-}
-
 /// Read only the 32-byte WAL header and current file size (O(1) — zero full-WAL allocation!).
 fn read_wal_header_and_len(wal_path: &Path) -> Option<(WalHeader, u64)> {
     let mut f = File::open(wal_path).ok()?;
@@ -478,27 +523,64 @@ fn read_wal_tail_frames(
     start_frame: usize,
     init_cksum: (u32, u32),
     counted: usize,
-) -> Option<(Vec<WalFrame>, (u32, u32))> {
+) -> Option<CommittedFrames> {
     let new_frames = counted.checked_sub(start_frame)?;
     let mut f = File::open(wal_path).ok()?;
     let len = f.metadata().ok()?.len();
     let frame_size = (WAL_FRAME_HEADER_SIZE + hdr.page_size) as u64;
     let start_offset = (WAL_HEADER_SIZE as u64).checked_add((start_frame as u64).checked_mul(frame_size)?)?;
-    if len < start_offset + frame_size {
-        return Some((Vec::new(), init_cksum));
-    }
-    // Re-check 32-byte header inside the same FD to guarantee the salt didn't rotate mid-open.
-    let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
-    f.read_exact(&mut hdr_buf).ok()?;
-    let cur_hdr = parse_wal_header(&hdr_buf)?;
-    if cur_hdr.salt1 != hdr.salt1 || cur_hdr.salt2 != hdr.salt2 {
-        return None;
-    }
-    f.seek(SeekFrom::Start(start_offset)).ok()?;
-    // Not up to the end of the file: see `read_wal_up_to`.
+    #[cfg(test)]
+    tests::WHILE_READING_THE_WAL.take().into_iter().for_each(|act| act());
     let mut tail = Vec::new();
-    f.take((new_frames as u64).saturating_mul(frame_size)).read_to_end(&mut tail).ok()?;
-    Some(parse_wal_tail(hdr, &tail, init_cksum, new_frames))
+    if len >= start_offset + frame_size {
+        f.seek(SeekFrom::Start(start_offset)).ok()?;
+        // Not up to the end of the file: SQLite starts a WAL over, but leaves it as long as it ever was. After an import, a GB of old frames can follow.
+        (&f).take((new_frames as u64).saturating_mul(frame_size)).read_to_end(&mut tail).ok()?;
+        #[cfg(test)]
+        tests::READ_OF_THE_WAL.set(tests::READ_OF_THE_WAL.get() + tail.len());
+    }
+    is_still_this_wal(&mut f, hdr).then(|| parse_wal_tail(hdr, &tail, init_cksum, new_frames))
+}
+
+/// Ask this last: whoever starts the WAL over writes the header first. So if it's still the same, all that was read before is from this WAL.
+///
+/// How long the file is says nothing about that. A WAL that has started over is cut to `journal_size_limit`, which Rails sets to 64 MB, and to nothing by a `TRUNCATE`.
+fn is_still_this_wal(wal: &mut File, hdr: &WalHeader) -> bool {
+    let mut now = [0u8; WAL_HEADER_SIZE];
+    let read = wal.seek(SeekFrom::Start(0)).and_then(|_| wal.read_exact(&mut now));
+    read.is_ok() && parse_wal_header(&now).is_some_and(|now| now.salt1 == hdr.salt1 && now.salt2 == hdr.salt2)
+}
+
+/// So much of the WAL is read, packed and uploaded at once. After an import, a GB can be waiting, and that would need four times as much memory.
+const PIECE_BYTES: usize = 32 << 20;
+/// So much may always go up while the app waits for our checkpoint. A steady app always has something new by then: as much as it writes during one upload.
+const REST_BYTES: usize = 4 << 20;
+/// Or as much as the line takes in so many seconds. In most apps, a commit waits for 5 s.
+const REST_SECS: f64 = 2.0;
+/// So large may a WAL become because the app writes faster than the line takes it. From there on, the app waits for us.
+const WAL_BYTES: usize = 1 << 30;
+
+/// The next new frames, as many as fit into `bytes`. Always whole commits: one that is larger comes whole.
+fn read_next_piece(wal_path: &Path, hdr: &WalHeader, start_frame: usize, init_cksum: (u32, u32), counted: usize, bytes: usize) -> Option<CommittedFrames> {
+    let mut most = (bytes / (WAL_FRAME_HEADER_SIZE + hdr.page_size)).max(1);
+    loop {
+        let until = counted.min(start_frame.saturating_add(most));
+        let piece = read_wal_tail_frames(wal_path, hdr, start_frame, init_cksum, until)?;
+        // If nobody can say how many there are, old frames can follow, a GB of them after an import. Then a larger piece has no commit either.
+        if !piece.0.is_empty() || until == counted || !is_in_the_wal(wal_path, hdr, until - 1)? {
+            return Some(piece);
+        }
+        most = most.saturating_mul(2);
+    }
+}
+
+/// `None` if this WAL has started over.
+fn is_in_the_wal(wal_path: &Path, hdr: &WalHeader, frame: usize) -> Option<bool> {
+    let mut head = [0u8; WAL_FRAME_HEADER_SIZE];
+    let at = WAL_HEADER_SIZE as u64 + frame as u64 * (WAL_FRAME_HEADER_SIZE + hdr.page_size) as u64;
+    let mut wal = File::open(wal_path).ok()?;
+    let read = wal.seek(SeekFrom::Start(at)).and_then(|_| wal.read_exact(&mut head));
+    is_still_this_wal(&mut wal, hdr).then(|| read.is_ok() && hdr.has_this_frame(&head))
 }
 
 pub(crate) fn normalize_page1_for_vfs(pgno: u32, page: &mut [u8]) {
@@ -1274,6 +1356,10 @@ pub struct WalReplicator {
     compaction_count: u64,
     resumed_from_position_count: u64,
     checkpoint_tail_flushes: u64,
+    /// The WAL that this pass has found, and how many frames SQLite had counted there. `None`: there was nothing new, or no WAL.
+    began_with: Option<(WalHeader, usize)>,
+    /// Bytes a second, of the fastest upload in this pass. A small one says more about the distance than about the line, and that only makes it look slower than it is.
+    speed: f64,
     /// Per-page 128-bit content digests matching the exact normalized pages committed at
     /// `current_txid`. With them, a database whose WAL is gone needs no whole upload. Only in memory, except in `passive_shadow` mode,
     /// and only until we have a place in a WAL again.
@@ -1283,6 +1369,13 @@ pub struct WalReplicator {
 }
 
 struct WriteLockGuard(Option<rusqlite::Connection>);
+
+fn write_lock(db_path: &Path) -> Option<WriteLockGuard> {
+    let conn = open_existing_local_sqlite(db_path).ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+    conn.execute_batch("BEGIN IMMEDIATE;").ok()?;
+    Some(WriteLockGuard(Some(conn)))
+}
 
 impl Drop for WriteLockGuard {
     fn drop(&mut self) {
@@ -1477,6 +1570,8 @@ impl WalReplicator {
             compaction_count: 0,
             resumed_from_position_count: 0,
             checkpoint_tail_flushes: 0,
+            began_with: None,
+            speed: 0.0,
             synced_page_hashes: None,
             warned_non_wal: false,
             mutants: WalReplicatorMutantHooks::default(),
@@ -2041,6 +2136,33 @@ impl WalReplicator {
         self.marked = self.place().filter(|_| self.read_mark_active);
     }
 
+    /// The WAL, and how many committed frames it has.
+    fn wal_and_its_frames(&self) -> Option<(WalHeader, usize)> {
+        let (hdr, _) = read_wal_header_and_len(&wal_path_for(&self.db_path))?;
+        // If nobody can say how many, there may be some, and the upload itself says why.
+        Some((hdr, committed_wal_frames(&self.db_path).unwrap_or(usize::MAX)))
+    }
+
+    fn piece_bytes(&self) -> usize {
+        // With `--passive`, we hold no mark. So nothing would keep the WAL from starting over between two pieces.
+        if self.config.passive_shadow { usize::MAX } else { self.mutants.piece_bytes.unwrap_or(PIECE_BYTES) }
+    }
+
+    fn is_a_small_rest(&self, hdr: &WalHeader, counted: usize) -> bool {
+        let bytes = counted.saturating_sub(self.synced_wal_frames).saturating_mul(WAL_FRAME_HEADER_SIZE + hdr.page_size);
+        // With only the first one, our checkpoint would never come if an app writes more than that during each upload, although the line takes it easily.
+        bytes <= REST_BYTES || bytes as f64 <= self.speed * REST_SECS
+    }
+
+    /// Whether the app may wait until what is new up to frame `counted` is uploaded. If not, its WAL grows until the next pass.
+    fn app_may_wait(&self, hdr: &WalHeader, counted: usize) -> bool {
+        let is_large = || {
+            let half_of_what_is_free = available_disk_bytes(&self.db_path).map_or(usize::MAX, |free| (free / 2) as usize);
+            counted.saturating_mul(WAL_FRAME_HEADER_SIZE + hdr.page_size) > self.mutants.wal_bytes.unwrap_or(WAL_BYTES).min(half_of_what_is_free)
+        };
+        self.is_a_small_rest(hdr, counted) || is_large()
+    }
+
     /// A database with more pages goes up in pieces.
     fn chunk_pages(&self) -> u32 {
         if self.config.snapshot_chunk_pages >= 4 {
@@ -2098,46 +2220,39 @@ impl WalReplicator {
         }
         let wal_path = wal_path_for(&self.db_path);
 
+        // If more has come during the last upload than the app may wait for, it goes up while the app can still write. A small rest gets no upload of its own: after our checkpoint, the app writes
+        // without our mark until the next pass, and the longer this one takes, the longer that can be. With 1,000 frames by then, the app starts the WAL over, and the whole database goes up.
+        let counted = committed_wal_frames(&self.db_path).unwrap_or(0);
+        let (mut tail_pages_shipped, mut tail_bytes_uploaded) =
+            if self.is_a_small_rest(&last_hdr, counted) { (0, 0) } else { self.upload_pieces(&last_hdr, counted, true)? };
+
         // Step 1: Acquire `BEGIN IMMEDIATE` on a dedicated connection *before* releasing our
         // read-mark so no concurrent writer can slip unsynced frames into the checkpoint window!
         let write_guard = if !self.mutants.skip_checkpoint_write_lock {
-            let Ok(wc) = open_existing_local_sqlite(&self.db_path) else {
-                return Ok((false, 0, 0));
-            };
-            let _ = wc.busy_timeout(std::time::Duration::from_millis(50));
-            if wc.execute_batch("BEGIN IMMEDIATE;").is_err() {
-                // Active writer is holding the write lock right now; defer checkpoint cleanly.
-                return Ok((false, 0, 0));
-            }
-            WriteLockGuard(Some(wc))
+            // Active writer is holding the write lock right now; defer checkpoint cleanly.
+            let Some(guard) = write_lock(&self.db_path) else { return Ok((false, tail_pages_shipped, tail_bytes_uploaded)) };
+            guard
         } else {
             WriteLockGuard(None)
         };
 
         // Step 2: While writers are locked out, check WAL header & ship any committed tail frames
         // that arrived before `BEGIN IMMEDIATE` acquired the lock!
-        let mut tail_pages_shipped = 0usize;
-        let mut tail_bytes_uploaded = 0usize;
         if let Some((cur_hdr, _)) = read_wal_header_and_len(&wal_path) {
             if cur_hdr.salt1 != expected_salt.0 || cur_hdr.salt2 != expected_salt.1 {
                 drop(write_guard);
-                return Ok((false, 0, 0));
+                return Ok((false, tail_pages_shipped, tail_bytes_uploaded));
             }
-            if !self.mutants.skip_checkpoint_write_lock
-                && let Some((tail_frames, tail_cksum)) = read_wal_tail_frames(
-                    &wal_path,
-                    &last_hdr,
-                    self.synced_wal_frames,
-                    self.running_wal_cksum,
-                    committed_wal_frames(&self.db_path)?,
-                )
-                && !tail_frames.is_empty()
-            {
-                let (tp, tb) =
-                    self.upload_incremental_batch(&last_hdr, &tail_frames, tail_cksum)?;
-                tail_pages_shipped = tp;
-                tail_bytes_uploaded = tb;
-                self.checkpoint_tail_flushes += 1;
+            if !self.mutants.skip_checkpoint_write_lock {
+                let counted = committed_wal_frames(&self.db_path)?;
+                if !self.app_may_wait(&last_hdr, counted) {
+                    // The next pass uploads it in the ordinary way. A WAL on the disk is better than an app that waits at each of our checkpoints.
+                    return Ok((false, tail_pages_shipped, tail_bytes_uploaded));
+                }
+                let (pages, bytes) = self.upload_pieces(&last_hdr, counted, false)?;
+                tail_pages_shipped += pages;
+                tail_bytes_uploaded += bytes;
+                self.checkpoint_tail_flushes += u64::from(pages > 0);
             }
         }
 
@@ -2576,7 +2691,13 @@ impl WalReplicator {
             return Err(VfsError::S3(S3Error::Config(why.clone())));
         }
         let before = self.look_before_a_pass();
+        (self.began_with, self.speed) = (None, 0.0);
         let mut result = self.sync_until_settled();
+        if result.is_ok() && self.is_short_of_what_it_began_with() {
+            // It can be the last one before a stop. What is missing is in the database itself, if the WAL has started over.
+            self.forget_what_is_uploaded();
+            result = self.sync_until_settled();
+        }
         if let (Some((hdr, counted)), Ok(report)) = (before, &result) {
             let report = report.clone();
             result = self.look_after_a_pass(&hdr, counted, report);
@@ -2595,6 +2716,21 @@ impl WalReplicator {
             }
         }
         result
+    }
+
+    /// The rule for every pass, whatever has happened meanwhile: it only says OK if everything is up that SQLite had counted when it began. It goes up in pieces, and somebody can start the
+    /// WAL over in between.
+    ///
+    /// The only exception: frames that nobody can read, as SQLite before 3.50.2 leaves them after a savepoint that was taken back, without a checksum. The WAL is still the same one, and
+    /// [`Self::look_after_a_pass`] knows what to do.
+    fn is_short_of_what_it_began_with(&self) -> bool {
+        // Without a place, the whole database has just gone up.
+        let (Some((hdr, counted)), Some((_, uploaded))) = (&self.began_with, self.place()) else { return false };
+        if uploaded >= *counted {
+            return false;
+        }
+        let next = read_next_piece(&wal_path_for(&self.db_path), hdr, uploaded, self.running_wal_cksum, *counted, self.piece_bytes());
+        !next.is_some_and(|(frames, _)| frames.is_empty())
     }
 
     /// The line on stderr, every few minutes.
@@ -2871,12 +3007,12 @@ impl WalReplicator {
 
         // Case 1: Brand-new S3 prefix -> bootstrap cleanly as txid=1 (pin read-mark after!).
         if self.current_txid == 0 {
-            let parsed_wal = committed_wal(&self.db_path);
-            if parsed_wal.is_none() {
+            let wal = self.wal_and_its_frames();
+            if wal.is_none() {
                 self.warn_if_not_wal_mode();
             }
             let before = self.unanswered_puts.clone();
-            return match self.upload_full_frame(1, parsed_wal.as_ref(), "bootstrap") {
+            return match self.upload_full_frame(1, wal, "bootstrap") {
                 // Until a commit of ours is confirmed, nobody can tell whose name this is. Somebody else can have begun at the same moment, and the
                 // next pass would take their backup for an older one of its own, and replace it. So a 409 ends it here, like a 412.
                 //
@@ -2947,14 +3083,11 @@ impl WalReplicator {
                     counted = committed_wal_frames(&self.db_path)?;
                 }
 
+                self.began_with = Some((hdr.clone(), counted));
                 // Seek directly to `synced_wal_frames` and verify ONLY newly appended tail frames!
-                if let Some((new_frames, new_cksum)) = read_wal_tail_frames(
-                    &wal_path,
-                    &hdr,
-                    self.synced_wal_frames,
-                    self.running_wal_cksum,
-                    counted,
-                ) {
+                if let Some((new_frames, new_cksum)) =
+                    read_next_piece(&wal_path, &hdr, self.synced_wal_frames, self.running_wal_cksum, counted, self.piece_bytes())
+                {
                     if new_frames.is_empty() {
                         let (checkpointed, tail_pages, tail_bytes) = self.maybe_controlled_checkpoint()?;
                         if checkpointed && !self.cleanly_truncated {
@@ -2983,7 +3116,7 @@ impl WalReplicator {
                     // own, and until that one the main file says nothing about them.
                     self.cleanly_truncated = false;
                     self.restarted_wal = None;
-                    return self.ship_incremental_frames(&hdr, &new_frames, new_cksum);
+                    return self.ship_incremental_frames(&hdr, (new_frames, new_cksum), counted);
                 }
 
                 // `read_wal_tail_frames` returned `None`: a concurrent writer rotated the WAL
@@ -3004,16 +3137,12 @@ impl WalReplicator {
                 Some((prev_salt1, _, _)) => hdr.salt1 == prev_salt1.wrapping_add(1),
                 None => true,
             };
+            let counted = committed_wal_frames(&self.db_path)?;
+            self.began_with = Some((hdr.clone(), counted));
             if self.cleanly_truncated
                 && ckpt_seq_ok
                 && file_stamp(&self.db_path) == self.last_main_mtime_and_len
-                && let Some((new_frames, new_cksum)) = read_wal_tail_frames(
-                    &wal_path,
-                    &hdr,
-                    0,
-                    (hdr.cksum1, hdr.cksum2),
-                    committed_wal_frames(&self.db_path)?,
-                )
+                && let Some((new_frames, new_cksum)) = read_next_piece(&wal_path, &hdr, 0, (hdr.cksum1, hdr.cksum2), counted, self.piece_bytes())
             {
                 self.cleanly_truncated = false;
                 self.restarted_wal = None;
@@ -3035,7 +3164,7 @@ impl WalReplicator {
                         compacted,
                     });
                 }
-                return self.ship_incremental_frames(&hdr, &new_frames, new_cksum);
+                return self.ship_incremental_frames(&hdr, (new_frames, new_cksum), counted);
             }
 
             // Uncontrolled WAL salt rotation (e.g., external checkpoint or first run resuming
@@ -3044,9 +3173,9 @@ impl WalReplicator {
             self.say_whole_upload(if is_known { "somebody else has started its WAL over since the last upload" } else { "the place in its WAL is lost" });
             self.cleanly_truncated = false;
             self.restarted_wal = None;
-            let parsed_wal = committed_wal(&self.db_path);
+            let wal = self.wal_and_its_frames();
             let next_txid = self.current_txid + 1;
-            return self.upload_full_frame(next_txid, parsed_wal.as_ref(), "wal_reset_sync");
+            return self.upload_full_frame(next_txid, wal, "wal_reset_sync");
         }
 
         // Case 3: No active WAL (either cleanly truncated awaiting next write, or DELETE journal mode).
@@ -3116,6 +3245,7 @@ impl WalReplicator {
         let sent = self.mark_as_ours(&mut ltx_bytes)?;
         let key = format!("{}ltx/{:016x}.ltx", prefix_slash(&self.prefix), next_txid);
         let bytes_uploaded = ltx_bytes.len();
+        let began = Instant::now();
         if let Err(e) = self.upload_commit(&key, ltx_bytes) {
             if !matches!(e, S3Error::PreconditionFailed(_)) {
                 let hash_update = self.synced_page_hashes.as_ref().map(|_| {
@@ -3146,6 +3276,8 @@ impl WalReplicator {
             }
             return Err(map_put_err(e));
         }
+        let took = self.mutants.upload_took.unwrap_or_else(|| began.elapsed());
+        self.speed = self.speed.max(bytes_uploaded as f64 / took.as_secs_f64().max(0.001));
 
         // From here on we keep our place in the WAL.
         if !self.config.passive_shadow {
@@ -3183,14 +3315,49 @@ impl WalReplicator {
         Ok((entries.len(), bytes_uploaded))
     }
 
+    /// Only as long as something isn't copied yet: after that, SQLite would give us mark 0, and the app's next commit would start the WAL over, together with what isn't uploaded.
+    fn mark_the_end_of_the_wal(&mut self) {
+        if committed_and_copied(&self.db_path).is_ok_and(|(frames, copied)| copied < frames) {
+            if let Some(hook) = self.mutants.before_the_mark_moves {
+                hook(&self.db_path);
+            }
+            self.pin_or_advance_read_mark();
+        }
+    }
+
+    /// Uploads what is new up to frame `counted`, one piece after the other.
+    fn upload_pieces(&mut self, hdr: &WalHeader, counted: usize, mark_moves_on: bool) -> Result<(usize, usize), VfsError> {
+        let (wal_path, mut pages, mut uploaded) = (wal_path_for(&self.db_path), 0, 0);
+        while self.synced_wal_frames < counted && !self.mutants.ends_after_a_piece {
+            // Otherwise the app's own checkpoint would have to copy all of it at once in the end, within one commit.
+            if mark_moves_on {
+                self.mark_the_end_of_the_wal();
+            }
+            let piece = read_next_piece(&wal_path, hdr, self.synced_wal_frames, self.running_wal_cksum, counted, self.piece_bytes());
+            let Some((frames, cksum)) = piece.filter(|(frames, _)| !frames.is_empty()) else { break };
+            let (p, b) = self.upload_incremental_batch(hdr, &frames, cksum)?;
+            pages += p;
+            uploaded += b;
+        }
+        Ok((pages, uploaded))
+    }
+
+    /// `new_frames` are the first piece of what is new up to frame `counted`.
     fn ship_incremental_frames(
         &mut self,
         hdr: &WalHeader,
-        new_frames: &[WalFrame],
-        new_cksum: (u32, u32),
+        (new_frames, new_cksum): CommittedFrames,
+        counted: usize,
     ) -> Result<WalSyncReport, VfsError> {
-        let (pages_shipped, bytes_uploaded) =
-            self.upload_incremental_batch(hdr, new_frames, new_cksum)?;
+        // After our own checkpoint, we have none. Without one, the app could copy everything during the first piece and start the WAL over during the second.
+        if !self.read_mark_active {
+            self.mark_the_end_of_the_wal();
+        }
+        let (mut pages_shipped, mut bytes_uploaded) = self.upload_incremental_batch(hdr, &new_frames, new_cksum)?;
+        drop(new_frames);
+        let (more_pages, more_bytes) = self.upload_pieces(hdr, counted, true)?;
+        pages_shipped += more_pages;
+        bytes_uploaded += more_bytes;
 
         // Advance read-mark to newly synced position, then run controlled checkpoint & compaction.
         let (checkpointed, tail_pages, tail_bytes) = self.maybe_controlled_checkpoint()?;
@@ -3235,10 +3402,10 @@ impl WalReplicator {
     fn upload_full_frame(
         &mut self,
         target_txid: u64,
-        parsed_wal: Option<&CommittedWal>,
+        wal: Option<(WalHeader, usize)>,
         mode: &str,
     ) -> Result<WalSyncReport, VfsError> {
-        self.upload_full_frame_inner(target_txid, parsed_wal, mode, true)
+        self.upload_full_frame_inner(target_txid, wal, mode, true)
     }
 
     /// Somebody may have copied another database into the same file while nobody looked, for example an older copy of this one. Then most of
@@ -3280,7 +3447,7 @@ impl WalReplicator {
     fn upload_full_frame_inner(
         &mut self,
         target_txid: u64,
-        parsed_wal: Option<&CommittedWal>,
+        wal: Option<(WalHeader, usize)>,
         mode: &str,
         allow_post_checkpoint: bool,
     ) -> Result<WalSyncReport, VfsError> {
@@ -3291,7 +3458,7 @@ impl WalReplicator {
         // streaming snapshot uploader instead.
         if !self.config.passive_shadow
             && target_txid == 1
-            && parsed_wal.map(|(_, f, _)| f.is_empty()).unwrap_or(true)
+            && wal.as_ref().is_none_or(|(_, frames)| *frames == 0)
         {
             self.release_read_mark();
             let pre_upload_stamp = self.settled_stamp();
@@ -3306,12 +3473,12 @@ impl WalReplicator {
                     txid: target_txid,
                     sent,
                     commit_pages: sent.commit_pages,
-                    next_wal_header: parsed_wal.map(|(h, _, _)| h.clone()),
+                    next_wal_header: wal.as_ref().map(|(hdr, _)| hdr.clone()),
                     next_synced_wal_frames: 0,
-                    next_running_wal_cksum: parsed_wal.map_or((0, 0), |(_, _, c)| *c),
+                    next_running_wal_cksum: wal.as_ref().map_or((0, 0), |(hdr, _)| (hdr.cksum1, hdr.cksum2)),
                     next_main_stamp: pre_upload_stamp,
                     next_cc: change_counter,
-                    next_cleanly_truncated: parsed_wal.is_none(),
+                    next_cleanly_truncated: wal.is_none(),
                     is_full_sync: true,
                     is_delta_reset: false,
                     hash_update: None,
@@ -3321,9 +3488,9 @@ impl WalReplicator {
             let rep = pushed?;
             self.current_txid = rep.txid;
             self.last_commit_pages = rep.commit_pages;
-            self.last_wal_header = parsed_wal.map(|(h, _, _)| h.clone());
-            self.synced_wal_frames = parsed_wal.map(|(_, f, _)| f.len()).unwrap_or(0);
-            self.running_wal_cksum = parsed_wal.map(|(_, _, c)| *c).unwrap_or((0, 0));
+            self.synced_wal_frames = 0;
+            self.running_wal_cksum = wal.as_ref().map_or((0, 0), |(hdr, _)| (hdr.cksum1, hdr.cksum2));
+            self.last_wal_header = wal.map(|(hdr, _)| hdr);
             self.last_main_mtime_and_len = pre_upload_stamp;
             self.last_synced_change_counter = read_change_counter(&self.db_path);
             let wal_empty_after_push = std::fs::metadata(wal_path_for(&self.db_path))
@@ -4223,13 +4390,6 @@ fn on_simulated_clock(nanos: u64) -> u64 {
 
 /// Fast local SQLite committed page count (main DB pages + any committed WAL size update) used by
 /// the cold-start anti-clobber guard.
-/// The committed frames of the WAL.
-fn committed_wal(db_path: &Path) -> Option<CommittedWal> {
-    let wal_path = wal_path_for(db_path);
-    let counted = committed_wal_frames(db_path).unwrap_or(usize::MAX);
-    parse_committed_wal_up_to(&read_wal_up_to(&wal_path, counted).ok()?, counted)
-}
-
 fn local_db_committed_pages(db_path: &Path) -> Option<u32> {
     if std::fs::metadata(db_path).ok()?.len() < 100 {
         return Some(0);
@@ -4241,14 +4401,11 @@ fn local_db_committed_pages(db_path: &Path) -> Option<u32> {
         return None;
     }
     let mut pages = (len / page_size) as u32;
-    if let Some((whdr, frames, _)) = committed_wal(db_path)
-        && whdr.page_size as u64 == page_size
+    // Only an app that has the WAL open too can start it over meanwhile, and then the main file has all of it.
+    if let Some(wal) = scan_wal(&wal_path_for(db_path), committed_wal_frames(db_path).unwrap_or(usize::MAX))
+        && wal.header.page_size as u64 == page_size
     {
-        for wf in frames {
-            if wf.db_size_after_commit > 0 {
-                pages = wf.db_size_after_commit;
-            }
-        }
+        pages = wal.commit_pages.unwrap_or(pages);
     }
     Some(pages)
 }
@@ -5510,7 +5667,15 @@ mod tests {
 
     type Objects = BTreeMap<String, (Vec<u8>, String)>;
 
+    thread_local! {
+        /// How many bytes of a WAL this test has read.
+        pub(super) static READ_OF_THE_WAL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Once, after the file has been opened and before anything is read.
+        pub(super) static WHILE_READING_THE_WAL: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
     type Instead = (String, usize, Box<dyn Fn(usize, &mut Vec<u8>) -> Result<(), u16> + Send + Sync>);
+    type WithEachCommit = Box<dyn FnMut(usize) + Send>;
 
     #[derive(Default)]
     struct MemStore {
@@ -5535,6 +5700,8 @@ mod tests {
         instead: RwLock<Option<Instead>>,
         /// What the app does while the next commit is on its way.
         during_an_upload: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Called for every commit, with its size in bytes.
+        with_each_commit: std::sync::Mutex<Option<WithEachCommit>>,
     }
 
     impl MemStore {
@@ -5589,6 +5756,9 @@ mod tests {
             }
             let during = self.during_an_upload.lock().unwrap().take_if(|_| key.contains("/ltx/"));
             during.into_iter().for_each(|app| app());
+            if key.contains("/ltx/") {
+                self.with_each_commit.lock().unwrap().iter_mut().for_each(|hook| hook(body.len()));
+            }
             if key.contains("/ltx/") && self.no_answer.swap(false, Ordering::Relaxed) {
                 self.on_its_way.write().insert(key.into(), (body, "\"late\"".into()));
                 return Err(S3Error::Config("no answer".into()));
@@ -11460,6 +11630,10 @@ mod tests {
         }
         // Otherwise a commit could come between what we have uploaded and our mark.
         fn it_ends_and_nobody_can_write(db: &Path) {
+            // Before the first piece, we take a mark as well. That's before any checkpoint.
+            if !app_ckpt::is_at(app_ckpt::HAS_BEGUN) {
+                return;
+            }
             let other = Connection::open(db).unwrap();
             other.busy_timeout(std::time::Duration::ZERO).unwrap();
             assert!(other.execute_batch("BEGIN IMMEDIATE").is_err(), "somebody can write");
@@ -11631,6 +11805,462 @@ mod tests {
         pull_sqlite_file_with_store_opts(store.clone(), "t", &dir.join("copy"), None, None).unwrap();
         let count = |db: &Connection| db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!((count(&Connection::open(dir.join("copy")).unwrap()), count(&app)), (24, 24));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reads every state that is in the bucket: how many rows each has. A half commit would leave a number that the app never had.
+    fn rows_in_every_state(store: &Arc<MemStore>, dir: &Path, newest: u64) -> Vec<i64> {
+        let state = |txid: u64| {
+            let copy = dir.join(format!("state-{txid}"));
+            pull_sqlite_file_with_store_opts(store.clone(), "t", &copy, Some(txid), None).unwrap();
+            let db = Connection::open(&copy).unwrap();
+            assert_eq!(db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok", "commit {txid}");
+            db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        (1..=newest).map(state).collect()
+    }
+
+    /// What has come in since the last pass goes up piece by piece. Whoever dies between two of them leaves the database as it was after some commit.
+    #[test]
+    fn a_piece_ends_at_a_commit() {
+        let dir = std::env::temp_dir().join(format!("lb-pieces-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+        let app = rows(&db, 1);
+        app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+        let start = || {
+            let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 0, compact_every_txids: 0, ..Default::default() };
+            let mut rep = WalReplicator::with_config(store.clone(), &db, "t", None, cfg);
+            rep.mutants.piece_bytes = Some(10 * 4120); // ten frames
+            rep
+        };
+        let commit = |rows: u32| {
+            let sql = format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) INSERT INTO t SELECT hex(randomblob(1500)) FROM n");
+            app.execute_batch(&sql).unwrap();
+            app.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        let mut rep = start();
+        rep.sync_once().unwrap();
+        // One of them is larger than a piece.
+        let mut after_a_commit = vec![1];
+        after_a_commit.extend([3, 3, 3, 3, 40, 3, 3, 3, 3, 3].map(commit));
+        // It dies during the third piece.
+        let refuse = Arc::clone(&store);
+        let mut left = 2;
+        *store.with_each_commit.lock().unwrap() = Some(Box::new(move |_| {
+            left -= 1;
+            refuse.takes_no_commits.store(left < 0, Ordering::Relaxed);
+        }));
+        assert!(rep.sync_once().is_err());
+        drop(rep);
+        *store.with_each_commit.lock().unwrap() = None;
+        store.takes_no_commits.store(false, Ordering::Relaxed);
+        let left_behind = rows_in_every_state(&store, &dir, 3);
+        assert!(left_behind.iter().all(|rows| after_a_commit.contains(rows)), "{left_behind:?} of {after_a_commit:?}");
+        assert!(left_behind[2] < *after_a_commit.last().unwrap(), "that was all of it");
+        // The next one goes on from there.
+        let mut rep = start();
+        assert_eq!(rep.sync_once().unwrap().mode, "incremental_wal");
+        assert_eq!(rep.full_sync_count(), 0);
+        let states = rows_in_every_state(&store, &dir, rep.current_txid());
+        assert!(states.len() >= 5 && states.iter().all(|rows| after_a_commit.contains(rows)), "{states:?} of {after_a_commit:?}");
+        assert_eq!(states.last(), after_a_commit.last());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After an import, the WAL has started over, and its old frames still follow. If nobody can say how many are new, they're read once at most, and not again and again.
+    #[test]
+    fn a_long_rest_of_old_frames_is_not_read_again_and_again() {
+        let dir = std::env::temp_dir().join(format!("lb-old-frames-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.db");
+        let app = rows(&db, 1);
+        app.execute_batch(
+            "PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 0; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 25000) INSERT INTO t SELECT randomblob(3000) FROM n;
+             PRAGMA wal_checkpoint(PASSIVE); INSERT INTO t VALUES ('one'); INSERT INTO t VALUES ('two')",
+        )
+        .unwrap();
+        let wal = wal_path_for(&db);
+        let (len, new) = (std::fs::metadata(&wal).unwrap().len() as usize, committed_wal_frames(&db).unwrap());
+        assert!(len > 3 * PIECE_BYTES && new < 10, "{len} bytes, {new} new frames");
+        READ_OF_THE_WAL.set(0);
+        assert_eq!(scan_wal(&wal, usize::MAX).unwrap().frames, new);
+        assert!(READ_OF_THE_WAL.get() < len, "{} bytes of {len}", READ_OF_THE_WAL.get());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While we have the write lock, the app waits, and after 5 s it usually gets "database is locked". So if much has come in during the last upload, it goes up before that, and of the rest only a
+    /// few MB. If that's not enough, our checkpoint waits. But not for good: an app that writes all the time always has something new, and a WAL that only grows would fill the disk.
+    #[test]
+    fn only_a_little_goes_up_while_the_app_waits() {
+        // How many pages the app writes during the first upload, the second one, and so on, and how large its WAL may get. Then the most pages that may go up while it waits.
+        type Pages = fn(usize) -> usize;
+        let cases: [(&str, Pages, Option<usize>, usize); 4] = [
+            ("5 MB come in once", |n| if n == 0 { 1300 } else { 0 }, None, 10),
+            ("12 MB come in during each of three uploads", |n| if n < 3 { 3000 } else { 0 }, None, 10),
+            ("a steady app far away from the bucket", |_| 300, None, 330),
+            ("the app is always faster than the line", |_| 1300, Some(16 << 20), 1350),
+        ];
+        for (what, writes, wal_bytes, most) in cases {
+            let dir = std::env::temp_dir().join(format!("lb-while-it-waits-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+            let app = rows(&db, 20);
+            app.busy_timeout(std::time::Duration::from_millis(10)).unwrap();
+            app.execute_batch("PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 0").unwrap();
+            let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
+            rep.config.checkpoint_threshold_pages = 100;
+            (rep.mutants.wal_bytes, rep.mutants.upload_took) = (wal_bytes, Some(Duration::from_secs(20)));
+            rep.sync_once().unwrap();
+            // Each upload: how large it is, and whether the app could write meanwhile.
+            let uploads = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (seen, mut n) = (Arc::clone(&uploads), 0);
+            *store.with_each_commit.lock().unwrap() = Some(Box::new(move |bytes| {
+                let rows = writes(n).max(1);
+                n += 1;
+                let sql = format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) INSERT INTO t SELECT randomblob(3000) FROM n");
+                seen.lock().unwrap().push((bytes / 4096, app.execute_batch(&sql).is_ok()));
+            }));
+            drop(rows(&db, 200));
+            let passes = (0..20).take_while(|_| rep.checkpoint_count() == 0 && rep.sync_once().is_ok()).count();
+            *store.with_each_commit.lock().unwrap() = None;
+            let uploads = uploads.lock().unwrap();
+            let waited: Vec<_> = uploads.iter().filter(|(_, could_write)| !could_write).map(|(pages, _)| *pages).collect();
+            assert!(rep.checkpoint_count() > 0 && !waited.is_empty() && waited.iter().all(|pages| *pages <= most), "{what}: {passes} passes, {} checkpoints, {uploads:?}", rep.checkpoint_count());
+            assert_eq!(rep.full_sync_count(), 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A steady app always has something new after an upload. With one more upload for that, each of our checkpoints would take longer than on a pass before, and 300 ms away from the bucket, that
+    /// was enough for the next pass to come a second later. By then, the app had started its WAL over.
+    #[test]
+    fn a_small_rest_gets_no_upload_of_its_own_before_our_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("lb-small-rest-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+        let app = rows(&db, 20);
+        app.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
+        rep.config.checkpoint_threshold_pages = 100;
+        rep.sync_once().unwrap();
+        drop(rows(&db, 200));
+        // It can't write while we have the lock.
+        *store.with_each_commit.lock().unwrap() = Some(Box::new(move |_| drop(app.execute("INSERT INTO t VALUES ('meanwhile')", []))));
+        let before = rep.current_txid;
+        rep.sync_once().unwrap();
+        *store.with_each_commit.lock().unwrap() = None;
+        assert_eq!((rep.current_txid - before, rep.checkpoint_count(), rep.full_sync_count()), (2, 1, 1), "what was new, and what came during that");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The app writes 3 MB during each upload, and each pass has two of them. On a fast line, the app waits for those 6 MB. Otherwise our checkpoint would never come, one more round or not. That
+    /// the second upload is small says nothing about the line. And if the next pass is slow, only 4 MB count again.
+    #[test]
+    fn on_a_fast_line_the_app_waits_for_more() {
+        let dir = std::env::temp_dir().join(format!("lb-fast-line-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+        let app = Arc::new(std::sync::Mutex::new(rows(&db, 20)));
+        app.lock().unwrap().busy_timeout(std::time::Duration::ZERO).unwrap();
+        app.lock().unwrap().execute_batch("PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 0").unwrap();
+        let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
+        (rep.config.checkpoint_threshold_pages, rep.mutants.piece_bytes) = (100, Some(5 << 20));
+        rep.sync_once().unwrap();
+        let writes = move |rows: usize| {
+            let sql = format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) INSERT INTO t SELECT randomblob(3000) FROM n");
+            app.lock().unwrap().execute_batch(&sql)
+        };
+        let during = writes.clone();
+        // It can't write while we have the lock.
+        *store.with_each_commit.lock().unwrap() = Some(Box::new(move |_| drop(during(700))));
+        // Four uploads each time: the last two with the lock, or as one more round, and then our checkpoint waits.
+        for (took, checkpoints) in [(0.5, 1), (0.5, 2), (10.0, 2)] {
+            rep.mutants.upload_took = Some(Duration::from_secs_f64(took));
+            writes(1200).unwrap();
+            writes(100).unwrap();
+            let before = rep.current_txid;
+            rep.sync_once().unwrap();
+            assert_eq!((rep.current_txid - before, rep.checkpoint_count(), rep.full_sync_count()), (4, checkpoints, 1), "an upload takes {took} s");
+        }
+        *store.with_each_commit.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The longer an upload takes, the more comes in meanwhile. This app writes more in a second than may go up while it waits, but in the time that this rest takes, it writes less than that. So
+    /// one more round is enough. Without it, our checkpoint would wait each time, and the WAL would grow until it's large.
+    #[test]
+    fn one_more_round_is_enough_for_an_app_that_writes_much() {
+        let dir = std::env::temp_dir().join(format!("lb-one-more-round-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+        let app = Arc::new(std::sync::Mutex::new(rows(&db, 20)));
+        app.lock().unwrap().busy_timeout(std::time::Duration::ZERO).unwrap();
+        app.lock().unwrap().execute_batch("PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 0").unwrap();
+        let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
+        (rep.config.checkpoint_threshold_pages, rep.mutants.upload_took) = (100, Some(Duration::from_secs(20)));
+        rep.sync_once().unwrap();
+        let writes = move |rows: usize| {
+            let sql = format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) INSERT INTO t SELECT randomblob(3000) FROM n");
+            app.lock().unwrap().execute_batch(&sql)
+        };
+        let during = writes.clone();
+        // Three pages for every four that go up. It can't write while we have the lock.
+        *store.with_each_commit.lock().unwrap() = Some(Box::new(move |bytes| drop(during(bytes / 4096 * 3 / 4))));
+        for _ in 0..3 {
+            writes(1500).unwrap();
+            rep.sync_once().unwrap();
+        }
+        *store.with_each_commit.lock().unwrap() = None;
+        assert_eq!((rep.checkpoint_count(), rep.full_sync_count()), (3, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// During the last upload before a stop, the app makes a checkpoint and commits again. All that it had committed before is in the backup when the pass says OK. If the checkpoint ends
+    /// right before our mark moves on, the WAL starts over all the same, and the whole database goes up.
+    #[test]
+    fn a_pass_that_says_ok_has_everything_from_before_it() {
+        fn copies_everything(db: &Path) {
+            open_local_sqlite(db).unwrap().execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        }
+        for right_before_the_mark_moves in [false, true] {
+            let dir = std::env::temp_dir().join(format!("lb-last-pass-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+            let app = rows(&db, 1);
+            app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+            let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
+            rep.mutants.piece_bytes = Some(10 * 4120);
+            rep.sync_once().unwrap();
+            for n in 0..100 {
+                app.execute("INSERT INTO t VALUES (?1 || hex(randomblob(1500)))", [n]).unwrap();
+            }
+            let mut n = 0;
+            let copies = (!right_before_the_mark_moves).then_some(copies_everything as fn(&Path));
+            rep.mutants.before_the_mark_moves = right_before_the_mark_moves.then_some(copies_everything);
+            let path = db.clone();
+            *store.with_each_commit.lock().unwrap() = Some(Box::new(move |_| {
+                n += 1;
+                copies.filter(|_| n == 2).into_iter().for_each(|copies| copies(&path));
+                if n > 2 {
+                    app.execute("INSERT INTO t VALUES ('since')", []).unwrap();
+                }
+            }));
+            rep.sync_once().unwrap();
+            *store.with_each_commit.lock().unwrap() = None;
+            pull_sqlite_file_with_store_opts(store.clone(), "t", &dir.join("copy"), None, None).unwrap();
+            let before = Connection::open(dir.join("copy")).unwrap().query_row("SELECT count(*) FROM t WHERE x <> 'since'", [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!((before, rep.full_sync_count()), (101, 1 + u64::from(right_before_the_mark_moves)), "right before the mark moves: {right_before_the_mark_moves}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// As above, but the app's WAL gets shorter when it starts over, as with Rails, which sets `journal_size_limit` to 64 MB.
+    #[test]
+    fn a_shorter_wal_is_one_that_has_started_over() {
+        fn copies_everything(db: &Path) {
+            open_local_sqlite(db).unwrap().execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        }
+        let mut seen = Vec::new();
+        for (case, limit) in [("hook", -1), ("hook", 41200), ("after our checkpoint", -1), ("after our checkpoint", 41200)] {
+            let dir = std::env::temp_dir().join(format!("lb-shorter-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+            let app = rows(&db, 1);
+            app.execute_batch(&format!("PRAGMA wal_autocheckpoint = 0; PRAGMA journal_size_limit = {limit}")).unwrap();
+            let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
+            rep.mutants.piece_bytes = Some(10 * 4120);
+            rep.sync_once().unwrap();
+            let hook = case == "hook";
+            if !hook {
+                rep.config.checkpoint_threshold_pages = 5;
+                for _ in 0..9 {
+                    app.execute("INSERT INTO t VALUES (hex(randomblob(1500)))", []).unwrap();
+                }
+                rep.sync_once().unwrap();
+                assert_eq!(rep.checkpoint_count(), 1);
+            }
+            for n in 0..100 {
+                app.execute("INSERT INTO t VALUES (?1 || hex(randomblob(1500)))", [n]).unwrap();
+            }
+            let expected = if hook { 101 } else { 110 };
+            rep.mutants.before_the_mark_moves = hook.then_some(copies_everything);
+            let (mut n, path) = (0, db.clone());
+            *store.with_each_commit.lock().unwrap() = Some(Box::new(move |_| {
+                n += 1;
+                if !hook && n == 1 {
+                    copies_everything(&path);
+                }
+                if n == 5 {
+                    app.execute("INSERT INTO t VALUES ('since')", []).unwrap();
+                }
+            }));
+            let done = rep.sync_once().map(|r| r.mode).map_err(|e| e.to_string());
+            *store.with_each_commit.lock().unwrap() = None;
+            pull_sqlite_file_with_store_opts(store.clone(), "t", &dir.join("copy"), None, None).unwrap();
+            let before = Connection::open(dir.join("copy")).unwrap().query_row("SELECT count(*) FROM t WHERE x <> 'since'", [], |r| r.get::<_, i64>(0)).unwrap();
+            seen.push((case, limit, done, before, expected, rep.full_sync_count()));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(seen.iter().all(|(.., before, expected, _)| before == expected), "{seen:#?}");
+    }
+
+    /// Somebody starts the WAL over right while we read it, and it gets shorter. That isn't "nothing new", but another WAL.
+    #[test]
+    fn a_wal_that_starts_over_while_we_read_it_is_another_one() {
+        for shorter in ["PRAGMA journal_size_limit = 41200", "PRAGMA wal_checkpoint(TRUNCATE)"] {
+            let dir = std::env::temp_dir().join(format!("lb-while-we-read-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("app.db");
+            let app = rows(&db, 40);
+            let wal = wal_path_for(&db);
+            let (hdr, _) = read_wal_header_and_len(&wal).unwrap();
+            let counted = committed_wal_frames(&db).unwrap();
+            // All but the last commit.
+            let (first, cksum) = read_wal_tail_frames(&wal, &hdr, 0, (hdr.cksum1, hdr.cksum2), counted - 1).unwrap();
+            assert_eq!((first.len() < counted, is_in_the_wal(&wal, &hdr, first.len())), (true, Some(true)));
+            WHILE_READING_THE_WAL.set(Some(Box::new(move || {
+                app.execute_batch(&format!("PRAGMA wal_checkpoint(PASSIVE); {shorter}; INSERT INTO t VALUES ('since')")).unwrap();
+                std::mem::forget(app);
+            })));
+            assert!(read_wal_tail_frames(&wal, &hdr, first.len(), cksum, counted).is_none(), "{shorter}");
+            // Now it's shorter before we open it.
+            assert!(read_wal_tail_frames(&wal, &hdr, first.len(), cksum, counted).is_none(), "{shorter}, afterwards");
+            assert_eq!(is_in_the_wal(&wal, &hdr, first.len()), None, "{shorter}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Right after our own checkpoint, we hold no mark. The app copies everything while the first piece goes up, and commits during a later one. The whole database doesn't have to go up for that.
+    #[test]
+    fn the_first_piece_after_our_checkpoint_goes_up_with_a_mark() {
+        let dir = std::env::temp_dir().join(format!("lb-first-piece-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+        let app = rows(&db, 20);
+        app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+        let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
+        rep.sync_once().unwrap();
+        (rep.config.checkpoint_threshold_pages, rep.mutants.piece_bytes) = (5, Some(10 * 4120));
+        drop(rows(&db, 9));
+        rep.sync_once().unwrap();
+        assert_eq!((rep.checkpoint_count(), rep.read_mark_active), (1, false));
+        rep.config.checkpoint_threshold_pages = 0;
+        drop(rows(&db, 100));
+        let mut n = 0;
+        *store.with_each_commit.lock().unwrap() = Some(Box::new(move |_| {
+            n += 1;
+            match n {
+                1 => app.execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap(),
+                3 => drop(app.execute("INSERT INTO t VALUES ('since')", []).unwrap()),
+                _ => {}
+            }
+        }));
+        rep.sync_once().unwrap();
+        *store.with_each_commit.lock().unwrap() = None;
+        rep.sync_once().unwrap();
+        pull_sqlite_file_with_store_opts(store.clone(), "t", &dir.join("copy"), None, None).unwrap();
+        let count = Connection::open(dir.join("copy")).unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((count, rep.full_sync_count()), (130, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whatever ends an upload early, the pass doesn't say OK before everything is up: it uploads the whole database, or it fails.
+    #[test]
+    fn a_pass_that_ends_early_does_not_say_ok() {
+        for is_refused in [false, true] {
+            let dir = std::env::temp_dir().join(format!("lb-ends-early-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+            let app = rows(&db, 1);
+            app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+            let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
+            (rep.mutants.piece_bytes, rep.mutants.ends_after_a_piece) = (Some(10 * 4120), true);
+            rep.sync_once().unwrap();
+            for _ in 0..100 {
+                app.execute("INSERT INTO t VALUES (hex(randomblob(1500)))", []).unwrap();
+            }
+            let refuses = Arc::clone(&store);
+            *store.with_each_commit.lock().unwrap() = Some(Box::new(move |_| refuses.takes_no_commits.store(is_refused, Ordering::Relaxed)));
+            let done = rep.sync_once();
+            *store.with_each_commit.lock().unwrap() = None;
+            store.takes_no_commits.store(false, Ordering::Relaxed);
+            assert_eq!(done.is_err(), is_refused, "{done:?}");
+            if !is_refused {
+                pull_sqlite_file_with_store_opts(store.clone(), "t", &dir.join("copy"), None, None).unwrap();
+                assert_eq!(Connection::open(dir.join("copy")).unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 101);
+            }
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// SQLite counts a frame that nobody can read, as after a savepoint that was taken back in an older version. That isn't a WAL that has started over: no whole upload with each pass.
+    #[test]
+    fn a_frame_that_cannot_be_read_is_not_a_wal_that_has_started_over() {
+        let dir = std::env::temp_dir().join(format!("lb-unreadable-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+        let app = rows(&db, 1);
+        app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+        let mut rep = WalReplicator::new(store.clone(), &db, "t", None);
+        rep.mutants.piece_bytes = Some(10 * 4120);
+        rep.sync_once().unwrap();
+        for _ in 0..100 {
+            app.execute("INSERT INTO t VALUES (hex(randomblob(1500)))", []).unwrap();
+        }
+        let mut wal = std::fs::OpenOptions::new().read(true).write(true).open(wal_path_for(&db)).unwrap();
+        wal.seek(SeekFrom::Start(WAL_HEADER_SIZE as u64 + 60 * 4120 + 2000)).unwrap();
+        std::io::Write::write_all(&mut wal, b"something else").unwrap();
+        let passes: Vec<_> = (0..2).map(|_| rep.sync_once().map(|done| done.mode).map_err(|why| why.to_string())).collect();
+        assert_eq!((passes, rep.full_sync_count()), (vec![Ok("incremental_wal".into()), Ok("noop".into())], 1));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With `--passive`, somebody else makes the checkpoints, and we hold no mark. So everything new goes up at once, as nothing would keep the WAL between two pieces.
+    #[test]
+    fn a_passive_replicator_uploads_everything_new_at_once() {
+        let dir = std::env::temp_dir().join(format!("lb-passive-pieces-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+        let app = rows(&db, 1);
+        app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+        let mut rep = WalReplicator::with_config(store, &db, "t", None, WalReplicatorConfig { passive_shadow: true, ..Default::default() });
+        rep.mutants.piece_bytes = Some(10 * 4120);
+        rep.sync_once().unwrap();
+        for _ in 0..100 {
+            app.execute("INSERT INTO t VALUES (hex(randomblob(1500)))", []).unwrap();
+        }
+        let before = rep.current_txid();
+        rep.sync_once().unwrap();
+        assert_eq!(rep.current_txid(), before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// During a long import, the app's own checkpoint copies what has come in, once for each piece. Otherwise one commit would have to copy all of it in the end.
+    #[test]
+    fn with_each_piece_the_app_can_copy_more() {
+        let dir = std::env::temp_dir().join(format!("lb-copies-pieces-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+        let app = rows(&db, 20);
+        app.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+        let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 0, ..Default::default() };
+        let mut rep = WalReplicator::with_config(store.clone(), &db, "t", None, cfg);
+        rep.mutants.piece_bytes = Some(50 * 4120);
+        rep.sync_once().unwrap();
+        drop(rows(&db, 140));
+        let copied = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let its_copied = Arc::clone(&copied);
+        *store.with_each_commit.lock().unwrap() = Some(Box::new(move |_| {
+            app.execute("INSERT INTO t VALUES (1)", []).unwrap();
+            its_copied.lock().unwrap().push(app.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get::<_, i64>(2)).unwrap());
+        }));
+        rep.sync_once().unwrap();
+        let copied = copied.lock().unwrap();
+        assert!(copied.len() > 3 && copied.windows(2).all(|two| two[1] > two[0]), "{copied:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

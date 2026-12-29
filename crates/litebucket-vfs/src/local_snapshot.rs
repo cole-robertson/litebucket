@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::os::raw::{c_int, c_void};
@@ -39,8 +39,7 @@ use rusqlite::{Connection, ffi};
 use crate::sync::Mutex;
 use crate::vfs::{VfsError, collect_schema_root_pages, open_local_sqlite_ro};
 use crate::wal_replicator::{
-    CommittedWal, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, WalHeader, normalize_page1_for_vfs, parse_committed_wal_up_to,
-    parse_wal_header, real_path, wal_path_for,
+    WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, WalHeader, WalPages, normalize_page1_for_vfs, real_path, scan_wal, wal_path_for,
 };
 
 const DB_HEADER_SIZE: usize = 100;
@@ -74,7 +73,10 @@ pub(crate) struct LocalSnapshot {
     stamp_of: fn(&Path) -> Option<(u64, u64)>,
     /// How far into the WAL this snapshot reaches.
     pub(crate) wal: Option<SnapshotWal>,
-    overlay: BTreeMap<u32, Vec<u8>>,
+    /// In which frame of the WAL a page is, if the main file doesn't have it yet. As long as our transaction is open, these frames stay where they are:
+    /// nobody can start the WAL over before everything is copied.
+    overlay: BTreeMap<u32, usize>,
+    wal_file: Option<Mutex<File>>,
     pub(crate) schema_root_pages: HashSet<u32>,
     refused: AtomicBool,
 }
@@ -119,26 +121,26 @@ impl LocalSnapshot {
         let main_pages = (file_len / page_size as u64) as u32;
         let main_change_counter = change_counter_of(&header);
 
-        let mut overlay = BTreeMap::new();
+        let (mut overlay, mut wal_file) = (BTreeMap::new(), None);
         let mut commit_pages = main_pages;
         let mut change_counter = main_change_counter;
-        let wal = wal.map(|(header, frames, cksum)| {
-            let position = SnapshotWal { frames: frames.len(), header, cksum };
-            if position.header.page_size == page_size {
-                for mut frame in frames {
-                    if frame.pgno == 1 {
-                        change_counter = change_counter_of(&frame.page);
-                    }
-                    normalize_page1_for_vfs(frame.pgno, &mut frame.page);
-                    overlay.insert(frame.pgno, frame.page);
-                    if frame.db_size_after_commit > 0 {
-                        commit_pages = frame.db_size_after_commit;
+        let wal = match wal {
+            Some((wal, is_in_the_main_file)) => {
+                if wal.header.page_size == page_size {
+                    change_counter = wal.page1.as_deref().map_or(change_counter, change_counter_of);
+                    commit_pages = wal.commit_pages.unwrap_or(commit_pages);
+                    // Then somebody can start it over at any moment. But the main file has all of it, and nothing newer as long as we read.
+                    if !is_in_the_main_file {
+                        overlay = wal.newest;
+                        // raw open: a WAL, and nobody locks those.
+                        let file = File::open(wal_path_for(path)).map_err(|e| fail(format!("opening the WAL of '{}' failed: {e}", path.display())))?;
+                        wal_file = Some(Mutex::new(file));
                     }
                 }
+                Some(SnapshotWal { header: wal.header, frames: wal.frames, cksum: wal.cksum })
             }
-            position
-        });
-        overlay.retain(|&pgno, _| pgno <= commit_pages);
+            None => None,
+        };
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -155,6 +157,7 @@ impl LocalSnapshot {
             stamp_of,
             wal,
             overlay,
+            wal_file,
             schema_root_pages,
             refused: AtomicBool::new(false),
         })
@@ -207,10 +210,25 @@ impl LocalSnapshot {
         if let Some((1, page)) = pages.first_mut() {
             normalize_page1_for_vfs(1, page);
         }
-        for (&pgno, page) in self.overlay.range(first..=last) {
-            pages[(pgno - first) as usize].1.clone_from(page);
+        for (&pgno, &frame) in self.overlay.range(first..=last) {
+            let page = &mut pages[(pgno - first) as usize].1;
+            self.read_frame(frame, page)?;
+            normalize_page1_for_vfs(pgno, page);
         }
         Ok(pages)
+    }
+
+    fn read_frame(&self, frame: usize, page: &mut [u8]) -> Result<(), VfsError> {
+        let (Some(wal), Some(file)) = (&self.wal, &self.wal_file) else { return Err(fail("there is no WAL")) };
+        let mut file = file.lock();
+        let mut header = [0u8; WAL_FRAME_HEADER_SIZE];
+        let at = WAL_HEADER_SIZE as u64 + frame as u64 * (WAL_FRAME_HEADER_SIZE + self.page_size) as u64;
+        let read = file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(&mut header)).and_then(|()| file.read_exact(page));
+        read.map_err(|e| fail(format!("reading the WAL of '{}' failed: {e}", self.path.display())))?;
+        if !wal.header.has_this_frame(&header) {
+            return Err(fail(format!("somebody has replaced the WAL of '{}' while it was being uploaded", self.path.display())));
+        }
+        Ok(())
     }
 
     /// Lets go of the database once the last page has been read. Returns the `(mtime, length)` of
@@ -255,21 +273,20 @@ pub(crate) const UNREADABLE: &str = "committed frames, but not all of them can b
 fn read_settled_wal(
     db_path: &Path,
     mut after_read: impl FnMut(),
-) -> Result<Option<CommittedWal>, VfsError> {
+) -> Result<Option<(WalPages, bool)>, VfsError> {
     let wal_path = &wal_path_for(db_path);
     for _ in 0..3 {
         let before = read_up_to(wal_path, WAL_HEADER_SIZE as u64)?;
-        let counted = if before.is_empty() { 0 } else { committed_wal_frames(db_path)? };
-        let raw = read_wal_up_to(wal_path, counted)?;
+        let (counted, copied) = if before.is_empty() { (0, 0) } else { committed_and_copied(db_path)? };
+        let wal = scan_wal(wal_path, counted);
         after_read();
-        if raw.starts_with(&before) && before == read_up_to(wal_path, WAL_HEADER_SIZE as u64)? {
-            let wal = parse_committed_wal_up_to(&raw, counted);
+        if before == read_up_to(wal_path, WAL_HEADER_SIZE as u64)? {
             // The main file can hold newer pages than the frames that we could read. Without a readable header, these are none.
-            let readable = wal.as_ref().map_or(0, |(_, frames, _)| frames.len());
+            let readable = wal.as_ref().map_or(0, |wal| wal.frames);
             if readable < counted {
                 return Err(fail(format!("'{}' has {counted} {UNREADABLE}, only {readable}", wal_path.display())));
             }
-            return Ok(wal);
+            return Ok(wal.map(|wal| (wal, copied == counted)));
         }
     }
     Err(fail(format!("'{}' kept changing while it was being read", wal_path.display())))
@@ -283,20 +300,17 @@ fn read_settled_wal(
 /// gone and the next one reads the whole WAL. But while one stays open, and ours does, it never
 /// counts, and the next commit overwrites it.
 pub(crate) fn committed_wal_frames(db_path: &Path) -> Result<usize, VfsError> {
+    Ok(committed_and_copied(db_path)?.0)
+}
+
+/// The same, and how many of them are in the main file already.
+pub(crate) fn committed_and_copied(db_path: &Path) -> Result<(usize, usize), VfsError> {
     let conn = open_local_sqlite_ro(db_path)?;
     conn.busy_timeout(Duration::from_millis(250))?;
     // SQLite looks for a WAL when it first reads. Without one, it answers -1 below.
     conn.query_row("PRAGMA user_version;", [], |_| Ok(()))?;
-    let frames: i64 = conn.query_row("PRAGMA wal_checkpoint(NOOP);", [], |r| r.get(1))?;
-    Ok(frames.max(0) as usize)
-}
-
-/// The header of the WAL and its first `counted` frames. SQLite starts a WAL over, but leaves the file as long as it ever was: after an import, a
-/// GB of old frames can follow.
-pub(crate) fn read_wal_up_to(wal_path: &Path, counted: usize) -> Result<Vec<u8>, VfsError> {
-    let header = read_up_to(wal_path, WAL_HEADER_SIZE as u64)?;
-    let frame = parse_wal_header(&header).map_or(0, |hdr| WAL_FRAME_HEADER_SIZE + hdr.page_size);
-    read_up_to(wal_path, counted.saturating_mul(frame).saturating_add(WAL_HEADER_SIZE) as u64)
+    let (frames, copied): (i64, i64) = conn.query_row("PRAGMA wal_checkpoint(NOOP);", [], |r| Ok((r.get(1)?, r.get(2)?)))?;
+    Ok((frames.max(0) as usize, copied.max(0) as usize))
 }
 
 /// The first `limit` bytes of a file, or nothing if there is no such file.
@@ -475,7 +489,8 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(reads, 2);
-        assert_ne!(old.0, new.0, "the app restarted the WAL");
+        assert_ne!(old.0.header, new.0.header, "the app restarted the WAL");
+        assert_eq!((old.1, new.1), (true, false), "whether the main file has all of it");
 
         // Truncated to nothing.
         let mut reads = 0;
@@ -492,5 +507,41 @@ mod tests {
         assert!(read_settled_wal(&dir.join("missing"), || {}).unwrap().is_none());
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pages are read from the WAL only when they are uploaded. Until then, the app can go on writing, and even start the WAL over if all of it is in the
+    /// main file. The upload still gets the database as it was.
+    #[test]
+    fn a_snapshot_stays_as_it_was_while_the_app_goes_on() {
+        for is_in_the_main_file in [false, true] {
+            let dir = std::env::temp_dir().join(format!("lb-snap-stays-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("a.sqlite3");
+            let app = open_local_sqlite(&db).unwrap();
+            app.execute_batch(
+                "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (id INTEGER PRIMARY KEY, v);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50) INSERT INTO t(v) SELECT hex(randomblob(1500)) FROM n;",
+            )
+            .unwrap();
+            if is_in_the_main_file {
+                app.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
+            }
+            let snapshot = LocalSnapshot::open(&db, |_| None).unwrap();
+            assert_eq!((snapshot.overlay.is_empty(), snapshot.wal.as_ref().unwrap().frames > 50), (is_in_the_main_file, true));
+            let before = snapshot.read_pages(1, snapshot.commit_pages).unwrap();
+            assert_eq!(snapshot.change_counter, change_counter_of(&before[0].1));
+            // Both sides are read again after the app has changed every row, copied what it may, and changed them once more.
+            app.execute_batch("UPDATE t SET v = hex(randomblob(1500)); PRAGMA wal_checkpoint(PASSIVE); UPDATE t SET v = hex(randomblob(1500));").unwrap();
+            assert!(before == snapshot.read_pages(1, snapshot.commit_pages).unwrap(), "in the main file: {is_in_the_main_file}");
+            if !is_in_the_main_file {
+                // Nobody can do that to a WAL that SQLite keeps for us. If somebody replaces the file, nothing of it may go up.
+                let mut wal = std::fs::read(wal_path_for(&db)).unwrap();
+                wal[WAL_HEADER_SIZE..].chunks_mut(WAL_FRAME_HEADER_SIZE + snapshot.page_size).for_each(|frame| frame[8] ^= 1);
+                std::fs::write(wal_path_for(&db), wal).unwrap();
+                assert!(snapshot.read_pages(1, snapshot.commit_pages).unwrap_err().to_string().contains("replaced the WAL"));
+            }
+            drop((snapshot, app));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
