@@ -622,6 +622,14 @@ fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             let id = flag_val(rest, "--id").ok_or("missing --id <cs-id>")?;
             let rep = LocalBranchRepo::open(&db_path)?.close_changeset(&id)?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
+            if rep.was_begun {
+                let db = std::path::absolute(&db_path)?;
+                eprintln!(
+                    "Somebody had begun to make it live. If a LiteBucket before 0.9.0 is still doing that right now, it goes live all the same. When that has ended, this shows whether it's live: litebucket changeset inspect {} --id {}",
+                    litebucket_vfs::in_quotes(&db.display().to_string()),
+                    litebucket_vfs::in_quotes(&id)
+                );
+            }
             if !rep.kept_rev_ids.is_empty() {
                 eprintln!(
                     "Not removed: {}. A branch or another changeset needs that, or it's a checkpoint of your own. If you delete the branch, run `changeset close` once more.",

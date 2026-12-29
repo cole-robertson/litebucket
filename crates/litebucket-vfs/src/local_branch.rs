@@ -333,6 +333,9 @@ pub struct LocalChangesetRecord {
 pub struct ChangesetCloseReport {
     pub changeset_id: String,
     pub status: String,
+    /// Somebody had begun to make it live, and nobody can tell whether that was stopped. Versions before 0.9.0 take no lock for a `pr merge`, so one
+    /// of those can still be at it. [`LocalBranchRepo::inspect_changeset`] says whether it's live.
+    pub was_begun: bool,
     pub reclaimed_bytes: u64,
     pub removed_rev_ids: Vec<String>,
     pub kept_rev_ids: Vec<String>,
@@ -1775,7 +1778,7 @@ impl LocalBranchRepo {
                 snap_target.path(),
                 self.is_private_branch_path(&target_path),
             )?;
-            let actual_tgt_sha = stream_sha256_file(snap_target.path())?;
+            let actual_tgt_sha = hash_as(expected_tgt_sha, snap_target.path())?;
             if actual_tgt_sha != expected_tgt_sha {
                 return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
                     "target branch '{target_branch}' advanced since exact changeset review (expected target sha {expected_tgt_sha}, got {actual_tgt_sha}, fence_intact=false); renewed approval required"
@@ -2169,7 +2172,7 @@ impl LocalBranchRepo {
             }
             self.sweep_orphan_tmp_files();
             let known: BTreeSet<String> = self.open_catalog()?.prepare("SELECT rev_id FROM revisions")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            crate::wip_copy::say_what_is_left_beside(&self.catalog_dir, &self.revisions_dir(), |rev_id| known.contains(rev_id));
+            crate::wip_copy::say_what_is_left_beside(&self.catalog_dir, &self.revisions_dir(), &self.branches_dir(), |rev_id| known.contains(rev_id));
         }
 
         reaped_branches.sort();
@@ -2571,7 +2574,7 @@ impl LocalBranchRepo {
 
         // Only `Exact` mode compares the target with what it was. The hash needs a copy of the whole database, so nobody else pays for it.
         let target_head_sha256 = match apply_mode {
-            ChangesetApplyMode::Exact => self.branch_state_fingerprint(target_branch)?,
+            ChangesetApplyMode::Exact => state_hash(self.copy_of(target_branch)?.path())?,
             ChangesetApplyMode::Reconcile => {
                 self.check_branch_file(&self.branch_path(target_branch)?)?;
                 String::new()
@@ -2691,10 +2694,57 @@ impl LocalBranchRepo {
     pub fn inspect_changeset(&self, changeset_id: &str) -> Result<LocalChangesetRecord, VfsError> {
         let mut rec = self.stored_changeset(changeset_id)?;
         self.look_up(&mut rec, &mut Asked::within(PATIENCE))?;
+        self.look_up_closed(std::slice::from_mut(&mut rec))?;
         Ok(rec)
     }
 
-    /// Puts the truth into a record from the catalog. What that calls applied or closed needs no question.
+    /// Those that are closed were certainly not live then. Only a version before 0.9.0 that was at one at that very moment can have made it live
+    /// since. That's one look at the live database for all of them, and it waits for nobody.
+    fn look_up_closed(&self, records: &mut [LocalChangesetRecord]) -> Result<(), VfsError> {
+        let mut closed: BTreeMap<String, Vec<&mut LocalChangesetRecord>> = BTreeMap::new();
+        for rec in records.iter_mut().filter(|rec| rec.status == "closed") {
+            closed.entry(rec.target_branch.clone()).or_default().push(rec);
+        }
+        if closed.is_empty() {
+            return Ok(());
+        }
+        let prs: BTreeMap<String, String> = {
+            let cat = self.open_catalog()?;
+            let mut prs = cat.prepare("SELECT 'pr:' || id, changeset_id FROM data_prs WHERE changeset_id <> ''")?;
+            prs.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        };
+        for (target, records) in closed {
+            match self.all_marks(&target).map_err(reason) {
+                Ok(marks) => {
+                    let live: BTreeMap<&str, i64> = marks.iter().map(|(name, since)| (prs.get(name).unwrap_or(name).as_str(), *since)).collect();
+                    for rec in records {
+                        if let Some(since) = live.get(rec.id.as_str()) {
+                            (rec.status, rec.status_from, rec.applied_at_ms) = ("applied".into(), LIVE.into(), Some(*since));
+                        }
+                    }
+                }
+                Err(why) => records.into_iter().for_each(|rec| rec.status_from = format!("{CATALOG}. The live database can't be asked: {why}")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Every change that ever went live in this target, and since when.
+    fn all_marks(&self, target: &str) -> Result<Vec<(String, i64)>, VfsError> {
+        let known: bool = self.open_catalog()?.query_row("SELECT EXISTS (SELECT 1 FROM branches WHERE name = ?1 AND status = 'active')", [target], |r| r.get(0))?;
+        if !known {
+            return Ok(Vec::new());
+        }
+        let conn = open_existing(&self.branch_file(target))?;
+        conn.busy_timeout(Duration::ZERO)?;
+        if !conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = '_litebucket_applied_changesets')", [], |r| r.get(0))? {
+            return Ok(Vec::new());
+        }
+        let mut marks = conn.prepare("SELECT changeset_id, applied_at_ms FROM _litebucket_applied_changesets")?;
+        Ok(marks.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
+    }
+
+    /// Puts the truth into a record from the catalog. What that calls applied needs no question, and [`Self::look_up_closed`] does the closed ones.
     fn look_up(&self, rec: &mut LocalChangesetRecord, asked: &mut Asked) -> Result<(), VfsError> {
         if rec.status == "applied" || rec.status == "closed" {
             return Ok(());
@@ -2903,6 +2953,7 @@ impl LocalBranchRepo {
         for rec in &mut all {
             self.look_up(rec, &mut asked)?;
         }
+        self.look_up_closed(&mut all)?;
         let (listed, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|rec| status_filter.is_none_or(|wanted| rec.status == wanted));
         Ok((listed, others.into_iter().filter(|rec| rec.status == UNKNOWN_STATUS).collect()))
     }
@@ -3008,7 +3059,7 @@ impl LocalBranchRepo {
         if let Some(ref binding) = rec.changeset.binding
             && binding.apply_mode == ChangesetApplyMode::Exact
         {
-            let actual_tgt_sha = stream_sha256_file(sim_target.path())?;
+            let actual_tgt_sha = hash_as(&binding.target_head_sha256, sim_target.path())?;
             if actual_tgt_sha != binding.target_head_sha256 {
                 let err_msg = format!(
                     "target branch '{}' advanced since exact changeset review (expected target sha {}, got {}); renewed approval required",
@@ -3099,8 +3150,11 @@ impl LocalBranchRepo {
             return Err(is_live());
         }
         // One that is closed already may have copies that nobody else needs any more.
+        let mut was_begun = false;
         if rec.status != "closed" {
-            let (names, mut asked) = (self.names_of(changeset_id, None)?.0, Asked::within(APPLY_PATIENCE));
+            let (names, mut asked);
+            (names, was_begun) = self.names_of(changeset_id, None)?;
+            asked = Asked::within(APPLY_PATIENCE);
             let known = self.find_mark(&rec.target_branch, &names, false, &mut asked)?;
             let mut known = self.unless_another_database(known, &rec, &asked)?;
             // If its branch was deleted, there's nobody to ask.
@@ -3151,7 +3205,7 @@ impl LocalBranchRepo {
                 _ => reclaimed_bytes += size,
             }
         }
-        Ok(ChangesetCloseReport { changeset_id: changeset_id.into(), status: "closed".into(), reclaimed_bytes, removed_rev_ids, kept_rev_ids })
+        Ok(ChangesetCloseReport { changeset_id: changeset_id.into(), status: "closed".into(), was_begun, reclaimed_bytes, removed_rev_ids, kept_rev_ids })
     }
 
     /// Produce the logical inverse of a persisted changeset (for selective logical undo / revert).
@@ -3540,8 +3594,13 @@ impl LocalBranchRepo {
 
         // Reject if live branch was already modified after review (only for fresh 'open' PRs).
         if pr.status == "open" {
-            let live_fp = self.branch_state_fingerprint(&pr.branch_name)?;
-            if live_fp != pr.expected_branch_fingerprint {
+            let live = self.copy_of(&pr.branch_name)?;
+            let live_fp = stream_sha256_file(live.path())?;
+            // The same state can have been copied in another way.
+            if live_fp != pr.expected_branch_fingerprint
+                && !pr.reviewed_rev_id.is_empty()
+                && state_hash(live.path())? != state_hash(&self.revision_file(&pr.reviewed_rev_id))?
+            {
                 return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
                     "Data PR '{pr_id}' branch '{}' was modified after review (expected fingerprint {}, got {}); refresh PR before merging",
                     pr.branch_name, pr.expected_branch_fingerprint, live_fp
@@ -3654,12 +3713,12 @@ impl LocalBranchRepo {
         ))))
     }
 
-    fn branch_state_fingerprint(&self, branch_name: &str) -> Result<String, VfsError> {
+    fn copy_of(&self, branch_name: &str) -> Result<WipCopy, VfsError> {
         let p = self.branch_path(branch_name)?;
         let snap = wip_copy_in(&self.revisions_dir())?;
         self.capture_branch_snapshot(&p, snap.path(), false)?;
         AT_PLACE_FOR_TEST.get()("target copied");
-        stream_sha256_file(snap.path())
+        Ok(snap)
     }
 
     // -----------------------------------------------------------------------
@@ -4874,6 +4933,39 @@ fn compute_local_three_way_dirty_scope(
 ///
 /// Not for a database that may be open in SQLite: closing the file drops this process's locks on it.
 pub fn stream_sha256_file(path: &Path) -> Result<String, VfsError> {
+    sha256_of(path, |_| ())
+}
+
+/// The hash of what is in a database, whoever has copied it: of every byte, except for those that count commits. A clone of the file and a copy that
+/// SQLite made differ only in these. They are in the header, the first 100 bytes, which are the same for every page size and encoding
+/// (<https://www.sqlite.org/fileformat2.html#the_database_header>):
+/// - 24, 4 bytes: the file change counter
+/// - 40, 4 bytes: the schema cookie. A changed schema is also in the pages, in `sqlite_schema`
+/// - 92, 8 bytes: the version number of the SQLite that wrote last, and before it the change counter that it's valid for
+///
+/// `user_version` (60) and the application id (68) count. This is what the database is, not whether somebody has written: whoever changes a row and
+/// changes it back can leave the same state behind.
+fn state_hash(path: &Path) -> Result<String, VfsError> {
+    sha256_of(path, |start| {
+        for counter in [24..28, 40..44, 92..100] {
+            if let Some(bytes) = start.get_mut(counter) {
+                bytes.fill(0);
+            }
+        }
+    })
+}
+
+/// The hash of this copy, made as `expected` was: older versions hashed every byte.
+fn hash_as(expected: &str, copy: &Path) -> Result<String, VfsError> {
+    let hash = state_hash(copy)?;
+    if hash != expected && stream_sha256_file(copy)? == expected {
+        return Ok(expected.into());
+    }
+    Ok(hash)
+}
+
+/// `edit` gets the first 64 KB before they are hashed.
+fn sha256_of(path: &Path, edit: impl Fn(&mut [u8])) -> Result<String, VfsError> {
     // raw open: a revision, or a private copy.
     let mut f = File::open(path).map_err(|e| {
         VfsError::S3(S3Error::Config(format!(
@@ -4883,6 +4975,7 @@ pub fn stream_sha256_file(path: &Path) -> Result<String, VfsError> {
     })?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
+    let mut edit = Some(edit);
     loop {
         let n = f.read(&mut buf).map_err(|e| {
             VfsError::S3(S3Error::Config(format!(
@@ -4892,6 +4985,9 @@ pub fn stream_sha256_file(path: &Path) -> Result<String, VfsError> {
         })?;
         if n == 0 {
             break;
+        }
+        if let Some(edit) = edit.take() {
+            edit(&mut buf[..n]);
         }
         hasher.update(&buf[..n]);
     }
@@ -5711,3 +5807,56 @@ pub use crate::logical::{
     MergeConflictPolicy as LocalMergeConflictPolicy, RowChange as LocalRowChange,
     TableDiffEntry as LocalTableDiffEntry, TableRowDiff as LocalTableRowDiff,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clone_and_a_copy_by_sqlite_have_the_same_state() {
+        for page_size in [512, 1024, 4096, 32768, 65536] {
+            for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+                for auto_vacuum in ["NONE", "FULL"] {
+                    the_same_state(&format!("PRAGMA page_size = {page_size}; PRAGMA encoding = '{encoding}'; PRAGMA auto_vacuum = {auto_vacuum};"));
+                }
+            }
+        }
+    }
+
+    fn the_same_state(kind: &str) {
+        let dir = std::env::temp_dir().join(format!("lb-state-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.sqlite3");
+        let app = Connection::open(&db).unwrap();
+        app.execute_batch(&format!("{kind} PRAGMA synchronous = OFF; PRAGMA journal_mode = WAL;")).unwrap();
+        app.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER); INSERT INTO t VALUES (1, 1), (2, 2); CREATE INDEX i ON t (n); PRAGMA user_version = 3;")
+            .unwrap();
+        // Something is in the WAL, so SQLite has to copy it.
+        let copy = dir.join("copy");
+        assert_eq!(capture_consistent_snapshot(&db, &copy).unwrap().0, SnapshotStrategy::Backup);
+        // Once it's empty, the disk can clone the file: byte for byte.
+        drop(app);
+        let clone = dir.join("clone");
+        fs::copy(&db, &clone).unwrap();
+
+        let bytes = |path: &Path| stream_sha256_file(path).unwrap();
+        assert_ne!(bytes(&clone), bytes(&copy), "{kind} then this test shows nothing");
+        assert_eq!(state_hash(&clone).unwrap(), state_hash(&copy).unwrap(), "{kind}");
+        // What an older version has stored.
+        for expected in [bytes(&copy), state_hash(&clone).unwrap()] {
+            assert_eq!(hash_as(&expected, &copy).unwrap(), expected, "{kind}");
+        }
+        // Everything else counts.
+        for change in ["UPDATE t SET n = 3 WHERE id = 2", "PRAGMA user_version = 4", "PRAGMA application_id = 1", "DROP INDEX i", "CREATE TABLE u (id INTEGER)", "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = sql || ' ' WHERE name = 't'"] {
+            let other = dir.join("other");
+            fs::copy(&clone, &other).unwrap();
+            Connection::open(&other).unwrap().execute_batch(change).unwrap();
+            assert_ne!(state_hash(&other).unwrap(), state_hash(&clone).unwrap(), "{kind} {change}");
+            assert_ne!(hash_as(&bytes(&clone), &other).unwrap(), bytes(&clone), "{kind} {change}");
+        }
+        // Changed and changed back: that's what it was.
+        Connection::open(&clone).unwrap().execute_batch("UPDATE t SET n = 3 WHERE id = 2; UPDATE t SET n = 2 WHERE id = 2").unwrap();
+        assert_eq!(state_hash(&clone).unwrap(), state_hash(&copy).unwrap(), "{kind}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

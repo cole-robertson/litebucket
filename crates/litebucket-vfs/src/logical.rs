@@ -4139,8 +4139,11 @@ pub struct ChangesetTableOps {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ChangesetApplyMode {
-    /// Fail closed if `target_branch` has advanced since the changeset was created/reviewed;
+    /// Fail closed if `target_branch` isn't what it was when the changeset was created/reviewed;
     /// requires renewed approval / rebase whenever target moves.
+    ///
+    /// That's no proof that nobody has written in between: whoever changes a row and changes it back
+    /// can leave the same state behind, and that is accepted.
     Exact,
     /// Allow three-way reconciliation against a newer target ONLY under the bound `policy`,
     /// `granularity`, `allowed_tables`, `validator_sqls`, and `conflict_overrides`.
