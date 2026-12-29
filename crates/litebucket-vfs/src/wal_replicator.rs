@@ -4700,6 +4700,7 @@ impl WalReplicatorPool {
             return Ok(Vec::new());
         }
         let mut restored = Vec::new();
+        let mut to_find_names = crate::ops::TO_FIND_A_NAME; // for all of them together
         for target in &self.config.dbs {
             let prefix = target.prefix.trim_matches('/').to_string();
             if target.path.exists() || !self.restored_attempted.insert(prefix.clone()) {
@@ -4725,7 +4726,26 @@ impl WalReplicatorPool {
             };
             let remember = self.config.replicator.persist_position;
             match restore_sqlite_file(Arc::clone(&self.store), &prefix, &target.path, key, remember) {
+                // Every first start is like that. But with a typo in the name, the app begins empty, although there's a backup.
                 Ok(rep) if rep.txid == 0 && rep.commit_pages == 0 => {
+                    let (bucket, began) = (crate::ops::bucket_name(self.store.as_ref()), Instant::now());
+                    let there = crate::ops::databases_like(self.store.as_ref(), &prefix, to_find_names);
+                    to_find_names = to_find_names.saturating_sub(began.elapsed());
+                    let line = if there.is_empty() {
+                        format!(
+                            "there's no backup '{prefix}' in the bucket '{bucket}' yet, so your app starts with an empty database. If there should \
+                             be one, stop the app and check the name and the bucket"
+                        )
+                    } else {
+                        format!(
+                            "there's no backup '{prefix}' in the bucket '{bucket}', but there is {}. Your app now starts with an empty database. If \
+                             you want the one that is there, stop the app, move the new '{}' away together with its -wal and -shm, correct the name, \
+                             and start again",
+                            crate::ops::named(&there),
+                            target.path.display()
+                        )
+                    };
+                    say_on_stderr(&line, Instant::now() + Duration::from_secs(1));
                     tracing::info!(
                         prefix = %prefix,
                         "remote prefix is empty; skipping boot auto-restore"

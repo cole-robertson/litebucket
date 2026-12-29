@@ -963,13 +963,13 @@ impl S3Config {
         true
     }
 
-    /// What we have just created can't be listed. With a path in the endpoint, it can be an object in another bucket.
+    /// What can't be listed is no bucket. With a path in the endpoint, its name can be the one of an object in another bucket.
     fn is_no_bucket(&self, error: S3Error) -> S3Error {
         match error {
             S3Error::Status { status: 502, body, .. } if body.starts_with("invalid or truncated ListObjectsV2") => {
                 let path = self.endpoint_base_path();
                 let hint = if path.is_empty() { String::new() } else { format!(". Does '{path}' belong into the endpoint?") };
-                S3Error::Config(format!("there was no bucket '{}', and what the server has made of it is no bucket: it can't be listed{hint}", self.bucket))
+                S3Error::Config(format!("the server has no bucket '{}': what is there under that name can't be listed{hint}", self.bucket))
             }
             error => error,
         }
@@ -1208,6 +1208,8 @@ pub struct DoctorReport {
     pub if_match_cas_ok: bool,
     pub if_match_stale_412_ok: bool,
     pub range_read_ok: bool,
+    /// Whether the list of the bucket has what was just written.
+    pub list_ok: bool,
     pub delete_ok: bool,
     pub put_rtt_ms: u64,
     pub range_rtt_ms: u64,
@@ -2091,6 +2093,7 @@ impl S3Client {
             if_match_cas_ok: false,
             if_match_stale_412_ok: false,
             range_read_ok: false,
+            list_ok: false,
             delete_ok: false,
             put_rtt_ms: 0,
             range_rtt_ms: 0,
@@ -2200,6 +2203,18 @@ impl S3Client {
         }
 
         // Cleanup DELETE check
+        match self.list_prefix(&probe_key).await {
+            Ok(found) if found.iter().any(|object| object.key == probe_key) => report.list_ok = true,
+            other => {
+                report.error = Some(match other {
+                    Err(error) => self.config.is_no_bucket(error).to_string(),
+                    Ok(_) => "the list of the bucket doesn't have what was just written".into(),
+                });
+                let _ = self.delete_object(&probe_key).await;
+                return report;
+            }
+        }
+
         match self.delete_object(&probe_key).await {
             Ok(()) => report.delete_ok = true,
             Err(e) => {
@@ -2214,6 +2229,7 @@ impl S3Client {
             && report.if_match_cas_ok
             && report.if_match_stale_412_ok
             && report.range_read_ok
+            && report.list_ok
             && report.delete_ok;
         report
     }
@@ -3305,18 +3321,31 @@ impl BlockingS3Client {
         start_after: Option<&str>,
         continuation: Option<&str>,
     ) -> Result<(Vec<ListedObject>, Option<String>), S3Error> {
+        let from = start_after.map(|key| ("start-after", key)).into_iter().chain(continuation.map(|token| ("continuation-token", token)));
+        let (xml, creds) = self.list_answer(prefix, from, None)?;
+        parse_list_v2_xml(&xml, prefix, &creds.sent())
+    }
+
+    /// The names of the folders directly below `prefix`, at most 1,000. One request, however much is in them, and it gives up after `timeout`.
+    pub fn folders(&self, prefix: &str, timeout: Duration) -> Result<Vec<String>, S3Error> {
+        let (xml, _) = self.list_answer(prefix, [("delimiter", "/")], Some(timeout))?;
+        let folders = xml.split("<CommonPrefixes>").skip(1).filter_map(|part| extract_tag(part, "Prefix"));
+        Ok(folders.filter_map(|path| Some(unescape_xml(path).strip_prefix(prefix)?.trim_end_matches('/').to_string())).collect())
+    }
+
+    fn list_answer<'a>(
+        &self,
+        prefix: &str,
+        more: impl IntoIterator<Item = (&'a str, &'a str)>,
+        timeout: Option<Duration>,
+    ) -> Result<(String, AwsCredentials), S3Error> {
         let path = self.config.bucket_path();
         let host = self.config.host_header()?;
         let mut query = vec![
             ("list-type".to_string(), "2".to_string()),
             ("prefix".to_string(), prefix.to_string()),
         ];
-        if let Some(sa) = start_after {
-            query.push(("start-after".to_string(), sa.to_string()));
-        }
-        if let Some(token) = continuation {
-            query.push(("continuation-token".to_string(), token.to_string()));
-        }
+        query.extend(more.into_iter().map(|(name, value)| (name.to_string(), value.to_string())));
         let creds = self.request_creds()?;
         let mut extra = Vec::new();
         creds.append_session_header(&mut extra);
@@ -3342,6 +3371,9 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
+        if let Some(timeout) = timeout {
+            req = req.timeout(timeout);
+        }
         let resp = self.send(req)?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
@@ -3349,8 +3381,7 @@ impl BlockingS3Client {
             let xml = resp.text().unwrap_or_default();
             return Err(self.config.status_error(&creds, status, prefix, &headers, &xml));
         }
-        let xml = resp.text()?;
-        parse_list_v2_xml(&xml, prefix, &creds.sent())
+        Ok((resp.text()?, creds))
     }
 
     /// Synchronous bucket self-test verifying `ensure_bucket`, `If-None-Match: *` create + 412 fence,
@@ -3369,6 +3400,7 @@ impl BlockingS3Client {
             if_match_cas_ok: false,
             if_match_stale_412_ok: false,
             range_read_ok: false,
+            list_ok: false,
             delete_ok: false,
             put_rtt_ms: 0,
             range_rtt_ms: 0,
@@ -3458,6 +3490,18 @@ impl BlockingS3Client {
             }
         }
 
+        match self.list_prefix(&probe_key) {
+            Ok(found) if found.iter().any(|object| object.key == probe_key) => report.list_ok = true,
+            other => {
+                report.error = Some(match other {
+                    Err(error) => self.config.is_no_bucket(error).to_string(),
+                    Ok(_) => "the list of the bucket doesn't have what was just written".into(),
+                });
+                let _ = self.delete_object(&probe_key);
+                return report;
+            }
+        }
+
         match self.delete_object(&probe_key) {
             Ok(()) => report.delete_ok = true,
             Err(e) => {
@@ -3472,6 +3516,7 @@ impl BlockingS3Client {
             && report.if_match_cas_ok
             && report.if_match_stale_412_ok
             && report.range_read_ok
+            && report.list_ok
             && report.delete_ok;
         report
     }
