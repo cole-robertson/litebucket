@@ -56,7 +56,7 @@ pub struct LtxHeader {
     /// if two servers make the same change to the same version in the same millisecond. The header's checksum covers it. Up to
     /// v0.8.2, everybody writes 0 here, and nobody looks at it.
     ///
-    /// The files of `replicate` have the same mark for as long as they come from the same database file, see [`LtxHeader::is_the_same_upload`].
+    /// The files of `replicate` have the same mark for as long as they come from the same database file, see `LtxHeader::is_the_same_upload`.
     pub mark: u32,
 }
 

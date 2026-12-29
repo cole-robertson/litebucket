@@ -2770,7 +2770,12 @@ impl WalReplicator {
             if parsed_wal.is_none() {
                 self.warn_if_not_wal_mode();
             }
-            return self.upload_full_frame(1, parsed_wal.as_ref(), "bootstrap");
+            return match self.upload_full_frame(1, parsed_wal.as_ref(), "bootstrap") {
+                // Until a commit of ours is confirmed, nobody can tell whose name this is. Somebody else can have begun at the same moment, and the
+                // next pass would take their backup for an older one of its own, and replace it. So a 409 ends it here, like a 412.
+                Err(VfsError::S3(e)) if self.current_txid == 0 && e.is_refused_for_now() => Err(VfsError::Fenced),
+                done => done,
+            };
         }
         if let Some(unusable) = self.begin_anew_after {
             return self.begin_anew(unusable);

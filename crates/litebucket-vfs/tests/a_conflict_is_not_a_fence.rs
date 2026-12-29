@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use common::{Bucket, Op};
 use litebucket_cas::{BlockingObjectStore, S3Error};
-use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, VfsError, WalReplicator, pull_sqlite_file_for_replication, pull_sqlite_file_with_store, push_sqlite_file_with_store};
+use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, VfsError, WalReplicator, WalReplicatorConfig, pull_sqlite_file_for_replication, pull_sqlite_file_with_store, push_sqlite_file_with_store};
 use rusqlite::{Connection, ErrorCode};
 
 /// The next uploads whose name contains `part` get these answers and aren't stored. `meanwhile` happens before the first of them. Returns how many
@@ -95,25 +95,76 @@ fn code(result: rusqlite::Result<()>) -> Option<ErrorCode> {
 
 #[test]
 fn replicate_goes_on_after_a_conflict() {
-    let dir = folder();
-    // In its first upload, which has the whole database, or in a later one.
-    for earlier in 0..2 {
-        let bucket = Bucket::new();
-        let mut server = Server::new(&bucket, &dir, &format!("app-{earlier}"));
-        for _ in 0..earlier {
-            server.rep.sync_once().unwrap();
-        }
-        server.app.execute_batch("INSERT INTO t VALUES (1)").unwrap();
-        answers(&bucket, "/ltx/", &[409, 409], || ());
-        for _ in 0..2 {
-            let e = server.rep.sync_once().unwrap_err();
-            assert!(matches!(e, VfsError::S3(S3Error::Status { status: 409, .. })), "{e}");
-        }
-        server.rep.sync_once().unwrap();
-        server.app.execute_batch("INSERT INTO t VALUES (2)").unwrap();
-        server.rep.sync_once().unwrap();
-        assert_eq!(pulled(&bucket, &dir), [1, 2]);
+    let (dir, bucket) = (folder(), Bucket::new());
+    let mut server = Server::new(&bucket, &dir, "app");
+    server.rep.sync_once().unwrap();
+    server.app.execute_batch("INSERT INTO t VALUES (1)").unwrap();
+    answers(&bucket, "/ltx/", &[409, 409], || ());
+    for _ in 0..2 {
+        let e = server.rep.sync_once().unwrap_err();
+        assert!(matches!(e, VfsError::S3(S3Error::Status { status: 409, .. })), "{e}");
     }
+    server.rep.sync_once().unwrap();
+    server.app.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+    server.rep.sync_once().unwrap();
+    assert_eq!(pulled(&bucket, &dir), [1, 2]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Two servers begin under one name at the same moment, each with a database of its own. Ours hears 409, and theirs lands. If ours tried again, it would
+/// take theirs for an older backup of its own, and replace it without a word.
+#[test]
+fn replicate_ends_at_a_conflict_in_its_first_upload() {
+    let (dir, first) = (folder(), "app/ltx/0000000000000001.ltx");
+    let theirs = {
+        let bucket = Bucket::new();
+        Server::new(&bucket, &dir, "theirs").rep.sync_once().unwrap();
+        bucket.objects.lock()[first].0.clone()
+    };
+    for (how, part) in [("with a WAL", "/ltx/"), ("without a WAL", "/ltx/"), ("in pieces", "/ltx/"), ("in pieces", "/snapshots/")] {
+        let bucket = Bucket::new();
+        let mut server = Server::new(&bucket, &dir, &format!("app {how}{}", part.trim_matches('/')));
+        server.app.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9000) INSERT INTO t SELECT i FROM n").unwrap();
+        if how == "without a WAL" {
+            // Then the first upload is a `push`.
+            server.app.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        }
+        let cfg = WalReplicatorConfig { snapshot_chunk_pages: if how == "in pieces" { 8 } else { 0 }, ..Default::default() };
+        server.rep = WalReplicator::with_config(bucket.clone(), &server.file, "app", None, cfg);
+        let (there, body) = (Arc::downgrade(&bucket), theirs.clone());
+        let given = answers(&bucket, part, &[409], move || drop(there.upgrade().unwrap().put_object(first, body)));
+        assert!(matches!(server.rep.sync_once(), Err(VfsError::Fenced)), "{how}, {part}");
+        assert_eq!(given.load(SeqCst), 1);
+        let commits: Vec<_> = bucket.objects.lock().iter().filter(|(key, _)| key.contains("/ltx/")).map(|(key, (body, _))| (key.clone(), body.clone())).collect();
+        assert!(commits == [(first.to_string(), theirs.clone())], "{how}, {part}: {} commits", commits.len());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Its first commit is confirmed, and the app has written meanwhile. That goes up in the same pass, and there, a 409 is no end any more.
+#[test]
+fn replicate_goes_on_after_a_conflict_right_after_its_first_commit() {
+    let (dir, bucket) = (folder(), Bucket::new());
+    let mut server = Server::new(&bucket, &dir, "app");
+    server.app.execute_batch("INSERT INTO t VALUES (1)").unwrap();
+    let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 1, ..Default::default() };
+    server.rep = WalReplicator::with_config(bucket.clone(), &server.file, "app", None, cfg);
+    let (file, refused) = (server.file.clone(), Arc::new(AtomicUsize::new(0)));
+    let counts = refused.clone();
+    bucket.on_request(move |op, key| match key {
+        "app/ltx/0000000000000001.ltx" if op == Op::Put => {
+            Connection::open(&file).unwrap().execute_batch("INSERT INTO t VALUES (2)").unwrap();
+            Ok(())
+        }
+        "app/ltx/0000000000000002.ltx" if op == Op::Put && counts.fetch_add(1, SeqCst) == 0 => {
+            Err(S3Error::Status { status: 409, key: key.into(), body: "ConditionalRequestConflict".into() })
+        }
+        _ => Ok(()),
+    });
+    let e = server.rep.sync_once().unwrap_err();
+    assert!(matches!(e, VfsError::S3(S3Error::Status { status: 409, .. })), "{e}");
+    server.rep.sync_once().unwrap();
+    assert_eq!((refused.load(SeqCst), pulled(&bucket, &dir)), (2, vec![1, 2]));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

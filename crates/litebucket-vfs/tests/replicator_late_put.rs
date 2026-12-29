@@ -339,6 +339,25 @@ fn the_same_change_from_another_file_is_not_ours_after_a_restart() {
     assert!(matches!(rig.sync(), Err(VfsError::Fenced)));
 }
 
+/// Whatever goes up for one file has the same mark, or a restart takes a late one for somebody else's.
+#[test]
+fn every_kind_of_upload_has_the_mark() {
+    let cfg = WalReplicatorConfig { passive_shadow: true, checkpoint_threshold_pages: 0, ..Default::default() };
+    for (whole, cfg) in [("at once", cfg.clone()), ("in pieces", WalReplicatorConfig { snapshot_chunk_pages: 16, ..cfg })] {
+        let mut rig = Rig::new(cfg);
+        // The WAL is gone, and only what has changed goes up.
+        rig.write(1);
+        rig.app.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        rig.sync().unwrap();
+        assert_eq!((rig.rep.full_sync_count(), rig.rep.delta_reset_sync_count()), (1, 1), "{whole}");
+        let state = rig.bucket.0.lock();
+        let headers: Vec<_> = state.objects.iter().filter(|(key, _)| key.contains("/ltx/")).map(|(_, body)| LtxHeader::decode(body).unwrap()).collect();
+        assert_eq!(headers.iter().map(|h| (h.is_snapshot(), h.is_chunk_commit())).collect::<Vec<_>>()[1..], [(false, false); 2], "{whole}");
+        assert_eq!(headers[0].is_chunk_commit(), whole == "in pieces");
+        assert!(headers[0].mark != 0 && headers.iter().all(|h| h.mark == headers[0].mark), "{whole}: {:?}", headers.iter().map(|h| h.mark).collect::<Vec<_>>());
+    }
+}
+
 /// An outage is long, and the interval is short. Only so many tries are remembered, and the first one arrives after all.
 #[test]
 fn an_upload_is_recognised_after_more_tries_than_anybody_remembers() {
