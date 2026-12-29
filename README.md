@@ -359,13 +359,15 @@ Or build from source: `cargo install litebucket`.
 litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs 30
 
 # Supervise an app process with zero-RPO SIGTERM drain. On a new server, it fetches production.sqlite3 first
-# and starts the app only then
+# and starts the app only then.
+# Behind `migrate &&` or in a start script, write `exec litebucket …`. With systemd, or in an image of php-fpm: "SIGTERM has to reach litebucket" below
 litebucket replicate /data -- ./your-app
 
 # Run an app in Cloud VFS mode with fenced lease handoff (sets DATABASE_URL=litebucket://<prefix>). In a deploy, the new server
 # waits until the old app has ended, then it runs MIGRATE_CMD if there is one, and then the app. After a crash, it waits until the old
 # app's write lease is over, usually 5 s, or up to 20 s if that app is only slow, or a worker next to it goes on writing. The app gets that lease (LITEBUCKET_WRITE_LEASE=1),
 # so don't turn it off with write_lease=0. After SIGTERM, the app has 9 s to end, and so has everything that it has started. Then the rest is killed.
+# For that, SIGTERM has to reach litebucket: see below.
 # A local file next to it needs file: and ?vfs=unix: ATTACH 'file:/data/import.db?vfs=unix' AS x, VACUUM INTO 'file:/data/copy.db?vfs=unix'.
 # With v0.8.1 and older, never leave them out: ATTACH '/data/import.db' opens your production database there, and a DELETE empties it.
 # More: https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md
@@ -428,6 +430,14 @@ litebucket replicate --lock-file storage/litebucket.lock \
 > Otherwise SQLite can play the old `-wal` into the new file. Then the database is damaged, or has rows of both, and `integrity_check` doesn't always find that. It isn't enough to stop only the app: while `replicate` reads the database, the old `-wal` stays there.
 >
 > **To copy a database, stop everything and take its `-wal` along, or let SQLite make the copy (`VACUUM INTO`).** Never copy the `.sqlite3` file alone: the newest rows can be only in the `-wal`, also after everything has stopped.
+
+### SIGTERM has to reach litebucket
+
+At a stop, `litebucket run` and `litebucket replicate` let your app end, and upload what is left. If they don't hear of the stop, they're killed together with your app. With `run`, rows that said OK can be lost then. With `replicate`, the newest ones are only on the server's disk until it starts again. Three things get in the way:
+
+- **A shell in front of it.** Behind `migrate &&` and in a start script, write `exec`: `migrate && exec litebucket run -- ./your-app`. Without it, the shell gets the `SIGTERM` and doesn't pass it on.
+- **systemd.** Put `KillMode=mixed` into the unit. Without it, your app gets `SIGTERM` twice, from systemd and from `litebucket`. If it ends at once at the second one, as Node.js apps with `close-with-grace` do, `run` can lose rows that said OK.
+- **An image that stops with another signal.** The images of `php-fpm` and nginx do that with `SIGQUIT`, `php:apache` with `SIGWINCH`, and `litebucket` hears neither. Put `STOPSIGNAL SIGTERM` into your Dockerfile, or `stop_signal: SIGTERM` into `compose.yaml`. **That has a price:** at `SIGTERM`, `php-fpm`, nginx and Apache cut off the requests that are under way. Without that line, they're cut off as well, only 10 seconds later, when Docker kills everything.
 
 ### Is the database there?
 

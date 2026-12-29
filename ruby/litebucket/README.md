@@ -58,6 +58,8 @@ servers:
 
 That's it — `bundle exec litebucket-replicate` boots with zero Rails overhead (~32 MiB RAM), replicates `/rails/storage/production.sqlite3` + `/rails/storage/tenants/*.sqlite3` every 1s with 5m L1 / 1h L2 rollups, and drains cleanly on `SIGTERM`.
 
+**If you've written `bin/docker-entrypoint` yourself, it has to end with `exec "${@}"`,** as the one that Rails generates. Otherwise the replicator doesn't hear of a stop, and the newest rows are only on the server's disk until it starts again.
+
 **So that somebody hears of it if the backup stands still,** let the replicator open a port. Off by default, and only the address you name is opened:
 
 ```yaml

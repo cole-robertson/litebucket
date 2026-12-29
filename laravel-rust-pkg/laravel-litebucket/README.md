@@ -19,7 +19,7 @@ Choose your database the standard way — **zero mode flags**:
 
 - **Local dev & tests:** `DATABASE_URL=sqlite://storage/dev.sqlite3` — plain local SQLite with production WAL pragmas (never touches S3, even if `AWS_BUCKET` is set for file uploads).
 - **Ephemeral cloud (Laravel Cloud, Fly, Cloud Run, K8s):** set **`DATABASE_URL=litebucket://prod/main`** (optional `?sync=strict`). Fails fast at boot if bucket credentials are missing. On Laravel Cloud, attach an Object Storage bucket (`LARAVEL_CLOUD_DISK_CONFIG` / `FILESYSTEM_*` auto-discovered; use `LITEBUCKET_DISK` to select a non-default bucket) for **0** manual S3 vars; elsewhere set `LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (or `LITEBUCKET_ACCESS_KEY_ID` / `LITEBUCKET_SECRET_ACCESS_KEY` if `AWS_*` is used for other AWS services).
-- **Persistent VPS / Kamal / Fly Volume:** keep `DATABASE_URL=sqlite:///data/production.sqlite3` and run `litebucket replicate /data -- ./your-app` (Litestream precedent).
+- **Persistent VPS / Kamal / Fly Volume:** keep `DATABASE_URL=sqlite:///data/production.sqlite3` and run `litebucket replicate /data -- ./your-app` (Litestream precedent). Behind `migrate &&` or in a start script, write `exec litebucket …`, or the newest rows can be missing in the bucket after a stop. In a systemd unit, set `KillMode=mixed`, or your app gets `SIGTERM` twice. [Why](https://github.com/cole-robertson/litebucket/blob/main/README.md#sigterm-has-to-reach-litebucket)
 
 ## Writable overlays
 

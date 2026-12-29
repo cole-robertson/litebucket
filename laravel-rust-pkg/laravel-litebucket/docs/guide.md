@@ -40,7 +40,7 @@ LiteBucket uses zero custom mode flags and never guesses between persistent disk
 
 - **Local dev & tests (`DATABASE_URL=sqlite://storage/dev.sqlite3`):** plain local SQLite with production WAL pragmas — never touches S3 even if `AWS_BUCKET` is set for file uploads.
 - **Ephemeral cloud VFS (`DATABASE_URL=litebucket://prod/main` or `DB_CONNECTION=litebucket`):** translates `litebucket://<prefix>[?sync=strict&...]` into a `sqlx-sqlite`-compatible VFS URI, registers `"litebucket"` as the process-default VFS, sets the default prefix for `sqlite:*` Artisan commands, and **fails fast at boot** if bucket credentials are missing.
-- **Persistent VPS / Kamal / Fly Volume:** keep `DATABASE_URL=sqlite:///data/production.sqlite3` and run `litebucket replicate /data -- ./your-app` (O(delta) WAL streaming, `flock` handoff, 5m/1h rollups, cold-start empty-DB anti-clobber guard, `SIGTERM` zero-RPO final drain).
+- **Persistent VPS / Kamal / Fly Volume:** keep `DATABASE_URL=sqlite:///data/production.sqlite3` and run `litebucket replicate /data -- ./your-app` (O(delta) WAL streaming, `flock` handoff, 5m/1h rollups, cold-start empty-DB anti-clobber guard, `SIGTERM` zero-RPO final drain). Behind `migrate &&` or in a start script, write `exec litebucket …`, or the newest rows can be missing in the bucket after a stop. In a systemd unit, set `KillMode=mixed`, or your app gets `SIGTERM` twice. [Why](https://github.com/cole-robertson/litebucket/blob/main/README.md#sigterm-has-to-reach-litebucket)
 
 ### `LiteBucketBuilder` Methods
 
