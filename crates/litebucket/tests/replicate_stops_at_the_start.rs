@@ -286,6 +286,39 @@ fn a_second_ctrl_c_ends_the_first_upload_at_once() {
     assert!(!lab.app_started());
 }
 
+/// Another container waits for it. If it began while the app still runs, or an upload, two would write the same database.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_ctrl_c_gives_the_lock_back_only_once_everything_is_gone() {
+    let lab = Lab::new();
+    let lock = lab.dir.join("lock");
+    let app = ["--interval-ms", "100", "--lock-file", lock.to_str().unwrap(), "--", "sh", "-c", "trap '' INT TERM; touch \"$STARTED\"; while :; do sleep 0.05; done"];
+    let mut replicate = lab.starts(&app);
+    let since = Instant::now();
+    while !lab.app_started() {
+        assert!(since.elapsed() < Duration::from_secs(20), "{}", lab.said());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    lab.way.becomes(SILENT);
+    Connection::open(lab.db()).unwrap().execute("INSERT INTO rows VALUES (0)", []).unwrap();
+    lab.way.is_used();
+    let first = gets(&replicate, libc::SIGINT);
+    while !lab.said().contains("Press Ctrl-C again to end it now") {
+        assert!(first.elapsed() < Duration::from_secs(5), "{}", lab.said());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(litebucket_vfs::VolumeLock::try_acquire(&lock).unwrap().is_none(), "nobody has the lock: {}", lab.said());
+    let second = gets(&replicate, libc::SIGINT);
+    while litebucket_vfs::VolumeLock::try_acquire(&lock).unwrap().is_none() {
+        assert!(second.elapsed() < Duration::from_secs(5), "{}", lab.said());
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    // A process that ends closes all its files at once.
+    let still_open = std::fs::read_dir(format!("/proc/{}/fd", replicate.id())).map_or(0, |files| files.count());
+    assert_eq!(ends_within(&mut replicate, 5), Some(130), "{}", lab.said());
+    assert_eq!(still_open, 0, "the lock was free, and `replicate` still ran");
+}
+
 /// It starts no app, and somebody waits for it.
 #[test]
 fn with_once_a_signal_ends_it_at_once() {

@@ -3648,8 +3648,11 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     // From the beginning: process 1 of a container doesn't get a signal that nobody listens for, and would start the app after the stop.
     let signal = wait_for_termination_signal();
     tokio::spawn(async move { came.send_replace(Some((signal.await, Instant::now()))) });
+    // `select!` drops what has lost. This has to stay as it is until the process is gone: with the lock of `--lock-file`, the next one would begin while the app still writes.
+    let replicates = replicate(args, stop, &app);
+    tokio::pin!(replicates);
     tokio::select! {
-        done = replicate(args, stop, &app) => done,
+        done = &mut replicates => done,
         // Nothing is uploaded any more then, and nobody says that everything is fine.
         () = the_second_ctrl_c(&app) => {
             if let Some((pid, others)) = app.get() {
