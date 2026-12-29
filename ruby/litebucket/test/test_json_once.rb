@@ -62,6 +62,15 @@ class JsonOnceTest < Minitest::Test
     assert_equal ROWS, reverted["conflicts"].size
   end
 
+  def test_a_typo_makes_no_database
+    path = File.join(@dir, "typo.db")
+    repo = LiteBucket::LocalRepo.new(path)
+    [-> { repo.checkpoint }, -> { repo.branch("b") }].each do |command|
+      assert_match(/there's no file '.*typo.db'/, assert_raises(StandardError) { command.call }.message)
+    end
+    refute File.exist?(path)
+  end
+
   def test_apply_without_a_copy
     repo = conflicting_repo
     repo.branch("c")

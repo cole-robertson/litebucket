@@ -882,3 +882,27 @@ fn a_row_that_would_take_something_with_it_can_be_decided_by_hand() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A typo, or another folder: `checkpoint` and `branch` made an empty database of that name and said OK. No command does that but `init`.
+#[test]
+fn no_command_makes_a_database_out_of_a_typo() {
+    let dir = std::env::temp_dir().join(format!("it's a typo {}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_litebucket")).args(args).current_dir(&dir).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    };
+    for command in ["checkpoint typo.db", "checkpoint typo.db --merkle", "branch typo.db --to work", "log typo.db", "merge typo.db --from work", "changeset list typo.db", "pr list typo.db", "gc-branches typo.db", "restore typo.db --rev rev-1", "recover typo.db --from-rev rev-1"] {
+        let (ok, said) = run(&command.split(' ').collect::<Vec<_>>());
+        assert!(!ok && said.contains(&format!("there's no file '{}'", dir.join("typo.db").display())), "{command}: {said}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{command} has made something");
+    }
+    // A database that's there needs no `init`, and `init` still makes a new one.
+    Connection::open(dir.join("app.db")).unwrap().execute_batch("CREATE TABLE t (x)").unwrap();
+    for command in ["branch app.db --to work", "checkpoint app.db", "init new.db", "checkpoint new.db"] {
+        let (ok, said) = run(&command.split(' ').collect::<Vec<_>>());
+        assert!(ok, "{command}: {said}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -93,6 +93,13 @@ test('apply without a copy', (t) => {
   assert.deepEqual([applied.applied, applied.rows_updated, applied.new_target_rev_id], [true, ROWS, null]);
 });
 
+test('a typo makes no database', (t) => {
+  const file = tempDb(t);
+  const repo = new LocalBranchRepo(file);
+  for (const command of [() => repo.checkpoint('main'), () => repo.branch('b')]) assert.throws(command, /there's no file '.*app.db'/);
+  assert.equal(fs.existsSync(file), false);
+});
+
 test('close a changeset', (t) => {
   const repo = conflictingRepo(t);
   const { id } = repo.createChangeset('b');

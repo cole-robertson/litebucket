@@ -317,17 +317,6 @@ fn extract_local_db_path(args: &[String], value_flags: &[&str]) -> Option<PathBu
     None
 }
 
-fn open_or_init_local_repo(db_path: &std::path::Path) -> Result<LocalBranchRepo, VfsError> {
-    match LocalBranchRepo::open(db_path) {
-        Ok(r) => Ok(r),
-        Err(VfsError::S3(S3Error::NotFound(_))) => {
-            let (repo, _) = LocalBranchRepo::init(db_path)?;
-            Ok(repo)
-        }
-        Err(e) => Err(e),
-    }
-}
-
 fn parse_merge_options(
     args: &[String],
 ) -> Result<LogicalMergeOptions, Box<dyn std::error::Error + Send + Sync>> {
@@ -362,7 +351,7 @@ fn cmd_checkpoint(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
     let branch = flag_val(args, "--branch").unwrap_or_else(|| "main".into());
     let label = flag_val(args, "--name");
     let use_merkle = args.iter().any(|a| a == "--merkle");
-    let repo = open_or_init_local_repo(&db_path)?;
+    let repo = LocalBranchRepo::open_or_init(&db_path)?;
     if use_merkle {
         let (rev, _merkle, stats) = repo.checkpoint_with_merkle(&branch, label.as_deref())?;
         println!(
@@ -1376,7 +1365,7 @@ async fn cmd_clone(
             None => None,
         };
         let force = args.iter().any(|a| a == "--force");
-        let repo = open_or_init_local_repo(&db_path)?;
+        let repo = LocalBranchRepo::open_or_init(&db_path)?;
         let rep = repo.branch(
             &from_branch,
             &to_branch,

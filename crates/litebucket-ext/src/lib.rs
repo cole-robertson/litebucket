@@ -1910,17 +1910,7 @@ unsafe fn local_op_here(req_json: *const c_char, out_buf: *mut c_char, out_cap: 
             if op.starts_with("overlay_") {
                 return overlay_op(op, path, &req);
             }
-            let open_or_init = || -> Result<litebucket_vfs::LocalBranchRepo, String> {
-                match litebucket_vfs::LocalBranchRepo::open(path) {
-                    Ok(r) => Ok(r),
-                    Err(litebucket_vfs::VfsError::S3(litebucket_cas::S3Error::NotFound(_))) => {
-                        litebucket_vfs::LocalBranchRepo::init(path)
-                            .map(|(r, _)| r)
-                            .map_err(|e| e.to_string())
-                    }
-                    Err(e) => Err(e.to_string()),
-                }
-            };
+            let open_or_init = || litebucket_vfs::LocalBranchRepo::open_or_init(path).map_err(|e| e.to_string());
             match op {
                 "init" => {
                     let (repo, rev) = litebucket_vfs::LocalBranchRepo::init(path)

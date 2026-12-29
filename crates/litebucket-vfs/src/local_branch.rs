@@ -806,6 +806,10 @@ impl LocalBranchRepo {
             catalog_dir,
         };
         if !repo.catalog_db_path().exists() {
+            if file_is_missing(&repo.main_path) {
+                let why = format!("there's no file '{}', so nothing was done. `litebucket init` would make a new, empty database there", repo.main_path.display());
+                return Err(VfsError::S3(S3Error::NotFound(why)));
+            }
             return Err(VfsError::S3(S3Error::NotFound(format!(
                 "local LiteBucket catalog not found for '{}' (run `litebucket init {}` first)",
                 repo.main_path.display(),
@@ -814,6 +818,15 @@ impl LocalBranchRepo {
         }
         repo.sweep_orphan_tmp_files();
         Ok(repo)
+    }
+
+    /// Open the repo of a database, or make it if this is the first command for it. It never makes the database: a typo would become an empty
+    /// one, and a copy of that would look like a copy of the real one.
+    pub fn open_or_init(db_path: impl AsRef<Path>) -> Result<Self, VfsError> {
+        match Self::open(&db_path) {
+            Err(VfsError::S3(S3Error::NotFound(_))) if db_path.as_ref().exists() => Ok(Self::init(db_path)?.0),
+            opened => opened,
+        }
     }
 
     /// Resolve the live filesystem path of a branch (`"main"` or any active branch name).
