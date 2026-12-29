@@ -111,6 +111,8 @@ pub enum MergeGranularity {
     #[default]
     Column,
     /// Treat any concurrent edit to the same primary key as a conflict, even on disjoint columns.
+    /// One in a column that the branch doesn't know, because a migration on the target has added it
+    /// since, isn't one as long as the branch only edits the row: it stays there.
     Row,
 }
 
@@ -2401,6 +2403,157 @@ fn known_columns(old_conn: &Connection, new_conn: &Connection, table: &str, key:
     Ok((same_key && (added || renamed)).then_some(same_names))
 }
 
+/// The target's table isn't what it was in `old`. Has it only got more columns, so that its rows can still be compared with those? If not, why not?
+fn only_got_more_columns(old_conn: &Connection, target_conn: &Connection, table: &str, old: Shape, target: &TableSnapshot) -> Result<Result<(), String>, VfsError> {
+    let (columns, pk_columns, uses_rowid) = old;
+    if uses_rowid || target.uses_rowid {
+        // A row only has its number, and a table that was made anew counts from 1 again.
+        return Ok(Err("It has no primary key, so nobody knows which rows belong together".into()));
+    }
+    if target.pk_columns != pk_columns {
+        return Ok(Err("It has another primary key, so nobody knows which rows belong together".into()));
+    }
+    if known_columns(old_conn, target_conn, table, pk_columns)? == Some(columns.len()) {
+        return Ok(Ok(()));
+    }
+    let only_in = |these: &[String], those: &[String]| these.iter().filter(|c| !those.contains(c)).map(|c| format!("'{c}'")).collect::<Vec<_>>().join(", ");
+    let (gone, new) = (only_in(columns, &target.columns), only_in(&target.columns, columns));
+    Ok(Err(match (gone.is_empty(), new.is_empty()) {
+        (false, false) => format!("{gone} is gone, and {new} is new"),
+        (false, true) => format!("{gone} is gone"),
+        (true, _) => "Its columns are in another order, or one has another definition".into(),
+    }))
+}
+
+/// Columns, primary key, and whether that's only the number of the row.
+type Shape<'a> = (&'a [String], &'a [String], bool);
+
+/// The columns of the target that a change doesn't know, because they came later. What somebody has written there must not go with a row without
+/// a word. A generated column isn't one of them: nobody can write there.
+struct LaterColumns(Vec<(usize, Result<SqlVal, String>)>);
+
+/// Why a row isn't deleted, although nobody has changed what the change knows of it: the later columns in which it has something, and the words for it.
+#[derive(Default)]
+struct WouldGo {
+    columns: Vec<String>,
+    why: String,
+}
+
+impl LaterColumns {
+    fn new(target_conn: &Connection, table: &str, target: &TableSnapshot, known: &[String]) -> Result<Self, VfsError> {
+        let later = own_columns(target_conn, table, known)?;
+        let at = target.columns.iter().enumerate().filter(|(_, c)| later.contains(c));
+        Ok(Self(at.map(|(i, c)| Ok((i, default_of(target_conn, table, c)?))).collect::<Result<_, VfsError>>()?))
+    }
+
+    /// What the row has there besides the defaults. Nobody can tell whether a person has written it or a migration. `NULL` is nothing, whatever the
+    /// default is: `change_column_default` doesn't touch the rows that are there.
+    fn would_go(&self, target: &TableSnapshot, row: &[SqlVal]) -> WouldGo {
+        let mut go = WouldGo::default();
+        for (i, default) in self.0.iter().filter(|(i, default)| row[*i] != SqlVal::Null && default.as_ref() != Ok(&row[*i])) {
+            let (column, has) = (&target.columns[*i], in_words(&row[*i]));
+            go.why.push_str(&match default {
+                Ok(_) => format!(". '{column}' has {has}: somebody has written it, or a migration has"),
+                Err(default) => format!(". '{column}' has {has}: its default is {default}, and that's something else each time, so nobody can tell whether somebody has written it"),
+            });
+            go.columns.push(column.clone());
+        }
+        if !go.columns.is_empty() {
+            go.why.insert_str(0, "this change doesn't know the columns that came later, and what this row has there would be gone with it");
+        }
+        go
+    }
+}
+
+/// A value for a message.
+fn in_words(value: &SqlVal) -> String {
+    match value {
+        SqlVal::Null => "NULL".into(),
+        SqlVal::Integer(i) => i.to_string(),
+        SqlVal::Real(f) => format!("{f:?}"),
+        SqlVal::Text(text) if text.chars().count() > 80 => format!("'{}…'", text.chars().take(80).collect::<String>()),
+        SqlVal::Text(text) => format!("'{text}'"),
+        SqlVal::Blob(bytes) => format!("a BLOB of {} bytes", bytes.len()),
+    }
+}
+
+/// What a row has in this column if nobody has written there. `Err` is the default itself if that's something else each time, or if only the app
+/// can say it, because of a function of its own.
+fn default_of(conn: &Connection, table: &str, column: &str) -> Result<Result<SqlVal, String>, VfsError> {
+    let about = "SELECT type, dflt_value, EXISTS (SELECT 1 FROM pragma_table_list(?1) WHERE strict) FROM pragma_table_info(?1) WHERE name = ?2";
+    let (kind, default, strict): (String, Option<String>, bool) = conn.query_row(about, [table, column], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let Some(default) = default else { return Ok(Ok(SqlVal::Null)) };
+    // A database of its own, so that the value gets the type of the column: `ANY` keeps a '5' only in a strict table. An expression has lost its brackets here, and without them it's an error.
+    let scratch = Connection::open_in_memory()?;
+    // SQLite takes nothing into a generated column that depends on the moment: a `CURRENT_DATE` would look untouched for the rest of the day.
+    // A word without quotes can't stand there either, but as a default it's just a text.
+    let could_be = default.contains('(') || default.to_ascii_uppercase().contains("CURRENT_");
+    if could_be && scratch.execute_batch(&format!("CREATE TABLE g (x, c AS ({default}\n) STORED); INSERT INTO g (x) VALUES (1);")).is_err() {
+        return Ok(Err(default));
+    }
+    let strict = if strict { "STRICT" } else { "" };
+    let found = [default.clone(), format!("({default}\n)")].iter().find_map(|default| {
+        scratch.execute_batch(&format!("DROP TABLE IF EXISTS t; CREATE TABLE t (c {kind} DEFAULT {default}) {strict}; INSERT INTO t DEFAULT VALUES;")).ok()?;
+        scratch.query_row("SELECT c FROM t", [], |r| Ok(SqlVal::from_rusqlite(r.get(0)?))).ok()
+    });
+    Ok(found.ok_or(default))
+}
+
+/// The unique values of the rows that a change adds to a table. A row with a new key is a deleted one and a new one here, and the new one has the
+/// unique values of the old one.
+struct NewRows {
+    any: bool,
+    unique: Vec<(Vec<usize>, BTreeSet<Vec<SqlVal>>)>,
+}
+
+impl NewRows {
+    fn new<'a>(target_conn: &Connection, table: &str, columns: &[String], rows: impl Iterator<Item = &'a Vec<SqlVal>>) -> Result<Self, VfsError> {
+        let mut indexes = target_conn.prepare("SELECT name FROM pragma_index_list(?1) WHERE \"unique\" AND origin <> 'pk'")?;
+        let mut parts = target_conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+        let mut unique = Vec::new();
+        for index in indexes.query_map([table], |r| r.get::<_, String>(0))? {
+            let names = parts.query_map([index?], |r| r.get::<_, Option<String>>(0))?.collect::<Result<Vec<_>, _>>()?;
+            // An index on an expression, or on a later column.
+            if let Some(at) = names.iter().map(|name| columns.iter().position(|c| Some(c) == name.as_ref())).collect::<Option<Vec<_>>>() {
+                unique.push((at, BTreeSet::new()));
+            }
+        }
+        let mut any = false;
+        for row in rows {
+            any = true;
+            for (at, values) in &mut unique {
+                values.insert(at.iter().map(|i| row[*i].clone()).collect());
+            }
+        }
+        Ok(Self { any, unique })
+    }
+
+    /// Does a new row take over a unique value of this one? Then it can neither stay nor go.
+    fn take_over(&self, row: &[SqlVal]) -> bool {
+        self.unique.iter().any(|(at, values)| {
+            let own: Vec<SqlVal> = at.iter().map(|i| row[*i].clone()).collect();
+            !own.contains(&SqlVal::Null) && values.contains(&own)
+        })
+    }
+
+    /// What somebody can do about a row that would go. `row` has the columns that the change knows.
+    fn ways_out(&self, row: &[SqlVal], first: &str, when_created: &str) -> String {
+        if self.take_over(row) {
+            return NO_SIDE.into();
+        }
+        let new_key = if self.any { ". If the change gave this row a new key, its value doesn't move along" } else { "" };
+        [new_key, first, CHOOSE_A_SIDE, when_created, NOT_IN_A_COPY].concat()
+    }
+}
+
+const NEW_BRANCH: &str = ". Make a new branch after the migration, or";
+const CHOOSE_A_SIDE: &str = " choose a side: `--resolve` with this conflict_key, or `--on-conflict` for all such rows. In the packages, that's `conflict_overrides` and `on_conflict` (Node: `conflictOverrides` and `onConflict`)";
+const WHEN_CREATED: &str = ". A changeset has to get it when it's created: `apply` takes none of its own";
+/// The copies are from before the migration, or from after the deletion.
+pub(crate) const NOT_IN_A_COPY: &str = ". LiteBucket's copies may not have what this row has there, so run `checkpoint` before `branch-wins` if somebody could still need it";
+pub(crate) const NO_SIDE: &str = ". Neither side works here: the change adds a row with the same unique value, as it does if it gave this row a new key";
+const ONLY_A_NEW_BRANCH: &str = ". Make a new branch after the migration, and make the change there again";
+
 /// For a table as a whole: nobody knows what its rows had before, and so nothing in it is merged.
 fn not_mergeable(table: &str, detail: String) -> MergeConflict {
     MergeConflict {
@@ -2740,12 +2893,7 @@ pub(crate) fn plan_three_way_merge_inner(
                     if table_snapshots_equal(b, br) {
                         continue;
                     }
-                    // Without a key, a row only has its number, and a table that was made anew counts from 1 again.
-                    let cols_compat = t.pk_columns == b.pk_columns
-                        && !t.uses_rowid
-                        && !b.uses_rowid
-                        && known_columns(base_conn, target_conn, &name, &b.pk_columns)? == Some(b.columns.len());
-                    if !cols_compat {
+                    if only_got_more_columns(base_conn, target_conn, &name, (&b.columns, &b.pk_columns, b.uses_rowid), t)?.is_err() {
                         has_schema_conflict = true;
                         has_unresolved_conflict = true;
                         conflicts.push(MergeConflict {
@@ -2801,12 +2949,7 @@ pub(crate) fn plan_three_way_merge_inner(
                 let not_known = |row: Option<&Vec<SqlVal>>, columns: &[String], open: bool| {
                     let unknown = br.columns.iter().zip(row.into_iter().flatten()).filter(|(c, v)| is_unknown(v) && (columns.is_empty() || columns.contains(c)));
                     let unknown: Vec<&str> = unknown.map(|(c, _)| c.as_str()).collect();
-                    let what_to_do = if open {
-                        ". Make a new branch after the migration, or choose a side: `--resolve` with this conflict_key, or `--on-conflict` for all such rows. \
-                         In the packages, that's `conflict_overrides` and `on_conflict` (Node: `conflictOverrides` and `onConflict`). A changeset has to get it when it's created"
-                    } else {
-                        ""
-                    };
+                    let what_to_do = if open { [NEW_BRANCH, CHOOSE_A_SIDE, WHEN_CREATED].concat() } else { String::new() };
                     (!unknown.is_empty()).then(|| {
                         format!(
                             "both sides ran a migration on table '{name}', so nobody knows what this row had in {} before, and which side has changed it{what_to_do}",
@@ -2827,6 +2970,8 @@ pub(crate) fn plan_three_way_merge_inner(
                     }
                 };
 
+                let later = LaterColumns::new(target_conn, &name, t, &br.columns)?;
+                let mut new_rows = None;
                 let mut all_pks: BTreeSet<&Vec<SqlVal>> = BTreeSet::new();
                 all_pks.extend(b.rows.keys());
                 all_pks.extend(t.rows.keys());
@@ -2846,8 +2991,9 @@ pub(crate) fn plan_three_way_merge_inner(
                     if t_proj.as_ref() == br_row {
                         continue;
                     }
+                    let would_go = t_row.filter(|_| br_row.is_none()).map(|row| later.would_go(t, row)).unwrap_or_default();
                     // Target did not change this row relative to base -> apply branch change cleanly.
-                    if t_proj.as_ref() == b_row {
+                    if t_proj.as_ref() == b_row && would_go.columns.is_empty() {
                         match br_row {
                             Some(br_vals) if b_row.is_none() => {
                                 rows_inserted += 1;
@@ -3049,13 +3195,30 @@ pub(crate) fn plan_three_way_merge_inner(
                             "branch_wins"
                         }
                     };
-                    let detail = not_known(b_row, &[], eff_policy == MergeConflictPolicy::Fail);
+                    let open = eff_policy == MergeConflictPolicy::Fail;
+                    let mut detail = not_known(b_row, &[], open);
+                    let kind = if detail.is_some() { "after_migration" } else { kind };
+                    if !would_go.columns.is_empty() {
+                        let mut say = would_go.why;
+                        if open && let Some(known) = &t_proj {
+                            if new_rows.is_none() {
+                                let added = br.rows.iter().filter(|(pk, _)| !b.rows.contains_key(*pk)).map(|(_, row)| row);
+                                new_rows = Some(NewRows::new(target_conn, &name, &br.columns, added)?);
+                            }
+                            let ways = new_rows.as_ref().map(|new| new.ways_out(known, NEW_BRANCH, WHEN_CREATED)).unwrap_or_default();
+                            say.push_str(&ways);
+                            if ways == NO_SIDE {
+                                say.push_str(ONLY_A_NEW_BRANCH);
+                            }
+                        }
+                        detail = Some(say);
+                    }
                     conflicts.push(MergeConflict {
                         table: name.clone(),
-                        kind: if detail.is_some() { "after_migration" } else { kind }.into(),
+                        kind: kind.into(),
                         pk: Some(pk_map),
                         conflict_key: Some(ckey),
-                        conflicting_columns: Vec::new(),
+                        conflicting_columns: would_go.columns,
                         base_row: before.rows.get(pk).map(|v| row_to_json_map(&before.columns, v)),
                         target_row: t_row.map(|v| row_to_json_map(&t.columns, v)),
                         branch_row: br_row.map(|v| row_to_json_map(&br.columns, v)),
@@ -3471,7 +3634,7 @@ fn keep_own_values(conn: &Connection, ops: &[MergeRowOp]) -> Result<(), VfsError
         let Some(defaults) = defaults else { return Ok(None) };
         for ((_, pk), before) in gone().zip(&before) {
             if let Some(before) = before
-                && let Some(i) = (0..own.len()).find(|i| before[*i] != defaults[*i])
+                && let Some(i) = (0..own.len()).find(|i| before[*i] != SqlVal::Null && before[*i] != defaults[*i])
                 // The key can belong to the new row now, if capitals make no difference.
                 && own_values(pk)?.is_none_or(|now| now == defaults)
             {
@@ -4688,6 +4851,16 @@ pub fn plan_changeset_against_target(
     cs: &LogicalChangeset,
     opts: &LogicalMergeOptions,
 ) -> Result<LogicalMergePlan, VfsError> {
+    plan_changeset_since(target_conn, None, cs, opts)
+}
+
+/// The same. `old` is a database with the tables as `cs` knows them. With that, the target may have got more columns since.
+pub(crate) fn plan_changeset_since(
+    target_conn: &Connection,
+    old: Option<&Connection>,
+    cs: &LogicalChangeset,
+    opts: &LogicalMergeOptions,
+) -> Result<LogicalMergePlan, VfsError> {
     if !cs.verify_digest() {
         return Err(VfsError::S3(S3Error::PreconditionFailed(
             "changeset digest verification failed".into(),
@@ -4716,7 +4889,7 @@ pub fn plan_changeset_against_target(
 
     let tables_to_create = cs.tables_to_create.clone();
     let indexes_to_create = cs.indexes_to_create.clone();
-    let tables_to_drop = cs.tables_to_drop.clone();
+    let mut tables_to_drop = cs.tables_to_drop.clone();
 
     for (tname, ddl) in &tables_to_create {
         if let Some(existing) = target_snaps.get(tname)
@@ -4740,16 +4913,31 @@ pub fn plan_changeset_against_target(
     }
 
     for tc in &cs.table_changes {
-        let t_snap = target_snaps.get(&tc.table);
-        if let Some(t) = t_snap
-            && (tc.columns != t.columns
+        let there = target_snaps.get(&tc.table);
+        let (mut t_snap, mut later, known) = (there, LaterColumns(Vec::new()), &tc.columns);
+        let known_part;
+        if let Some(t) = there
+            && (known != &t.columns
                 || tc.pk_columns != t.pk_columns
                 || tc.uses_rowid != t.uses_rowid)
         {
-            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-                "target column or primary key mismatch for table {:?}",
-                tc.table
-            ))));
+            let Some(old) = old else {
+                return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                    "target column or primary key mismatch for table {:?}",
+                    tc.table
+                ))));
+            };
+            if let Err(why) = only_got_more_columns(old, target_conn, &tc.table, (known, &tc.pk_columns, tc.uses_rowid), t)? {
+                has_schema_conflict = true;
+                has_unresolved_conflict = true;
+                conflicts.push(not_mergeable(&tc.table, format!("the table '{}' has changed since: {why}. So its rows can't be taken back", tc.table)));
+                continue;
+            }
+            later = LaterColumns::new(target_conn, &tc.table, t, known)?;
+            // The columns that the change knows are the first ones.
+            let rows = t.rows.iter().map(|(pk, row)| (pk.clone(), row[..known.len()].to_vec())).collect();
+            known_part = TableSnapshot { ddl: t.ddl.clone(), columns: known.clone(), pk_columns: t.pk_columns.clone(), uses_rowid: t.uses_rowid, rows };
+            t_snap = Some(&known_part);
         }
         let extract_row = |m: &serde_json::Map<String, serde_json::Value>| -> Result<(Vec<SqlVal>, Vec<SqlVal>), VfsError> {
             let mut vals = Vec::with_capacity(tc.columns.len());
@@ -4968,12 +5156,15 @@ pub fn plan_changeset_against_target(
         }
 
         // 3. Deletes
+        let mut new_rows = None;
         for del in &tc.deletes {
             let (pk_vals, before_vals) = extract_row(del)?;
             let existing = t_snap.and_then(|s| s.rows.get(&pk_vals));
+            let whole = there.and_then(|t| Some((t, t.rows.get(&pk_vals)?)));
+            let would_go = whole.map(|(t, row)| later.would_go(t, row)).unwrap_or_default();
             match existing {
                 None => {} // Already deleted -> convergent no-op.
-                Some(t_vals) if t_vals == &before_vals => {
+                Some(t_vals) if t_vals == &before_vals && would_go.columns.is_empty() => {
                     rows_deleted += 1;
                     ops.push(MergeRowOp::Delete {
                         table: tc.table.clone(),
@@ -5004,22 +5195,56 @@ pub fn plan_changeset_against_target(
                             "branch_wins"
                         }
                     };
+                    let mut detail = None;
+                    if !would_go.columns.is_empty() {
+                        let mut say = would_go.why;
+                        if pol == MergeConflictPolicy::Fail {
+                            if new_rows.is_none() {
+                                let added = tc.inserts.iter().map(|ins| Ok(extract_row(ins)?.1)).collect::<Result<Vec<_>, VfsError>>()?;
+                                new_rows = Some(NewRows::new(target_conn, &tc.table, &tc.columns, added.iter())?);
+                            }
+                            say.push_str(&new_rows.as_ref().map(|new| new.ways_out(t_vals, ". To delete it all the same,", "")).unwrap_or_default());
+                        }
+                        detail = Some(say);
+                    }
                     conflicts.push(MergeConflict {
                         table: tc.table.clone(),
                         kind: "update_delete".into(),
                         pk: Some(pk_map),
                         conflict_key: Some(ckey),
-                        conflicting_columns: Vec::new(),
+                        conflicting_columns: would_go.columns,
                         base_row: Some(del.clone()),
-                        target_row: Some(row_to_json_map(&tc.columns, t_vals)),
+                        target_row: whole.map(|(t, row)| row_to_json_map(&t.columns, row)),
                         branch_row: None,
-                        detail: None,
+                        detail,
                         resolution: resolution.into(),
                     });
                 }
             }
         }
     }
+
+    // A table that the change has made goes with everything in it. So this plan has to delete each row in it itself.
+    for table in tables_to_drop.iter().filter(|t| old.is_some() && target_snaps.contains_key(*t)) {
+        let all: i64 = target_conn.query_row(&format!("SELECT count(*) FROM {}", quote_sql_ident(table)), [], |r| r.get(0))?;
+        let goes = ops.iter().filter(|op| matches!(op, MergeRowOp::Delete { table: t, .. } if t == table)).count() as i64;
+        // The others have a conflict of their own already, or the whole table has one.
+        if conflicts.iter().any(|c| &c.table == table && c.pk.is_none()) {
+            continue;
+        }
+        let with = |resolution: &str| conflicts.iter().filter(|c| &c.table == table && c.pk.is_some() && c.resolution == resolution).count() as i64;
+        let (stay, more) = (with("target_wins"), (all - goes - with("unresolved") - with("target_wins")).max(0));
+        let why = match (stay, more) {
+            (0, 0) => continue,
+            (0, _) => format!("it has {more} more row(s) now than the change knows. They would be gone with the table. Nothing was changed. If they may go, delete them and run this again"),
+            (_, 0) => format!("{stay} row(s) in it stay with target-wins, so the table can't go. Nothing was changed. If they may go, choose branch-wins for them"),
+            _ => format!("{stay} row(s) in it stay with target-wins, and it has {more} more than the change knows. So the table can't go. Nothing was changed"),
+        };
+        has_schema_conflict = true;
+        has_unresolved_conflict = true;
+        conflicts.push(not_mergeable(table, format!("the change has made the table '{table}', and {why}")));
+    }
+    tables_to_drop.retain(|table| !conflicts.iter().any(|c| &c.table == table && c.pk.is_none()));
 
     Ok(LogicalMergePlan {
         tables_to_create,

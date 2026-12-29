@@ -110,6 +110,7 @@ jobs:
           --test killed_mid_commit
           --test killed_shred
           --test late_flush
+          --test later_columns
           --test lease_keeps_commits
           --test lease_handover
           --test linked_database

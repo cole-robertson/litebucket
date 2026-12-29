@@ -442,6 +442,25 @@ fn a_merge_keeps_the_higher_number_of_autoincrement() {
     }
 }
 
+/// A migration has added a column to main, and somebody has written there. The branch doesn't know it, so it can't delete that row without a word.
+#[test]
+fn a_merge_never_deletes_what_somebody_has_written_into_a_later_column() {
+    for (person, policy, gone) in [("", "fail", true), ("UPDATE posts SET tier = 'silver' WHERE id = 2", "fail", false), ("UPDATE posts SET tier = 'silver' WHERE id = 2", "branch-wins", true)] {
+        let w = World::new(8);
+        w.sql(MAIN, "CREATE TABLE posts (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO posts VALUES (1, 'a'), (2, 'b');");
+        w.branch(MAIN, BRANCH, None);
+        w.sql(BRANCH, "DELETE FROM posts WHERE id = 2");
+        w.sql(MAIN, "ALTER TABLE posts ADD COLUMN tier TEXT DEFAULT 'gold'");
+        w.sql(MAIN, person);
+        let opts = LogicalMergeOptions { policy: litebucket_vfs::MergeConflictPolicy::parse(policy).unwrap(), ..Default::default() };
+        let merged = merge_branch_with_store_opts(w.store(), BRANCH, MAIN, None, None, &opts, None, None).unwrap();
+        assert_eq!((merged.applied, merged.conflicts.iter().map(|c| c.conflicting_columns.join(",")).collect::<Vec<_>>()), (gone, vec!["tier".to_string(); usize::from(!person.is_empty())]), "{person}, {policy}: {merged:?}");
+        let db = w.open(MAIN, 32);
+        let there: String = db.conn().query_row("SELECT group_concat(id || tier) FROM posts", [], |r| r.get(0)).unwrap();
+        assert_eq!(there, if gone { "1gold" } else { "1gold,2silver" }, "{person}, {policy}");
+    }
+}
+
 /// The branch replaces main, and then the numbers are raised in a commit of their own. If that one fails, the
 /// merge is done all the same, and a line on stderr names the numbers.
 #[test]

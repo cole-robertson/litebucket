@@ -52,6 +52,10 @@ class JsonOnceTest < Minitest::Test
     update(repo, "main", "unwanted")
     new = repo.checkpoint(label: "new")
     update(repo, "main", "even later")
+    look = ->(**options) { repo.revert_revisions(from_rev_id: old["rev_id"], to_rev_id: new["rev_id"], dry_run: true, **options)["conflicts"] }
+    key = look.call.first["conflict_key"]
+    decided = look.call(conflict_overrides: { key => "theirs" }).reject { |c| c["resolution"] == "unresolved" }
+    assert_equal [key], decided.map { |c| c["conflict_key"] }
     reverted = runs_once(repo, "revert") do
       repo.revert_revisions(from_rev_id: old["rev_id"], to_rev_id: new["rev_id"], on_conflict: "theirs")
     end

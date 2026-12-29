@@ -457,29 +457,55 @@ fn cmd_pr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync
             let repo = LocalBranchRepo::open(&db_path)?;
             let rep = repo.merge_pr(&id, &opts, shred_after)?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
-            say_how_to_decide(&rep.conflicts, false);
+            say_how_to_decide(&rep.conflicts, "merge", Some(repo.main_path()));
             Ok(if rep.mode == "conflict" { 2 } else { 0 })
         }
         other => Err(format!("unknown `litebucket pr` subcommand '{other}' (expected create, list, or merge)").into()),
     }
 }
 
-/// After a migration on both sides, a merge can name rows that somebody has to decide about. The answer is JSON, and nobody can copy a key
+/// After a migration, a merge can name rows that somebody has to decide about. The answer is JSON, and nobody can copy a key
 /// with quotes out of that. So here is what to type, for the first row.
-fn say_how_to_decide(conflicts: &[litebucket_vfs::MergeConflict], in_a_changeset: bool) {
-    let mut open = conflicts.iter().filter(|c| c.kind == "after_migration" && c.resolution == "unresolved");
-    let Some(key) = open.next().and_then(|c| c.conflict_key.as_ref()) else { return };
-    let more = match open.count() {
-        0 => String::new(),
-        n => format!(" and {n} more"),
+fn say_how_to_decide(conflicts: &[litebucket_vfs::MergeConflict], what: &str, local_db: Option<&std::path::Path>) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    // A table that `revert` can't take back.
+    for why in conflicts.iter().filter(|c| what == "revert" && c.kind == "schema_conflict").filter_map(|c| c.detail.as_deref()) {
+        litebucket_vfs::vfs::say_on_stderr(why, until);
+    }
+    let would_go = |c: &litebucket_vfs::MergeConflict| c.kind.ends_with("update_delete") && !c.conflicting_columns.is_empty();
+    let no_side = |c: &litebucket_vfs::MergeConflict| would_go(c) && c.detail.as_ref().is_some_and(|d| d.contains("Neither side works here"));
+    let open = || conflicts.iter().filter(|c| (c.kind == "after_migration" || would_go(c)) && c.resolution == "unresolved");
+    let Some(first) = open().find(|c| no_side(c)).or_else(|| open().next()) else { return };
+    let Some(key) = first.conflict_key.as_ref() else { return };
+    let more = match open().count() {
+        1 => String::new(),
+        n => format!(" and {} more", n - 1),
     };
-    let again = if in_a_changeset { "create the changeset again with a side" } else { "run this again with a side" };
-    let line = format!(
-        "nobody knows which side has changed {key}{more}, because both sides ran a migration. Make a new branch after the migration, or {again}, \
-         branch-wins or target-wins. For this row: --resolve {} For all: --on-conflict branch-wins",
-        litebucket_vfs::in_quotes(&format!("{key}=branch-wins"))
-    );
-    litebucket_vfs::vfs::say_on_stderr(&line, std::time::Instant::now() + std::time::Duration::from_secs(1));
+    let why = if would_go(first) {
+        format!(
+            "{key}{more} would be deleted, and with it what it has in the column '{}'. That column came later, so this change doesn't know it",
+            first.conflicting_columns.join("', '")
+        )
+    } else {
+        format!("nobody knows which side has changed {key}{more}, because both sides ran a migration")
+    };
+    let line = if no_side(first) {
+        let instead = if what == "revert" { "The answer shows the command for the old values, so that you can write them back yourself" } else { "Make a new branch after the migration, and make the change there again" };
+        format!("{why}. Neither side works here, because the change adds a row with the same unique value. {instead}")
+    } else {
+        let again = if what == "changeset" { "create the changeset again with a side (`apply` takes none)" } else { "run this again with a side" };
+        let new_branch = if what == "revert" { "To delete it all the same," } else { "Make a new branch after the migration, or" };
+        format!(
+            "{why}. {new_branch} {again}, branch-wins or target-wins. For this row: --resolve {} For all: --on-conflict branch-wins",
+            litebucket_vfs::in_quotes(&format!("{key}=branch-wins"))
+        )
+    };
+    litebucket_vfs::vfs::say_on_stderr(&line, until);
+    // With the whole path: in another folder, `checkpoint` would make a new database of that name, and a copy of nothing.
+    if let Some(db) = local_db.filter(|_| would_go(first) && !no_side(first)) {
+        let line = format!("The copies that LiteBucket has made may not have what's there now. This makes one, before you choose branch-wins: litebucket checkpoint {}", litebucket_vfs::in_quotes(&db.display().to_string()));
+        litebucket_vfs::vfs::say_on_stderr(&line, until);
+    }
 }
 
 fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
@@ -584,7 +610,7 @@ fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             let repo = LocalBranchRepo::open(&db_path)?;
             let rep = repo.validate_changeset(&id, &opts)?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
-            say_how_to_decide(&rep.conflicts, true);
+            say_how_to_decide(&rep.conflicts, "changeset", Some(repo.main_path()));
             Ok(if rep.valid { 0 } else { 2 })
         }
         "invert" => {
@@ -620,7 +646,7 @@ fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                 repo.apply_changeset(&id, &opts)?
             };
             println!("{}", serde_json::to_string_pretty(&rep)?);
-            say_how_to_decide(&rep.conflicts, true);
+            say_how_to_decide(&rep.conflicts, "changeset", Some(repo.main_path()));
             Ok(if rep.mode == "conflict" { 2 } else { 0 })
         }
         "close" => {
@@ -714,6 +740,7 @@ fn cmd_revert(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + 
     let repo = LocalBranchRepo::open(&db_path)?;
     let rep = repo.revert_revisions(&from_rev_id, &to_rev_id, &target, &opts)?;
     println!("{}", serde_json::to_string_pretty(&rep)?);
+    say_how_to_decide(&rep.conflicts, "revert", Some(repo.main_path()));
     Ok(if rep.mode == "conflict" { 2 } else { 0 })
 }
 
@@ -2569,7 +2596,7 @@ async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
         let repo = LocalBranchRepo::open(&db_path)?;
         let report = repo.merge(&from, &to, base_rev.as_deref(), &merge_opts)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
-        say_how_to_decide(&report.conflicts, false);
+        say_how_to_decide(&report.conflicts, "merge", Some(repo.main_path()));
         return Ok(if report.mode == "conflict" { 2 } else { 0 });
     }
     let s3_cfg = S3Config::from_env()?;
@@ -2605,7 +2632,7 @@ async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
     })
     .await??;
     println!("{}", serde_json::to_string_pretty(&report)?);
-    say_how_to_decide(&report.conflicts, false);
+    say_how_to_decide(&report.conflicts, "merge", None);
     if report.mode == "conflict" {
         Ok(2)
     } else {

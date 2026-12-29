@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use litebucket_vfs::rusqlite::Connection;
 use litebucket_vfs::rusqlite::types::Value;
-use litebucket_vfs::{LocalBranchRepo, LogicalMergeOptions};
+use litebucket_vfs::{ChangesetApplyMode, LocalBranchRepo, LogicalMergeOptions, MergeConflictPolicy};
 
 struct Dir(PathBuf);
 
@@ -154,7 +154,13 @@ fn a_column_that_only_the_target_has_keeps_its_values() {
     }
 }
 
+/// Somebody has decided that the rows go which have something in a column that the branch doesn't know.
+fn branch_wins() -> LogicalMergeOptions {
+    LogicalMergeOptions { policy: MergeConflictPolicy::BranchWins, ..Default::default() }
+}
+
 /// A row that has got another key is one that goes and a new one, and the target's own value would be gone. A row that only moves up is still itself.
+/// If a row that goes has a value of its own, nothing changes until somebody has decided that. A new key is refused even then.
 #[test]
 fn a_new_key_never_loses_what_only_the_target_knows() {
     const USERS: &str = "CREATE TABLE t (id TEXT PRIMARY KEY, email TEXT UNIQUE, position INTEGER UNIQUE); INSERT INTO t VALUES ('f', 'f@x', 1), ('m', 'm@x', 2), ('q', 'q@x', 3);";
@@ -176,8 +182,19 @@ fn a_new_key_never_loses_what_only_the_target_knows() {
         for way in ["merge", "changeset"] {
             let (_dir, db, repo, work) = app(base, on_branch, &on_target);
             let before = rows(&db, "t");
-            let opts = LogicalMergeOptions::default();
-            let merged = if way == "merge" { repo.merge("work", "main", None, &opts) } else { repo.apply_changeset(&repo.create_changeset("work", "main", None).unwrap().id, &opts) };
+            let merge = |opts: &LogicalMergeOptions| {
+                if way == "merge" {
+                    return repo.merge("work", "main", None, opts);
+                }
+                let made = repo.create_changeset_with_binding("work", "main", None, ChangesetApplyMode::Reconcile, opts, None).unwrap();
+                repo.apply_changeset(&made.id, opts)
+            };
+            if on_target == OWN {
+                let undecided = merge(&LogicalMergeOptions::default()).unwrap();
+                assert_eq!((undecided.mode.as_str(), rows(&db, "t")), ("conflict", before.clone()), "{way}, {what}: {undecided:?}");
+                assert!(undecided.conflicts.iter().all(|c| c.conflicting_columns == ["note"]), "{way}, {what}: {undecided:?}");
+            }
+            let merged = merge(&if on_target == OWN { branch_wins() } else { LogicalMergeOptions::default() });
             if lost {
                 let error = merged.unwrap_err().to_string();
                 assert!(error.contains(r#"t:{"id":"m"} is deleted, and a new row takes over a unique value of it"#) && error.contains("in the column 'note'"), "{way}, {what}: {error}");
@@ -204,7 +221,8 @@ fn many_new_rows_and_many_that_go() {
     let on_branch = format!("DELETE FROM t WHERE id >= 'g' AND id < 'h'; UPDATE t SET position = position + 200000; {}", numbers(0).replace("'k'", "'n'"));
     let (_dir, db, repo, _) = app(&base, &on_branch, "ALTER TABLE t ADD COLUMN note TEXT; UPDATE t SET note = 'own ' || id");
     let began = std::time::Instant::now();
-    assert!(repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap().applied);
+    assert_eq!(repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap().conflicts.len(), 20000);
+    assert!(repo.merge("work", "main", None, &branch_wins()).unwrap().applied);
     println!("20000 rows, trigger false: many new ones after {:?}", began.elapsed());
     assert!(began.elapsed() < std::time::Duration::from_secs(60), "{:?}", began.elapsed());
     let there = Connection::open(&db).unwrap().query_row("SELECT count(*), sum(note = 'own ' || id), sum(id >= 'n') FROM t", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
@@ -403,14 +421,19 @@ fn a_merge_finds_the_way_if_there_is_one() {
         let mut pairs = gone.flat_map(|(id, row)| both.iter().filter(|(new, _)| !target.contains_key(new)).map(move |(new, other)| [(*id, row.clone()), (*new, other.clone())]));
         let new_key = own && pairs.any(|pair| !fits(&BTreeMap::from(pair)));
         let what = format!("seed {seed}, {table}: branch {branch:?}, target {target:?}");
-        let merged = repo.merge("work", "main", None, &LogicalMergeOptions::default());
+        let goes = own && target.keys().any(|id| !both.contains_key(id));
+        if goes {
+            let undecided = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
+            assert_eq!((undecided.mode.as_str(), rows(&db, "t")), ("conflict", before.clone()), "{what}: {undecided:?}");
+        }
+        let merged = repo.merge("work", "main", None, &if goes { branch_wins() } else { LogicalMergeOptions::default() });
         if new_key {
             new_keys += 1;
             assert!(merged.is_err_and(|e| e.to_string().contains("in the column 'own'")), "{what}");
             assert_eq!(rows(&db, "t"), before, "{what}");
         } else if fits(&both) {
             merges += 1;
-            assert!(merged.as_ref().is_ok_and(|m| m.applied && m.conflicts.is_empty()), "{what}: {merged:?}");
+            assert!(merged.as_ref().is_ok_and(|m| m.applied && m.conflicts.is_empty() != goes), "{what}: {merged:?}");
             let expected = dir.0.join("expected.sqlite3");
             exec(&expected, &make(&both));
             let sorted = |path: &Path| {

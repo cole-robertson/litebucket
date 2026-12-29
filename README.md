@@ -290,10 +290,21 @@ Run the migration on both sides, then merge. The easiest way is to merge first a
 | Where the migration ran | What `merge` does |
 |---|---|
 | On both sides, with the same statements | After `ADD COLUMN` or one `RENAME COLUMN` it merges, see below. After anything else it refuses a table whose rows differ |
-| Only on the target | After `ADD COLUMN` it merges. After any other change to a table it refuses if the branch changed rows in it |
+| Only on the target | After `ADD COLUMN` it merges, see below. After any other change to a table it refuses if the branch changed rows in it |
 | Only on the branch, or different on the two sides | It refuses: `incompatible DDL change on table 'orders'`. Run the same migration on the target and merge again |
 
 **After `ADD COLUMN` or one `RENAME COLUMN` on both sides:** the statements of a migration aren't stored. For the columns before the first new or renamed one, LiteBucket knows what a row had before, and merges as always. From there on it doesn't. If the two sides have different values there, or one side has deleted the row, nobody knows which side has changed it. That's a conflict of the kind `after_migration`, and the answer names the row and the columns. Decide with `--on-conflict branch-wins` or `target-wins` for all of them, or with `--resolve '<conflict_key>=branch-wins'` for one.
+
+**After `ADD COLUMN` only on the target,** the branch doesn't know the new column. The same goes for `changeset apply`, `pr merge` and `revert`:
+- A row that the branch only edits keeps what it has there. A row that comes back with `revert` gets the default.
+- **A row that the branch deletes stays if it has something else than the default there,** because somebody has written it, or the migration has. That's a conflict, and the answer names the row, the column and the value. Make a new branch after the migration and delete the row there: then the change knows the column. Or decide it with `--on-conflict` or `--resolve`. A changeset has to get that when it's created: `apply` takes none of its own.
+- **`branch-wins` deletes that value for good.** LiteBucket's copies are from before the migration, or from after the deletion. If somebody could still need the value, run `litebucket checkpoint <app.sqlite3>` first.
+- `NULL` counts as nothing. If somebody sets the new column to `NULL` on purpose, nobody is asked when the row is deleted.
+- Whatever is the same as the column's default counts as untouched, also if somebody has written it, or if the default was another one when the row came.
+- If the default is the time of writing, like `CURRENT_DATE`, nobody can tell whether somebody has written it. Each of these rows is a conflict.
+- A row that gets a new key on the branch is a deleted one and a new one here. What somebody has written into the new column doesn't move along, so that's a conflict, too. If the table has another unique column, neither side works then: make a new branch after the migration.
+- `revert` also refuses if a column is gone or has a new name. It says which one, and which command shows the old values.
+- `revert` takes back a new table only if it deletes every row in it itself. If your app has added more since, or a row stays with `target-wins`, it says how many, and nothing changes.
 
 **When the whole table is refused:** nobody knows then which rows or columns belong together. The merge changes nothing, and the answer names the table with a `schema_conflict`. `--on-conflict` doesn't help, so make a new branch after the migration, and make the change there again. That's so if the rows of the two sides differ and
 - a column was dropped, more than one has a new name, or the last one or the key has another definition,
@@ -302,7 +313,7 @@ Run the migration on both sides, then merge. The easiest way is to merge first a
 
 **The price of a new name:** after `RENAME COLUMN`, a merge is refused as soon as one side has changed a row in the renamed column or in one behind it, even if the other side hasn't touched that row.
 
-**With `--granularity row`,** every row that both sides have changed is a conflict. After a migration on both sides there's one exception: if both have written the same value into a column, that doesn't count as a change, because it can come from the migration. The merge keeps both sides' other changes then.
+**With `--granularity row`,** every row that both sides have changed is a conflict. After a migration on both sides there's one exception: if both have written the same value into a column, that doesn't count as a change, because it can come from the migration. The merge keeps both sides' other changes then. And what somebody has written into a column that only the target has is no conflict as long as the branch only edits the row: it stays there.
 
 **What nobody can see:** the table looks as if nothing had happened, or only something harmless, and LiteBucket merges by the old values:
 - columns at the end were dropped and added again with the same name, type, `NOT NULL` and default, also if their `COLLATE`, `CHECK` or `REFERENCES` is another one now,
@@ -310,8 +321,6 @@ Run the migration on both sides, then merge. The easiest way is to merge first a
 - a table was dropped, and another one with exactly the same definition got its name.
 
 After such a migration, make a new branch before you change anything.
-
-**Only on the target:** if a row was changed there just in the new column, and the branch deleted that row, it's deleted without a conflict. The same goes for a row that got another key on the branch, if the table has no other unique column: nothing says then that the new row is the old one.
 
 ## Standalone CLI (`litebucket`)
 

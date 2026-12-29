@@ -810,3 +810,75 @@ fn close_says_how_to_see_whether_it_went_live() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A migration has added a column, somebody has written there, and then a change wants to delete the row. It stays, and what the program says about it
+/// works as it is, typed in a new shell and in another folder.
+#[test]
+fn a_row_that_would_take_something_with_it_can_be_decided_by_hand() {
+    for way in ["merge", "changeset", "revert", "revert after a rename"] {
+        let dir = std::env::temp_dir().join(format!("it's later {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.sqlite3");
+        let (db_s, reverts) = (db.to_str().unwrap(), way.starts_with("revert"));
+        let exec = |path: &str, sql: &str| Connection::open(path).unwrap().execute_batch(sql).unwrap();
+        exec(db_s, "CREATE TABLE items (id INTEGER PRIMARY KEY, stock INTEGER); INSERT INTO items VALUES (1, 10), (2, 20);");
+        let typed = |line: &str| {
+            let programs = std::path::Path::new(env!("CARGO_BIN_EXE_litebucket")).parent().unwrap();
+            let out = Command::new("sh").args(["-c", line]).current_dir("/").env_clear().env("PATH", format!("{}:/usr/bin:/bin", programs.display())).output().unwrap();
+            (out.status.code().unwrap(), serde_json::from_slice::<Value>(&out.stdout).unwrap_or_default(), String::from_utf8(out.stderr).unwrap())
+        };
+        let quoted = litebucket_vfs::in_quotes(db_s);
+        assert_eq!(typed(&format!("litebucket init {quoted}")).0, 0);
+        let work = typed(&format!("litebucket branch {quoted} --to work")).1["path"].as_str().unwrap().to_string();
+        exec(&work, if reverts { "INSERT INTO items VALUES (3, 30)" } else { "DELETE FROM items WHERE id = 2" });
+        let create = format!("litebucket changeset create {quoted} --from work --granularity row");
+        let made = typed(&create).1;
+        // From the folder of the database, with its name alone. What it says is typed in another folder.
+        let here = format!("cd {} && litebucket", litebucket_vfs::in_quotes(dir.to_str().unwrap()));
+        let apply = |made: &Value| format!("{here} changeset apply app.sqlite3 --id {} --bound", made["id"].as_str().unwrap());
+        let mut run = if way == "merge" { format!("{here} merge app.sqlite3 --from work") } else { apply(&made) };
+        if reverts {
+            assert_eq!(typed(&run).0, 0);
+            run = format!("{here} revert app.sqlite3 --from-rev {} --to-rev {}", made["base_rev_id"].as_str().unwrap(), made["source_rev_id"].as_str().unwrap());
+        }
+        let count = || Connection::open(&db).unwrap().query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0)).unwrap();
+        let before = count();
+
+        if way == "revert after a rename" {
+            exec(db_s, "ALTER TABLE items RENAME COLUMN stock TO amount");
+            let (code, report, said) = typed(&run);
+            let detail = report["conflicts"][0]["detail"].as_str().unwrap();
+            assert!(said.contains(detail), "{said}");
+            assert!(code == 2 && detail.contains("'stock' is gone, and 'amount' is new"), "{detail}");
+            let (code, diff, said) = typed(detail.split("write it back yourself: ").nth(1).unwrap());
+            assert!(code == 0 && diff.to_string().contains("30"), "{detail}: {diff} {said}");
+        } else {
+            exec(db_s, "ALTER TABLE items ADD COLUMN tier TEXT DEFAULT 'gold'; UPDATE items SET tier = 'silver'");
+            let (code, report, said) = typed(&run);
+            assert_eq!((code, report["mode"].as_str(), count()), (2, Some("conflict"), before), "{way}: {said}");
+            assert!(said.contains("in the column 'tier'") && said.contains("this change doesn't know it"), "{said}");
+            assert_eq!(said.contains("Make a new branch after the migration"), !reverts, "{said}");
+            let advice = said.split("For this row: ").nth(1).unwrap().split(" For all: ").next().unwrap();
+            let copy = typed(said.split("before you choose branch-wins: ").nth(1).unwrap().lines().next().unwrap()).1;
+            if way == "changeset" {
+                assert!(said.contains("create the changeset again with a side (`apply` takes none)"), "{said}");
+                // As it says: `apply` changes nothing, with the side or without.
+                assert_ne!(typed(&format!("{run} {advice}")).0, 0);
+                assert_eq!(count(), before);
+                // Made again on a new branch, it knows the column.
+                let again = typed(&format!("litebucket branch {quoted} --to again")).1["path"].as_str().unwrap().to_string();
+                exec(&again, "DELETE FROM items WHERE id = 1");
+                assert_eq!(typed(&apply(&typed(&create.replace("work", "again")).1)).0, 0);
+                run = apply(&typed(&format!("{create} {advice}")).1);
+            } else {
+                run = format!("{run} {advice}");
+            }
+            assert_eq!(typed(&run).0, 0, "{run}");
+            assert_eq!(count(), before - if way == "changeset" { 2 } else { 1 }, "{way}");
+            // The copy still has what's gone now.
+            let gone = typed(&format!("litebucket diff {quoted} --from {} --to main --rows", copy["rev_id"].as_str().unwrap())).1;
+            assert!(gone.to_string().contains("silver"), "{way}: {gone}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
