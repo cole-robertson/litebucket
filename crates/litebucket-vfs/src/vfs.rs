@@ -37,6 +37,10 @@ use crate::wal_replicator::normalize_page1_for_vfs;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
+#[path = "the_end.rs"]
+mod the_end;
+use the_end::SaysWhatWaits;
+
 #[path = "overlay.rs"]
 pub mod overlay;
 #[cfg(test)]
@@ -165,8 +169,7 @@ impl GrowingBucket {
             self.not_before = Some(Instant::now() + self.pause);
         }
         if grows && !self.told {
-            // The reason can be a whole page from a proxy.
-            let why: String = why.chars().map(|c| if c.is_control() { ' ' } else { c }).take(300).collect();
+            let why = in_short(&why);
             // A commit can be waiting for us. If there is no room on stderr now, the next compaction tries again.
             self.told = say_on_stderr(&format!("{}: the bucket grows, because {why}", db.trim_matches('/')), Instant::now());
         }
@@ -1980,8 +1983,10 @@ struct DbInner {
     staged_commits: u64,
     staged_since: Option<Instant>,
     /// Fates of the commits in `staged_pages` and `flushing_pages`, oldest first, each with the
-    /// `commits` count of its newest commit, and how many share it. Empty exactly when both buffers are.
-    unsettled_commits: Vec<(u64, u64, CommitFate)>,
+    /// `commits` count of its newest commit, how many share it, and since when the first waits. Empty exactly when both buffers are.
+    unsettled_commits: Vec<(u64, u64, CommitFate, Instant)>,
+    /// Stderr has said that so many wait. Whoever reads it has to hear what becomes of them.
+    said_that_wait: u64,
     no_upload: Option<NoUpload>,
     /// The batched commits that each open connection answers for, by `S3MainFile` address.
     connection_commits: HashMap<usize, OwnCommits>,
@@ -2072,6 +2077,8 @@ struct DbInner {
     lease_unused_since: Option<Instant>,
     /// A handover has uploaded everything, and is about to write the lease's file. A process that ends waits for that.
     handing_over: bool,
+    /// So many threads are giving the lease back right now. It isn't ours any more, but its file doesn't say so yet.
+    giving_back: u32,
     /// We hold the write lease, but others may have written after our state. The next write looks before it goes on.
     look_again: bool,
     /// True while `poll_write_lease_unlocked` is actively draining & handing off `write_lock.json`
@@ -2524,7 +2531,7 @@ impl DbInner {
     /// version that it has read is still there.
     fn forget_the_version_of_an_open_writer(&mut self) {
         // Commits of one upload share their fate, also with one that uploads itself.
-        let others = |(_, commits, fate): &(u64, u64, CommitFate)| *commits > 1 || fate.load(Ordering::Acquire) != COMMIT_UPLOADS_ITSELF;
+        let others = |(_, commits, fate, _): &(u64, u64, CommitFate, Instant)| *commits > 1 || fate.load(Ordering::Acquire) != COMMIT_UPLOADS_ITSELF;
         if self.unsettled_commits.iter().any(others) {
             for &reader in &self.shared_readers {
                 self.gone_pages.entry(reader).or_default().extend(self.staged_pages.keys().chain(self.flushing_pages.keys()));
@@ -4268,14 +4275,14 @@ impl DbInner {
     fn track_staged_commit(&mut self) -> CommitFate {
         // `staged_commits` restarts at every upload, so 1 means this commit opens a new batch.
         if self.staged_commits > 1
-            && let Some((last, commits, fate)) = self.unsettled_commits.last_mut()
+            && let Some((last, commits, fate, _)) = self.unsettled_commits.last_mut()
         {
             *last = self.commits;
             *commits += 1;
             return Arc::clone(fate);
         }
         let fate = Arc::new(AtomicU8::new(COMMIT_PENDING));
-        self.unsettled_commits.push((self.commits, 1, Arc::clone(&fate)));
+        self.unsettled_commits.push((self.commits, 1, Arc::clone(&fate), Instant::now()));
         self.no_upload.get_or_insert_with(NoUpload::from_now);
         fate
     }
@@ -4299,13 +4306,17 @@ impl DbInner {
     /// An upload succeeded: every commit is in the bucket except those staged since it started.
     fn settle_uploaded_commits(&mut self) {
         let uploaded = self.commits.saturating_sub(self.staged_commits);
-        self.unsettled_commits.retain(|(last, _, fate)| {
+        self.unsettled_commits.retain(|(last, _, fate, _)| {
             let waiting = *last > uploaded;
             if !waiting {
                 fate.store(COMMIT_DURABLE, Ordering::Release);
             }
             waiting
         });
+        if self.said_that_wait > 0 && self.commits_that_wait() == 0 {
+            self.said_that_wait = 0;
+            the_end::say(&format!("{}: its commits are saved now", self.prefix.trim_matches('/')));
+        }
         // One got through. If others wait, their time begins now.
         self.no_upload = (!self.unsettled_commits.is_empty()).then(NoUpload::from_now);
     }
@@ -4315,24 +4326,28 @@ impl DbInner {
         let forget = self.mutant_hooks.forget_lost_commits;
         let before = self.unsettled_commits.len();
         // Those that said OK. One that uploads itself tells the app.
-        let mut lost = 0;
-        self.unsettled_commits.retain(|(last, commits, fate)| {
+        let (mut lost, mut since) = (0, None);
+        self.unsettled_commits.retain(|(last, commits, fate, waits_since)| {
             let keep = *last <= kept;
             if !keep {
                 let was = fate.swap(if forget { COMMIT_DURABLE } else { COMMIT_LOST }, Ordering::AcqRel);
                 if was != COMMIT_UPLOADS_ITSELF {
                     lost += *commits;
+                    since = since.or(Some(*waits_since)); // the oldest comes first
                 }
             }
             keep
         });
         if lost > 0 {
+            self.said_that_wait = 0;
             self.batched_fences += 1;
             // An app that never flushes learns it from nobody else.
             let db = self.prefix.trim_matches('/');
+            // At most: one whose answer got lost can be in the bucket.
             let line = format!(
-                "{db}: commits that had not reached the bucket yet are lost. Look for their rows before you write them \
-                 again."
+                "{db}: commits that had not reached the bucket yet are lost: up to {lost}, from the last {} s. Look for their rows before \
+                 you write them again.",
+                since.map_or(0, |since| since.elapsed().as_secs()) + 1
             );
             say_on_stderr(&line, Instant::now() + STDERR_WAIT);
         }
@@ -4368,13 +4383,13 @@ impl DbInner {
     /// but itself may send it: after a failed upload, it says no, but first it waits until nobody reads any more. If somebody else got it through
     /// meanwhile, it would say no to something that is saved.
     fn waits_for_an_open_commit(&self) -> bool {
-        self.unsettled_commits.last().is_some_and(|(_, commits, fate)| *commits == 1 && fate.load(Ordering::Acquire) == COMMIT_UPLOADS_ITSELF)
+        self.unsettled_commits.last().is_some_and(|(_, commits, fate, _)| *commits == 1 && fate.load(Ordering::Acquire) == COMMIT_UPLOADS_ITSELF)
     }
 
     /// How many commits said OK and aren't known to be in the bucket.
     fn commits_that_wait(&self) -> u64 {
         let said_ok = |fate: &CommitFate| fate.load(Ordering::Acquire) != COMMIT_UPLOADS_ITSELF;
-        self.unsettled_commits.iter().filter(|(_, _, fate)| said_ok(fate)).map(|(_, commits, _)| commits).sum()
+        self.unsettled_commits.iter().filter(|(_, _, fate, _)| said_ok(fate)).map(|(_, commits, ..)| commits).sum()
     }
 
     /// Whether an upload of this process, or of the one before it, can still land.
@@ -10305,7 +10320,25 @@ const STDERR_WAIT: Duration = Duration::from_secs(1);
 /// end every process that doesn't ignore SIGPIPE, and `eprintln!` would panic. If the pipe is full and nobody reads it
 /// until `until`, too: writing would wait for good. `false`: left out.
 pub fn say_on_stderr(line: &str, until: Instant) -> bool {
-    stderr_takes_a_line(until) && std::io::stderr().write_all(format!("[litebucket] {line}\n").as_bytes()).is_ok()
+    stderr_takes_a_line(until) && write_to_stderr(format!("[litebucket] {line}\n").as_bytes()).is_ok()
+}
+
+/// The bucket's error can be a whole page from a proxy. Then there may be no room for it on stderr, and writing would wait for good.
+fn in_short(why: &str) -> String {
+    why.chars().map(|c| if c.is_control() { ' ' } else { c }).take(300).collect()
+}
+
+/// Without the lock of `std::io::stderr()`: a thread that ends the process may hold it, and wait for this line.
+#[cfg(unix)]
+fn write_to_stderr(line: &[u8]) -> std::io::Result<()> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: never dropped, so it stays open.
+    std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(libc::STDERR_FILENO) }).write_all(line)
+}
+
+#[cfg(not(unix))]
+fn write_to_stderr(line: &[u8]) -> std::io::Result<()> {
+    std::io::stderr().write_all(line)
 }
 
 /// Why a replicator refuses to upload. Nothing changes by itself then, and every pass fails with the same words, about once a second.
@@ -10505,7 +10538,23 @@ fn hold_unsaved(inner: &Arc<Mutex<DbInner>>) -> bool {
 /// A connection was closed, and its last upload failed.
 fn keep_until_saved(inner: &Arc<Mutex<DbInner>>) {
     // Without a background uploader, nobody would try again, and it would stay on the list for good.
-    if inner.lock().flush_interval_ms == 0 || !hold_unsaved(inner) {
+    if inner.lock().flush_interval_ms == 0 {
+        let g = inner.lock();
+        let commits = g.commits_that_wait();
+        // Another connection that is open can still upload them.
+        let is_the_last = Arc::strong_count(&g.connections) == 2;
+        if is_the_last && commits > 0 {
+            let line = format!(
+                "{}: closed, and the upload of commits that said OK isn't confirmed: up to {commits}. Nobody tries it again, so they may \
+                 be lost. Look for their rows before you write them again.",
+                g.prefix.trim_matches('/')
+            );
+            drop(g);
+            say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+        }
+        return;
+    }
+    if !hold_unsaved(inner) {
         return;
     }
     let_go_if_saved(inner); // The background uploader may just have done it.
@@ -10722,7 +10771,7 @@ fn flush_and_confirm(
     let (newest, idle) = {
         let g = inner.lock();
         // One that uploads itself hasn't said OK. What becomes of it is its own answer.
-        let newest = g.unsettled_commits.last().filter(|_| !g.waits_for_an_open_commit()).map(|(_, _, fate)| Arc::clone(fate));
+        let newest = g.unsettled_commits.last().filter(|_| !g.waits_for_an_open_commit()).map(|(_, _, fate, _)| Arc::clone(fate));
         (newest, !g.has_staged() && g.flushing_pages.is_empty())
     };
     // Once is enough for what waits now. Until nothing waits any more may be never: others go on writing.
@@ -11816,12 +11865,17 @@ fn drain_all_staged_unlocked(
     inner: &Arc<Mutex<DbInner>>,
     lease_already_verified: bool,
 ) -> Result<bool, VfsError> {
-    let mut flushed_any = false;
+    let (mut flushed_any, mut failed) = (false, 0);
     loop {
-        let did_flush = flush_staged_once(inner, lease_already_verified, false)?;
-        if did_flush {
-            flushed_any = true;
-        }
+        let did_flush = match flush_staged_once(inner, lease_already_verified, false) {
+            Ok(did_flush) => did_flush,
+            Err(e) if the_end::tries_again(inner, &e, failed) => {
+                failed += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        flushed_any |= did_flush;
         let g = inner.lock();
         if !g.has_staged() && g.flushing_pages.is_empty() || !did_flush && g.waits_for_an_open_commit() {
             return Ok(flushed_any);
@@ -12151,7 +12205,7 @@ fn flush_staged_unlocked_impl(
             g.prefix.clone(),
             g.seen_snapshot.clone(),
             g.unclean_takeover,
-            g.unsettled_commits.iter().any(|(_, _, fate)| fate.load(Ordering::Acquire) == COMMIT_UPLOADS_ITSELF),
+            g.unsettled_commits.iter().any(|(_, _, fate, _)| fate.load(Ordering::Acquire) == COMMIT_UPLOADS_ITSELF),
         )
     };
 
@@ -13723,8 +13777,8 @@ impl Handover {
 /// Immediately release `{prefix}/write_lock.json` if owned by this process (called on graceful
 /// shutdown / `flush_all_open_dbs`) so an overlapping container takes over without waiting for TTL.
 fn release_write_lease_unlocked(inner: &Arc<Mutex<DbInner>>) {
-    let_a_handover_end(inner);
-    release_write_lease(inner.lock());
+    release_write_lease(inner, inner.lock());
+    let_others_give_it_back(inner);
 }
 
 /// The last connection was closed, so another container shouldn't have to wait until the lease runs out.
@@ -13734,17 +13788,21 @@ fn release_write_lease_if_nobody_is_there(inner: &Arc<Mutex<DbInner>>) {
     }
 }
 
-/// Everything is uploaded, and it gives the lease back itself. If the process ended before that, the others would have to
-/// wait until the lease runs out, and would take us for killed.
+/// A handover, or another thread, is just giving the lease back. If the process ended before that, whoever waits for it would have to wait
+/// until it runs out, and would take us for killed. Only look after our own release: until then, somebody else can still begin.
 ///
 /// A shutdown comes here for every database, and once more for each of its hooks. All of them share the two seconds.
-fn let_a_handover_end(inner: &Arc<Mutex<DbInner>>) {
+fn let_others_give_it_back(inner: &Arc<Mutex<DbInner>>) {
     static LIMIT: PerProcess<SharedLimit> = PerProcess::new();
-    if !inner.lock().handing_over {
+    let some_do = || {
+        let g = inner.lock();
+        g.handing_over || g.giving_back > 0
+    };
+    if !some_do() {
         return;
     }
     let until = LIMIT.get_or_init(SharedLimit::default).until(Duration::from_secs(2), is_draining());
-    while inner.lock().handing_over && Instant::now() < until {
+    while some_do() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -13768,40 +13826,36 @@ impl SharedLimit {
 /// After a flush in a process that goes on. Others may have committed meanwhile, or be about to: they keep the lease
 /// until the next release, or a handover, which waits for them and uploads first.
 fn release_write_lease_unless_needed(inner: &Arc<Mutex<DbInner>>) {
-    if is_draining() {
-        let_a_handover_end(inner);
+    let ends = is_draining();
+    {
+        let g = inner.lock();
+        if ends || !g.needs_write_lease() {
+            release_write_lease(inner, g);
+        }
     }
-    let g = inner.lock();
-    if is_draining() || !g.needs_write_lease() {
-        release_write_lease(g);
+    if ends {
+        let_others_give_it_back(inner);
     }
 }
 
-fn release_write_lease(mut g: MutexGuard<'_, DbInner>) {
+fn release_write_lease(inner: &Arc<Mutex<DbInner>>, mut g: MutexGuard<'_, DbInner>) {
     // A handover is under way, and still uploads commits that said OK. It gives the lease back once they are saved.
     if g.yielding && (g.has_staged() || !g.flushing_pages.is_empty()) {
         return;
     }
-    let (s3, lock_key, node_id, epoch, held, in_doubt) = {
-        let was_held = g.lease_held_until.take().is_some();
-        g.lease_etag = None;
-        if !g.write_lease_enabled || !was_held {
-            return;
-        }
-        (
-            Arc::clone(&g.s3),
-            g.write_lock_key(),
-            g.node_id.clone(),
-            g.lease_epoch,
-            was_held,
-            // A transaction that is open, or in the middle of its COMMIT, can still upload.
-            g.upload_in_doubt() || g.writer_owner.is_some(),
-        )
-    };
-    drop(g);
-    if held {
-        give_lease_back(s3.as_ref(), &lock_key, &node_id, epoch, in_doubt);
+    let was_held = g.lease_held_until.take().is_some();
+    g.lease_etag = None;
+    if !g.write_lease_enabled || !was_held {
+        return;
     }
+    g.giving_back += 1;
+    // A transaction that is open, or in the middle of its COMMIT, can still upload.
+    let in_doubt = g.upload_in_doubt() || g.writer_owner.is_some();
+    let (s3, lock_key) = (Arc::clone(&g.s3), g.write_lock_key());
+    let (node_id, epoch) = (g.node_id.clone(), g.lease_epoch);
+    drop(g);
+    give_lease_back(s3.as_ref(), &lock_key, &node_id, epoch, in_doubt);
+    inner.lock().giving_back -= 1;
 }
 
 fn give_lease_back(s3: &dyn BlockingObjectStore, lock_key: &str, node_id: &str, epoch: u64, in_doubt: bool) {
@@ -14645,15 +14699,15 @@ fn track_open_db(
         // Nobody uploads what still waits now, or looks whether an upload without an answer has landed. An app that just
         // ends learns it from nobody else.
         let dbs: Vec<_> = open_dbs().lock().iter().filter_map(OpenDb::upgrade).collect();
-        let waits = |(_, _, fate): &(u64, u64, CommitFate)| fate.load(Ordering::Acquire) != COMMIT_UPLOADS_ITSELF;
         let unconfirmed = dbs.iter().filter_map(|db| {
             let g = db.lock();
-            g.unsettled_commits.iter().any(waits).then(|| g.prefix.trim_matches('/').to_string())
+            let commits = g.commits_that_wait();
+            (commits > 0).then(|| (g.prefix.trim_matches('/').to_string(), commits))
         });
         let until = Instant::now() + STDERR_WAIT; // for all databases together
-        for db in unconfirmed {
+        for (db, commits) in unconfirmed {
             let line = format!(
-                "{db}: the process ends, and the upload of commits that said OK isn't confirmed. They may be lost. Look \
+                "{db}: the process ends, and the upload of commits that said OK isn't confirmed: up to {commits}. They may be lost. Look \
                  for their rows before you write them again."
             );
             if !say_on_stderr(&line, until) {
@@ -15119,8 +15173,16 @@ fn flush_all_open_dbs_inner(flush: FlushDb) -> (usize, Vec<(String, VfsError)>) 
     if arcs.is_empty() {
         return (0, Vec::new());
     }
+    let _says = SaysWhatWaits::of(&arcs);
+    let ends = is_draining();
+    if ends {
+        the_end::wait_for_their_first_try(arcs.len());
+    }
     if arcs.len() == 1 {
         let arc = &arcs[0];
+        if ends {
+            the_end::one_gets_its_first_try();
+        }
         let mut errors = Vec::new();
         let flushed = match flush(arc) {
             Ok(true) => 1,
@@ -15140,15 +15202,31 @@ fn flush_all_open_dbs_inner(flush: FlushDb) -> (usize, Vec<(String, VfsError)>) 
     let flushed = AtomicUsize::new(0);
     let errors: Mutex<Vec<(String, VfsError)>> = Mutex::new(Vec::new());
     let workers = arcs.len().min(16);
+    let again: Mutex<VecDeque<(usize, VfsError)>> = Mutex::default();
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
-                let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                if i >= arcs.len() {
-                    break;
-                }
+                let next = next_idx.fetch_add(1, Ordering::Relaxed);
+                let is_first = next < arcs.len();
+                let (i, before) = if is_first {
+                    if ends {
+                        the_end::one_gets_its_first_try();
+                    }
+                    (next, None)
+                } else {
+                    let Some((i, error)) = again.lock().pop_front() else { break };
+                    (i, Some(error))
+                };
                 let arc = &arcs[i];
-                match flush(arc) {
+                let result = match before {
+                    Some(error) if !the_end::is_worth_a_try(arc, &error) => Err(error),
+                    _ => flush(arc),
+                };
+                match result {
+                    Err(e) if is_first && ends => {
+                        again.lock().push_back((i, e));
+                        continue;
+                    }
                     Ok(true) => {
                         flushed.fetch_add(1, Ordering::Relaxed);
                     }
@@ -15568,6 +15646,7 @@ impl DbInner {
             staged_commits: 0,
             staged_since: None,
             unsettled_commits: Vec::new(),
+            said_that_wait: 0,
             no_upload: None,
             connection_commits: HashMap::new(),
             loss_unreported: false,
@@ -15616,6 +15695,7 @@ impl DbInner {
             lease_epoch: 0,
             lease_unused_since: None,
             handing_over: false,
+            giving_back: 0,
             yielding: false,
             lease_wait: None,
             lease_wanted: None,
@@ -16625,7 +16705,9 @@ impl Drop for S3SqliteDb {
         if !self.state.made_in.is_this_process() {
             return;
         }
+        let says = SaysWhatWaits::of(std::slice::from_ref(&self.state.inner));
         let _ = drain_all_staged_unlocked(&self.state.inner, false);
+        drop(says);
         release_write_lease_unlocked(&self.state.inner);
         registry().write().remove(&self.reg_key);
     }
@@ -16908,10 +16990,10 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
             // On final handle close (`strong_count <= 2`), unconditionally drain ALL staged &
             // in-flight writes; when other pooled handles remain open, perform a single flush pass
             // so closing one idle pooled connection cannot spin indefinitely under active writes.
-            let flush_res = if Arc::strong_count(&state.inner) <= 2 {
-                drain_all_staged_unlocked(&state.inner, false)
-            } else {
-                flush_staged_unlocked(&state.inner)
+            let flush_res = {
+                let is_the_last = Arc::strong_count(&state.inner) <= 2;
+                let _says = SaysWhatWaits::of(std::slice::from_ref(&state.inner));
+                if is_the_last { drain_all_staged_unlocked(&state.inner, false) } else { flush_staged_unlocked(&state.inner) }
             };
             if let Err(e) = flush_res {
                 let prefix = state.inner.lock().prefix.clone();
@@ -19406,6 +19488,7 @@ fn open_dynamic_uri_state(
         staged_commits: 0,
         staged_since: None,
         unsettled_commits: Vec::new(),
+        said_that_wait: 0,
         no_upload: None,
         connection_commits: HashMap::new(),
         loss_unreported: false,
@@ -19454,6 +19537,7 @@ fn open_dynamic_uri_state(
         lease_epoch: 0,
         lease_unused_since: None,
         handing_over: false,
+        giving_back: 0,
         yielding: false,
         lease_wait: None,
         lease_wanted: None,
@@ -28996,7 +29080,7 @@ mod tests {
         let asks = |key: &OwnKey| join(Arc::clone(&background), key, Some(&None));
         assert!(matches!(asks(&wrong), Join::No(_)), "it's open");
         drop(db);
-        background.lock().unsettled_commits.push((1, 1, CommitFate::default()));
+        background.lock().unsettled_commits.push((1, 1, CommitFate::default(), Instant::now()));
         assert!(matches!(asks(&wrong), Join::No(_)), "a commit that said OK still waits");
         background.lock().unsettled_commits.clear();
 

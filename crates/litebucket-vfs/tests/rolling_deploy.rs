@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -81,6 +81,8 @@ struct World {
     latency: Latency,
     /// So many commits of the old process still get a 503, and are not stored.
     failing_uploads: Mutex<usize>,
+    /// 503 if it is 0.
+    they_fail_with: AtomicU16,
     /// The next write of the lease by this process and thread lands, and gets no answer.
     loses_answer: Mutex<Option<(&'static str, &'static str)>>,
     /// The next renewal of the lease lands, and its answer takes so long.
@@ -104,6 +106,7 @@ impl World {
             log: Mutex::default(),
             latency,
             failing_uploads: Mutex::default(),
+            they_fail_with: AtomicU16::new(0),
             loses_answer: Mutex::default(),
             late_answer: Mutex::default(),
             wishes: Mutex::default(),
@@ -171,8 +174,9 @@ impl World {
         };
         if fails || lost {
             std::thread::sleep(wait);
-            self.note(&format!("{}/{} {} {} -> 503, not stored", req.who, req.thread, req.op, req.key));
-            return Rep { code: 503, ..Rep::default() };
+            let code = if lost || self.they_fail_with.load(SeqCst) == 0 { 503 } else { self.they_fail_with.load(SeqCst) };
+            self.note(&format!("{}/{} {} {} -> {code}, not stored", req.who, req.thread, req.op, req.key));
+            return Rep { code, ..Rep::default() };
         }
         std::thread::sleep(wait / 2);
         let renews = req.op == "put_match" && req.key.ends_with("write_lock.json") && req.thread.starts_with("litebucket-bg") && {
@@ -889,11 +893,17 @@ fn a_handover_that_fails_does_not_bring_back_a_lease_that_was_given_back() {
 
 /// A commit that said OK waits, and the new process has asked for the lease. The shutdown's upload fails, and a
 /// handover is next in line with the same commit. The shutdown must leave the lease to it, and not to the new process.
-/// `handover_fails`: how many of its uploads fail as well. `exits`: the old process ends right after the shutdown.
-fn the_shutdowns_upload_fails_during_a_handover(name: &str, handover_fails: usize, exits: bool) {
+/// `gives_up`: after this no, the shutdown doesn't try again. `handover_fails`: its uploads fail as well, for a while. `exits`: the old process
+/// ends right after the shutdown.
+fn the_shutdowns_upload_fails_during_a_handover(name: &str, gives_up: bool, handover_fails: bool, exits: bool) {
     let (world, mut old, mut new) = deploy_with(no_latency(), "3 0"); // it doesn't upload by itself
     old.must("app0", "a", "INSERT INTO t VALUES(50, NULL)");
-    *world.failing_uploads.lock().unwrap() = handover_fails + 1;
+    world.they_fail_with.store(if gives_up { 403 } else { 503 }, SeqCst);
+    *world.failing_uploads.lock().unwrap() = match (handover_fails, gives_up) {
+        (false, _) => 1,
+        (true, true) => 3,
+        (true, false) => usize::MAX,
+    };
     let shutdowns = world.gate("old", "sigterm", "put_none", "/ltx/");
     old.signal(libc::SIGTERM);
     assert!(shutdowns.arrived(LONG));
@@ -902,13 +912,23 @@ fn the_shutdowns_upload_fails_during_a_handover(name: &str, handover_fails: usiz
     assert!(world.until(LONG, || world.lock("app").contains("\"yield_to\":\"")), "{}", world.lock("app"));
     std::thread::sleep(Duration::from_millis(500)); // the old process looks every 200 ms
     shutdowns.open();
-    old.heard("drained", LONG).expect("HANGS: the shutdown");
+    if gives_up {
+        old.heard("drained", LONG).expect("HANGS: the shutdown");
+    }
+    // Otherwise, it gets its turn between two tries of the shutdown.
     assert!(handovers.arrived(LONG), "no handover");
     if exits {
         old.cmd("exit", "", "", "");
     }
     std::thread::sleep(Duration::from_millis(400)); // it takes that long
     handovers.open();
+    if handover_fails && !gives_up {
+        std::thread::sleep(Duration::from_millis(100));
+        *world.failing_uploads.lock().unwrap() = 0;
+    }
+    if !exits && !gives_up {
+        old.heard("drained", LONG).expect("HANGS: the shutdown");
+    }
     let b = new.heard("b", LONG).expect("HANGS: new INSERT");
     if exits {
         old.ends();
@@ -918,18 +938,24 @@ fn the_shutdowns_upload_fails_during_a_handover(name: &str, handover_fails: usiz
 
 #[test]
 fn a_shutdown_leaves_the_lease_to_a_handover_that_uploads() {
-    the_shutdowns_upload_fails_during_a_handover("the shutdown's upload fails during a handover", 0, false);
+    for gives_up in [true, false] {
+        the_shutdowns_upload_fails_during_a_handover("the shutdown's upload fails during a handover", gives_up, false, false);
+    }
 }
 
 #[test]
 fn a_shutdown_leaves_the_lease_to_a_handover_that_uploads_and_the_process_exits() {
-    the_shutdowns_upload_fails_during_a_handover("the same, and the process exits", 0, true);
+    for gives_up in [true, false] {
+        the_shutdowns_upload_fails_during_a_handover("the same, and the process exits", gives_up, false, true);
+    }
 }
 
 /// Nobody has given the lease back then. The next check tries again.
 #[test]
 fn a_shutdown_leaves_the_lease_to_a_handover_whose_uploads_fail_too() {
-    the_shutdowns_upload_fails_during_a_handover("the handover's uploads fail too", 2, false);
+    for gives_up in [true, false] {
+        the_shutdowns_upload_fails_during_a_handover("the handover's uploads fail too", gives_up, true, false);
+    }
 }
 
 /// The handover doesn't upload yet, it waits for a transaction. The commit that waits needs the lease all the same.
@@ -940,10 +966,12 @@ fn a_shutdown_leaves_the_lease_to_a_handover_that_waits_for_a_transaction() {
     old.must("app1", "a", "INSERT INTO t VALUES(49, NULL)");
     old.must("app0", "begin", OPEN);
     new.cmd("sql", "app0", "b", "PRAGMA busy_timeout = 20000; INSERT INTO t VALUES(100, NULL)");
-    stop_during_the_check(&world, &old);
-    std::thread::sleep(Duration::from_millis(100));
+    asked_and_seen(&world);
+    old.signal(libc::SIGTERM);
+    std::thread::sleep(Duration::from_millis(1_500)); // the shutdown has tried a few times
     *world.failing_uploads.lock().unwrap() = 0;
     old.must("app0", "rollback", "ROLLBACK");
+    old.heard("drained", LONG).expect("HANGS: the shutdown");
     let b = new.heard("b", LONG).expect("HANGS: new INSERT");
     verdict("a handover waits for a transaction", &world, Some(&mut old), &mut new, &[("old", 49, true), ("new", 100, b.ok)]);
 }
@@ -1167,7 +1195,30 @@ fn a_stop_waits_for_the_last_step_of_a_handover() {
     assert!(!said.contains("hasn't given it back"), "{said}");
 }
 
-/// The same, but that step gets no answer, in any of 20 databases. Everything is saved, so the process may end soon: all
+/// Not a handover, but another thread of the process is giving the lease back: the uploader does it if the database is closed already.
+#[test]
+fn a_stop_waits_for_a_thread_that_gives_the_lease_back() {
+    let (world, mut old, mut new) = deploy(no_latency());
+    old.must("app0", "a", "INSERT INTO t VALUES(50, NULL)");
+    old.must("app0", "flush", "PRAGMA litebucket_flush");
+    let gives_back = world.gate("old", "", "put_match", "write_lock.json");
+    old.cmd("release", "app", "release", "");
+    assert!(gives_back.arrived(LONG), "it wasn't given back: {}", world.lock("app"));
+    old.signal(libc::SIGTERM);
+    let early = old.heard("drained", Duration::from_millis(700));
+    gives_back.open();
+    assert!(early.is_none(), "the old process didn't wait");
+    old.heard("drained", LONG).expect("HANGS: the shutdown");
+    old.cmd("_exit", "", "", "");
+    old.ends();
+    let asked = Instant::now();
+    let b = new.ask("sql", "app0", "b", "PRAGMA busy_timeout = 60000; INSERT INTO t VALUES(100, NULL)");
+    let took = asked.elapsed();
+    verdict("a stop while a thread gives the lease back", &world, None, &mut new, &[("old", 50, true), ("new", 100, b.ok)]);
+    assert!(took < Duration::from_secs(2), "it waited for a lease that nobody had: {took:?}");
+}
+
+/// The last step of a handover gets no answer, in any of 20 databases. Everything is saved, so the process may end soon: all
 /// databases, and all hooks that shut the process down, wait two seconds together.
 #[test]
 fn handovers_without_an_answer_hold_up_a_stop_only_once() {
