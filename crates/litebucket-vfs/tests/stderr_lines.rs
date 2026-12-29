@@ -256,6 +256,28 @@ fn fill_stderr() {
     }
 }
 
+/// Between our `poll` and our `write`, another thread of an app that logs can take the room. From now on, one always does.
+static SOMEBODY_TAKES_THE_ROOM: AtomicBool = AtomicBool::new(false);
+static ROOM_IS_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// In front of the system's.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn poll(fds: *mut libc::pollfd, n: libc::nfds_t, timeout: libc::c_int) -> libc::c_int {
+    type Poll = unsafe extern "C" fn(*mut libc::pollfd, libc::nfds_t, libc::c_int) -> libc::c_int;
+    unsafe {
+        let real: Poll = std::mem::transmute(libc::dlsym(libc::RTLD_NEXT, c"poll".as_ptr()));
+        let ready = real(fds, n, timeout);
+        if n == 1 && (*fds).fd == 2 && (*fds).revents == libc::POLLOUT && SOMEBODY_TAKES_THE_ROOM.load(SeqCst) {
+            // Two at once would switch the waiting on again for each other.
+            static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = ONE_AT_A_TIME.lock().unwrap();
+            fill_stderr();
+            ROOM_IS_TAKEN.store(true, SeqCst);
+        }
+        ready
+    }
+}
+
 fn tell(what: &str) {
     println!("\n{what}");
     std::io::stdout().flush().unwrap();
@@ -307,6 +329,11 @@ fn child() {
             ends_while_the_bucket_is_away(&bucket, UPLOADS_WAIT, true);
         }
         "a long no for a while" => ends_while_the_bucket_is_away(&bucket, A_LONG_NO, true),
+        "a long no for a while, and somebody takes the room" => {
+            SOMEBODY_TAKES_THE_ROOM.store(true, SeqCst);
+            ends_while_the_bucket_is_away(&bucket, A_LONG_NO, true)
+        }
+        "a line is stuck, and the app goes on" => goes_on_beside_a_stuck_line(&bucket),
         "a no for good, for many databases" => ends_with_many_databases(&bucket, UPLOADS_FAIL_SLOWLY),
         "slow for a while, for many databases, and stderr gets full" => {
             let back = Arc::clone(&bucket);
@@ -725,6 +752,44 @@ fn compacts(bucket: &Arc<Folder>, state: u8, trouble: Duration) {
 }
 
 /// Its upload has failed, and it waits for a query to end before it can say so. It has not said OK, and never does.
+/// A cleanup can't delete anything, and says so. That line is stuck. The next commits in the same database have to get into the bucket all the same, and its lease
+/// has to be renewed.
+fn goes_on_beside_a_stuck_line(bucket: &Arc<Folder>) {
+    let mut opts = S3VfsOptions::new("app");
+    (opts.sync_mode, opts.write_lease, opts.write_lease_ttl_ms, opts.flush_interval_ms) = (SyncMode::Batched, true, 6_000, 20);
+    (opts.compact_every_txids, opts.retain_txids, opts.async_compact) = (1, 1, true);
+    let db = S3SqliteDb::open_with_store(Arc::clone(bucket) as _, opts).unwrap();
+    db.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
+    bucket.state.store(SNAPSHOTS_STAY, SeqCst);
+    SOMEBODY_TAKES_THE_ROOM.store(true, SeqCst);
+    let lease = |bucket: &Folder| {
+        let lease: serde_json::Value = serde_json::from_slice(&std::fs::read(bucket.file("app/write_lock.json")).unwrap()).unwrap();
+        lease["expires_at_ms"].as_i64().unwrap()
+    };
+    let (tells, told) = std::sync::mpsc::channel();
+    let bucket = Arc::clone(bucket);
+    std::thread::spawn(move || {
+        while !ROOM_IS_TAKEN.load(SeqCst) {
+            db.conn().execute_batch("INSERT INTO t VALUES(NULL)").unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let (began, before) = (Instant::now(), lease(&bucket));
+        while began.elapsed() < Duration::from_secs(10) {
+            db.conn().execute_batch("INSERT INTO t VALUES(NULL)").unwrap();
+            db.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        tells.send(lease(&bucket) - before).unwrap();
+    });
+    let later = told.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| {
+        tell("NOTHING GOES ON");
+        unsafe { libc::_exit(4) }
+    });
+    assert!(later > 5_000, "the lease was only renewed by {later} ms");
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
 fn ends_during_a_commit(bucket: &Arc<Folder>) {
     let db = open(bucket, "app", 0);
     let (writer, reader) = (db.open_pooled_conn().unwrap(), db.open_pooled_conn().unwrap());
@@ -1123,6 +1188,47 @@ fn a_long_no_does_not_hold_a_process_that_ends() {
 }
 
 /// Each of 96 databases has something to say when it's saved, and nobody reads it.
+/// The bucket is back after seven seconds, and by then a line is stuck. What said OK has to be in there, and the process has to end.
+#[test]
+fn a_process_that_ends_saves_its_commits_beside_a_stuck_line() {
+    let mut process = Process::start("a long no for a while, and somebody takes the room", Pipe::IsRead);
+    process.is_about_to_end();
+    let took = process.ends(); // so far, nobody has read anything
+    assert!(took < AWAY + Duration::from_secs(6), "{took:?}");
+    assert_eq!((process.rows("app"), process.rows("more")), (vec![1], vec![1, 2]));
+}
+
+#[test]
+fn an_app_goes_on_saving_beside_a_stuck_line() {
+    let mut process = Process::start("a line is stuck, and the app goes on", Pipe::IsRead);
+    process.is_about_to_end();
+    assert!(process.ends() < Duration::from_secs(6));
+}
+
+/// All pipes of a Mac share 16 MB. Once they are used up, a new pipe has room for 512 bytes, and `poll` says that there is more.
+#[cfg(target_vendor = "apple")]
+#[test]
+fn a_process_that_ends_does_not_wait_for_a_small_pipe() {
+    let many = libc::rlimit { rlim_cur: 4096, rlim_max: 4096 };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &many) }, 0);
+    let full: Vec<_> = (0..300)
+        .map(|_| {
+            let (from, mut to) = std::io::pipe().unwrap();
+            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&to), libc::F_SETFL, libc::O_NONBLOCK) };
+            while to.write(&[b'x'; 65536]).is_ok() {}
+            (from, to)
+        })
+        .collect();
+    let mut processes = [(); 3].map(|_| Process::start("a long no for a while", Pipe::IsRead));
+    processes.each_mut().map(Process::is_about_to_end);
+    for process in &mut processes {
+        let took = process.ends();
+        assert!(took < AWAY + Duration::from_secs(6), "{took:?}");
+        assert_eq!((process.rows("app"), process.rows("more")), (vec![1], vec![1, 2]));
+    }
+    drop(full);
+}
+
 #[test]
 fn a_stderr_that_gets_full_holds_up_the_last_uploads_only_once() {
     let mut process = Process::start("slow for a while, for many databases, and stderr gets full", Pipe::IsRead);
