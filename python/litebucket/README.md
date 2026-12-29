@@ -35,6 +35,8 @@ litebucket.branch("myapp/primary", "myapp/agent-run-42")
 
 **A local file in `ATTACH` or `VACUUM INTO` needs `file:` in front and `?vfs=unix`:** `ATTACH 'file:/data/import.db?vfs=unix' AS x`, `VACUUM INTO 'file:/data/copy.db?vfs=unix'`. Without them, a name that looks like a file is refused. **Up to v0.8.1, it isn't:** it opens a database in the bucket, or even your production database, and a `DELETE` meant for the file empties it. [How to attach files and other databases](https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md).
 
+**On a Linux server, set `MALLOC_ARENA_MAX=2` before the process starts,** for example with `ENV MALLOC_ARENA_MAX=2` in the Dockerfile or `Environment=MALLOC_ARENA_MAX=2` in systemd. Otherwise, glibc's malloc keeps most of the memory that LiteBucket gives back. In our test, a Python app with 31 databases that were written to all the time had 1,000 MB instead of 300, and one with a single database 490 instead of 120. Commits were just as fast.
+
 ## `disk I/O error` after a `COMMIT`
 
 This is about the bucket, not your disk: it didn't answer, or it said no. SQLite has no text of its own for that. `litebucket.last_error()` says more.

@@ -191,6 +191,8 @@ With Kamal, add the three names from above under `env: secret:` in `config/deplo
 
 The generated `bin/docker-entrypoint` creates the tables at the first start. If your host starts the app with anything else than `./bin/rails server`, run `bin/rails db:prepare` before it.
 
+**Without the Dockerfile that Rails 8.1 generates, set `MALLOC_ARENA_MAX=2` for the server's process, or use jemalloc,** as that Dockerfile does. Otherwise, glibc's malloc keeps most of the memory that LiteBucket gives back. In our test, a Python app with 31 databases that were written to all the time had 1,000 MB instead of 300, and one with a single database 490 instead of 120. Commits were just as fast.
+
 **Run Solid Queue inside the web server, in a single Puma process.** A new Rails app starts it in processes of its own, also with `bin/jobs`, and with the queue in the bucket they keep waiting for each other. In our tests, that was 2.2 orders a second with one job each, and 68 inside Puma (20 ms per request to the bucket). It's [one change in `config/puma.rb`](#solid-queue-with-its-database-in-the-bucket).
 
 **More than one server?** Set `LITEBUCKET_ADVERTISE_ADDR` on each of them, to the address where the others reach it, for example `http://10.0.1.42:3000`. Then writes go to the process that has the write lease, and whoever has just saved something sees it on the next page, whichever server answers. **Without it, that page can come from a server that doesn't know the change yet.**
