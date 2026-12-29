@@ -900,16 +900,20 @@ fn gc_says_which_live_changes_have_no_way_back_after_it() {
 
     run(&["shred", db_s, "--branch", "deleted", "--yes"]);
     run(&["shred", db_s, "--branch", "waits", "--yes"]);
-    Connection::open(dir.join(".litebucket/app.sqlite3/catalog.sqlite3")).unwrap().execute("UPDATE branches SET expires_at_ms = 1 WHERE name = 'expired'", []).unwrap();
+    let catalog = Connection::open(dir.join(".litebucket/app.sqlite3/catalog.sqlite3")).unwrap();
+    catalog.execute("UPDATE branches SET expires_at_ms = 1 WHERE name = 'expired'", []).unwrap();
+    // How many copies there are depends on the disk: where it clones files, the first branch begins with the copy that `init` has made.
+    let copies = || catalog.query_row("SELECT count(*) FROM revisions", [], |r| r.get::<_, i64>(0)).unwrap();
     let take_back = |change: &Value| run_cli(&["revert", db_s, "--from-rev", change["base_rev_id"].as_str().unwrap(), "--to-rev", change["source_rev_id"].as_str().unwrap(), "--dry-run"]).0;
     assert_eq!([&deleted, &expired, &there].map(take_back), [true; 3]);
 
+    let had = copies();
     let (planned, said) = run(&["gc-branches", db_s, "--dry-run"]);
     assert!(said.contains("After this without --dry-run, nobody can take back 2 change(s) that are live"), "{said}");
     assert_eq!([&deleted, &expired, &there].map(take_back), [true; 3], "a dry run has deleted something");
     let (done, said) = run(&["gc-branches", db_s]);
     assert!(said.contains("Nobody can take back 2 change(s) that are live"), "{said}");
-    for (what, names) in [("without_a_way_back", serde_json::json!([deleted["id"], expired["id"]])), ("reclaimed_revisions", 4.into())] {
+    for (what, names) in [("without_a_way_back", serde_json::json!([deleted["id"], expired["id"]])), ("reclaimed_revisions", (had - copies()).into())] {
         assert_eq!((&planned[what], &done[what]), (&names, &names), "{what}");
     }
     assert_eq!([&deleted, &expired, &there].map(take_back), [false, false, true]);
@@ -917,9 +921,11 @@ fn gc_says_which_live_changes_have_no_way_back_after_it() {
 
     // One of the two copies is gone already, so its way back isn't lost only now.
     run(&["shred", db_s, "--branch", "there", "--yes"]);
-    Connection::open(dir.join(".litebucket/app.sqlite3/catalog.sqlite3")).unwrap().execute("DELETE FROM revisions WHERE rev_id = ?1", [there["source_rev_id"].as_str().unwrap()]).unwrap();
+    catalog.execute("DELETE FROM revisions WHERE rev_id = ?1", [there["source_rev_id"].as_str().unwrap()]).unwrap();
+    let had = copies();
     let (done, _) = run(&["gc-branches", db_s]);
-    assert_eq!((&done["without_a_way_back"], &done["reclaimed_revisions"]), (&serde_json::json!([waits["id"]]), &3.into()));
+    assert_eq!((&done["without_a_way_back"], &done["reclaimed_revisions"]), (&serde_json::json!([waits["id"]]), &(had - copies()).into()));
+    drop(catalog);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
