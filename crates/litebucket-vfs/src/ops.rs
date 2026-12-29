@@ -33,7 +33,7 @@ use crate::vfs::{FrameState, frame_states};
 use crate::vfs::{
     BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, PushOptions, S3SqliteDb, S3VfsOptions, SnapshotManifest,
     VfsError, VfsStats, branch_pin_object_key, commit_version, fetch_ltx_headers_batch_pub, new_life, nothing_there,
-    open_existing_local_sqlite, parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_fork,
+    open_own_sqlite, parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_fork,
     put_empty_manifest, release_retired_branch_pins, txid_in_name, validate_snapshot_manifest, with_write_lease,
 };
 
@@ -4270,7 +4270,7 @@ pub fn merge_branch_with_store_opts(
 
 /// Runs a redaction script on a copy of the database.
 pub(crate) fn redact(copy: &Path, sql: &str) -> Result<(), VfsError> {
-    let conn = open_existing_local_sqlite(copy)?;
+    let conn = open_own_sqlite(copy)?;
     // Prevent redaction SQL from attaching external local DBs or other S3 tenant prefixes.
     let _ = conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
     let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);

@@ -32,6 +32,7 @@ use crate::ltx::{
 use crate::local_snapshot::main_file;
 use crate::ops::{list_own_files, list_own_files_after, name_in_bucket, own_files_and_others};
 use crate::restore_base::{self, Runs};
+use crate::side_files::{SideFiles, has_another_shm};
 use crate::wal_replicator::normalize_page1_for_vfs;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
@@ -8685,7 +8686,39 @@ pub fn push_sqlite_file_with_store(
 /// reliably when `"litebucket"` has been registered as the process-default VFS (`LITEBUCKET_VFS=1`).
 ///
 /// The database must already be there. SQLite would create a missing one empty and drop the WAL it left behind.
+///
+/// SQLite makes no checkpoint when this one closes, and leaves the `-wal` and `-shm` there. Otherwise it does both if nobody else has the database open just then: from the
+/// files that it has open, and it deletes by name. If somebody has deleted or replaced them meanwhile, that writes old pages over the newer ones of another program, and
+/// takes its files away. So whoever wants a checkpoint asks for one, after a look at [`crate::side_files`]. For a file that nobody else knows, there is [`open_own_sqlite`].
 pub(crate) fn open_existing_local_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
+    let conn = open_own_sqlite(path)?;
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    Ok(conn)
+}
+
+/// With this, SQLite does tidy up when the connection closes, as long as the files beside the database are still those that it has open. If nobody can tell, they stay.
+struct TidiesUp {
+    conn: Connection,
+    db_path: PathBuf,
+    files: SideFiles,
+}
+
+impl Drop for TidiesUp {
+    fn drop(&mut self) {
+        if !self.files.were_exchanged(&self.db_path) && has_another_shm(&self.db_path) == Some(false) {
+            let _ = self.conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What somebody does while `push` checks the database. Only for the test's own thread.
+    pub(crate) static DURING_THE_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// For a copy that nobody else knows yet: when this connection closes, all of it is in the file, and nothing lies beside it.
+pub(crate) fn open_own_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
     open_local_sqlite_rw(path, OpenFlags::empty())
 }
 
@@ -8918,8 +8951,13 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         let _ = conn.busy_timeout(Duration::from_millis(250));
         // Avoid thrashing SQLite's default 2 MB page cache when checking multi-GB databases.
         let _ = conn.execute_batch("PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;");
+        // The app can be in this process, too. If it still has a `-shm` that somebody has deleted or replaced since, a checkpoint would write old pages over newer ones.
+        let _ = conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()));
+        // Now it has both files open. The check below can take minutes, and whatever lies there after that may be somebody else's.
+        let files = SideFiles::of(local_path);
+        let is_old = has_another_shm(local_path) == Some(true);
         let (busy, log_frames, ckpt_frames): (i64, i64, i64) = conn.query_row(
-            "PRAGMA wal_checkpoint(TRUNCATE);",
+            if is_old { "SELECT 0, 0, 0" } else { "PRAGMA wal_checkpoint(TRUNCATE);" },
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
@@ -8928,6 +8966,8 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 "refusing to push live SQLite database while WAL checkpoint is busy (busy={busy}, log={log_frames}, checkpointed={ckpt_frames}); stop active writers or pass --force"
             ))));
         }
+        #[cfg(test)]
+        DURING_THE_CHECK.take().into_iter().for_each(|act| act());
         let check_pragma = match opts.integrity_check {
             PushIntegrityCheck::Full => "PRAGMA integrity_check;",
             PushIntegrityCheck::Quick => "PRAGMA quick_check;",
@@ -8958,7 +8998,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 "litebucket push: SQLite check passed"
             );
         }
-        conn
+        TidiesUp { conn, db_path: local_path.to_path_buf(), files }
     };
 
     // One consistent state of the database for the whole upload, whatever the app does meanwhile.
@@ -9976,7 +10016,7 @@ fn pull_file(
     crate::ops::ensure_same_life(s3.as_ref(), &source_ps, source.as_ref())?;
 
     // All of this before the copy gets its name. From then on, the app may open it and write.
-    let found = open_existing_local_sqlite(&tmp_path)
+    let found = open_own_sqlite(&tmp_path)
         .and_then(|c| c.query_row("PRAGMA integrity_check;", [], |r| r.get::<_, String>(0)))
         .unwrap_or_else(|e| e.to_string());
     // Somebody can delete it meanwhile. That says nothing about the backup, and what SQLite and the system say then helps nobody.
