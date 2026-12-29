@@ -4677,7 +4677,7 @@ impl DbInner {
                         );
                         return Ok(manifest);
                     }
-                    Err(S3Error::PreconditionFailed(_)) => continue,
+                    Err(e) if e.is_refused_for_now() => continue,
                     Err(e) => return Err(VfsError::S3(e)),
                 },
                 Ok(existing) => {
@@ -4699,7 +4699,7 @@ impl DbInner {
                                         self.last_compacted_txid.max(cur.snapshot_txid);
                                     return Ok(cur);
                                 }
-                                Err(S3Error::PreconditionFailed(_)) => continue,
+                                Err(e) if e.is_refused_for_now() => continue,
                                 Err(e) => return Err(VfsError::S3(e)),
                             }
                         }
@@ -4753,7 +4753,7 @@ impl DbInner {
                             );
                             return Ok(cas_manifest);
                         }
-                        Err(S3Error::PreconditionFailed(_)) => continue,
+                        Err(e) if e.is_refused_for_now() => continue,
                         Err(e) => {
                             // Ambiguous 503 recovery: if our CAS PUT actually landed in S3 before
                             // the 503 response, release any newly retired parent branch pins!
@@ -9162,7 +9162,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         match client.put_if_none_match(&key, ltx_bytes) {
             Ok(_) => {}
             Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
-            Err(e) => return Err(VfsError::S3(e)),
+            Err(e) => return Err(push_failed(client.as_ref(), &key, e)),
         }
         // A large push finds out when it replaces the manifest.
         match first_commit_counts(client.as_ref(), &prefix_slash, tag) {
@@ -9415,7 +9415,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             match client.put_if_none_match(&ltx_key, ltx_bytes) {
                 Ok(_) => {}
                 Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
-                Err(e) => return Err(VfsError::S3(e)),
+                Err(e) => return Err(push_failed(client.as_ref(), &ltx_key, e)),
             }
             let manifest_key = format!("{prefix_slash}manifest.json");
             let put = match empty_manifest {
@@ -9440,6 +9440,15 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         txid,
         boot_pack_key,
     })
+}
+
+/// The bucket hasn't taken the first commit of a push. Some say 409 if it's there already, for example R2 with a lock on the bucket. Others say that
+/// if another request is under way. Only a look tells which. If it's ours after all, that's all right: the text says that it can be.
+fn push_failed(s3: &dyn BlockingObjectStore, key: &str, e: S3Error) -> VfsError {
+    match e {
+        S3Error::Status { status: 409, .. } if s3.get_range(key, 0, 0).is_ok() => VfsError::Fenced,
+        e => VfsError::S3(e),
+    }
 }
 
 /// Ask this after an upload to `ltx/…01.ltx` that S3 has taken: is it the first commit of its database? `tag` is its [`LtxHeader::tag`].
@@ -13379,7 +13388,7 @@ fn try_claim_or_request_yield(
             let body = serde_json::to_vec(&rec).unwrap();
             match s3.put_if_none_match(lock_key, body) {
                 Ok(etag) => LeaseClaim::Claimed { written: Some((rec, etag)), epoch: 1, shared: false },
-                Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
+                Err(e) if e.is_refused_for_now() => LeaseClaim::Busy {
                     owner_id: None,
                     owner_addr: None,
                     unsaved: None,
@@ -13404,7 +13413,7 @@ fn try_claim_or_request_yield(
                 unclean(None);
                 return match s3.put_if_match(lock_key, serde_json::to_vec(&fresh).unwrap(), &obj.etag) {
                     Ok(etag) => LeaseClaim::Claimed { written: Some((fresh, etag)), epoch: 1, shared: false },
-                    Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
+                    Err(e) if e.is_refused_for_now() => LeaseClaim::Busy {
                         owner_id: None,
                         owner_addr: None,
                         unsaved: None,
@@ -13444,7 +13453,7 @@ fn try_claim_or_request_yield(
                 }
                 match s3.put_if_match(lock_key, serde_json::to_vec(&claimed).unwrap(), &obj.etag) {
                     Ok(etag) => LeaseClaim::Claimed { written: Some((claimed, etag)), epoch: next_epoch, shared },
-                    Err(S3Error::PreconditionFailed(_)) => LeaseClaim::Busy {
+                    Err(e) if e.is_refused_for_now() => LeaseClaim::Busy {
                         owner_id: None,
                         owner_addr: None,
                         unsaved: None,
@@ -13528,7 +13537,7 @@ fn renew_claim(
             }
             // Somebody who waits writes their wish into it. Without this, two processes would throw each other out for good. Every
             // owner counts the epoch up, so with ours, nobody else has had it.
-            Err(S3Error::PreconditionFailed(_)) => {
+            Err(e) if e.is_refused_for_now() => {
                 let there = s3.get_object(lock_key).ok()?;
                 let theirs: WriteLockRecord = serde_json::from_slice(&there.body).ok()?;
                 if theirs.owner != rec.owner || theirs.epoch != rec.epoch {
@@ -13708,7 +13717,7 @@ fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
                 }
                 // Somebody has written their wish into it meanwhile, or it is no longer ours. Not only at the next check:
                 // with several who wait, that would be too late every time.
-                Err(S3Error::PreconditionFailed(_)) if tries < RENEWAL_TRIES => {
+                Err(e) if e.is_refused_for_now() && tries < RENEWAL_TRIES => {
                     tries += 1;
                     obj = s3.get_object(&lock_key).ok()?;
                     continue;
@@ -15252,7 +15261,7 @@ fn update_manifest_hotlist_unlocked(arc: &Arc<Mutex<DbInner>>) -> Result<usize, 
             arc.lock().manifest_hot_ranges = new_ranges;
             Ok(total)
         }
-        Err(S3Error::PreconditionFailed(_)) => Ok(0),
+        Err(e) if e.is_refused_for_now() => Ok(0),
         Err(e) => Err(VfsError::S3(e)),
     }
 }

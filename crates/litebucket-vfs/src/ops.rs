@@ -365,7 +365,7 @@ pub(crate) fn fence_write_lock_epoch(store: &Arc<dyn BlockingObjectStore>, ps: &
                 let body = serde_json::to_vec(&fenced).unwrap_or_default();
                 match store.put_if_match(&lock_key, body, &obj.etag) {
                     Ok(_) => return,
-                    Err(S3Error::PreconditionFailed(_)) => continue,
+                    Err(e) if e.is_refused_for_now() => continue,
                     Err(_) => return,
                 }
             }
@@ -3085,7 +3085,7 @@ pub fn rekey_envelope_with_store(
                                 kek_id: new_kek_id,
                             });
                         }
-                        Err(S3Error::PreconditionFailed(_)) => continue,
+                        Err(e) if e.is_refused_for_now() => continue,
                         Err(e) => return Err(VfsError::S3(e)),
                     }
                 }
@@ -3138,7 +3138,7 @@ pub fn rekey_envelope_with_store(
                     kek_id: new_kek_id,
                 });
             }
-            Err(S3Error::PreconditionFailed(_)) => continue,
+            Err(e) if e.is_refused_for_now() => continue,
             Err(e) => return Err(VfsError::S3(e)),
         }
     }
@@ -3203,7 +3203,7 @@ pub fn set_branch_ttl_with_store(
                 committed = true;
                 break;
             }
-            Err(S3Error::PreconditionFailed(_)) => continue,
+            Err(e) if e.is_refused_for_now() => continue,
             Err(e) => return Err(VfsError::S3(e)),
         }
     }
