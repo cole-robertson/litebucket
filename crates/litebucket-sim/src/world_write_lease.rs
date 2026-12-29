@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use litebucket_cas::BlockingObjectStore;
 use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, VfsError, VfsMutantHooks};
 
 use crate::rng::{SimRng, TraceLog};
@@ -11,6 +10,9 @@ use crate::world_vfs::WorldOutcome;
 const PREFIX: &str = "sim-write-lease";
 const INITIAL_TOTAL_BALANCE: i64 = 10_000;
 const NUM_ACCOUNTS: i64 = 5;
+const TTL_MS: i64 = 4_000;
+/// How far a server's clock can be off, in both directions. The lease only works as long as two clocks differ by less than a second.
+const CLOCK_OFF_MS: i64 = 450;
 
 fn lease_vfs_opts(mode: SyncMode, hooks: VfsMutantHooks) -> S3VfsOptions {
     let mut o = S3VfsOptions::new(PREFIX);
@@ -18,7 +20,7 @@ fn lease_vfs_opts(mode: SyncMode, hooks: VfsMutantHooks) -> S3VfsOptions {
     o.flush_interval_ms = 0; // DST drives flushes & lease polls deterministically!
     o.flush_max_pages = 32;
     o.write_lease = true;
-    o.write_lease_ttl_ms = 4_000;
+    o.write_lease_ttl_ms = TTL_MS;
     o.auto_refresh_on_lock = true;
     o.refresh_interval_ms = 0;
     o.compact_every_txids = 8;
@@ -45,16 +47,26 @@ fn open_sim_node(
     Ok(db)
 }
 
-/// Expire `{PREFIX}/write_lock.json` directly in S3 (simulating TTL expiry while a SIGSTOP'd
-/// holder cannot renew its lease, without sleeping real wall-clock seconds).
-fn expire_write_lock_in_s3(s3: &Arc<SimulatedS3>) {
-    let oracle = s3.oracle_view();
-    let lock_key = format!("{PREFIX}/write_lock.json");
-    if let Ok(obj) = oracle.get_object(&lock_key)
-        && let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&obj.body) {
-            v["expires_at_ms"] = serde_json::json!(1);
-            let _ = oracle.put_object(&lock_key, serde_json::to_vec(&v).unwrap());
+/// Time passes, and each server that runs does what its background threads do: it uploads commits that wait, and looks after its lease. The real
+/// uploader begins right after a commit, and again 0.1 s after a failure.
+fn pass(s3: &Arc<SimulatedS3>, nodes: &[Option<S3SqliteDb>], frozen: &[bool], ms: i64, uploads: bool, label: &str, violations: &mut Vec<String>) {
+    two_owners(nodes, label, violations);
+    for _ in 0..ms / 100 {
+        s3.pass(100);
+        for db in nodes.iter().zip(frozen).filter(|(_, frozen)| !**frozen).filter_map(|(node, _)| node.as_ref()) {
+            db.upload_once(uploads);
+            db.poll_write_lease_once();
         }
+        two_owners(nodes, label, violations);
+    }
+}
+
+/// While one server trusts its lease, no other one may. Otherwise the commits of one of them are lost, although they said OK.
+fn two_owners(nodes: &[Option<S3SqliteDb>], label: &str, violations: &mut Vec<String>) {
+    let owners: Vec<_> = (0..nodes.len()).filter(|&j| nodes[j].as_ref().is_some_and(S3SqliteDb::holds_write_lease)).collect();
+    if owners.len() > 1 {
+        violations.push(format!("{label}: TWO_OWNERS of the write lease: c{owners:?}"));
+    }
 }
 
 /// The transfer was acknowledged and then dropped by a fence, with everything that waited before it.
@@ -64,6 +76,7 @@ const LOST: &str = "lost";
 /// `yield_to` handoffs on any other live (non-frozen) node that holds the write lease!
 #[allow(clippy::too_many_arguments)]
 fn try_transfer_with_handoff(
+    s3: &Arc<SimulatedS3>,
     nodes: &mut [Option<S3SqliteDb>],
     frozen: &[bool],
     actor: usize,
@@ -72,6 +85,7 @@ fn try_transfer_with_handoff(
     amt: i64,
     tx_id: i64,
     use_pooled_conn: bool,
+    uploads: bool,
     // The last txid that somebody wrote without the lease.
     written_without_lease: u64,
     violations: &mut Vec<String>,
@@ -132,14 +146,8 @@ fn try_transfer_with_handoff(
             Err(e) => {
                 let msg = e.to_string();
                 if msg.contains("locked") || msg.contains("busy") {
-                    // Drive every live (non-frozen) peer's cooperative lease poller so `yield_to`
-                    // flushes staged commits and hands `write_lock.json` directly to `actor`!
-                    for (j, peer) in nodes.iter().enumerate() {
-                        if j != actor && !frozen[j]
-                            && let Some(p) = peer {
-                                let _ = p.poll_write_lease_once();
-                            }
-                    }
+                    // Meanwhile, whoever has the lease uploads what waits, and hands it over.
+                    pass(s3, nodes, frozen, 200, uploads, "while waiting", violations);
                     continue;
                 }
                 return Err(msg);
@@ -182,6 +190,10 @@ struct SinceFlush {
     doubts: u64,
     /// `Fenced`, but nothing was lost: an upload was in doubt, and somebody took over before it was settled.
     needless_reports: u64,
+    /// It stood still for longer than its lease, so what waited in its memory may be lost.
+    stood_still: bool,
+    /// Commits that said OK and are lost, although it ran all the time.
+    lost_while_running: u64,
 }
 
 /// Flushes, and compares the answer with the bucket. The answer is about every commit since the last one. OK:
@@ -209,6 +221,9 @@ fn flush_and_check(
     let there = ids_in_the_bucket(s3);
     let (kept, gone): (BTreeSet<_>, BTreeSet<_>) =
         std::mem::take(&mut since.ids).into_iter().partition(|id| there.contains(id));
+    if !std::mem::take(&mut since.stood_still) {
+        since.lost_while_running += gone.len() as u64;
+    }
     if lost && gone.is_empty() {
         if in_doubt {
             since.needless_reports += 1;
@@ -322,6 +337,10 @@ pub fn run_write_lease_world(
 
     // Bootstrap accounts + ledger + bloat table cleanly
     s3.set_faults(clean_faults);
+    let mut clock_rng = SimRng::new(seed ^ 0xC10C_0000_0000_0007);
+    for server in ["c0", "c1", "c2"] {
+        s3.set_clock(server, clock_rng.gen_range_i64(-500, 501), clock_rng.gen_range_i64(-CLOCK_OFF_MS, CLOCK_OFF_MS + 1));
+    }
     let n0 = match open_sim_node(&s3, "c0", mode, hooks) {
         Ok(d) => d,
         Err(e) => {
@@ -357,7 +376,7 @@ pub fn run_write_lease_world(
     let mut durable_ids: BTreeSet<i64> = BTreeSet::new();
     let mut staged_per_node: Vec<BTreeSet<i64>> = vec![BTreeSet::new(); 3];
     let mut since_flush: Vec<SinceFlush> = (0..3)
-        .map(|j| SinceFlush { node: format!("c{j}"), ids: BTreeSet::new(), doubts: 0, needless_reports: 0 })
+        .map(|j| SinceFlush { node: format!("c{j}"), ids: BTreeSet::new(), doubts: 0, needless_reports: 0, stood_still: false, lost_while_running: 0 })
         .collect();
     let mut rolled_back_ids: BTreeSet<i64> = BTreeSet::new();
     let mut next_tx_id: i64 = 1;
@@ -372,9 +391,14 @@ pub fn run_write_lease_world(
     // Drawn apart, and only in every third seed: the others stay what they were.
     let mut other_rng = SimRng::new(seed ^ 0x0E1E_A5E0_0000_0006);
     let has_writer_without_lease = seed.is_multiple_of(3);
+    // Without it (`flush_interval_ms` 0), commits wait until the app flushes, or somebody else asks for the lease.
+    let uploads = mode == SyncMode::Batched && (seed / 2).is_multiple_of(2);
 
     for step in 0..steps {
         let label = format!("step={step}");
+        // While others write, too, each commit is uploaded before it says OK. Ten seconds after the last sign of them, commits wait in memory again.
+        let pause = if clock_rng.chance(1, 6) { 12_000 } else { clock_rng.gen_range_i64(0, 1_500) };
+        pass(&s3, &nodes, &frozen, pause, uploads, &label, &mut violations);
         if has_writer_without_lease && other_rng.chance(80, 1000) {
             let first = next_tx_id;
             next_tx_id += 4 + other_rng.gen_range(6) as i64;
@@ -447,6 +471,7 @@ pub fn run_write_lease_world(
             let use_pool = rng.chance(300, 1000);
 
             let xfer_res = try_transfer_with_handoff(
+                &s3,
                 &mut nodes,
                 &frozen,
                 actor,
@@ -455,12 +480,13 @@ pub fn run_write_lease_world(
                 amt,
                 tx_id,
                 use_pool,
+                uploads,
                 written_without_lease,
                 &mut violations,
             );
             // Next to a writer without the lease, a commit that waited can be gone in every step, and the
-            // process may have caught up since. So only the bucket tells.
-            if has_writer_without_lease {
+            // process may have caught up since. So only the bucket tells. The same goes for uploads in the background, which nobody asks.
+            if has_writer_without_lease || mode == SyncMode::Batched {
                 let there = ids_in_the_bucket(&s3);
                 for (node, staged) in nodes.iter().zip(&mut staged_per_node) {
                     if node.as_ref().is_some_and(|db| db.stats().staged_pages == 0) {
@@ -564,13 +590,7 @@ pub fn run_write_lease_world(
             });
             if let Some(h) = holder {
                 frozen[h] = true;
-                // Advance simulated time past `write_lease_ttl_ms`: expire `write_lock.json` in S3
-                // AND expire every node's in-RAM `lease_held_until` monotonic deadline (keeping
-                // `staged_pages` intact so `SIGCONT` flush fencing is still exercised!).
-                expire_write_lock_in_s3(&s3);
-                for node in nodes.iter().flatten() {
-                    node.expire_local_lease_for_sim();
-                }
+                since_flush[h].stood_still = true;
                 // Once a frozen container's lease expires past TTL, its unflushed in-RAM batched
                 // buffer is no longer guaranteed durable (may be fenced/discarded if another node
                 // claims the expired lease before `h` wakes up).
@@ -581,9 +601,18 @@ pub fn run_write_lease_world(
                     let tx_id = next_tx_id;
                     next_tx_id += 1;
                     s3.set_faults(clean_faults);
-                    if let Ok(true) = try_transfer_with_handoff(
-                        &mut nodes, &frozen, thief, 1, 2, 5, tx_id, false, written_without_lease, &mut violations,
-                    ) {
+                    let mut gets_it = Err("busy_exhausted".to_string());
+                    let mut left = 3 * TTL_MS;
+                    while left > 0 && gets_it.as_ref().is_err_and(|e| e == "busy_exhausted") {
+                        gets_it = try_transfer_with_handoff(
+                            &s3, &mut nodes, &frozen, thief, 1, 2, 5, tx_id, false, uploads, written_without_lease, &mut violations,
+                        );
+                        left -= 8 * 200;
+                    }
+                    if gets_it.as_ref().is_err_and(|e| e == "busy_exhausted") {
+                        violations.push(format!("{label}: NOBODY_CAN_WRITE: c{h} stands still, and c{thief} doesn't get the lease"));
+                    }
+                    if let Ok(true) = gets_it {
                         since_flush[thief].ids.insert(tx_id);
                         if let Some(ref tdb) = nodes[thief]
                             && flush_and_check(
@@ -698,14 +727,11 @@ pub fn run_write_lease_world(
         } else {
             // 7. Hard SIGKILL of a container (unflushed staged rows vanish; durable rows survive!)
             if let Some(victim) = nodes[actor].take() {
-                let victim_held_lease = victim.holds_write_lease();
-                drop(victim);
+                // Dropped, it would upload what waits and give the lease back. A killed one does nothing any more.
+                std::mem::forget(victim);
                 staged_per_node[actor].clear();
                 since_flush[actor].ids.clear();
                 frozen[actor] = false;
-                if victim_held_lease {
-                    expire_write_lock_in_s3(&s3);
-                }
                 sigkills += 1;
 
                 s3.set_faults(clean_faults);
@@ -745,6 +771,11 @@ pub fn run_write_lease_world(
         &mut violations,
     );
 
+    let lost_while_running = since_flush.iter().map(|s| s.lost_while_running).sum::<u64>();
+    if lost_while_running > 0 && !has_writer_without_lease {
+        violations.push(format!("LOST_WHILE_RUNNING: {lost_while_running} commits that said OK, on a server that ran all the time"));
+    }
+
     let s3_stats = s3.stats();
     WorldOutcome {
         world: "write_lease".to_string(),
@@ -761,6 +792,7 @@ pub fn run_write_lease_world(
             "sigkills": sigkills,
             "written_without_lease": written_without_lease,
             "vacuums": vacuums,
+            "lost_while_running": lost_while_running,
             "needless_loss_reports": since_flush.iter().map(|s| s.needless_reports).sum::<u64>(),
             "migrated": migrated,
             "durable_txs": durable_ids.len(),
@@ -776,6 +808,7 @@ pub fn run_write_lease_world(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use litebucket_cas::BlockingObjectStore;
 
     /// The upload of a commit gets no answer. Somebody begins to restore the database, but gives up and writes nothing, so the
     /// txid stays free. The flush doesn't find the commit and says that it is lost. Then the upload lands.
@@ -807,7 +840,7 @@ mod tests {
             oracle.put_object(&lock, serde_json::to_vec(&lease).unwrap()).unwrap();
             db.expire_local_lease_for_sim();
 
-            let mut since = SinceFlush { node: "c0".into(), ids: [1].into(), doubts: 0, needless_reports: 0 };
+            let mut since = SinceFlush { node: "c0".into(), ids: [1].into(), doubts: 0, needless_reports: 0, stood_still: false, lost_while_running: 0 };
             let (mut durable_ids, mut rolled_back_ids, mut violations) = Default::default();
             let told =
                 flush_and_check(&s3, &db, "flush", &mut since, &mut durable_ids, &mut rolled_back_ids, &mut violations);

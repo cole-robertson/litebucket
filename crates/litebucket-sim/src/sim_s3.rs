@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
@@ -77,6 +78,23 @@ pub struct SimulatedS3 {
     put_gate: Mutex<PutPauseGate>,
     put_gate_cv: Condvar,
     meanwhile: Mutex<Option<Meanwhile>>,
+    clocks: Mutex<Option<Clocks>>,
+}
+
+/// Time only passes when the world says so, and while a request is on its way. Each server has a stopwatch that is a little too fast or too
+/// slow, and a clock that can show another time than those of the others.
+struct Clocks {
+    began: Instant,
+    passed_us: i64,
+    /// For each server: how much too fast its stopwatch is, in millionths, and how far its clock is ahead.
+    servers: BTreeMap<String, (i64, i64)>,
+}
+
+impl Clocks {
+    fn stopwatch_us(&self, server: &str) -> i64 {
+        let too_fast = self.servers.get(server).map_or(0, |(too_fast, _)| *too_fast);
+        self.passed_us + self.passed_us * too_fast / 1_000_000
+    }
 }
 
 /// What somebody else does while a request is on its way.
@@ -105,6 +123,7 @@ impl SimulatedS3 {
             }),
             put_gate_cv: Condvar::new(),
             meanwhile: Mutex::new(None),
+            clocks: Mutex::new(None),
         })
     }
 
@@ -163,6 +182,19 @@ impl SimulatedS3 {
     /// Runs at each request, in the same thread: so the seed decides when, and not the clock.
     pub fn meanwhile(&self, does: Option<Meanwhile>) {
         *self.meanwhile.lock() = does;
+    }
+
+    /// From now on, time is simulated for this server, too: see [`Clocks`].
+    pub fn set_clock(&self, server: &str, too_fast_ppm: i64, ahead_ms: i64) {
+        let mut clocks = self.clocks.lock();
+        let clocks = clocks.get_or_insert_with(|| Clocks { began: Instant::now(), passed_us: 0, servers: BTreeMap::new() });
+        clocks.servers.insert(server.to_string(), (too_fast_ppm, ahead_ms));
+    }
+
+    pub fn pass(&self, ms: i64) {
+        if let Some(clocks) = self.clocks.lock().as_mut() {
+            clocks.passed_us += ms * 1_000;
+        }
     }
 
     pub fn node_view(self: &Arc<Self>, node_id: impl Into<String>, fault_enabled: bool) -> Arc<NodeS3View> {
@@ -299,6 +331,10 @@ impl NodeS3View {
         if let Some(does) = self.s3.meanwhile.lock().as_mut() {
             does();
         }
+        if self.s3.clocks.lock().is_some() {
+            let slow = g.rng.chance(1, 100);
+            self.s3.pass(if slow { g.rng.gen_range_i64(500, 1_500) } else { g.rng.gen_range_i64(1, 40) });
+        }
         if g.partitioned_nodes.contains(&self.node_id) {
             g.stats.injected_partition_blocks += 1;
             return Err(S3Error::Status {
@@ -338,6 +374,19 @@ impl NodeS3View {
 }
 
 impl BlockingObjectStore for NodeS3View {
+    fn now(&self) -> Instant {
+        let clocks = self.s3.clocks.lock();
+        clocks.as_ref().map_or_else(Instant::now, |c| c.began + Duration::from_micros(c.stopwatch_us(&self.node_id) as u64))
+    }
+
+    fn unix_ms(&self) -> i64 {
+        let clocks = self.s3.clocks.lock();
+        clocks.as_ref().map_or_else(
+            || SystemTime::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_millis() as i64),
+            |c| 1_800_000_000_000 + c.stopwatch_us(&self.node_id) / 1_000 + c.servers.get(&self.node_id).map_or(0, |(_, ahead)| *ahead),
+        )
+    }
+
     fn bucket_scope(&self) -> Option<String> {
         Some(self.s3.scope.clone())
     }
