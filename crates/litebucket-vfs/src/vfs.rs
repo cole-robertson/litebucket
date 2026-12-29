@@ -1988,6 +1988,8 @@ struct DbInner {
     /// When the next look may begin that starts over, and how many in a row have brought nothing.
     next_start: Instant,
     empty_starts: u32,
+    /// With the write lease: a `COMMIT` was refused because the bucket gave no clear answer. Until the next claim of the lease.
+    no_answer: bool,
     stale_pcache_blocks: u64,
     lease_handoffs: u64,
     batched_fences: u64,
@@ -2377,14 +2379,17 @@ impl DbInner {
 
     /// Nobody has looked for ten times `refresh_ms`, or for a second if that's longer. While an app is in use, the background looks more
     /// often than that: with the lease, at least every eight times, until it was quiet for 30 seconds. In an outage, nobody waits.
+    ///
+    /// Or a `COMMIT` was refused without an answer, and nobody has looked since. Until then, whoever has begun to read can't write.
     fn look_is_overdue(&self) -> bool {
         let pause = Duration::from_millis(self.refresh_interval_ms).saturating_mul(10).max(Duration::from_secs(1));
-        self.auto_refresh_on_lock
+        let after_a_pause = self.auto_refresh_on_lock
             && self.refresh_interval_ms > 0
+            && self.looked_at.is_some_and(|t| t.elapsed() >= pause)
+            && !self.lease_held_until.is_some_and(|t| t > Instant::now()); // then nobody else has written
+        (after_a_pause || self.no_answer && self.fenced && self.looked_at.is_none())
             && self.pin_txid.is_none()
             && !self.look_failed
-            && self.looked_at.is_some_and(|t| t.elapsed() >= pause)
-            && !self.lease_held_until.is_some_and(|t| t > Instant::now()) // then nobody else has written
             && self.idle_for_swap()
             && !looks_fail().lock().get(&self.s3.bucket_scope()).is_some_and(|t| t.elapsed() < NOBODY_WAITS_AFTER_A_FAILURE)
     }
@@ -2414,10 +2419,11 @@ impl DbInner {
     }
 
     /// After a refused commit, such an app starts over: it loads everything again in the background, and goes on from there. What it
-    /// has proves nothing any more: others may have written, or even deleted or replaced the database. With the lease, or in
-    /// strict mode, the next transaction looks itself.
+    /// has proves nothing any more: others may have written, or even deleted or replaced the database. In strict mode, or with the
+    /// lease, the next transaction looks itself: the bucket has just answered. If it hasn't, all reads would wait for that look.
+    /// (With the lease, nothing is written before a claim, and that looks again. While we are fenced, nobody claims it.)
     fn starts_over(&self) -> bool {
-        self.fenced && !self.write_lease_enabled && self.sync_mode == SyncMode::Batched
+        self.fenced && self.sync_mode == SyncMode::Batched && (!self.write_lease_enabled || self.no_answer)
     }
 
     /// Every 100 ms at first, and once a second in a long outage: a process can have hundreds of databases.
@@ -2446,8 +2452,9 @@ impl DbInner {
             self.last_refresh = Some(Instant::now());
             return false;
         }
+        let keeps_pages = snap.starts_over && self.page_size == snap.page_size;
         self.page_size = snap.page_size;
-        self.page_index = snap.page_index;
+        let before = std::mem::replace(&mut self.page_index, snap.page_index);
         self.dirty_pages.set_page_size(self.page_size);
         self.commit_pages = snap.commit_pages;
         self.current_txid = snap.current_txid;
@@ -2456,7 +2463,14 @@ impl DbInner {
         self.had_manifest = snap.has_manifest;
         self.shift_schema();
         if !self.mutant_hooks.skip_cache_invalidation {
-            self.cache.clear();
+            if keeps_pages {
+                // The bucket can be gone again in a moment, and then these are all that the app can still read.
+                let moved = |pgno: &u32| !self.page_index.has_the_same(*pgno, &before);
+                let gone: Vec<_> = self.cache.cached_pgnos().into_iter().filter(moved).collect();
+                gone.into_iter().for_each(|pgno| self.cache.invalidate(pgno));
+            } else {
+                self.cache.clear();
+            }
             self.last_committed_change_counter = None;
             for (pgno, plain) in snap.warm_pages {
                 if pgno == 1 {
@@ -11168,6 +11182,9 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
                         g.last_committed_change_counter = None;
                         g.lease_held_until = None;
                         g.lease_etag = None;
+                        if g.write_lease_enabled {
+                            (g.no_answer, g.look_failed, g.looked_at) = (true, false, None);
+                        }
                     } else if !g.fenced
                         && let Some((
                             prev_staged,
@@ -11931,7 +11948,14 @@ fn flush_staged_unlocked_impl(
         Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
         // Without a `COMMIT` that waits, the next flush looks. At a shutdown, a look for each database would add up.
         Err(e) if commit_waits && e.is_retryable() => {
-            etag = find_own_upload(s3.as_ref(), &mkey, &key, &ltx, &mut seen).ok_or(VfsError::S3(e))?;
+            let began = Instant::now();
+            etag = find_own_upload(s3.as_ref(), &mkey, &key, &ltx, &mut seen).ok_or_else(|| {
+                if began.elapsed() >= LOOK_FOR_OWN_UPLOAD {
+                    // The next query doesn't have to wait for the same silence once more.
+                    looks_fail().lock().insert(s3.bucket_scope(), Instant::now());
+                }
+                VfsError::S3(e)
+            })?;
             Ok(())
         }
         Err(e) => Err(VfsError::S3(e)),
@@ -12073,7 +12097,8 @@ fn enqueue_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {
     }
 }
 
-/// How long the first query after a pause waits for its look at the bucket. Then it answers with what is there.
+/// How long the first query after a pause waits for its look at the bucket, or after a `COMMIT` without an answer. Then it answers with what
+/// is there.
 const WAITS_FOR_A_LOOK: Duration = Duration::from_secs(1);
 
 /// After a look without an answer, no database of the process waits for so long.
@@ -13763,6 +13788,7 @@ fn ensure_write_lease_unlocked(
                     g.lease_shared_at = Some(Instant::now());
                 }
                 g.lease_wait = None;
+                g.no_answer = false;
                 // Even if it is over before it can be used. If somebody waits, that was our turn: claiming again and again
                 // would keep the lease from them for good.
                 g.lease_epoch = epoch;
@@ -15276,6 +15302,7 @@ impl DbInner {
             had_manifest: false,
             next_start: Instant::now(),
             empty_starts: 0,
+            no_answer: false,
             fenced_events: 0,
             stale_pcache_blocks: 0,
             lease_handoffs: 0,
@@ -16776,7 +16803,7 @@ unsafe extern "C" fn main_read(
                         let still_current = g_inner
                             .page_index
                             .get(b_pgno)
-                            .map(|cur_loc| cur_loc.key == plan.loc.key && cur_loc.start == b_start)
+                            .map(|cur_loc| cur_loc.key == plan.loc.key && cur_loc.file == plan.loc.file && cur_loc.start == b_start)
                             .unwrap_or(false);
                         if idx == 0 {
                             target_page = Some((still_current, page));
@@ -17361,9 +17388,10 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     }
                 }
                 let force_fence_catchup = g.fenced
+                    && !g.starts_over()
                     && ((g.sync_mode == SyncMode::Strict && g.auto_refresh_on_lock)
                         || g.write_lease_enabled);
-                // Without the lease, batched mode looks in the background: during an outage, reads must not wait for an answer.
+                // Otherwise batched mode looks in the background: during an outage, reads must not wait for an answer.
                 let start_over = g.may_start_over_now();
                 let bg = if (g.auto_refresh_on_lock || force_fence_catchup || start_over)
                     && g.pin_txid.is_none()
@@ -19094,6 +19122,7 @@ fn open_dynamic_uri_state(
         had_manifest: false,
         next_start: Instant::now(),
         empty_starts: 0,
+        no_answer: false,
         fenced_events: 0,
         stale_pcache_blocks: 0,
         lease_handoffs: 0,
@@ -27921,6 +27950,25 @@ mod tests {
         assert_eq!(asks(&dbs[1]).0, "a1 a2 a3");
         dbs[0].conn().execute_batch("PRAGMA litebucket_catch_up").unwrap();
         assert!(!dbs[0].state.inner.lock().look_is_overdue(), "that was a look, too");
+    }
+
+    /// While we have the lease, nobody looks for others. So a look that has failed in an outage before stays the last one for as long as the app
+    /// writes, and it says nothing about the bucket of today.
+    #[test]
+    fn after_a_commit_without_an_answer_an_old_failure_does_not_count() {
+        let store = Arc::new(CommitPutFaultStore::new(Arc::new(MemStore::default())));
+        let mut opts = S3VfsOptions::new("no-answer");
+        (opts.sync_mode, opts.write_lease, opts.flush_interval_ms) = (SyncMode::Batched, true, 0);
+        (opts.auto_refresh_on_lock, opts.refresh_interval_ms) = (true, 60_000);
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        db.conn().execute_batch("CREATE TABLE t(v)").unwrap();
+        db.flush().unwrap();
+        db.state.inner.lock().look_failed = true;
+        store.arm(1, 1);
+        db.conn().execute("INSERT INTO t VALUES (zeroblob(400000))", []).unwrap_err();
+        assert!(db.state.inner.lock().look_is_overdue(), "the next read waits for a new one");
+        assert_eq!(db.conn().query_row("SELECT count(*) FROM t", [], |r| r.get(0)), Ok(0));
+        assert!(!db.state.inner.lock().fenced, "and with that, it can write again");
     }
 
     #[test]

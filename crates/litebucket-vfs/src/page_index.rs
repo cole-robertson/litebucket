@@ -196,6 +196,15 @@ impl PageIndex {
         );
     }
 
+    /// Whether page `pgno` is the same bytes here as in `other`: at the same place in the same file. The name alone doesn't say that: once a
+    /// cleanup has freed a number, or somebody has replaced the database, another commit can be under it. Only the names of chunks are random.
+    pub fn has_the_same(&self, pgno: u32, other: &PageIndex) -> bool {
+        self.get(pgno).zip(other.get(pgno)).is_some_and(|(a, b)| {
+            let same_file = a.key == b.key && a.file == b.file && (a.file.is_some() || !a.key.contains("/ltx/"));
+            same_file && (a.start, a.end, a.encrypted) == (b.start, b.end, b.encrypted)
+        })
+    }
+
     /// Look up the S3 object & byte range of `pgno` in O(1) time.
     pub fn get(&self, pgno: u32) -> Option<PageLocation> {
         if pgno == 0 {
