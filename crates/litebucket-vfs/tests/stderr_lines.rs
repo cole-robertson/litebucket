@@ -52,6 +52,8 @@ const A_LONG_NO: u8 = 15;
 const LANDS_UNSEEN: u8 = 16;
 /// The next commit gets in. The one after that waits on its way.
 const ONE_GETS_IN: u8 = 17;
+/// All is well, and each commit needs a moment.
+const TAKES_A_MOMENT: u8 = 18;
 
 struct Folder {
     path: PathBuf,
@@ -125,6 +127,9 @@ impl Folder {
         self.uploading.fetch_or(key.contains("/ltx/"), SeqCst);
         while self.state.load(SeqCst) == UPLOADS_WAIT && key.contains("/ltx/") {
             std::thread::sleep(Duration::from_millis(2));
+        }
+        if self.state.load(SeqCst) == TAKES_A_MOMENT && key.contains("/ltx/") {
+            std::thread::sleep(Duration::from_millis(30));
         }
         if self.state.load(SeqCst) == UPLOADS_FAIL_SLOWLY && key.contains("/ltx/") {
             std::thread::sleep(Duration::from_secs(2));
@@ -258,6 +263,7 @@ fn child() {
     }
     let bucket = Folder::new(Path::new(&std::env::var("STDERR_LINES_BUCKET").unwrap()));
     match what.as_str() {
+        "writes without a pause" => writes_without_a_pause(&bucket),
         "loses commits while it runs" => loses_commits_while_it_runs(&bucket),
         "a commit is still running" => ends_during_a_commit(&bucket),
         "a commit gets no answer" => a_commit_gives_up(&bucket),
@@ -395,6 +401,22 @@ fn closes_one_of_two(bucket: &Arc<Folder>) {
 }
 
 const AWAY: Duration = Duration::from_secs(7);
+
+/// Six seconds long. Tells for how long the oldest commit has waited at most, in milliseconds.
+fn writes_without_a_pause(bucket: &Arc<Folder>) {
+    let db = open_with(bucket, "app", 10, false);
+    bucket.state.store(TAKES_A_MOMENT, SeqCst);
+    let (began, mut longest) = (Instant::now(), 0);
+    while began.elapsed() < Duration::from_secs(6) {
+        db.conn().execute_batch("INSERT INTO t SELECT coalesce(max(id), 0) + 1 FROM t").unwrap();
+        longest = db.stats().unflushed_age_ms.max(longest);
+    }
+    db.flush().unwrap();
+    assert_eq!(db.stats().unflushed_age_ms, 0);
+    tell(&longest.to_string());
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
 
 fn ends_while_the_bucket_is_away(bucket: &Arc<Folder>, state: u8, write_lease: bool) {
     // Without the lease and without an uploader, nobody would do anything at the end.
@@ -1080,6 +1102,16 @@ fn a_commit_without_an_answer_is_reported() {
             assert_eq!(process.said(), line);
         }
     }
+}
+
+/// Something always waits then, but nothing for long. An alert asks for that.
+#[test]
+fn what_waits_is_not_old_in_a_healthy_bucket() {
+    let mut process = Process::start("writes without a pause", Pipe::IsRead);
+    let told = process.is_about_to_end();
+    let longest: u64 = told.iter().rev().find_map(|line| line.parse().ok()).unwrap();
+    assert!((1..3_000).contains(&longest), "{longest} ms");
+    process.ends();
 }
 
 /// Nobody should have to find out from the bill. It says so once, and not because of something that was over soon. If

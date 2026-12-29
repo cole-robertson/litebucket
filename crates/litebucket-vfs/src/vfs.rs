@@ -1232,6 +1232,7 @@ pub struct VfsStats {
     pub flushes: u64,
     pub staged_pages: usize,
     pub staged_commits: u64,
+    /// Since when the oldest commit waits that said OK and isn't in the bucket yet. 0: none does.
     pub unflushed_age_ms: u64,
     pub compactions: u64,
     pub gc_deleted_files: u64,
@@ -4471,10 +4472,18 @@ impl DbInner {
         self.unsettled_commits.last().is_some_and(|(_, commits, fate, _)| *commits == 1 && fate.load(Ordering::Acquire) == COMMIT_UPLOADS_ITSELF)
     }
 
-    /// How many commits said OK and aren't known to be in the bucket.
-    fn commits_that_wait(&self) -> u64 {
+    /// The commits that said OK and aren't known to be in the bucket, oldest first: how many were uploaded together, and since when the first waits.
+    fn said_ok_and_wait(&self) -> impl Iterator<Item = (u64, Instant)> {
         let said_ok = |fate: &CommitFate| fate.load(Ordering::Acquire) != COMMIT_UPLOADS_ITSELF;
-        self.unsettled_commits.iter().filter(|(_, _, fate, _)| said_ok(fate)).map(|(_, commits, ..)| commits).sum()
+        self.unsettled_commits.iter().filter(move |(_, _, fate, _)| said_ok(fate)).map(|(_, commits, _, since)| (*commits, *since))
+    }
+
+    fn commits_that_wait(&self) -> u64 {
+        self.said_ok_and_wait().map(|(commits, _)| commits).sum()
+    }
+
+    fn waits_since(&self) -> Option<Instant> {
+        self.said_ok_and_wait().next().map(|(_, since)| since)
     }
 
     /// Whether an upload of this process, or of the one before it, can still land.
@@ -15819,10 +15828,7 @@ fn stats_from_inner(g: &DbInner) -> VfsStats {
         flushes: g.flushes,
         staged_pages: g.staged_pages.len(),
         staged_commits: g.staged_commits,
-        unflushed_age_ms: g
-            .staged_since
-            .map(|t| t.elapsed().as_millis() as u64)
-            .unwrap_or(0),
+        unflushed_age_ms: g.waits_since().map_or(0, |since| since.elapsed().as_millis() as u64),
         compactions: g.compactions,
         gc_deleted_files: g.gc_deleted_files,
         fenced_events: g.fenced_events,
