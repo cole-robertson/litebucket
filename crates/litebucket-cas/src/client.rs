@@ -2533,6 +2533,17 @@ impl BlockingS3Client {
         got.map(|got| (got.body, got.etag)).ok_or_else(|| S3Error::NotFound(key.to_string()))
     }
 
+    /// `get_object`, `get_object_if_none_match` or `get_range_with_etag`, but it's over after `timeout`. It asks again after an error, too.
+    pub fn get_within(
+        &self,
+        key: &str,
+        range: Option<(u64, u64)>,
+        if_none_match: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Option<ObjectData>, S3Error> {
+        self.get_until(key, range, if_none_match, Some(Instant::now() + timeout))
+    }
+
     /// Every download but `get_range_once`. `None` is the answer "304 Not Modified".
     fn get(
         &self,
@@ -2540,12 +2551,23 @@ impl BlockingS3Client {
         range: Option<(u64, u64)>,
         if_none_match: Option<&str>,
     ) -> Result<Option<ObjectData>, S3Error> {
+        self.get_until(key, range, if_none_match, None)
+    }
+
+    fn get_until(
+        &self,
+        key: &str,
+        range: Option<(u64, u64)>,
+        if_none_match: Option<&str>,
+        until: Option<Instant>,
+    ) -> Result<Option<ObjectData>, S3Error> {
+        let left = || until.map(|until| until.saturating_duration_since(Instant::now()));
         let mut got = Partial::default();
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
             let before = got.body.len();
-            match self.get_once(key, range, if_none_match, None, &mut got) {
+            match self.get_once(key, range, if_none_match, left(), &mut got) {
                 Ok(data) => return Ok(data),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                     token_refreshed = true;
@@ -2555,11 +2577,12 @@ impl BlockingS3Client {
                     // On a slow network, each request brings a part. It has only failed if that's too little, or if it stopped.
                     let came = got.body.len().saturating_sub(before) as u64;
                     let failed = !matches!(e, S3Error::TooSlow(_)) || came <= got.len() / 16;
-                    if failed && attempt >= self.config.max_retries {
+                    let pause = retry_backoff(attempt);
+                    if failed && attempt >= self.config.max_retries || left().is_some_and(|left| left <= pause) {
                         return Err(e);
                     }
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
-                    std::thread::sleep(retry_backoff(attempt));
+                    std::thread::sleep(pause);
                     attempt += u32::from(failed);
                 }
                 Err(e) => return Err(e),
@@ -5237,6 +5260,13 @@ mod tests {
 
     #[test]
     fn dynamic_ecs_iam_credentials_recover_from_403_expired_token_on_get_and_cas_put() {
+        // The first request hears that the token has expired.
+        let key = "prod/ltx/0000000000000001.ltx";
+        goes_on_with_a_new_token(|_| ());
+        goes_on_with_a_new_token(|client| assert!(matches!(client.get_within(key, None, None, Duration::from_secs(5)), Err(S3Error::NotFound(_)))));
+    }
+
+    fn goes_on_with_a_new_token(first: impl Fn(&BlockingS3Client)) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::atomic::AtomicU64;
@@ -5339,6 +5369,7 @@ mod tests {
         let cfg = S3Config::from_lookup(|k| env.get(k).cloned()).unwrap();
         let client = BlockingS3Client::new(cfg).unwrap();
         assert!(client.credential_provider().is_dynamic());
+        first(&client);
 
         // First conditional PUT gets TOK_ROT_1 -> S3 returns 403 ExpiredToken ->
         // client force-refreshes to TOK_ROT_2 and succeeds transparently!
@@ -5419,6 +5450,30 @@ mod tests {
                 assert!(error.contains(&format!("{named}, and it can't be created")) && error.contains("AccessDenied"), "{error}");
             }
         }
+    }
+
+    /// A `COMMIT` that others wait for asks like that. A short fault still doesn't matter to it.
+    #[test]
+    fn a_request_with_an_end_asks_again_after_an_error() {
+        for (errors, works) in [(3, true), (4, false)] {
+            let asked = Arc::new(AtomicUsize::new(0));
+            let counts = Arc::clone(&asked);
+            let endpoint = crate::answer::tests::server(move |_: &str| if counts.fetch_add(1, Ordering::SeqCst) < errors { (503, String::new()) } else { (200, "it".into()) });
+            let client = retrying(BlockingS3Client::new(cfg(&endpoint, true)).unwrap(), 3);
+            let said = client.get_within("k", None, None, Duration::from_secs(20));
+            assert_eq!((said.is_ok(), asked.load(Ordering::SeqCst)), (works, 4), "{errors} errors: {said:?}");
+        }
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = retrying(BlockingS3Client::new(cfg(&format!("http://{}", silent.local_addr().unwrap()), true)).unwrap(), 3);
+        let began = Instant::now();
+        let e = client.get_within("k", Some((0, 9)), None, Duration::from_millis(400)).unwrap_err();
+        assert!(e.is_retryable() && (Duration::from_millis(390)..Duration::from_secs(2)).contains(&began.elapsed()), "{e} after {:?}", began.elapsed());
+        // It doesn't wait for another try that would come too late.
+        let busy = crate::answer::tests::server(|_: &str| (503, String::new()));
+        let client = retrying(BlockingS3Client::new(cfg(&busy, true)).unwrap(), 8);
+        let began = Instant::now();
+        client.get_within("k", None, None, Duration::from_millis(400)).unwrap_err();
+        assert!(began.elapsed() < Duration::from_millis(900), "after {:?}", began.elapsed());
     }
 
     /// Whatever is asked, and whatever comes back: S3's own error, the same with a 200, a page from a proxy that repeats what it got, and half of one.

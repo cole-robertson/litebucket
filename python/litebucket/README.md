@@ -74,7 +74,7 @@ except sqlite3.OperationalError as error:
     save(order_id, 4200)  # finds the order if it was saved
 ```
 
-As long as the bucket is away, the second try fails as well. In strict mode, a `COMMIT` can take minutes to fail if the bucket doesn't answer at all.
+As long as the bucket is away, the second try fails as well. Without an answer, a strict `COMMIT` fails after 30 s, or later if it is large (37 s with 1 MB). A transaction first looks for the commits of others, and that can take another two minutes.
 
 ## Local overlays
 

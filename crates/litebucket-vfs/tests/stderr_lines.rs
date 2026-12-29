@@ -314,7 +314,8 @@ fn child() {
         "writes without a pause" => writes_without_a_pause(&bucket),
         "loses commits while it runs" => loses_commits_while_it_runs(&bucket),
         "a commit is still running" => ends_during_a_commit(&bucket),
-        "a commit gets no answer" => a_commit_gives_up(&bucket),
+        "a commit gets no answer" => a_commit_gives_up(&bucket, SyncMode::Batched),
+        "a strict commit gets no answer" => a_commit_gives_up(&bucket, SyncMode::Strict),
         "beside a flush, a commit gets no answer" => a_commit_gives_up_beside_a_flush(&bucket, UPLOADS_FAIL),
         "beside a flush, a commit lands without an answer" => a_commit_gives_up_beside_a_flush(&bucket, LANDS_UNSEEN),
         "it ends beside a refused commit" => ends_beside_a_refused_commit(&bucket),
@@ -665,9 +666,14 @@ fn loses_commits_while_it_runs(bucket: &Arc<Folder>) {
 }
 
 /// A `COMMIT` that uploads itself fails, and the app says nothing about it. Then it goes on.
-fn a_commit_gives_up(bucket: &Arc<Folder>) {
-    let db = open(bucket, "app", 0);
-    begin_shutdown_drain(); // from now on every COMMIT uploads itself
+fn a_commit_gives_up(bucket: &Arc<Folder>, sync_mode: SyncMode) {
+    let mut db = open(bucket, "app", 0);
+    if sync_mode == SyncMode::Strict {
+        drop(db);
+        db = S3SqliteDb::open_with_store(Arc::clone(bucket) as _, S3VfsOptions::new("app")).unwrap();
+    } else {
+        begin_shutdown_drain(); // from now on every COMMIT uploads itself
+    }
     bucket.state.store(UPLOADS_FAIL, SeqCst);
     let failed = db.conn().execute_batch("INSERT INTO t VALUES(1)").is_err();
     bucket.state.store(WORKS, SeqCst);
@@ -1295,12 +1301,13 @@ fn a_shutdown_does_not_go_on_for_a_refused_commit() {
 /// It only failed for the app: the upload can still arrive. So the line says so, once, also while nobody reads stderr.
 #[test]
 fn a_commit_without_an_answer_is_reported() {
-    for stderr in [Pipe::IsRead, Pipe::Full, Pipe::HasNoReader] {
-        let mut process = Process::start("a commit gets no answer", stderr);
+    let all = ["a commit gets no answer", "a strict commit gets no answer"].map(|what| [Pipe::IsRead, Pipe::Full, Pipe::HasNoReader].map(|stderr| (what, stderr)));
+    for (what, stderr) in all.into_iter().flatten() {
+        let mut process = Process::start(what, stderr);
         let stdout = process.is_about_to_end();
-        assert!(stdout.iter().any(|line| line == "failed"), "{stderr:?}: {stdout:?}");
+        assert!(stdout.iter().any(|line| line == "failed"), "{what}, {stderr:?}: {stdout:?}");
         process.ends();
-        assert_eq!(process.rows("app"), [2], "{stderr:?}");
+        assert_eq!(process.rows("app"), [2], "{what}, {stderr:?}");
         if stderr == Pipe::IsRead {
             let line = "[litebucket] app: a COMMIT has failed (txid 2), but its upload may have arrived, or still arrive. Look \
                         for its rows before you write them again, both in one transaction.\n";

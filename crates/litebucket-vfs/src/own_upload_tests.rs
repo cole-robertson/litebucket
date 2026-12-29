@@ -28,6 +28,9 @@ struct Node {
     fault: Mutex<Option<Fault>>,
     /// Everything that was sent as a commit.
     sent: Mutex<Vec<Vec<u8>>>,
+    /// Whoever asks who has the write lease gets no answer.
+    hides_the_lease: AtomicBool,
+    asked_for_the_lease: AtomicUsize,
 }
 
 impl Node {
@@ -55,6 +58,20 @@ impl BlockingObjectStore for Node {
         let body = self.get_object(key)?.body;
         let end = (end_inclusive as usize + 1).min(body.len());
         Ok(body.slice((start as usize).min(end)..end))
+    }
+    fn get_within(&self, key: &str, range: Option<(u64, u64)>, _: Option<&str>, limit: Duration) -> Result<Option<ObjectData>, S3Error> {
+        if key.ends_with("/write_lock.json") {
+            self.asked_for_the_lease.fetch_add(1, Ordering::SeqCst);
+            if self.hides_the_lease.load(Ordering::SeqCst) {
+                sleep(limit.min(Duration::from_secs(5)));
+                return Err(S3Error::TooSlow("no answer".into()));
+            }
+        }
+        let mut found = self.get_object(key)?;
+        if let Some((start, end)) = range {
+            found.body = self.get_range(key, start, end)?;
+        }
+        Ok(Some(found))
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         self.put(key, body, |_| true)
@@ -381,4 +398,26 @@ fn an_upload_is_sent_no_further_than_until_the_last_look() {
     let found = find_own_upload(&Node::default(), "app/manifest.json", "app/ltx/0000000000000002.ltx", &ltx, &mut None, &mut on_the_way);
     assert!(found.is_none());
     assert_eq!((has_ended_at_first.join().unwrap(), ended.load(Ordering::SeqCst)), (false, true));
+}
+
+/// The first `COMMIT` of a process asks whether somebody else uses the write lease. That's only for a warning. So it doesn't wait for a silent bucket, and
+/// the next one asks again.
+#[test]
+fn nobody_waits_long_for_the_warning_about_the_lease() {
+    let node = Arc::new(Node::default());
+    // Each name is asked for once per process.
+    let mut o = S3VfsOptions::new("asks-for-the-lease");
+    o.sync_mode = SyncMode::Strict;
+    let db = S3SqliteDb::open_with_store(Arc::clone(&node) as _, o).unwrap();
+    // As for a database that an app opens by its address.
+    db.state.inner.lock().look_for_lease = true;
+    node.hides_the_lease.store(true, Ordering::SeqCst);
+    let began = Instant::now();
+    db.conn().execute_batch("CREATE TABLE c (n); INSERT INTO c VALUES (1)").unwrap();
+    // Two of them.
+    assert!((4..6).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
+    assert_eq!(node.asked_for_the_lease.load(Ordering::SeqCst), 2);
+    node.hides_the_lease.store(false, Ordering::SeqCst);
+    db.conn().execute_batch(&format!("{ADD_ONE}; {ADD_ONE}")).unwrap();
+    assert_eq!(node.asked_for_the_lease.load(Ordering::SeqCst), 3, "it has its answer now");
 }

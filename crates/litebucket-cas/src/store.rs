@@ -45,6 +45,24 @@ pub trait BlockingObjectStore: Send + Sync {
     ) -> Result<(Bytes, Option<String>), S3Error> {
         self.get_range_with_etag(key, start, end_inclusive)
     }
+    /// `get_object`, `get_object_if_none_match` or `get_range_with_etag`, but it's over after `timeout`. It asks again after an error, too. The default has no
+    /// limit.
+    fn get_within(
+        &self,
+        key: &str,
+        range: Option<(u64, u64)>,
+        if_none_match: Option<&str>,
+        _timeout: std::time::Duration,
+    ) -> Result<Option<ObjectData>, S3Error> {
+        match (range, if_none_match) {
+            (Some((start, end)), _) => {
+                let (body, etag) = self.get_range_with_etag(key, start, end)?;
+                Ok(Some(ObjectData { body, etag: etag.unwrap_or_default() }))
+            }
+            (None, Some(etag)) => self.get_object_if_none_match(key, etag),
+            (None, None) => self.get_object(key).map(Some),
+        }
+    }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error>;
     /// `put_if_none_match` bounded by a per-request `timeout` that overrides the client-wide
@@ -161,6 +179,15 @@ impl BlockingObjectStore for BlockingS3Client {
     ) -> Result<(Bytes, Option<String>), S3Error> {
         let (bytes, etag) = BlockingS3Client::get_range_once(self, key, start, end_inclusive, timeout)?;
         Ok((bytes, Some(etag)))
+    }
+    fn get_within(
+        &self,
+        key: &str,
+        range: Option<(u64, u64)>,
+        if_none_match: Option<&str>,
+        timeout: std::time::Duration,
+    ) -> Result<Option<ObjectData>, S3Error> {
+        BlockingS3Client::get_within(self, key, range, if_none_match, timeout)
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         BlockingS3Client::put_object(self, key, body)
