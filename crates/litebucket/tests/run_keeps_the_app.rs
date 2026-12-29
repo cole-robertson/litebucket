@@ -2,12 +2,11 @@
 //! and never holds up SIGTERM. The app's database protects itself with its own write lease.
 #![cfg(unix)]
 
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use litebucket_vfs::register_uri_vfs;
@@ -15,73 +14,9 @@ use litebucket_vfs::rusqlite::Connection;
 
 #[path = "support/small_s3.rs"]
 mod small_s3;
-
-const OPEN: u8 = 0;
-/// Nobody ever gets an answer, also not afterwards.
-const SILENT: u8 = 1;
-const REFUSED: u8 = 2;
-/// 2 s per request: one there, and one back.
-const SLOW: u8 = 3;
-
-/// The way from one server to the bucket.
-struct Way {
-    is: Arc<AtomicU8>,
-    open: Arc<Mutex<Vec<TcpStream>>>,
-    url: String,
-}
-
-impl Way {
-    fn to(bucket: &str) -> Self {
-        let door = TcpListener::bind("127.0.0.1:0").unwrap();
-        let (bucket, url) = (bucket.trim_start_matches("http://").to_string(), format!("http://{}", door.local_addr().unwrap()));
-        let way = Self { is: Arc::default(), open: Arc::default(), url };
-        let (is, open) = (Arc::clone(&way.is), Arc::clone(&way.open));
-        std::thread::spawn(move || {
-            for here in door.incoming().flatten() {
-                if is.load(Ordering::SeqCst) == REFUSED {
-                    continue; // closes it
-                }
-                let there = TcpStream::connect(&bucket).unwrap();
-                for s in [&here, &there] {
-                    s.set_nodelay(true).unwrap();
-                    open.lock().unwrap().push(s.try_clone().unwrap());
-                }
-                let back = (there.try_clone().unwrap(), here.try_clone().unwrap());
-                for (mut from, mut to) in [(here, there), back] {
-                    let (is, (sent, arrives)) = (Arc::clone(&is), mpsc::channel());
-                    std::thread::spawn(move || {
-                        let mut bytes = [0; 65536];
-                        while let Ok(n @ 1..) = from.read(&mut bytes) {
-                            let wait = match is.load(Ordering::SeqCst) {
-                                OPEN => 0,
-                                SLOW => 1,
-                                _ => 600,
-                            };
-                            let _ = sent.send((Instant::now() + Duration::from_secs(wait), bytes[..n].to_vec()));
-                        }
-                    });
-                    std::thread::spawn(move || {
-                        for (at, bytes) in arrives {
-                            std::thread::sleep(at.saturating_duration_since(Instant::now()));
-                            if to.write_all(&bytes).is_err() {
-                                break;
-                            }
-                        }
-                        let _ = to.shutdown(Shutdown::Both);
-                    });
-                }
-            }
-        });
-        way
-    }
-
-    fn becomes(&self, now: u8) {
-        self.is.store(now, Ordering::SeqCst);
-        if now == REFUSED {
-            self.open.lock().unwrap().drain(..).for_each(|s| drop(s.shutdown(Shutdown::Both)));
-        }
-    }
-}
+#[path = "support/way.rs"]
+mod way;
+use way::{OPEN, REFUSED, SILENT, SLOW, Way};
 
 struct Lab {
     objects: small_s3::Objects,
@@ -577,7 +512,7 @@ int getaddrinfo(const char *name, const char *port, const struct addrinfo *how, 
 }"#;
     std::fs::write(&source, names).unwrap();
     assert!(Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(&library).arg(&source).arg("-ldl").status().unwrap().success());
-    let named = Way { url: way.url.replace("127.0.0.1", "bucket.test"), is: Arc::clone(&way.is), open: Arc::clone(&way.open) };
+    let named = Way { url: way.url.replace("127.0.0.1", "bucket.test"), is: Arc::clone(&way.is), sent: Arc::clone(&way.sent), open: Arc::clone(&way.open) };
     let more = [("LD_PRELOAD", library.to_str().unwrap()), ("GONE", gone.to_str().unwrap())];
     let mut server = lab.server("a", &named, APP, &more);
     lab.wait_for("a began", 10);

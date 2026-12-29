@@ -1649,14 +1649,14 @@ async fn end_the_app(app: &mut Child, group: Option<u32>, others: &BTreeSet<i32>
     if let Some(turn) = &turn {
         turn.phase.send_replace(Phase::Drain);
     }
-    end_all_of_it(app, group, others).await;
+    end_all_of_it(app, group, others, DRAINS_FOR).await;
     Turn::give_back(turn, ENDS_WITHIN.saturating_sub(asked.elapsed())).await;
 }
 
 /// Everything that the app has started. A shell in between ends at once, while the server behind it still uploads, and in a container
-/// nobody outlives us. Whatever still runs after [`DRAINS_FOR`] is killed. `group`: its number, also if the app itself has ended already.
+/// nobody outlives us. Whatever still runs after `grace` is killed. `group`: its number, also if the app itself has ended already.
 /// `others`: who was our child before the app.
-async fn end_all_of_it(app: &mut Child, group: Option<u32>, others: &BTreeSet<i32>) {
+async fn end_all_of_it(app: &mut Child, group: Option<u32>, others: &BTreeSet<i32>, grace: Duration) {
     #[cfg(unix)]
     if let Some(group) = group.map(|pid| pid as i32) {
         // Whoever has made a session of its own (`setsid`, `set -m`) isn't in the group. Now it becomes our child once its parent has ended.
@@ -1672,7 +1672,7 @@ async fn end_all_of_it(app: &mut Child, group: Option<u32>, others: &BTreeSet<i3
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        if tokio::time::timeout(DRAINS_FOR, all).await.is_ok() {
+        if tokio::time::timeout(grace, all).await.is_ok() {
             return;
         }
         for pid in our_children().difference(others).chain([&-group]) {
@@ -3379,6 +3379,34 @@ async fn open_port(port: tokio::net::TcpSocket, app: Option<&mut Child>) -> std:
     open
 }
 
+/// An app may take its time to end, and goes on saving meanwhile. Docker kills everything 10 s after the signal (`asked`), and then only what is
+/// uploaded is left. So from the fifth second on, this uploads without a pause. Not before: most apps have ended by then, and if the bucket is
+/// silent for a moment, an upload that hangs holds up the last one, after the app. None begins that would make that one come too late.
+/// Whoever is still alive after 10 s has more time, and it goes on.
+async fn uploads_until(
+    all_have_ended: impl Future<Output = ()>,
+    pass: &(impl Fn(bool) -> Result<bool, VfsError> + Clone + Send + 'static),
+    pass_ms: &std::sync::atomic::AtomicU64,
+    asked: Instant,
+) {
+    const DOCKER_WAITS: Duration = Duration::from_secs(10);
+    tokio::pin!(all_have_ended);
+    let mut wait = Duration::from_secs(5).saturating_sub(asked.elapsed());
+    loop {
+        tokio::select! {
+            _ = &mut all_have_ended => return,
+            _ = tokio::time::sleep(wait) => wait = Duration::from_millis(100),
+        }
+        let two = Duration::from_millis(2 * pass_ms.load(std::sync::atomic::Ordering::Relaxed));
+        if asked.elapsed() < DOCKER_WAITS && asked.elapsed() + two > DOCKER_WAITS {
+            continue;
+        }
+        let pass = pass.clone();
+        // What goes wrong is on stderr, and the last pass comes after this.
+        let _ = tokio::task::spawn_blocking(move || pass(false)).await;
+    }
+}
+
 fn spawn_replicate_child(
     exec_cmd: Option<&str>,
     trailing_cmd: &[String],
@@ -3788,11 +3816,17 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         }
     }
 
+    // How long the last one took, and when the last one without an error began: it only has what was there by then.
+    let pass_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let all_uploaded = Arc::new(std::sync::Mutex::new(None::<Instant>));
     let run_pool_pass = {
         let (pool, status, refusals) = (Arc::clone(&pool), Arc::clone(&status), Arc::new(std::sync::Mutex::new(Refusals::default())));
+        let (pass_ms, all_uploaded) = (Arc::clone(&pass_ms), Arc::clone(&all_uploaded));
         move |emit_noop: bool| -> Result<bool, VfsError> {
             let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let began = Instant::now();
             let outcomes = guard.sync_pass();
+            pass_ms.store(began.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
             *status.lock().unwrap_or_else(|e| e.into_inner()) = guard.status();
             let mut single_fenced = false;
             let mut had_error = false;
@@ -3832,6 +3866,9 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                     }
                 }
             }
+            if !had_error {
+                *all_uploaded.lock().unwrap_or_else(|e| e.into_inner()) = Some(began);
+            }
             let snap = guard.snapshot();
             if single_fenced
                 || (explicit_count > 0
@@ -3864,7 +3901,9 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         Some(addr) => Some(take_port(&addr).await?),
         None => None,
     };
+    let others = our_children();
     let mut child = spawn_replicate_child(exec_cmd.as_deref(), trailing_cmd)?;
+    let group = child.as_ref().and_then(Child::id);
     let draining_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let metrics_task = if let Some(port) = port {
         let listener = open_port(port, child.as_mut()).await?;
@@ -3891,13 +3930,32 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms.max(10)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // By itself, because the loop only hears of the signal after the upload that is under way, and that one may hang.
+    let signal_came = Arc::new(std::sync::OnceLock::new());
+    let asked = || signal_came.get().copied().unwrap_or_else(Instant::now);
+    tokio::spawn({
+        let (all_uploaded, signal_came) = (Arc::clone(&all_uploaded), Arc::clone(&signal_came));
+        async move {
+            wait_for_termination_signal().await;
+            let _ = signal_came.set(Instant::now());
+            // Later than the first upload in `uploads_until`, or it would also come if all is well.
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            let last = all_uploaded.lock().unwrap_or_else(|e| e.into_inner()).map(|at| at.elapsed().as_secs());
+            if last.is_none_or(|ago| ago > 2) {
+                let last = last.map_or("not everything has been uploaded even once".into(), |ago| format!("the last time that everything was uploaded was {ago} s ago"));
+                error!("asked to end 7 s ago, and {last}. What is missing in the bucket is only on this disk. Whoever kills this process now loses it if the disk goes, too");
+            }
+        }
+    });
     let exit_code: u8 = loop {
         tokio::select! {
+            // After a slow upload, the next one is due as well. The stop comes first.
+            biased;
             _ = &mut shutdown => {
                 draining_flag.store(true, std::sync::atomic::Ordering::Release);
                 info!("litebucket replicate received termination signal; stopping child & running final WAL drain");
                 let code = if let Some(ref mut c) = child {
-                    terminate_pgroup_gracefully(c, Duration::from_secs(25)).await;
+                    uploads_until(end_all_of_it(c, group, &others, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked()).await;
                     c.try_wait().ok().flatten().map(exit_status_to_code).unwrap_or(0)
                 } else {
                     0
@@ -3935,6 +3993,9 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                 let code = status_res.map(exit_status_to_code).unwrap_or(1);
                 draining_flag.store(true, std::sync::atomic::Ordering::Release);
                 info!(exit_code = code, "supervised process exited; running final WAL drain");
+                if let Some(ref mut c) = child {
+                    uploads_until(end_all_of_it(c, group, &others, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked()).await;
+                }
                 for attempt in 0..3 {
                     let final_pass = run_pool_pass.clone();
                     match tokio::task::spawn_blocking(move || final_pass(false)).await {
@@ -4323,6 +4384,33 @@ mod tests {
         assert_eq!(flag_val(&args, "--missing"), None);
         let trailing = s(&["--prefix"]);
         assert_eq!(flag_val(&trailing, "--prefix"), None);
+    }
+
+    /// The app has to end, and one more pass to follow, before Docker loses patience. That counts from the signal, also if the app only hears of it
+    /// later. Whoever is alive after 10 s has more time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn uploads_while_the_app_ends_never_make_the_stop_take_too_long() {
+        // The signal came so many seconds ago, a pass takes, the app ends after: so many passes, and all is over within
+        let cases = [(0, 1, 4, 0, 5), (0, 3, 6, 0, 7), (0, 2, 8, 1, 9), (4, 2, 4, 1, 5), (0, 3, 12, 1, 14)];
+        let all = cases.map(|(ago, takes, ends_after, passes, at_most)| {
+            tokio::spawn(async move {
+                let (done, began) = (Arc::new(std::sync::atomic::AtomicU64::new(0)), Instant::now());
+                let count = Arc::clone(&done);
+                let pass = move |_: bool| {
+                    std::thread::sleep(Duration::from_secs(takes));
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(true)
+                };
+                let pass_ms = std::sync::atomic::AtomicU64::new(takes * 1_000);
+                uploads_until(tokio::time::sleep(Duration::from_secs(ends_after)), &pass, &pass_ms, began - Duration::from_secs(ago)).await;
+                let case = format!("{ago} s ago, {takes} s a pass, ends after {ends_after} s: {:?}", began.elapsed());
+                assert_eq!(done.load(std::sync::atomic::Ordering::Relaxed), passes, "{case}");
+                assert!(began.elapsed() < Duration::from_secs(at_most), "{case}");
+            })
+        });
+        for case in all {
+            case.await.unwrap();
+        }
     }
 
     #[tokio::test]

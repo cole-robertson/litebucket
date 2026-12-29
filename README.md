@@ -244,6 +244,8 @@ Nobody can apply it after that, and a pull request for it is closed, too. `recla
 2. Write something in any case, also if there's no such table. `PRAGMA user_version = 7` is enough, with the number that it has already.
 3. `COMMIT`. Only now a "no" is final: without a write, a commit that was killed can still go live after a restart.
 
+**If you go back to an older version,** that one can refuse a second `apply` with `advanced since exact changeset review`, although the change is live. The table `_litebucket_applied_changesets` tells the truth, so look there first.
+
 ### `changeset apply` without the copy
 
 `changeset apply --no-copy` leaves out the copy that `apply` writes once the change is live. In Ruby and Python that's `no_copy`, in Node `noCopy`. The change itself is as safe as with it.
@@ -264,6 +266,8 @@ litebucket restore ./app.sqlite3 --rev <rev_id>
 ```
 
 `restore` replaces the whole database. Before that it makes a copy of it, so you can go back. **As soon as stderr says `Restored`, it's done, whatever happens after that.** The same line has the command for the state before. Then `restore` counts which rows it has overwritten, for 10 seconds at most, and prints its JSON. If a program of yours ends it in that time, it has still worked.
+
+**`restore` needs the database for itself. First stop everything that has it open:** your app, also if it's idle, and Litestream or `litebucket replicate`. Otherwise it waits for 10 seconds and ends with an error, and nothing has changed. If the database isn't in WAL mode, it works all the same, but with 1 GB the app gets `database is locked` for about half a minute. Start them again afterwards. A restore into a branch (`--to <branch>`) works while they run, and so does `revert`, which takes back a single change.
 
 ### Merging into a database with triggers
 

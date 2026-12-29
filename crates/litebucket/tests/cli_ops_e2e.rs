@@ -1411,27 +1411,34 @@ async fn cli_replicate_opens_no_port_if_its_app_cannot_start() {
     assert_eq!(client.join().unwrap(), 0);
 }
 
-/// This program has the port when the app starts. If the app had it too, the next `litebucket replicate` couldn't start.
+/// This program has the port when the app starts. If the app had it too, the next `litebucket replicate` couldn't start. Another test can take a port that
+/// has just become free, but not three times.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_replicate_does_not_hand_its_port_to_the_app() {
-    let (s3, tmp) = (MockS3::default(), TempDirGuard::new("replicate-inherit"));
-    let up = tmp.path().join("up");
-    let app = format!("echo $$ > {0}.new; mv {0}.new {0}; exec sleep 100", up.display());
-    let mut replicate = Replicate::start(&s3, &tmp, 1, &["--", "sh", "-c", &app]).await;
-    until("the app is up", || up.exists()).await;
-    replicate.until("/ready", 200).await;
-    let port = replicate.url("").unwrap().replace("http://", "");
-    replicate.process.kill().unwrap();
-    replicate.process.wait().unwrap();
-    // Not at the first try: a connection of another test can have it for a moment.
-    let begun = Instant::now();
-    while std::net::TcpListener::bind(&port).is_err() && begun.elapsed() < Duration::from_secs(20) {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut free = Ok(());
+    for n in 0..3 {
+        let (s3, tmp) = (MockS3::default(), TempDirGuard::new(&format!("replicate-inherit-{n}")));
+        let up = tmp.path().join("up");
+        let app = format!("echo $$ > {0}.new; mv {0}.new {0}; exec sleep 100", up.display());
+        let mut replicate = Replicate::start(&s3, &tmp, 1, &["--", "sh", "-c", &app]).await;
+        until("the app is up", || up.exists()).await;
+        replicate.until("/ready", 200).await;
+        let port = replicate.url("").unwrap().replace("http://", "");
+        replicate.process.kill().unwrap();
+        replicate.process.wait().unwrap();
+        // A connection of another test can have it for a moment.
+        let begun = Instant::now();
+        while std::net::TcpListener::bind(&port).is_err() && begun.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        free = std::net::TcpListener::bind(&port).map(drop);
+        let app: libc::pid_t = std::fs::read_to_string(up).unwrap().trim().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(app, libc::SIGKILL) }, 0, "the app has ended, so this test shows nothing");
+        if free.is_ok() {
+            break;
+        }
     }
-    let free = std::net::TcpListener::bind(&port);
-    let app: libc::pid_t = std::fs::read_to_string(up).unwrap().trim().parse().unwrap();
-    assert_eq!(unsafe { libc::kill(app, libc::SIGKILL) }, 0, "the app has ended, so this test shows nothing");
     free.unwrap();
 }
 

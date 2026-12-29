@@ -1,0 +1,307 @@
+//! SIGTERM for `litebucket replicate -- <app>`: in a container, nobody outlives it, and often the disk is gone, too. So everything that the
+//! app still saves while it ends has to be in the bucket before that.
+#![cfg(unix)]
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use litebucket_vfs::rusqlite::Connection;
+
+#[path = "support/small_s3.rs"]
+mod small_s3;
+#[path = "support/way.rs"]
+mod way;
+use way::{OPEN, SILENT, Way, takes};
+
+/// Runs as a process of its own: saves a row every 20 ms, and goes on for `$MORE` ms after SIGTERM, as an app that finishes its requests.
+#[test]
+fn a_local_app() {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn asked(_: libc::c_int) {
+        ASKED.store(true, Ordering::SeqCst);
+    }
+    let Ok(more) = std::env::var("MORE") else { return };
+    let asked: extern "C" fn(libc::c_int) = asked;
+    unsafe { libc::signal(libc::SIGTERM, asked as libc::sighandler_t) };
+    let mut events = std::fs::OpenOptions::new().create(true).append(true).open(std::env::var("EVENTS").unwrap()).unwrap();
+    let mut note = |what: String| events.write_all(format!("{what}\n").as_bytes()).unwrap();
+    note(format!("pid {}", std::process::id()));
+    let db = Connection::open(std::env::var("DB").unwrap()).unwrap();
+    // Only the bucket counts here, so nobody has to wait for the disk.
+    db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF; CREATE TABLE IF NOT EXISTS rows (n INTEGER)").unwrap();
+    let mut ends = None;
+    for n in 1.. {
+        db.execute("INSERT INTO rows VALUES (?1)", [n]).unwrap();
+        note(format!("OK {n}"));
+        std::thread::sleep(Duration::from_millis(20));
+        if ASKED.load(Ordering::SeqCst) && *ends.get_or_insert_with(|| Instant::now() + Duration::from_millis(more.parse().unwrap())) <= Instant::now() {
+            break;
+        }
+    }
+    drop(db);
+    note("ended".into());
+}
+
+struct Lab {
+    objects: small_s3::Objects,
+    way: Way,
+    bucket: Vec<(&'static str, String)>,
+    dir: PathBuf,
+    replicate: Child,
+}
+
+impl Lab {
+    /// `how`: a script for the shell, with the app in `$APP`.
+    fn new(how: &str, more_ms: u32) -> Self {
+        Self::with(how, more_ms, &[])
+    }
+
+    fn with(how: &str, more_ms: u32, options: &[&str]) -> Self {
+        Self::beside("", how, more_ms, options)
+    }
+
+    /// `other`: a script that a shell runs in the background before it becomes `replicate`.
+    fn beside(other: &str, how: &str, more_ms: u32, options: &[&str]) -> Self {
+        let (objects, bucket) = small_s3::start();
+        let dir = std::env::temp_dir().join(format!("lb-replicate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let app = format!("'{}' --exact a_local_app --nocapture", std::env::current_exe().unwrap().display());
+        let mut replicate = Command::new("sh");
+        replicate.args(["-c", &format!("{other} exec \"$0\" \"$@\""), env!("CARGO_BIN_EXE_litebucket")]);
+        let way = Way::to(&bucket.iter().find(|(name, _)| *name == "AWS_ENDPOINT_URL").unwrap().1);
+        replicate.args(["replicate", "--db", &format!("{}=shop/main", dir.join("app.sqlite3").display())]).args(options);
+        replicate.args(["--", "sh", "-c", &how.replace("$APP", &app)]);
+        replicate.envs(bucket.iter().cloned()).env("AWS_ENDPOINT_URL", &way.url).env("DB", dir.join("app.sqlite3")).env("EVENTS", dir.join("events")).env("MORE", more_ms.to_string());
+        let log = std::fs::File::create(dir.join("log")).unwrap();
+        let replicate = replicate.env("CRASHES", dir.join("crashes")).stdout(Stdio::null()).stderr(log).spawn().unwrap();
+        let lab = Self { objects, way, bucket, dir, replicate };
+        let began = Instant::now();
+        while lab.events().matches("OK ").count() < 20 {
+            assert!(began.elapsed() < Duration::from_secs(20), "{}", lab.said());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        lab
+    }
+
+    fn events(&self) -> String {
+        std::fs::read_to_string(self.dir.join("events")).unwrap_or_default()
+    }
+
+    fn said(&self) -> String {
+        std::fs::read_to_string(self.dir.join("log")).unwrap_or_default()
+    }
+
+    fn uploads(&self) -> usize {
+        self.objects.lock().unwrap().keys().filter(|key| key.contains("/ltx/")).count()
+    }
+
+    fn wait_for_uploads(&self, many: usize) {
+        let began = Instant::now();
+        while self.uploads() < many {
+            assert!(began.elapsed() < Duration::from_secs(20), "{}", self.said());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn asked_to_end(&self) {
+        unsafe { libc::kill(self.replicate.id() as i32, libc::SIGTERM) };
+    }
+
+    fn kill_everything(&mut self) {
+        let (_, _) = (self.replicate.kill(), self.replicate.wait());
+        for pid in self.events().lines().filter_map(|l| l.strip_prefix("pid ").or(l.strip_prefix("other "))?.parse().ok()) {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+
+    /// Everything is killed, and the disk is gone. How many of the rows that said OK aren't in the bucket?
+    fn lost(&mut self) -> usize {
+        self.kill_everything();
+        let copy = self.dir.join("copy.db");
+        let mut pull = Command::new(env!("CARGO_BIN_EXE_litebucket"));
+        let out = pull.args(["pull", "--prefix", "shop/main", "-o"]).arg(&copy).envs(self.bucket.iter().cloned()).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let there: i64 = Connection::open(&copy).unwrap().query_row("SELECT count(*) FROM rows", [], |r| r.get(0)).unwrap();
+        self.events().matches("OK ").count() - there as usize
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        self.kill_everything();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn behind_a_shell_the_app_ends_first_and_nothing_is_lost() {
+    // The second one: the server crashes, and the worker still saves something.
+    for (how, asked, code) in [("$APP; true", true, 143), (CRASH, false, 3)] {
+        let mut lab = Lab::new(how, 1_500);
+        if asked { lab.asked_to_end() } else { std::fs::write(lab.dir.join("crashes"), "").unwrap() }
+        assert_eq!(lab.replicate.wait().unwrap().code(), Some(code), "{}", lab.said());
+        assert!(lab.events().ends_with("ended\n"), "{how}: it was cut off");
+        assert_eq!(lab.lost(), 0, "{how}");
+    }
+}
+
+/// The server crashes as soon as `$CRASHES` is there, and the worker goes on.
+const CRASH: &str = "$APP & while ! [ -e \"$CRASHES\" ]; do sleep 0.05; done; exit 3";
+
+/// Docker kills everything after 10 s. Whatever the app has saved until then is in the bucket, except for the last moment.
+#[test]
+fn while_the_app_takes_its_time_to_end_its_rows_are_uploaded() {
+    std::thread::scope(|all| {
+        for how in ["exec $APP", CRASH] {
+            all.spawn(move || {
+                let mut lab = Lab::new(how, 60_000);
+                let before = lab.events().matches("OK ").count();
+                if how == CRASH { std::fs::write(lab.dir.join("crashes"), "").unwrap() } else { lab.asked_to_end() }
+                std::thread::sleep(Duration::from_secs(8));
+                let (after, lost) = (lab.events().matches("OK ").count() - before, lab.lost());
+                assert!(after > 40 && lost < after / 2, "{how}: {lost} of the {after} rows since then are lost");
+            });
+        }
+    });
+}
+
+/// More than the 9 s that `run` gives it. Whoever has 30 s in Docker can use 25 of them.
+#[test]
+fn an_app_that_needs_11_s_is_not_cut_off() {
+    std::thread::scope(|all| {
+        for how in ["exec $APP", CRASH] {
+            all.spawn(move || {
+                let mut lab = Lab::new(how, 11_000);
+                if how == CRASH { std::fs::write(lab.dir.join("crashes"), "").unwrap() } else { lab.asked_to_end() }
+                lab.replicate.wait().unwrap();
+                assert!(lab.events().ends_with("ended\n"), "{how}: it was cut off");
+                assert_eq!(lab.lost(), 0, "{how}");
+            });
+        }
+    });
+}
+
+/// `nginx & exec litebucket replicate -- server`: nginx isn't ours, and is still needed while the server finishes its requests.
+#[test]
+fn whoever_was_there_before_us_is_left_alone() {
+    let nginx = r#"sh -c 'trap "echo other asked >> \"$EVENTS\"" TERM; echo "other $$" >> "$EVENTS"; while :; do sleep 0.05; done' &"#;
+    let mut lab = Lab::beside(nginx, "exec $APP", 500, &[]);
+    let other: i32 = lab.events().lines().find_map(|l| l.strip_prefix("other ")?.parse().ok()).unwrap();
+    lab.asked_to_end();
+    lab.replicate.wait().unwrap();
+    let (events, alive) = (lab.events(), unsafe { libc::kill(other, 0) } == 0);
+    unsafe { libc::kill(other, libc::SIGKILL) };
+    assert!(alive && !events.contains("other asked"), "alive: {alive}, asked: {}", events.contains("other asked"));
+}
+
+/// Most apps have ended after 5 s. An upload before that would hang if the bucket is silent just then, and hold up the last one for half a minute.
+#[test]
+fn a_short_silence_while_the_app_ends_costs_nothing() {
+    let mut lab = Lab::new("exec $APP", 3_000);
+    lab.wait_for_uploads(1);
+    let asked = Instant::now();
+    lab.asked_to_end();
+    std::thread::sleep(Duration::from_millis(500));
+    lab.way.becomes(SILENT);
+    std::thread::sleep(Duration::from_millis(1_500));
+    lab.way.becomes(OPEN);
+    lab.replicate.wait().unwrap();
+    assert!(asked.elapsed() < Duration::from_secs(8), "{:?}: {}", asked.elapsed(), lab.said());
+    assert_eq!(lab.lost(), 0);
+}
+
+const LINE: &str = "asked to end 7 s ago";
+
+/// Nobody hears afterwards what was missing, if somebody kills `replicate`.
+#[test]
+fn if_the_uploads_do_not_get_through_stderr_says_so_before_the_kill() {
+    let broken = std::env::temp_dir().join(format!("lb-broken-{}.sqlite3", uuid::Uuid::new_v4()));
+    std::fs::write(&broken, [7; 8192]).unwrap();
+    let broken_db = format!("{}=shop/broken", broken.display());
+    let (ago, never) = ("the last time that everything was uploaded was", "not everything has been uploaded even once");
+    std::thread::scope(|all| {
+        for (how, more_ms, options, uploads, bucket, why) in [
+            // An upload hangs already when the stop comes.
+            ("exec $APP", 500, vec![], 2, Some((SILENT, 1_500)), ago),
+            // The app only begins after the first pass, and the next one would be an hour later.
+            ("sleep 1; exec $APP", 500, vec!["--interval-ms", "3600000"], 0, Some((SILENT, 0)), ago),
+            // One that takes 6 s is through a second before the line, but it only has what was there when it began.
+            ("exec $APP", 20_000, vec![], 2, Some((takes(6), 0)), ago),
+            // The other database gets through, all the time.
+            ("exec $APP", 9_000, vec!["--db", broken_db.as_str()], 2, None, never),
+        ] {
+            all.spawn(move || {
+                let mut lab = Lab::with(how, more_ms, &options);
+                lab.wait_for_uploads(uploads);
+                if let Some((state, ms)) = bucket {
+                    lab.way.becomes(state);
+                    std::thread::sleep(Duration::from_millis(ms));
+                    if state != SILENT { lab.way.is_used() }
+                }
+                lab.asked_to_end();
+                std::thread::sleep(Duration::from_millis(8_500));
+                let said = lab.said();
+                assert_eq!((said.matches(LINE).count(), said.matches(why).count()), (1, 1), "{said}");
+                assert!(bucket.is_none() || lab.uploads() == 0 || lab.lost() > 0, "so the line was right");
+            });
+        }
+        // And if everything is fine, there is no such line.
+        all.spawn(|| {
+            let mut lab = Lab::new("exec $APP", 8_000);
+            lab.asked_to_end();
+            assert_eq!(lab.replicate.wait().unwrap().code(), Some(0));
+            assert!(!lab.said().contains(LINE), "{}", lab.said());
+        });
+    });
+    std::fs::remove_file(broken).unwrap();
+}
+
+/// After an upload that has taken long, the next one is due as well as the stop. Whoever takes one of the two at random can be lucky, so it's many.
+/// And 8 s, because Tokio's clock moves on when the line above is due. Before that, it often doesn't know that the next one is.
+#[test]
+fn the_app_hears_of_the_stop_right_after_the_upload_that_is_under_way() {
+    std::thread::scope(|all| {
+        for _ in 0..8 {
+            all.spawn(|| {
+                let lab = Lab::new("exec $APP", 0);
+                lab.wait_for_uploads(2);
+                lab.way.becomes(takes(8));
+                lab.way.is_used();
+                let asked = Instant::now();
+                lab.asked_to_end();
+                while !lab.said().contains("received termination signal") {
+                    assert!(asked.elapsed() < Duration::from_secs(11), "after {:?}, it still hasn't heard it", asked.elapsed());
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+        }
+    });
+}
+
+/// The signal comes when an upload begins, and that takes 4 s. Then the app hears it, needs 1.5 s, and the last upload takes 4 s: 9.5 s in all.
+/// With one more upload in between, it's 13, and Docker kills everything after 10.
+///
+/// With 2 s, there's time for one in between, at the fifth second. If that counted from when the app hears it, it would be the seventh.
+#[test]
+fn with_a_slow_bucket_everything_is_through_before_docker_kills_it() {
+    std::thread::scope(|all| {
+        for (seconds, more_ms, at_most_ms) in [(4, 1_500, 11_500), (2, 5_200, 10_300)] {
+            all.spawn(move || {
+                let mut lab = Lab::new("exec $APP", more_ms);
+                lab.wait_for_uploads(2);
+                lab.way.becomes(takes(seconds));
+                // After this, one of them has taken as long as all do now.
+                std::thread::sleep(Duration::from_millis(5_500));
+                lab.way.is_used();
+                let asked = Instant::now();
+                lab.asked_to_end();
+                lab.replicate.wait().unwrap();
+                assert!(asked.elapsed() < Duration::from_millis(at_most_ms), "{seconds} s: {:?}: {}", asked.elapsed(), lab.said());
+                assert_eq!(lab.lost(), 0);
+            });
+        }
+    });
+}
