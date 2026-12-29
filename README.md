@@ -220,11 +220,20 @@ litebucket changeset inspect ./app.sqlite3 --id cs-...
 | `applied` | It went live. A `revert` or a `restore` since then can have taken it back. `status_from` is `live database` if `apply` is still writing its copy, or was stopped there |
 | `open` | No |
 | `applying` | No, and it can't go live by itself. An `apply` was stopped before that |
+| `closed` | No, and it never will be: somebody has closed it |
 | `unknown`, and exit code 3 | Nobody knows, and `status_from` says why: an `apply` is still running or was stopped in the middle of its commit, the live database can't be read, or the lock of an `apply` belongs to somebody else, root for example. Everything else about the changeset is there as always |
 
 It waits up to 2 seconds for an answer. `changeset list` and `pr list` do the same, with exit code 0. With `--status`, they leave out what is `unknown` and name it on stderr. For a pull request, `merged` is what `applied` is here. In Ruby, Python and Node, `get_changeset` raises an error for `unknown`.
 
 **Don't run `apply` again just to find out.** If the change isn't live yet, that makes it live. If that's what you want, run the same `changeset apply` once more, or the same `pr merge`. Neither does a change twice, also if the other one has done it.
+
+**If a change isn't meant to go live any more, close it.** Until then, its changeset keeps up to two full copies of the database:
+
+```bash
+litebucket changeset close ./app.sqlite3 --id cs-...
+```
+
+Nobody can apply it after that, and a pull request for it is closed, too. `reclaimed_bytes` says how much space came free. A copy that a branch or another changeset still needs stays. When you've deleted that branch, run `close` once more. `close` refuses a change that is live, or could be, and so its copies stay: `revert` needs them, and after `--no-copy` they are the only way back. It writes to the live database once, without changing anything there, so that a commit that was killed can't go live later. Nothing is closed by itself.
 
 **Older versions,** whose answer has no `status_from`, say `applying` or `open` for a change that is live. There, ask the live database itself, in one `BEGIN IMMEDIATE` transaction:
 1. If there's a table `_litebucket_applied_changesets`, look for the changeset's id in its column `changeset_id`. If the changeset has a pull request, look for `pr:` and the id of that, too. If one of them is there, the change went live.

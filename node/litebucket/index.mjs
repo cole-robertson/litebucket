@@ -798,6 +798,10 @@ export class LocalBranchRepo {
     return localOp({ op: 'changeset_invert', db_path: this.dbPath, id: changesetId });
   }
 
+  closeChangeset(changesetId) {
+    return localOp({ op: 'changeset_close', db_path: this.dbPath, id: changesetId });
+  }
+
   applyChangeset(
     changesetId,
     {

@@ -226,6 +226,8 @@ export class LocalBranchRepo {
     options?: LogicalMergeOptions
   ): Record<string, unknown>;
   invertChangeset(changesetId: string): Record<string, unknown>;
+  /** For one that isn't meant to go live any more. Throws if it's live, or could be. */
+  closeChangeset(changesetId: string): Record<string, unknown>;
   /** `noCopy` leaves out the copy of the whole database after the change. `new_target_rev_id` is `null` then. */
   applyChangeset(
     changesetId: string,

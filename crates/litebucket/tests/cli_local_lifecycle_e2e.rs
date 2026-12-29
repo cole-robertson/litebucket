@@ -674,6 +674,15 @@ fn a_changeset_whose_live_database_is_gone() {
         assert_eq!((code, list.as_array().unwrap().len()), (0, there), "{filter}");
         assert_eq!(said.matches("isn't in this list").count(), if filter == "unknown" { 0 } else { 2 }, "{filter}: {said}");
     }
+
+    // Close one: not while nobody knows, and not the one that is live.
+    let close = |id: &str| run_cli(&["changeset", "close", db_s, "--id", id]);
+    assert!(!close(&ids[1]).0);
+    std::fs::rename(dir.join("away"), &db).unwrap();
+    assert!(!close(&ids[0]).0);
+    let (ok, closed, said) = close(&ids[1]);
+    assert!(ok && closed.contains("\"status\": \"closed\"") && said.contains("Not removed: rev-"), "{closed}{said}");
+    assert!(!run_cli(&["changeset", "apply", db_s, "--id", &ids[1], "--bound"]).0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -327,6 +327,17 @@ pub struct LocalChangesetRecord {
     pub applied_at_ms: Option<i64>,
 }
 
+/// What closing a changeset has freed. `kept_rev_ids` are the copies that stay, because a branch or another changeset needs them, or because
+/// they are checkpoints of the user's own.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangesetCloseReport {
+    pub changeset_id: String,
+    pub status: String,
+    pub reclaimed_bytes: u64,
+    pub removed_rev_ids: Vec<String>,
+    pub kept_rev_ids: Vec<String>,
+}
+
 /// Structured result of validating a changeset against a target without mutating target.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangesetValidationReport {
@@ -2706,22 +2717,26 @@ impl LocalBranchRepo {
         Ok(rec)
     }
 
-    /// Puts the truth into a record from the catalog. What that calls applied needs no question.
+    /// Puts the truth into a record from the catalog. What that calls applied or closed needs no question.
     fn look_up(&self, rec: &mut LocalChangesetRecord, asked: &mut Asked) -> Result<(), VfsError> {
-        if rec.status == "applied" {
+        if rec.status == "applied" || rec.status == "closed" {
             return Ok(());
         }
-        let known = match self.is_live(&rec.id, None, &rec.target_branch, asked)? {
-            Ok(None) if !self.is_the_same_database(rec, asked)? => Err("it has none of the tables of this change, so that may be another database".into()),
-            known => known,
-        };
-        match known {
+        let known = self.is_live(&rec.id, None, &rec.target_branch, asked)?;
+        match self.unless_another_database(known, rec, asked)? {
             Ok(Some(mark)) => (rec.status, rec.status_from, rec.applied_at_ms) = ("applied".into(), LIVE.into(), Some(mark.since)),
             // An `apply` can have ended in the meantime.
             Ok(None) => rec.status = self.open_catalog()?.query_row("SELECT status FROM changesets WHERE id = ?1", [&rec.id], |r| r.get(0))?,
             Err(why) => (rec.status, rec.status_from) = (UNKNOWN_STATUS.into(), nobody_knows(&rec.target_branch, &why)),
         }
         Ok(())
+    }
+
+    fn unless_another_database(&self, known: Known, rec: &LocalChangesetRecord, asked: &Asked) -> Result<Known, VfsError> {
+        Ok(match known {
+            Ok(None) if !self.is_the_same_database(rec, asked)? => Err("it has none of the tables of this change, so that may be another database".into()),
+            known => known,
+        })
     }
 
     /// Somebody can have put another database in the place of the target. That one has no mark of any change, and none of the tables of this one.
@@ -2864,6 +2879,15 @@ impl LocalBranchRepo {
         }
     }
 
+    /// For whoever wants to try it or make it live.
+    fn changeset_to_apply(&self, changeset_id: &str) -> Result<LocalChangesetRecord, VfsError> {
+        let rec = self.stored_changeset(changeset_id)?;
+        if rec.status == "closed" {
+            return Err(VfsError::S3(S3Error::PreconditionFailed(format!("changeset '{changeset_id}' was closed, so it can't be applied any more. Create a new one"))));
+        }
+        Ok(rec)
+    }
+
     /// As the catalog has it.
     fn stored_changeset(&self, changeset_id: &str) -> Result<LocalChangesetRecord, VfsError> {
         let cat = self.open_catalog()?;
@@ -2953,7 +2977,7 @@ impl LocalBranchRepo {
         changeset_id: &str,
         opts: &LogicalMergeOptions,
     ) -> Result<ChangesetValidationReport, VfsError> {
-        let rec = self.stored_changeset(changeset_id)?;
+        let rec = self.changeset_to_apply(changeset_id)?;
         let digest_ok = rec.changeset.verify_digest()
             && rec.changeset.changeset_sha256 == rec.changeset_sha256;
         if !digest_ok {
@@ -3090,6 +3114,74 @@ impl LocalBranchRepo {
         }
     }
 
+    /// Close a changeset that isn't meant to go live any more, and each `pr` for it. Nobody can apply or merge it then. Its copies of the
+    /// database go, except for those that a branch or another changeset still needs, and for checkpoints of the user's own.
+    ///
+    /// One that is live stays `applied`, and it's an error. So is one that could be live.
+    pub fn close_changeset(&self, changeset_id: &str) -> Result<ChangesetCloseReport, VfsError> {
+        self.stored_changeset(changeset_id)?;
+        let _claim = self.claim(changeset_id, None)?;
+        let rec = self.stored_changeset(changeset_id)?;
+        let is_live = || VfsError::S3(S3Error::PreconditionFailed(format!("changeset '{changeset_id}' went live in '{}', so it can't be closed. It's `applied`, and `revert` needs its copies", rec.target_branch)));
+        if rec.status == "applied" {
+            return Err(is_live());
+        }
+        // One that is closed already may have copies that nobody else needs any more.
+        if rec.status != "closed" {
+            let (names, mut asked) = (self.names_of(changeset_id, None)?.0, Asked::within(APPLY_PATIENCE));
+            let known = self.find_mark(&rec.target_branch, &names, false, &mut asked)?;
+            let mut known = self.unless_another_database(known, &rec, &asked)?;
+            // If its branch was deleted, there's nobody to ask.
+            if matches!(known, Ok(None)) && let Some(Ok(target)) = asked.targets.get(&rec.target_branch) {
+                known = look_for_the_last_time(target, &names).map_err(|e| e.to_string());
+            }
+            match known {
+                Ok(None) => {}
+                Ok(Some(mark)) => {
+                    self.note_live(changeset_id, None, mark.since)?;
+                    return Err(is_live());
+                }
+                Err(why) => return Err(VfsError::S3(S3Error::PreconditionFailed(nobody_knows(&rec.target_branch, &why)))),
+            }
+        }
+
+        let own = params![rec.base_rev_id, rec.source_rev_id];
+        let mut cat = self.open_catalog()?;
+        let cat = cat.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        cat.execute("UPDATE changesets SET status = 'closed' WHERE id = ?1", [changeset_id])?;
+        cat.execute("UPDATE data_prs SET status = 'closed' WHERE changeset_id = ?1 AND status IN ('open', 'merging')", [changeset_id])?;
+        // An applied changeset needs its copies for a `revert`.
+        let removed_rev_ids = cat
+            .prepare(
+                "SELECT rev_id FROM revisions WHERE rev_id IN (?1, ?2) AND (label LIKE 'fork:%' OR label LIKE 'review:%' OR label LIKE 'changeset:%')
+                 AND NOT EXISTS (SELECT 1 FROM branches WHERE status = 'active' AND rev_id IN (head_rev_id, fork_rev_id))
+                 AND NOT EXISTS (SELECT 1 FROM changesets WHERE status <> 'closed' AND rev_id IN (base_rev_id, source_rev_id))
+                 AND NOT EXISTS (SELECT 1 FROM data_prs WHERE status <> 'closed' AND rev_id IN (base_rev_id, reviewed_rev_id))",
+            )?
+            .query_map(own, |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        for rev_id in &removed_rev_ids {
+            cat.execute("DELETE FROM revisions WHERE rev_id = ?1", [rev_id])?;
+        }
+        let kept_rev_ids = cat.prepare("SELECT rev_id FROM revisions WHERE rev_id IN (?1, ?2)")?.query_map(own, |r| r.get(0))?.collect::<Result<_, _>>()?;
+        cat.commit()?;
+        self.record_audit("local", "changeset", "close_changeset", &rec.target_branch, None, Some(changeset_id), "allowed", None);
+
+        // Only now, as in `gc_branches`.
+        let mut reclaimed_bytes = 0;
+        for rev_id in &removed_rev_ids {
+            let file = self.revision_file(rev_id);
+            let size = fs::metadata(&file).map_or(0, |m| m.len());
+            match fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(VfsError::S3(S3Error::Config(format!("changeset '{changeset_id}' is closed. Only its copy '{}' couldn't be removed: {e}", file.display()))));
+                }
+                _ => reclaimed_bytes += size,
+            }
+        }
+        Ok(ChangesetCloseReport { changeset_id: changeset_id.into(), status: "closed".into(), reclaimed_bytes, removed_rev_ids, kept_rev_ids })
+    }
+
     /// Produce the logical inverse of a persisted changeset (for selective logical undo / revert).
     pub fn invert_changeset(&self, changeset_id: &str) -> Result<LogicalChangeset, VfsError> {
         let rec = self.stored_changeset(changeset_id)?;
@@ -3165,7 +3257,7 @@ impl LocalBranchRepo {
         hooks: &MergeBarrierHooks<'_>,
         copy_after: bool,
     ) -> Result<LocalMergeReport, VfsError> {
-        let rec = self.stored_changeset(changeset_id)?;
+        let rec = self.changeset_to_apply(changeset_id)?;
         if !rec.changeset.verify_digest()
             || rec.changeset.changeset_sha256 != rec.changeset_sha256
         {
@@ -5014,6 +5106,19 @@ fn look_for_mark(conn: &Connection, names: &[String]) -> rusqlite::Result<Option
         }
     }
     Ok(None)
+}
+
+/// If this finds no mark, there will never be one. An `apply` that was killed in the middle of its COMMIT can have left the change complete in the
+/// WAL, where nobody sees it until all programs have ended. A write in the same transaction as the look takes its place.
+fn look_for_the_last_time(target: &Connection, names: &[String]) -> rusqlite::Result<Option<Mark>> {
+    target.busy_timeout(APPLY_PATIENCE)?;
+    target.pragma_update(None, "synchronous", "FULL")?;
+    let tx = rusqlite::Transaction::new_unchecked(target, TransactionBehavior::Immediate)?;
+    let mark = look_for_mark(&tx, names)?;
+    let version: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    tx.pragma_update(None, "user_version", version)?;
+    tx.commit()?;
+    Ok(mark)
 }
 
 /// The bytes of a text as a database with this `PRAGMA encoding` stores it.

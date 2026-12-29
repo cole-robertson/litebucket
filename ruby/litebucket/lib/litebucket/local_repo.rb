@@ -226,6 +226,11 @@ module LiteBucket
       LiteBucket.local_op(op: "changeset_invert", db_path: @db_path, id: changeset_id)
     end
 
+    # For one that isn't meant to go live any more. Raises if it's live, or could be.
+    def close_changeset(changeset_id)
+      LiteBucket.local_op(op: "changeset_close", db_path: @db_path, id: changeset_id)
+    end
+
     # +no_copy+ leaves out the copy of the whole database after the change. +new_target_rev_id+ is nil then.
     def apply_changeset(changeset_id, granularity: "column", on_conflict: "fail", conflict_overrides: nil, validate_sql: nil, dry_run: false, no_copy: false)
       req = {

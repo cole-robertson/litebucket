@@ -29,7 +29,7 @@ pub use dirty_buf::DEFAULT_DIRTY_SPILL_PAGES;
 pub use disk_cache::{DiskPageCache, default_disk_cache_dir, sweep_orphaned_caches};
 pub use group_commit::{GroupCommitConfig, GroupCommitMetrics, GroupCommitPool};
 pub use local_branch::{
-    BranchRepository, ChangesetValidationReport, DataPullRequest, LocalAuditEntry, LocalBranchInfo,
+    BranchRepository, ChangesetCloseReport, ChangesetValidationReport, DataPullRequest, LocalAuditEntry, LocalBranchInfo,
     LocalBranchRepo, LocalChangesetRecord, LocalDiffReport, LocalGcReport, LocalMergeReport,
     LocalPruneReport, LocalRepoInitReport, LocalRestoreReport, LocalRevisionInfo, LocalVerifyReport,
     MergeBarrierHooks, OutboxDispatchOptions, OutboxDispatchReport, OutboxEffect,

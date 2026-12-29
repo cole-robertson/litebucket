@@ -1086,6 +1086,10 @@ class LocalBranchRepo:
     def invert_changeset(self, changeset_id: str) -> dict[str, Any]:
         return local_op({"op": "changeset_invert", "db_path": self.db_path, "id": changeset_id})
 
+    def close_changeset(self, changeset_id: str) -> dict[str, Any]:
+        """For one that isn't meant to go live any more. Raises if it's live, or could be."""
+        return local_op({"op": "changeset_close", "db_path": self.db_path, "id": changeset_id})
+
     def apply_changeset(
         self,
         changeset_id: str,

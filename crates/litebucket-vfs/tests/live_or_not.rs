@@ -80,7 +80,7 @@ impl App {
         let all = self.repo.list_changesets(None).unwrap();
         let listed = all.iter().find(|c| c.id == id).unwrap();
         assert_eq!((&listed.status, &listed.status_from, listed.applied_at_ms), (&one.status, &one.status_from, one.applied_at_ms));
-        for filter in ["open", "applying", "applied"] {
+        for filter in ["open", "applying", "applied", "closed"] {
             let there = self.repo.list_changesets(Some(filter)).unwrap().iter().any(|c| c.id == id);
             assert_eq!(there, one.status == filter, "{filter}");
         }
@@ -225,6 +225,8 @@ fn a_commit_that_nobody_sees_yet_is_not_a_no() {
         ("pr merge", "UTF-8", "restart"),
         ("pr merge", "UTF-8", "write"),
         ("pr merge", "UTF-8", "again"),
+        ("apply", "UTF-8", "close"),
+        ("pr merge", "UTF-8", "close"),
         ("apply", "UTF-16le", "restart"),
         ("apply", "UTF-16be", "restart"),
     ] {
@@ -253,15 +255,19 @@ fn a_commit_that_nobody_sees_yet_is_not_a_no() {
         let error = app.repo.get_changeset(&id).unwrap_err().to_string();
         assert!(error.contains("nobody knows whether this change is live") && error.contains("in the middle of its COMMIT"), "{what}: {error}");
         assert_eq!((app.repo.list_changesets(None).unwrap()[0].status.as_str(), app.pr_says().0.as_str()), ("unknown", "unknown"), "{what}");
+        // As after a crash: what is on the disk, and nobody has it open.
+        let after_a_restart = || {
+            let after = app.dir.0.join("after.sqlite3");
+            for end in ["", "-wal"] {
+                std::fs::copy(format!("{}{end}", app.db.display()), format!("{}{end}", after.display())).unwrap();
+            }
+            Connection::open(&after).unwrap().query_row("SELECT stock FROM items WHERE id = 1", [], |r| r.get::<_, i64>(0)).unwrap()
+        };
         match then {
-            "restart" => {
-                // As after a crash: what is on the disk, and nobody has it open.
-                let after = app.dir.0.join("after.sqlite3");
-                for end in ["", "-wal"] {
-                    std::fs::copy(format!("{}{end}", app.db.display()), format!("{}{end}", after.display())).unwrap();
-                }
-                let live: i64 = Connection::open(&after).unwrap().query_row("SELECT stock FROM items WHERE id = 1", [], |r| r.get(0)).unwrap();
-                assert_eq!(live, 5, "{what}: this test doesn't leave what a kill leaves");
+            "restart" => assert_eq!(after_a_restart(), 5, "{what}: this test doesn't leave what a kill leaves"),
+            "close" => {
+                app.repo.close_changeset(&id).unwrap();
+                assert_eq!((stock(), after_a_restart(), app.says(&id), app.pr_says()), (10, 10, says("closed", "catalog"), says("closed", "catalog")), "{what}");
             }
             "write" => {
                 quiet.execute_batch("UPDATE items SET stock = 11 WHERE id = 9").unwrap();
@@ -428,6 +434,12 @@ fn a_live_database_that_cant_be_read_is_never_a_no() {
             }
             let error = app.repo.get_changeset(&id).unwrap_err().to_string();
             assert!(error.contains("nobody knows whether this change is live") && error.contains(reason), "{what}, {left}: {error}");
+            // Nobody closes one of those. `close` waits longer, so one locked database is enough.
+            if what != "locked" || left == "open" {
+                let error = app.repo.close_changeset(&id).unwrap_err().to_string();
+                assert!(error.contains("nobody knows whether this change is live") && error.contains(reason), "{what}, {left}: {error}");
+                assert_eq!(app.in_catalog(&id), left, "{what}");
+            }
             // The rest of it is there all the same.
             let rec = app.repo.inspect_changeset(&id).unwrap();
             assert_eq!((rec.status.as_str(), rec.rows_updated, rec.applied_at_ms), ("unknown", 1, None), "{what}, {left}");
@@ -633,4 +645,102 @@ fn without_a_copy_the_change_is_live_and_can_be_taken_back() {
     let app = App::new();
     let id = app.changeset(ChangesetApplyMode::Exact);
     assert!(app.repo.apply_changeset_bound(&id, false).unwrap().new_target_rev_id.is_some());
+}
+
+/// Closing one ends it: nobody can make it live any more, and its copies go if nobody else needs them.
+#[test]
+fn a_closed_changeset_never_goes_live() {
+    for left in ["open", "applying"] {
+        let app = App::new();
+        // Where the disk can clone files, a branch uses the newest copy of `main` again if nothing has changed. This one gets its own.
+        exec(&app.db, "PRAGMA user_version = 7");
+        exec(Path::new(&app.repo.branch("main", "later", None, None, false).unwrap().path), "UPDATE items SET stock = 5 WHERE id = 1");
+        let pr = app.repo.create_pr("later", "main", "less stock", "me").unwrap();
+        let rec = app.repo.get_changeset(&pr.changeset_id).unwrap();
+        let id = rec.id.as_str();
+        app.catalog_forgets(id, left);
+        let copies = || [&rec.base_rev_id, &rec.source_rev_id].map(|rev| app.dir.0.join(format!(".litebucket/app.sqlite3/revisions/{rev}.sqlite3")).exists());
+
+        // The branch still needs both.
+        let closed = app.repo.close_changeset(id).unwrap();
+        assert_eq!((closed.reclaimed_bytes, closed.removed_rev_ids.len(), closed.kept_rev_ids.len(), copies()), (0, 0, 2, [true, true]), "{left}");
+        assert_eq!((app.says(id), app.pr_says()), (says("closed", "catalog"), says("closed", "catalog")), "{left}");
+        let refused = [
+            app.repo.apply_changeset_bound(id, false).map(|_| ()),
+            app.repo.apply_changeset_bound(id, true).map(|_| ()),
+            app.repo.validate_changeset(id, &LogicalMergeOptions::default()).map(|_| ()),
+            app.repo.merge_pr(&pr.id, &LogicalMergeOptions::default(), false).map(|_| ()),
+        ];
+        assert!(refused.iter().all(|r| r.as_ref().is_err_and(|e| e.to_string().contains("closed"))), "{left}: {refused:?}");
+        let version: i64 = Connection::open(&app.db).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!((app.stock(), version), (10, 7), "{left}: nothing has changed");
+
+        // `main` has another copy as its newest one, and the branch is gone. Now nobody needs them.
+        app.repo.checkpoint("main", None).unwrap();
+        app.repo.shred_branch("later").unwrap();
+        let on_disk = |dir: PathBuf| std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum::<u64>();
+        let before = on_disk(app.dir.0.join(".litebucket/app.sqlite3/revisions"));
+        let closed = app.repo.close_changeset(id).unwrap();
+        assert_eq!(closed.reclaimed_bytes, before - on_disk(app.dir.0.join(".litebucket/app.sqlite3/revisions")), "{left}: {closed:?}");
+        assert!(closed.reclaimed_bytes > 0 && closed.kept_rev_ids.is_empty(), "{left}: {closed:?}");
+        assert_eq!((closed.removed_rev_ids.len(), copies(), app.says(id)), (2, [false, false], says("closed", "catalog")), "{left}");
+        assert_eq!(app.repo.close_changeset(id).unwrap().reclaimed_bytes, 0, "{left}");
+    }
+}
+
+/// One that is live is never closed, whatever the catalog says. It becomes `applied`, and can still be taken back. After an `apply` without a
+/// copy, its own two copies are the only way back.
+#[test]
+fn a_live_change_is_never_closed() {
+    for (left, copy) in [("open", true), ("applying", true), ("applied", true), ("open", false), ("applying", false), ("applied", false)] {
+        let app = App::new();
+        let [id, other] = [(); 2].map(|()| app.changeset(ChangesetApplyMode::Reconcile));
+        if copy {
+            app.repo.apply_changeset_bound(&id, false).unwrap();
+        } else {
+            app.repo.apply_changeset_without_copy(&id, &app.repo.bound_options(&id, false).unwrap()).unwrap();
+        }
+        if left != "applied" {
+            app.catalog_forgets(&id, left);
+        }
+        let error = app.repo.close_changeset(&id).unwrap_err().to_string();
+        assert!(error.contains("went live in 'main'"), "{left}: {error}");
+        assert_eq!((app.in_catalog(&id), app.stock()), ("applied".into(), 5), "{left}");
+
+        // Another one from the same branch has the same copy of the state before. Closing that leaves it there.
+        app.repo.shred_branch("work").unwrap();
+        let closed = app.repo.close_changeset(&other).unwrap();
+        let rec = app.repo.get_changeset(&id).unwrap();
+        assert_eq!((closed.removed_rev_ids.len(), closed.kept_rev_ids), (1, vec![rec.base_rev_id.clone()]), "{left}");
+        assert!(app.repo.revert_revisions(&rec.base_rev_id, &rec.source_rev_id, "main", &LogicalMergeOptions::default()).unwrap().applied, "{left}");
+        assert_eq!(app.stock(), 10, "{left}");
+    }
+}
+
+/// An `apply` is running, and somebody wants to close it. One of the two wins.
+#[test]
+fn nobody_closes_a_change_that_is_going_live() {
+    let app = App::new();
+    let id = app.changeset(ChangesetApplyMode::Reconcile);
+    let close = || {
+        let error = LocalBranchRepo::open(&app.db).unwrap().close_changeset(&id).unwrap_err().to_string();
+        assert!(error.contains("somebody else is making it live"), "{error}");
+    };
+    let hooks = MergeBarrierHooks { on_before_target_snapshot: Some(&close), ..Default::default() };
+    assert!(app.repo.apply_changeset_with_hooks(&id, &LogicalMergeOptions::default(), &hooks).unwrap().applied);
+    assert_eq!((app.stock(), app.says(&id)), (5, says("applied", "catalog")));
+}
+
+/// A checkpoint that somebody made on purpose isn't ours to delete.
+#[test]
+fn closing_leaves_a_checkpoint_of_the_users_own() {
+    let app = App::new();
+    let mine = app.repo.checkpoint("main", Some("before the big change")).unwrap().rev_id;
+    exec(Path::new(&app.repo.branch("main", "later", Some(&mine), None, false).unwrap().path), "UPDATE items SET stock = 1");
+    let id = app.repo.create_changeset("later", "main", None).unwrap().id;
+    app.repo.checkpoint("main", None).unwrap();
+    app.repo.shred_branch("later").unwrap();
+    let closed = app.repo.close_changeset(&id).unwrap();
+    assert_eq!((closed.removed_rev_ids.len(), closed.kept_rev_ids), (1, vec![mine.clone()]));
+    assert!(app.repo.verify(&mine).unwrap().ok);
 }
