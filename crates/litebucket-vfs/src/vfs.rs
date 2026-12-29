@@ -28089,6 +28089,11 @@ mod tests {
         opts.flush_interval_ms = 0;
         let db = S3SqliteDb::open_with_store(Arc::clone(bucket) as Arc<dyn BlockingObjectStore>, opts).unwrap();
         assert_eq!(rows(&db).unwrap(), "a1");
+        // On a full machine, this query is late, and begins a look in the background. If that one saw `a2`, a test in which the bucket is down
+        // next would need a page that nobody has loaded.
+        while db.state.inner.lock().refresh_in_flight.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(insert(&other, "a2"));
         db
     }
