@@ -95,3 +95,48 @@ fn who_writes_creates_it_and_says_so_once() {
         }
     }
 }
+
+/// Runs as a process of its own, because it reads its settings from the environment.
+#[test]
+fn app() {
+    if std::env::var_os("MISSING_BUCKET_APP").is_none() {
+        return;
+    }
+    litebucket_vfs::register_uri_vfs();
+    let opened = Connection::open("file:shop?vfs=litebucket").and_then(|db| db.execute_batch("CREATE TABLE t (v)"));
+    eprintln!("{opened:?}: {:?}", litebucket_vfs::last_vfs_error());
+    std::process::exit(opened.is_err().into());
+}
+
+/// `https://…/mine` and `mine`. `doctor` and `push` created an object `mine` in that bucket. Then a line called the bucket new and empty, and said
+/// that it can be deleted: the one with the backups.
+#[test]
+fn the_name_of_the_bucket_in_the_endpoint_is_an_error_before_anything_is_sent() {
+    let shell = Shell::new();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let endpoint = |path: &str| format!("http://{}{path}", server.local_addr().unwrap());
+    let run = |args: &[&str], endpoint: &str| {
+        let mut command = if args == ["app"] { Command::new(std::env::current_exe().unwrap()) } else { Command::new(env!("CARGO_BIN_EXE_litebucket")) };
+        let args = if args == ["app"] { &["--exact", "app", "--nocapture"][..] } else { args };
+        let command = command.args(args).envs(shell.bucket.iter().cloned()).env("MISSING_BUCKET_APP", "1").current_dir(&shell.dir);
+        let output = command.env("LITEBUCKET_BUCKET", "mine").env("AWS_ENDPOINT_URL", endpoint).output().unwrap();
+        (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr))
+    };
+    for args in [
+        &["doctor"][..], &["push", "--prefix", "shop", "app.sqlite3"], &["pull", "--prefix", "shop", "-o", "new.sqlite3"], &["app"],
+        &["replicate", "--db", "app.sqlite3=shop", "--lock-file", "lock", "--once"], &["run", "--", "true"], &["verify", "--prefix", "shop"],
+    ] {
+        let (code, said) = run(args, &endpoint("/mine"));
+        assert!(code == Some(1) && said.contains("the endpoint ends with '/mine', and that's the name of the bucket. Leave it out there"), "{args:?}: {code:?}, {said}");
+    }
+    assert_eq!(server.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "something was sent");
+
+    // The name of another bucket. There, `mine` becomes an object, and that's no new bucket.
+    let url = shell.bucket.iter().find(|(name, _)| *name == "AWS_ENDPOINT_URL").unwrap().1.clone() + "/other";
+    for args in [&["doctor"][..], &["push", "--prefix", "shop", "app.sqlite3"]] {
+        shell.objects.lock().unwrap().clear();
+        let (code, said) = run(args, &url);
+        assert!(code == Some(1) && said.contains("Does '/other' belong into the endpoint?") && !said.contains("LiteBucket has made one"), "{args:?}: {code:?}, {said}");
+    }
+}

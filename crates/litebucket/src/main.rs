@@ -80,6 +80,10 @@ pub struct ProxySupervisor {
 
 impl ProxySupervisor {
     pub async fn start(cfg: ProxyConfig) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        // Nobody of ours runs yet. If our app couldn't have this port, we'd take whoever answers there for it, and its rows would go into another database.
+        if let Err(e) = std::net::TcpListener::bind(cfg.upstream_addr) {
+            return Err(format!("the app can't listen on {}: {e}. Each litebucket-proxy on a server needs an UPSTREAM_PORT of its own (PORT + 10000 if it isn't set)", cfg.upstream_addr).into());
+        }
         let s3 = S3Client::new(cfg.s3.clone())?;
         s3.ensure_bucket().await?;
         let ls = LitestreamPaths::new(
@@ -515,7 +519,15 @@ impl ProxySupervisor {
 
         // 3. Force remote sync via `litestream sync -wait` then gracefully stop replicate
         let final_txid = if !drain_fenced.load(Ordering::SeqCst) {
-            let tx = self.ls.sync_wait(15).await.ok().flatten();
+            let tx = self.ls.sync_wait(15).await.unwrap_or_else(|e| {
+                let line = format!(
+                    "the last upload before the end has failed, so the newest rows may only be in {} and the -wal beside it. Save both before litebucket-proxy starts again, \
+                     because it can replace them with the backup. They're also gone once this machine or that folder is. ({e})",
+                    litebucket_vfs::in_quotes(&self.ls.db_path.display().to_string())
+                );
+                litebucket_vfs::vfs::say_on_stderr(&line, Instant::now() + Duration::from_secs(1));
+                None
+            });
             self.stop_child_slot(&self.replicate_child, Duration::from_secs(5)).await;
             tx
         } else {

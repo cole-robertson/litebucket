@@ -5,6 +5,7 @@ pub mod credentials;
 pub mod fork;
 pub mod lease;
 mod on_the_way;
+pub mod settings;
 pub mod sigv4;
 pub mod stderr;
 pub mod store;

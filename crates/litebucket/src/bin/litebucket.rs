@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
+use litebucket_cas::settings::yes_or_no;
 use litebucket_cas::{BlockingS3Client, FencedLease, LeaseSnapshot, LeaseState, S3Client, S3Config, S3Error};
 use litebucket_vfs::{
     EncryptionKey, GivenFiles, LocalBranchRepo, LogicalMergeOptions, MergeConflictPolicy, MergeGranularity,
@@ -1605,10 +1606,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn env_is_true(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false)
+    std::env::var(name).is_ok_and(|v| yes_or_no(&v) == Some(true))
 }
 
 fn forward_loop_token(secret: &str) -> String {
@@ -2089,10 +2087,7 @@ async fn cmd_push(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
 fn parse_push_args(args: &[String]) -> Result<(PathBuf, bool, bool), &'static str> {
     let force = args.iter().any(|a| a == "--force");
     let quick_check = args.iter().any(|a| a == "--quick-check")
-        || matches!(
-            std::env::var("LITEBUCKET_PUSH_QUICK_CHECK").ok().as_deref(),
-            Some("1" | "true" | "TRUE" | "yes" | "on")
-        );
+        || env_is_true("LITEBUCKET_PUSH_QUICK_CHECK");
     // Find positional file path argument (skipping flags and their values)
     let mut file_arg: Option<PathBuf> = flag_val(args, "--from").map(PathBuf::from);
     let mut i = 0;
@@ -2144,10 +2139,7 @@ async fn cmd_pull(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
 }
 
 async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
-    let mut use_lease = std::env::var("LITEBUCKET_LEASE")
-        .ok()
-        .map(|v| v != "0" && v != "false")
-        .unwrap_or(true);
+    let mut use_lease = env_non_empty("LITEBUCKET_LEASE").and_then(|v| yes_or_no(&v)).unwrap_or(true);
 
     let mut i = 0;
     let mut cmd_args: Vec<String> = Vec::new();
@@ -2222,13 +2214,13 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     let given_url = env_non_empty("DATABASE_URL");
     if use_lease {
         // Without `shared`, strict connections of one process take the lease from each other. Batched ones always share it.
-        let unset = ["LITEBUCKET_WRITE_LEASE", "LITEBUCKET_SHARED_POOL"].into_iter().filter(|name| env_non_empty(name).is_none());
+        let unset = ["LITEBUCKET_WRITE_LEASE", "LITEBUCKET_SHARED_POOL"].into_iter().filter(|name| env_non_empty(name).and_then(|v| yes_or_no(&v)).is_none());
         child_envs.extend(unset.map(|name| (name.into(), "1".into())));
         let options = given_url.as_deref().and_then(parse_litebucket_url).map(|(_, options)| options).unwrap_or_default();
         let in_url = options.into_iter().find(|(name, value)| name == "write_lease" && !value.is_empty()).map(|(_, value)| ("DATABASE_URL", value));
         let set = in_url.or_else(|| Some(("LITEBUCKET_WRITE_LEASE", env_non_empty("LITEBUCKET_WRITE_LEASE")?)));
         if let Some((name, value)) = set
-            && !matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            && yes_or_no(&value) == Some(false)
         {
             warn!(
                 "{name} turns the database's write lease off (`{value}`), and that stays so. But `run` doesn't end an app any more because \

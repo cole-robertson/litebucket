@@ -37,6 +37,8 @@ Asking costs a LIST for each query: about 430,000 a day for an app with 5 querie
 
 **Several connections in one process, strict mode and the write lease:** set `LITEBUCKET_SHARED_POOL=1`, or `shared=1` in the URI. Then they share one lease. Without it, each connection has a lease of its own, and commits nearly stand still or fail with `database is locked`.
 
+**In batched mode, or with `shared=1`, read a `SELECT` to its end or close its cursor.** After a `break`, an error in the loop or a `fetchone()`, a cursor that you keep holds a read lock, and no other connection of the process can save: `database is locked`. `db.execute(…).fetchone()` is fine, because Python closes that cursor at once.
+
 **A local file in `ATTACH` or `VACUUM INTO` needs `file:` in front and `?vfs=unix`:** `ATTACH 'file:/data/import.db?vfs=unix' AS x`, `VACUUM INTO 'file:/data/copy.db?vfs=unix'`. Without them, a name that looks like a file is refused. **Up to v0.8.1, it isn't:** it opens a database in the bucket, or even your production database, and a `DELETE` meant for the file empties it. [How to attach files and other databases](https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md).
 
 **Don't copy a cloud database with `conn.serialize()`.** If SQLite can't read a page, it fills it with zeros and says OK. The copy looks fine at first, also after `deserialize()`, until somebody reads that page. `conn.backup()` and `VACUUM INTO` stop with an error.

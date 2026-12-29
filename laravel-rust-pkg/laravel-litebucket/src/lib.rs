@@ -152,18 +152,15 @@ pub mod prelude {
 
 fn parse_optional_bool_str(val: &str) -> Option<bool> {
     match val.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" => Some(true),
-        "0" | "false" | "no" => Some(false),
+        "1" | "true" | "yes" | "y" | "on" | "enabled" => Some(true),
+        "0" | "false" | "no" | "n" | "off" | "disabled" => Some(false),
         _ => None,
     }
 }
 
+/// With a typo it's strict, as in the library: that one loses nothing.
 fn parse_optional_sync_mode(val: &str) -> Option<SyncMode> {
-    match val.trim().to_ascii_lowercase().as_str() {
-        "strict" => Some(SyncMode::Strict),
-        "batched" | "async" => Some(SyncMode::Batched),
-        _ => None,
-    }
+    (!val.trim().is_empty()).then(|| SyncMode::parse(val))
 }
 
 fn std_env_non_empty(key: &str) -> Option<String> {
@@ -4496,6 +4493,17 @@ impl SqliteShred {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yes_no_and_the_mode_are_read_as_in_the_library() {
+        for text in ["1", "true", "YES", "y", " on ", "Enabled", "0", "False", "no", "n", "off", "disabled", "sure", ""] {
+            assert_eq!(parse_optional_bool_str(text), litebucket_cas::settings::yes_or_no(text), "{text}");
+        }
+        // It used to be batched, and then a commit that said OK can be lost.
+        assert!(matches!(parse_optional_sync_mode("stict"), Some(SyncMode::Strict)));
+        assert!(matches!(parse_optional_sync_mode("write_back"), Some(SyncMode::Batched)));
+        assert!(parse_optional_sync_mode(" ").is_none());
+    }
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

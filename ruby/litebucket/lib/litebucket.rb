@@ -6,6 +6,7 @@ require_relative "litebucket/native_abi"
 require_relative "litebucket/write_forwarding_middleware"
 require_relative "litebucket/metrics_endpoint"
 require_relative "litebucket/durable_commits"
+require_relative "litebucket/cut_off_statements"
 require_relative "litebucket/local_repo"
 require_relative "litebucket/overlay"
 
@@ -86,6 +87,14 @@ module LiteBucket
 
     def truthy_env?(key)
       truthy_value?(env_present(key))
+    end
+
+    # The same words as in `settings.rs`. nil: neither.
+    def yes_or_no(val)
+      case val.to_s.strip.downcase
+      when "1", "true", "yes", "y", "on", "enabled" then true
+      when "0", "false", "no", "n", "off", "disabled" then false
+      end
     end
 
     def dummy_build?
@@ -753,14 +762,15 @@ module LiteBucket
         retain_hours: parse_strict_int("retain_hours", retain_hours_raw)
       }
       if (wl = present_value(url_params["write_lease"]) || env_present("LITEBUCKET_WRITE_LEASE"))
-        merged[:write_lease] = truthy_value?(wl)
+        # With a typo, the lease stays on. The library says what is wrong.
+        merged[:write_lease] = yes_or_no(wl) != false
       end
       if (rm = present_value(url_params["refresh_ms"]) || env_present("LITEBUCKET_REFRESH_MS"))
         merged[:refresh_ms] = parse_strict_int("refresh_ms", rm)
       end
       # Do NOT copy LITEBUCKET_DISK_CACHE_DIR from ENV into the SQLite URI: the Rust VFS reads
       # LITEBUCKET_DISK_CACHE_DIR directly from ENV and rejects URI `disk_cache_dir` overrides
-      # unless LITEBUCKET_ALLOW_URI_OVERRIDE=1. Only include it when explicitly in DATABASE_URL
+      # unless LITEBUCKET_ALLOW_URI_CONFIG_OVERRIDE=1. Only include it when explicitly in DATABASE_URL
       # query params or explicitly passed via `opts[:disk_cache_dir]`.
       if (dcd = present_value(url_params["disk_cache_dir"]))
         merged[:disk_cache_dir] = dcd
@@ -1692,7 +1702,7 @@ module LiteBucket
     def truthy_value?(val)
       return val if val == true || val == false
 
-      %w[1 true yes].include?(val.to_s.strip.downcase)
+      yes_or_no(val) == true
     end
 
     def parse_strict_int(name, raw)
