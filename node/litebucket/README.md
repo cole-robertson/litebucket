@@ -26,6 +26,8 @@ branch('myapp/primary', 'myapp/pr-42');
 
 Asking costs a LIST for each query: about 430,000 a day for an app with 5 queries a second, or roughly 65 dollars a month at 5 dollars a million. An app that nobody uses makes none. With `refresh_ms: 500`, it looks every 500 ms at most, about 145,000 times a day. Then an answer can be half a second old, and up to about 5 seconds in an app that is rarely used.
 
+**Don't set `PRAGMA locking_mode = EXCLUSIVE` on a database in the bucket.** Such a connection never sees what other servers write. After their first commit, or if the answer to one of its own uploads gets lost, each `COMMIT` says `database is locked`, also if you have only one server. `PRAGMA locking_mode = NORMAL` and one query get it out. For faster reads, use `refresh_ms: 500` as above, or set `LITEBUCKET_REFRESH_MS=500`.
+
 **Does another process write to the same database?** Then all of them must use the write lease. Ruby and Laravel do by default, Node doesn't. This also goes for strict mode, if anything compacts the database (`compact_every`, `litebucket compact`). Otherwise commits can be lost without an error. [What exactly happens](https://github.com/cole-robertson/litebucket/blob/main/docs/CORRECTNESS.md#3-all-writers-of-a-database-must-use-the-write-lease)
 
 ```js

@@ -389,7 +389,7 @@ fn asks_for_a_wal(bucket: &Arc<Folder>) {
         let db = open(bucket, name, 0);
         let conns = [(); 2].map(|_| db.open_pooled_conn().unwrap());
         for (id, conn) in conns.into_iter().enumerate() {
-            conn.execute_batch(&format!("PRAGMA locking_mode = {locking}; PRAGMA journal_mode = WAL; INSERT INTO t VALUES({id})")).unwrap();
+            conn.execute_batch(&format!("PRAGMA locking_mode; PRAGMA locking_mode = {locking}; PRAGMA journal_mode = WAL; INSERT INTO t VALUES({id})")).unwrap();
         }
         db.flush().unwrap();
     }
@@ -1131,16 +1131,18 @@ fn a_database_that_is_closed_without_an_uploader_says_what_may_be_lost() {
 }
 
 #[test]
-fn a_wal_is_refused_once_per_database() {
+fn exclusive_locking_is_explained_and_a_wal_refused_once_per_database() {
     let mut process = Process::start("asks for a WAL", Pipe::IsRead);
-    let line = |db| {
+    let lines = |db| {
         format!(
-            "[litebucket] {db}: PRAGMA journal_mode = WAL is refused, because commits would only be in this process's memory. \
-             The old journal mode stays. Better take PRAGMA locking_mode = EXCLUSIVE out: it brings nothing for a database in a \
-             bucket, because other processes don't see that lock.\n"
+            "[litebucket] {db}: PRAGMA locking_mode = EXCLUSIVE: this connection doesn't see what other servers write. Once one of them has \
+             written, or the answer to one of its own uploads is lost, each of its COMMITs says \"database is locked\". PRAGMA locking_mode = \
+             NORMAL and one query get it out.\n\
+             [litebucket] {db}: PRAGMA journal_mode = WAL is refused, because commits would only be in this process's memory. \
+             The old journal mode stays. Better take PRAGMA locking_mode = EXCLUSIVE out: other processes don't see that lock.\n"
         )
     };
-    assert_eq!(process.said(), ["app", "more"].map(line).concat());
+    assert_eq!(process.said(), ["app", "more"].map(lines).concat());
     process.ends();
     assert!(["app", "more", "quiet"].iter().all(|db| process.rows(db) == [0, 1]));
 }

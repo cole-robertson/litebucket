@@ -229,6 +229,8 @@ Rails 8 starts it with `BEGIN IMMEDIATE` by itself. With Rails 7.1 and 7.2, add 
 
 **A local file in `ATTACH` or `VACUUM INTO` needs `file:` in front and `?vfs=unix`:** `ATTACH 'file:/data/import.db?vfs=unix' AS x`, `VACUUM INTO 'file:/data/copy.db?vfs=unix'`. Without them, a name that looks like a file is refused. **Up to v0.8.1, it isn't:** it opens a database in the bucket, or even your production database, and a `DELETE` meant for the file empties it. [How to attach files and other databases](https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md).
 
+**Don't set `PRAGMA locking_mode = EXCLUSIVE` on a database in the bucket.** Such a connection never sees what other servers write. After their first commit, or if the answer to one of its own uploads gets lost, each `COMMIT` says `database is locked`, also if you have only one server. `PRAGMA locking_mode = NORMAL` and one query get it out. It brings nothing here: the gem looks for new commits every 500 ms at most, not before every query.
+
 **Ruby without Rails:** stop your own threads that write, and wait for them, before the process ends. A thread that is waiting for a locked database when the process stops can keep it from ending, with `sqlite3` older than 2.10.2 also without LiteBucket.
 
 ### Delete a customer's database
