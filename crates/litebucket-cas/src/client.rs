@@ -15,6 +15,7 @@ use crate::credentials::{
     detect_dynamic_source_from_lookup, is_expired_token_error,
 };
 use crate::fork::{MadeIn, PerProcess};
+use crate::settings::yes_or_no;
 use crate::sigv4::{sign_request, uri_encode};
 use crate::threads::{Names, beside};
 
@@ -187,6 +188,7 @@ impl S3Config {
     /// `access_key`, `secret_key`) are missing or half-configured — set `LITEBUCKET_DEV_DEFAULTS=1`
     /// (or call [`S3Config::local_dev`]) for local dev defaults.
     pub fn from_env() -> Result<Self, S3Error> {
+        crate::settings::say_what_is_wrong();
         Self::from_lookup(|name| std::env::var(name).ok())
     }
 
@@ -278,8 +280,7 @@ impl S3Config {
         };
 
         let allow_dev_defaults = get("LITEBUCKET_DEV_DEFAULTS")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
+            .is_some_and(|v| yes_or_no(&v) == Some(true));
 
         // 1. Determine the winning credential namespace (first namespace with either access_key or
         //    secret_key set) and fail fast on any half-configured namespace instead of falling
@@ -592,7 +593,7 @@ impl S3Config {
             },
         };
         let explicit_force_path_style = Self::first_non_empty_from(&get, force_path_style_vars)
-            .map(|(_, v)| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+            .and_then(|(_, v)| yes_or_no(&v));
         let is_https = endpoint.len() >= 8 && endpoint[..8].eq_ignore_ascii_case("https://");
         // AWS S3 wildcard TLS certs (`*.s3.<region>.amazonaws.com`) reject multi-label bucket names
         // containing dots (e.g. `my.app.sqlite`) under virtual-hosted routing over HTTPS.

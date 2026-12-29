@@ -208,7 +208,7 @@ opts = {
   retain_hours: cli[:retain_hours] || parse_env_int("LITEBUCKET_RETAIN_HOURS", 168),
   metrics_addr: cli[:metrics_addr] || LiteBucket.env_present("LITEBUCKET_METRICS_ADDR"),
   max_lag_secs: cli[:max_lag_secs],
-  auto_restore: !%w[0 false no].include?(auto_restore_raw&.downcase),
+  auto_restore: LiteBucket.yes_or_no(auto_restore_raw) != false,
   dbs_are_a_guess: !explicit_targets,
   once: cli[:once] || LiteBucket.truthy_env?("LITEBUCKET_REPLICATE_ONCE"),
   replace_larger_backup: cli[:force_overwrite]

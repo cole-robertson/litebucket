@@ -67,6 +67,8 @@ AWS_SECRET_ACCESS_KEY=...
 
 **If the bucket isn't there,** an app creates it at its first start, and so do `litebucket push`, `replicate`, `run` and `doctor`. A line on stderr says so, because the name can have a typo. Commands that only read, such as `pull` and `verify`, end with an error and create nothing. **Up to v0.8.3, nearly every command created it, without a word.** So if a backup looks empty, check the bucket's name first.
 
+**A typo in one of our variables** gets a line on stderr when your app or the program starts: if the value makes no sense, such as `LITEBUCKET_RETAIN_HOURS=30d`, or if the name is close to a real one, such as `LITEBUCKET_SYNC`. For yes you can write `1`, `true`, `yes` or `on`, and for no `0`, `false`, `no` or `off`. **Up to v0.8.3, nobody said anything, and `LITEBUCKET_WRITE_LEASE=on` turned the write lease off.**
+
 > **How S3 vs. R2 works & isolating from other AWS services:** No provider flag is needed — omit the endpoint for AWS S3 (defaults to `https://s3.<region>.amazonaws.com`, virtual-hosted style, `us-east-1`), or set an endpoint for Cloudflare R2 (`https://<account>.r2.cloudflarestorage.com`, path-style, `auto` region) / MinIO / Tigris / B2. Public CDN vars (`AWS_URL`, `FILESYSTEM_URL`) are ignored. If your app already uses `AWS_*` for SES, Bedrock, or user file uploads, setting `LITEBUCKET_BUCKET` separates the bucket, and setting `LITEBUCKET_ACCESS_KEY_ID` + `LITEBUCKET_SECRET_ACCESS_KEY` (or `LITEBUCKET_ENDPOINT`) isolates LiteBucket into its own credential group so `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL`, `AWS_REGION`, and `AWS_USE_PATH_STYLE_ENDPOINT` never bleed across.
 
 ## Ruby on Rails 8+ (`bundle add litebucket`)

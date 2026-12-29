@@ -399,6 +399,12 @@ class LiteBucketTest < Minitest::Test
       ENV["LITEBUCKET_PREFETCH_MB"] = "24"
       uri2 = LiteBucket.database_uri_from_env("app/primary")
       assert_includes uri2, "prefetch_mb=24"
+
+      # With a typo, the lease is on as without the variable. `on` used to turn it off.
+      { "on" => 1, "Enabled" => 1, "sure" => 1, "off" => 0, "n" => 0 }.each do |text, lease|
+        ENV["LITEBUCKET_WRITE_LEASE"] = text
+        assert_includes LiteBucket.database_uri_from_env("app/primary"), "write_lease=#{lease}", text
+      end
     ensure
       saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
     end

@@ -720,20 +720,21 @@ test('Three old names stay without effect, whatever else is set, and a line name
     working({ compact_every: 4, compact_every_txids: 0 }, 'total_compactions'),
   ]);
   // All commits but the last are 2 s old when the last compaction looks for what may go.
-  const kept = async (options, env, all, instead) => {
+  const kept = async (options, env, all, instead, ...others) => {
     const often = { compact_every: 1, retain_txids: 1, ...options };
     const end = await replicate(newPrefix(), often, { commits: 8, pause: 2_000, env });
     const what = `${JSON.stringify(options)} ${JSON.stringify(env)}: ${end.transactions} of 9 transactions left`;
     assert.equal(end.transactions === 9, all, what);
     assert.equal(end.saved, 9, what);
-    assert.deepEqual(end.said, [`[litebucket] "retain_duration_secs" has no effect, as before. ${instead}`], what);
+    assert.deepEqual(end.said.toSorted(), [`[litebucket] "retain_duration_secs" has no effect, as before. ${instead}`, ...others].toSorted(), what);
   };
   await Promise.all([
     kept({ retain_duration_secs: 0 }, {}, true, 'Use "retain_hours": 0'), // 7 days
     // `retain_hours` would beat the variable, so no line may say to set it.
     kept({ retain_duration_secs: 86_400 }, { LITEBUCKET_RETAIN_HOURS: '2160' }, true, 'LITEBUCKET_RETAIN_HOURS counts'),
     kept({ retain_duration_secs: 600 }, { LITEBUCKET_RETAIN_HOURS: ' 0 ' }, false, 'LITEBUCKET_RETAIN_HOURS counts'),
-    kept({ retain_duration_secs: 86_400 }, { LITEBUCKET_RETAIN_HOURS: '90 days' }, true, 'Use "retain_hours": 24'), // 7 days
+    kept({ retain_duration_secs: 86_400 }, { LITEBUCKET_RETAIN_HOURS: '90 days' }, true, 'Use "retain_hours": 24', // 7 days
+      "[litebucket] LITEBUCKET_RETAIN_HOURS is '90 days', and that isn't a whole number. So it counts as not set: `replicate` keeps 168 hours, and an app with its database in the bucket the last 32 commits"),
     kept({ retain_duration_secs: 600, retain_hours: 0 }, { LITEBUCKET_RETAIN_HOURS: '720' }, false, '"retain_hours" counts'),
   ]);
 });
