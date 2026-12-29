@@ -61,7 +61,7 @@ LOCAL NATIVE BRANCHING (zero S3 credentials, zero sidecars — works on any .sql
   litebucket pr create   <app.sqlite3> --from <branch> [--to main] --title "<title>" [--validate-sql "<SQL>"]...
   litebucket pr list     <app.sqlite3> [--status open|merged|closed]
   litebucket pr merge    <app.sqlite3> --id <N> [--granularity column|row] [--on-conflict ...] [--resolve ...] [--dry-run]
-  litebucket changeset   <create|list|inspect|validate|invert|apply> <app.sqlite3> ...
+  litebucket changeset   <create|list|inspect|validate|invert|apply|close> <app.sqlite3> ...
   litebucket changeset apply <app.sqlite3> --id <cs-id> [--bound] [--no-copy] [--validate-sql "<SQL>"]... [--dry-run]
                                        --no-copy stores no copy of the database after the change. That's much faster, but nobody can go back
                                        to the moment right after it. `revert` can still take back the change itself.
@@ -478,7 +478,7 @@ fn say_how_to_decide(conflicts: &[litebucket_vfs::MergeConflict], in_a_changeset
 fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     if args.is_empty() {
         return Err(
-            "usage: litebucket changeset <create|list|inspect|validate|invert|apply> <app.sqlite3> ..."
+            "usage: litebucket changeset <create|list|inspect|validate|invert|apply|close> <app.sqlite3> ..."
                 .into(),
         );
     }
@@ -532,7 +532,7 @@ fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         }
         "list" => {
             let db_path = extract_local_db_path(rest, &["--db", "--status"])
-                .ok_or("usage: litebucket changeset list <app.sqlite3> [--status open|applied|unknown]")?;
+                .ok_or("usage: litebucket changeset list <app.sqlite3> [--status open|applied|closed|unknown]")?;
             let status = flag_val(rest, "--status");
             let repo = LocalBranchRepo::open(&db_path)?;
             let (list, unknown) = repo.list_changesets_and_unknown(status.as_deref())?;
@@ -554,7 +554,7 @@ fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             if cs.status == "applying" {
                 eprintln!(
                     "No `apply` is running, and the change isn't live. Run `changeset apply` again to make it live. \
-                     If it's never meant to go live, there's nothing to do: it can't go live by itself."
+                     If it's never meant to go live, there's no hurry: it can't go live by itself. `changeset close` frees the space of its copies."
                 );
             }
             Ok(0)
@@ -615,6 +615,20 @@ fn cmd_changeset(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             println!("{}", serde_json::to_string_pretty(&rep)?);
             say_how_to_decide(&rep.conflicts, true);
             Ok(if rep.mode == "conflict" { 2 } else { 0 })
+        }
+        "close" => {
+            let db_path = extract_local_db_path(rest, &["--db", "--id"])
+                .ok_or("usage: litebucket changeset close <app.sqlite3> --id <cs-id>")?;
+            let id = flag_val(rest, "--id").ok_or("missing --id <cs-id>")?;
+            let rep = LocalBranchRepo::open(&db_path)?.close_changeset(&id)?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+            if !rep.kept_rev_ids.is_empty() {
+                eprintln!(
+                    "Not removed: {}. A branch or another changeset needs that, or it's a checkpoint of your own. If you delete the branch, run `changeset close` once more.",
+                    rep.kept_rev_ids.join(", ")
+                );
+            }
+            Ok(0)
         }
         other => Err(format!("unknown `litebucket changeset` subcommand '{other}'").into()),
     }

@@ -101,6 +101,13 @@ class JsonOnceTest(unittest.TestCase):
         applied = repo.apply_changeset(repo.create_changeset("c")["id"], no_copy=True)
         self.assertEqual((applied["applied"], applied["rows_updated"], applied["new_target_rev_id"]), (True, ROWS, None))
 
+    def test_close_a_changeset(self) -> None:
+        repo = conflicting_repo(self.tmp)
+        id = repo.create_changeset("b")["id"]
+        self.assertEqual((repo.close_changeset(id)["status"], repo.get_changeset(id)["status"]), ("closed", "closed"))
+        with self.assertRaisesRegex(Exception, "was closed"):
+            repo.apply_changeset(id)
+
     def test_recover_selective(self) -> None:
         path = os.path.join(self.tmp, "app.db")
         tables = [f"recovered_table_with_a_long_name_{i:03}" for i in range(120)]

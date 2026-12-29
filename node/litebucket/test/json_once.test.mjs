@@ -89,6 +89,13 @@ test('apply without a copy', (t) => {
   assert.deepEqual([applied.applied, applied.rows_updated, applied.new_target_rev_id], [true, ROWS, null]);
 });
 
+test('close a changeset', (t) => {
+  const repo = conflictingRepo(t);
+  const { id } = repo.createChangeset('b');
+  assert.deepEqual([repo.closeChangeset(id).status, repo.getChangeset(id).status], ['closed', 'closed']);
+  assert.throws(() => repo.applyChangeset(id), /was closed/);
+});
+
 test('recoverSelective runs once', (t) => {
   const file = tempDb(t);
   const tables = Array.from({ length: 120 }, (_, i) => `recovered_table_with_a_long_name_${i}`);

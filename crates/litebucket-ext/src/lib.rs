@@ -2169,6 +2169,11 @@ unsafe fn local_op_here(req_json: *const c_char, out_buf: *mut c_char, out_cap: 
                     let inv = repo.invert_changeset(id).map_err(|e| e.to_string())?;
                     serde_json::to_value(inv).map_err(|e| e.to_string())
                 }
+                "changeset_close" => {
+                    let id = req.get("id").and_then(|v| v.as_str()).ok_or_else(|| "missing 'id'".to_string())?;
+                    let rep = litebucket_vfs::LocalBranchRepo::open(path).and_then(|repo| repo.close_changeset(id)).map_err(|e| e.to_string())?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
                 "changeset_apply" => {
                     let repo = litebucket_vfs::LocalBranchRepo::open(path).map_err(|e| e.to_string())?;
                     let id = req
