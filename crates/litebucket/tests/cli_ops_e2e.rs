@@ -2190,30 +2190,19 @@ async fn cli_git_for_sqlite_diff_ttl_and_atomic_promote() {
 
 #[tokio::test]
 async fn cli_playground_memory_http_e2e() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_litebucket"))
-        .args(["playground", "--memory", "--listen", &addr.to_string()])
+        .args(["playground", "--memory", "--listen", "127.0.0.1:0"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
 
-    let base = format!("http://{addr}");
+    // It says which address it has got, once it listens there.
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.as_mut().unwrap()), &mut line).unwrap();
+    let base = line.trim().trim_end_matches('/').rsplit(' ').next().unwrap().to_string();
+    assert!(base.starts_with("http://127.0.0.1:"), "it says {line:?}");
     let client = reqwest::Client::new();
-    let mut ready = false;
-    for _ in 0..40 {
-        if let Ok(resp) = client.get(format!("{base}/api/state?branch=main")).send().await
-            && resp.status().is_success()
-        {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert!(ready, "litebucket playground server failed to start on {base}");
 
     // 1. HTML serves live mode bootstrap
     let html = client.get(format!("{base}/")).send().await.unwrap().text().await.unwrap();

@@ -190,7 +190,7 @@ jobs:
       - name: No test lets go of a port and hands over its number
         # Another test's program can take it in between, and gets the requests. Use `support/ports.rs`, or keep the listener.
         run: |
-          ! git grep -nF '.port()' -- 'crates/*/tests/*' ':!crates/*/tests/support/ports.rs'
+          ! git grep -nE '\.port\(\)|drop\(listener\)' -- 'crates/*/tests/*' ':!crates/*/tests/support/ports.rs'
 
       - name: Nobody waits for stderr with a database's lock in hand
         # `say_on_stderr` can wait for a second, and commits and the lease with it. Use `say_soon`. One of these lines is the function, and the
