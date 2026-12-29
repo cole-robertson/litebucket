@@ -10697,12 +10697,15 @@ fn lease_is_asked_for() -> bool {
 }
 
 /// Before the first commit without the write lease: says so if the variable asks for one, or somebody else has one, once per
-/// database and process. Costs one small GET. `false`: a silent bucket hasn't said it. The `COMMIT` doesn't wait for that, and the next one asks again.
+/// database and process. Costs one small GET. `false`: a silent bucket hasn't said it. The `COMMIT` doesn't wait for that, and the next one asks again,
+/// three times in all. A bucket that's always so slow would hold up every `COMMIT` otherwise.
 #[cold]
 fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) -> bool {
-    static LOOKED: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
-    let first = LOOKED.get_or_init(Mutex::default).lock().insert(lock_key.to_string());
-    if first && lease_is_asked_for() {
+    // How often there was no answer. `None`: somebody is asking, or it's settled.
+    static LOOKED: PerProcess<Mutex<HashMap<String, Option<u32>>>> = PerProcess::new();
+    let looked = || LOOKED.get_or_init(Mutex::default).lock();
+    let Some(in_vain) = looked().insert(lock_key.to_string(), None).unwrap_or(Some(0)) else { return true };
+    if lease_is_asked_for() {
         let db = lock_key.trim_end_matches("/write_lock.json");
         let line = format!(
             "{db}: LITEBUCKET_WRITE_LEASE asks for the write lease, but this process has opened the database without it. If another server \
@@ -10711,12 +10714,9 @@ fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) ->
         say_soon(&line);
         return true;
     }
-    if !first {
-        return true;
-    }
     let found = s3.get_within(lock_key, None, None, ASKS_FOR);
-    if found.as_ref().is_err_and(S3Error::is_retryable) {
-        LOOKED.get_or_init(Mutex::default).lock().remove(lock_key);
+    if found.as_ref().is_err_and(S3Error::is_retryable) && in_vain < 2 {
+        looked().insert(lock_key.to_string(), Some(in_vain + 1));
         return false;
     }
     if let Ok(Some(obj)) = found
@@ -18086,7 +18086,9 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
                 g.pending_truncate_pages = None;
                 return ffi::SQLITE_OK;
             }
-            let look = std::mem::take(&mut g.look_for_lease).then(|| (Arc::clone(&g.s3), g.write_lock_key()));
+            // After a failed `COMMIT`, SQLite takes its pages back and syncs once more. That's no commit.
+            let looks = !g.failed_sync_in_txn && std::mem::take(&mut g.look_for_lease);
+            let look = looks.then(|| (Arc::clone(&g.s3), g.write_lock_key()));
             (page1, g.dirty_pages.written(), look)
         };
         if let Some((s3, lock_key)) = look

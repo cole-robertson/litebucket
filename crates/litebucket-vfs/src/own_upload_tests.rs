@@ -19,6 +19,8 @@ enum Fault {
     Stored,
     /// The one before it was still on its way, and arrives first.
     Overtaken,
+    /// The bucket says no.
+    Refused,
 }
 
 /// One process's way to the bucket.
@@ -91,6 +93,7 @@ impl BlockingObjectStore for Node {
                 self.put(key, earlier, |there| there.is_none())?;
                 return self.put(key, body, |there| there.is_none());
             }
+            Some(Fault::Refused) => return Err(S3Error::Status { status: 403, key: key.into(), body: "no".into() }),
         }
         Err(S3Error::Status { status: 503, key: key.into(), body: "no answer".into() })
     }
@@ -420,4 +423,24 @@ fn nobody_waits_long_for_the_warning_about_the_lease() {
     node.hides_the_lease.store(false, Ordering::SeqCst);
     db.conn().execute_batch(&format!("{ADD_ONE}; {ADD_ONE}")).unwrap();
     assert_eq!(node.asked_for_the_lease.load(Ordering::SeqCst), 3, "it has its answer now");
+}
+
+/// It's always so slow then, and each `COMMIT` would wait two seconds more, for good.
+#[test]
+fn a_bucket_that_never_says_who_has_the_lease_is_asked_three_times() {
+    let node = Arc::new(Node::default());
+    let mut o = S3VfsOptions::new("never-says-who-has-the-lease");
+    o.sync_mode = SyncMode::Strict;
+    let db = S3SqliteDb::open_with_store(Arc::clone(&node) as _, o).unwrap();
+    db.state.inner.lock().look_for_lease = true;
+    node.hides_the_lease.store(true, Ordering::SeqCst);
+    *node.fault.lock() = Some(Fault::Refused);
+    db.conn().execute_batch("CREATE TABLE c (n)").unwrap_err();
+    assert_eq!(node.asked_for_the_lease.load(Ordering::SeqCst), 1, "a `COMMIT` that fails asks once, too");
+    db.conn().execute_batch(&format!("CREATE TABLE c (n); INSERT INTO c VALUES (1); {}", format!("{ADD_ONE}; ").repeat(4))).unwrap();
+    assert_eq!(node.asked_for_the_lease.load(Ordering::SeqCst), 3);
+    // And if somebody else opens the database here.
+    db.state.inner.lock().look_for_lease = true;
+    db.conn().execute_batch(ADD_ONE).unwrap();
+    assert_eq!(node.asked_for_the_lease.load(Ordering::SeqCst), 3);
 }
