@@ -1031,6 +1031,7 @@ dependencies = [
  "chrono",
  "hex",
  "hmac",
+ "http-body",
  "libc",
  "reqwest",
  "serde",

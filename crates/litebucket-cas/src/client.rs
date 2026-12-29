@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use bytes::Bytes;
 use chrono::Utc;
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap, HeaderName, IF_MATCH, IF_NONE_MATCH, RANGE};
+use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_MATCH, IF_NONE_MATCH, RANGE};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -15,6 +15,7 @@ use crate::credentials::{
 };
 use crate::fork::{MadeIn, PerProcess};
 use crate::sigv4::{sign_request, uri_encode};
+use crate::threads::{Names, beside};
 
 #[derive(Clone)]
 pub struct S3Config {
@@ -1182,6 +1183,7 @@ impl S3Client {
     ) -> Result<Self, S3Error> {
         config.validate()?;
         let http = reqwest::Client::builder()
+            .dns_resolver(Arc::new(Names))
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(64)
             .pool_idle_timeout(Duration::from_secs(20))
@@ -2151,9 +2153,11 @@ impl S3Client {
     }
 }
 
-/// An upload gets the request timeout plus the time its size takes at this speed. The HTTP client
-/// can't tell whether an upload still moves, so one that gets no answer takes that long to fail.
+/// An upload gets the request timeout plus the time its size takes at this speed. One that gets no answer takes that long to fail.
 const SLOWEST_UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
+
+/// From here on, an upload goes on after that for as long as it moves, see [`crate::upload`].
+const LARGE_UPLOAD_BYTES: u64 = 1024 * 1024;
 
 /// At most so much is read at once.
 const READ_BYTES: usize = 64 * 1024;
@@ -2203,6 +2207,7 @@ fn shared_blocking_http_client(
     // `pool_idle_timeout` to detect dead NAT/CDN connections quickly.
     let build = move || {
         reqwest::blocking::Client::builder()
+            .dns_resolver(Arc::new(Names))
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(64)
             .pool_idle_timeout(Duration::from_secs(20))
@@ -2216,7 +2221,9 @@ fn shared_blocking_http_client(
             .build()
     };
     let client = if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::spawn(build)
+        std::thread::Builder::new()
+            .spawn(build)
+            .map_err(|e| S3Error::Config(format!("the system gives no thread for the HTTP client: {e}")))?
             .join()
             .map_err(|_| S3Error::Config("blocking HTTP client builder thread panicked".into()))??
     } else {
@@ -2240,6 +2247,8 @@ pub struct BlockingS3Client {
     metrics: Arc<S3Metrics>,
     creds: CredentialProvider,
     made_in: MadeIn,
+    /// Bytes a second. Only tests change it.
+    slowest_upload: u64,
 }
 
 impl BlockingS3Client {
@@ -2262,6 +2271,7 @@ impl BlockingS3Client {
             metrics: Arc::new(S3Metrics::default()),
             creds,
             made_in: MadeIn::this_process(),
+            slowest_upload: SLOWEST_UPLOAD_BYTES_PER_SEC,
         })
     }
 
@@ -2730,52 +2740,51 @@ impl BlockingS3Client {
         let url = self.config.full_url(&path, &[])?;
         let body_len = body.len() as u64;
         self.metrics.put_requests.fetch_add(1, Ordering::Relaxed);
-        let mut req = self
-            .http
-            .put(url)
-            .header("x-amz-date", signed.amz_date)
-            .header("x-amz-content-sha256", signed.content_sha256)
-            .header(AUTHORIZATION, signed.authorization)
-            .body(body.to_vec());
+        let mut headers = HeaderMap::new();
+        let mut set = |name: HeaderName, value: &str| {
+            let value = HeaderValue::from_str(value).map_err(|e| S3Error::Config(format!("cannot send {name}: {e}")))?;
+            headers.insert(name, value);
+            Ok::<_, S3Error>(())
+        };
+        set(HeaderName::from_static("x-amz-date"), &signed.amz_date)?;
+        set(HeaderName::from_static("x-amz-content-sha256"), &signed.content_sha256)?;
+        set(AUTHORIZATION, &signed.authorization)?;
         if let Some(ref tok) = creds.session_token {
-            req = req.header("x-amz-security-token", tok);
+            set(HeaderName::from_static("x-amz-security-token"), tok)?;
         }
         if let Some(v) = if_none_match {
-            req = req.header(IF_NONE_MATCH, v);
+            set(IF_NONE_MATCH, v)?;
         }
         if let Some(v) = if_match {
-            req = req.header(IF_MATCH, v);
+            set(IF_MATCH, v)?;
         }
-        let timeout = timeout.unwrap_or_else(|| {
-            Duration::from_millis(self.config.request_timeout_ms)
-                + Duration::from_secs(body_len / SLOWEST_UPLOAD_BYTES_PER_SEC)
-        });
-        let resp = req.timeout(timeout).send()?;
-        let status = resp.status().as_u16();
+        let quiet = Duration::from_millis(self.config.request_timeout_ms);
+        let limit = timeout.unwrap_or(quiet + Duration::from_secs(body_len / self.slowest_upload));
+        let body = Bytes::from(body.to_vec());
+        let is_watched = timeout.is_none() && body_len >= LARGE_UPLOAD_BYTES;
+        let connect = Duration::from_millis(self.config.connect_timeout_ms);
+        let watched = is_watched.then(|| crate::upload::put(&url, &headers, &body, connect, limit, quiet)).flatten();
+        let (status, headers, text) = match watched {
+            Some(answer) => answer?,
+            None => {
+                let resp = self.http.put(url).headers(headers).body(body).timeout(limit).send()?;
+                (resp.status().as_u16(), resp.headers().clone(), resp.text().unwrap_or_default())
+            }
+        };
         // Not a 409, see `is_retryable`.
         if status == 412 {
-            let _ = resp.bytes();
             self.metrics
                 .precondition_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err(S3Error::PreconditionFailed(key.to_string()));
         }
         if status != 200 && status != 201 {
-            let headers = resp.headers().clone();
-            let err_body = resp.text().unwrap_or_default();
-            return Err(self.config.status_error(status, key, &headers, err_body));
+            return Err(self.config.status_error(status, key, &headers, text));
         }
         self.metrics
             .bytes_uploaded
             .fetch_add(body_len, Ordering::Relaxed);
-        let etag = resp
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let _ = resp.bytes();
-        Ok(etag)
+        Ok(header(&headers, ETAG).to_string())
     }
 
     pub fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
@@ -2994,7 +3003,7 @@ impl BlockingS3Client {
             for _ in 0..workers {
                 let next_idx = &next_idx;
                 let first_err = &first_err;
-                s.spawn(move || loop {
+                beside(s, move || loop {
                     if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                         break;
                     }
@@ -4764,6 +4773,45 @@ mod tests {
         let body = vec![7; MB / 2];
         assert_eq!(client.put_object("chunk", body.clone()).unwrap(), "\"v1\"");
         assert_eq!(client.put_if_none_match("chunk", body).unwrap(), "\"v1\"");
+    }
+
+    /// 12 MB with a limit of 1 s, and 1 s without any movement after that.
+    fn a_large_upload(serve: impl Fn(&mut Conn, usize) + Send + Sync + 'static) -> (Result<String, S3Error>, Duration) {
+        let (mut client, _) = client_of(1_000, move |_, _, sock, len| serve(sock, len));
+        client.slowest_upload = u64::MAX;
+        let began = Instant::now();
+        (client.put_if_none_match("chunk", vec![7; 12 * MB]), began.elapsed())
+    }
+
+    #[test]
+    fn a_large_upload_goes_on_for_as_long_as_it_moves() {
+        let (answer, took) = a_large_upload(|sock, len| {
+            if take(sock, len, len / 64, 50) {
+                say_ok(sock);
+            }
+        });
+        assert_eq!(answer.unwrap(), "\"v1\"");
+        assert!(took > Duration::from_secs(3), "{took:?}");
+    }
+
+    #[test]
+    fn a_large_upload_that_has_stopped_is_given_up() {
+        for part in [3, 12] {
+            let (gone, server) = std::sync::mpsc::channel();
+            let (answer, took) = a_large_upload(move |sock, _| {
+                assert!(take(sock, part * MB, MB, 0));
+                std::thread::sleep(Duration::from_secs(4));
+                // What was on its way, and then the client has hung up.
+                let mut rest = Vec::new();
+                let _ = std::io::Read::read_to_end(sock, &mut rest);
+                gone.send(rest.len()).unwrap();
+            });
+            let e = answer.unwrap_err();
+            assert!(matches!(e, S3Error::TooSlow(_)) && e.is_retryable(), "{part} MB: {e}");
+            assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(4), "{part} MB: {took:?}");
+            let rest = server.recv_timeout(Duration::from_secs(10)).expect("the connection is still open");
+            assert!(rest < 9 * MB && (part < 12 || rest == 0), "{part} MB, and then {rest} bytes");
+        }
     }
 
     #[test]
