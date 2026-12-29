@@ -284,13 +284,8 @@ impl McpServer {
     }
 
     fn open_or_init_repo(&self, db_path: &Path, allow_auto_init: bool) -> Result<LocalBranchRepo, String> {
-        match LocalBranchRepo::open(db_path) {
-            Ok(r) => Ok(r),
-            Err(_) if allow_auto_init => LocalBranchRepo::init(db_path)
-                .map(|(r, _)| r)
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        }
+        let open = if allow_auto_init { LocalBranchRepo::open_or_init } else { LocalBranchRepo::open };
+        open(db_path).map_err(|e| e.to_string())
     }
 
     fn require_profile(&self, min_profile: McpProfile, tool: &str) -> Result<(), String> {

@@ -114,6 +114,13 @@ class JsonOnceTest(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "was closed"):
             repo.apply_changeset(id)
 
+    def test_a_typo_makes_no_database(self) -> None:
+        path = os.path.join(self.tmp, "typo.db")
+        for command in ("checkpoint", "branch"):
+            with self.assertRaisesRegex(Exception, "there's no file '.*typo.db'"):
+                getattr(litebucket.LocalBranchRepo(path), command)(*(["b"] if command == "branch" else []))
+        self.assertFalse(os.path.exists(path))
+
     def test_recover_selective(self) -> None:
         path = os.path.join(self.tmp, "app.db")
         tables = [f"recovered_table_with_a_long_name_{i:03}" for i in range(120)]
