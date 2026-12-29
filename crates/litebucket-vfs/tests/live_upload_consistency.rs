@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use litebucket_cas::BlockingObjectStore;
 use litebucket_vfs::{
-    VfsError, WalReplicator, WalReplicatorConfig, pull_sqlite_file_with_store,
+    VfsError, WalReplicator, WalReplicatorConfig, WalReplicatorMutantHooks, pull_sqlite_file_with_store,
     push_sqlite_file_with_store, wal_pos_path_for,
 };
 use parking_lot::Mutex;
@@ -176,6 +176,44 @@ fn rollback_journal_app_is_not_blocked_and_never_mixed() {
         rep.sync_once().unwrap();
         assert_eq!(assert_one_version(&store, "live/db", &dir.file("copy.sqlite3")), expected);
         other_process(&db, WRITE).unwrap();
+    }
+}
+
+/// If the WAL is gone, all pages are compared with the last upload, piece by piece. Before each one, an app writes to all parts of
+/// the database and copies that into the main file. Only our read transaction keeps it from doing so, from before the first piece on.
+#[test]
+fn comparing_the_pages_never_mixes_two_states() {
+    for (journal_mode, passive) in [("WAL", false), ("WAL", true), ("DELETE", false), ("DELETE", true)] {
+        let what = format!("{journal_mode}, passive: {passive}");
+        let dir = Scratch::new("compare");
+        let db = dir.file("app.sqlite3");
+        make_db(&db, journal_mode);
+        let (hooks, store) = hook_store();
+        let mut rep = replicator(&store, &db, passive);
+        let newest = || assert_one_version(&store, "live/db", &dir.file("copy.sqlite3"));
+        // The second one has something to compare with.
+        for _ in 0..2 {
+            other_process(&db, WRITE).unwrap();
+            rep.sync_once().unwrap();
+        }
+        rep.sync_once().unwrap();
+        other_process(&db, WRITE).unwrap();
+        // With a rollback journal, the first one is refused: until the first piece has been read, we hold the lock.
+        let write = |db: &Path| drop(other_process(db, &format!("{WRITE} PRAGMA wal_checkpoint(PASSIVE);")));
+        let mut rep = rep.with_mutants(WalReplicatorMutantHooks { while_comparing: Some(write), ..Default::default() });
+        let (before, pass) = (hooks.committed_frames(), rep.sync_once());
+        let k: i64 = Connection::open(&db).unwrap().query_row("SELECT max(k) FROM t", [], |r| r.get(0)).unwrap();
+        if journal_mode == "WAL" {
+            assert_eq!((pass.unwrap().mode.as_str(), newest()), ("wal_reset_delta", 3), "{what}");
+            assert!(k > 50, "{what}: the app has only written {k} times");
+        } else {
+            // Here, nobody can hold a state without holding up the app. So nothing is uploaded.
+            assert!(pass.unwrap_err().to_string().contains("changed while"), "{what}");
+            assert_eq!((hooks.committed_frames(), newest(), k), (before, 2, 4), "{what}");
+        }
+        let mut rep = rep.with_mutants(WalReplicatorMutantHooks::default());
+        rep.sync_once().unwrap();
+        assert_eq!(newest(), k, "{what}: the next pass");
     }
 }
 

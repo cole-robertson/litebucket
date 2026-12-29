@@ -586,7 +586,9 @@ fn another_file_counts_while_the_replicator_goes_on() {
         app.execute_batch(sql[step % 2]).unwrap();
         r.sync_once().unwrap();
     }
-    assert_eq!((r.full_sync_count(), whole_ones(&s)), (20, 0));
+    // Whole ones, or only the pages that have changed.
+    let uploads = |r: &WalReplicator| r.full_sync_count() + r.delta_reset_sync_count();
+    assert_eq!((uploads(&r), whole_ones(&s)), (20, 0));
 
     // After a start whose position doesn't fit, only the first upload is compared.
     app.execute_batch("INSERT INTO items SELECT 8000 + value, 0, hex(randomblob(900)) FROM (WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < 99) SELECT * FROM n)").unwrap();
@@ -596,12 +598,12 @@ fn another_file_counts_while_the_replicator_goes_on() {
     r.sync_once().unwrap();
     app.execute_batch("UPDATE items SET body = hex(randomblob(900))").unwrap();
     r.sync_once().unwrap();
-    assert_eq!((r.full_sync_count(), whole_ones(&s)), (2, 0));
+    assert_eq!((uploads(&r), whole_ones(&s)), (2, 0));
     drop(app);
     std::fs::rename(&file, file.with_extension("aside")).unwrap();
     drop(new_database(&file, 200));
     r.sync_once().unwrap();
-    assert_eq!((r.full_sync_count(), whole_ones(&s)), (3, 1), "a larger one, and nothing has started");
+    assert_eq!((uploads(&r), whole_ones(&s)), (3, 1), "a larger one, and nothing has started");
 }
 
 /// The start that replaces a backup dies before one of its writes.
