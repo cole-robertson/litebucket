@@ -183,9 +183,8 @@ impl GrowingBucket {
             self.not_before = Some(Instant::now() + self.pause);
         }
         if grows && !self.told {
-            let why = in_short(&why);
-            // A commit can be waiting for us. If there is no room on stderr now, the next compaction tries again.
-            self.told = say_on_stderr(&format!("{}: the bucket grows, because {why}", db.trim_matches('/')), Instant::now());
+            // Each commit asks [`Self::may_try`], so nobody may wait here. If this is left out, the next compaction tries again.
+            self.told = say_soon(&format!("{}: the bucket grows, because {}", db.trim_matches('/'), in_short(&why)));
         }
     }
 
@@ -3502,7 +3501,7 @@ impl DbInner {
         if !self.s3_bucket.is_empty() {
             sound.lock().insert(name, self.current_txid);
         }
-        say_on_stderr(&mix.way_back(&what), Instant::now() + STDERR_WAIT);
+        say_soon(&mix.way_back(&what));
         Ok(())
     }
 
@@ -4420,7 +4419,7 @@ impl DbInner {
         });
         if self.said_that_wait > 0 && self.commits_that_wait() == 0 {
             self.said_that_wait = 0;
-            the_end::say(&format!("{}: its commits are saved now", self.prefix.trim_matches('/')));
+            say_soon(&format!("{}: its commits are saved now", self.prefix.trim_matches('/')));
         }
         // One got through. If others wait, their time begins now.
         self.no_upload = (!self.unsettled_commits.is_empty()).then(NoUpload::from_now);
@@ -4454,7 +4453,7 @@ impl DbInner {
                  you write them again.",
                 since.map_or(0, |since| since.elapsed().as_secs()) + 1
             );
-            say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+            say_soon(&line);
         }
         if self.unsettled_commits.len() < before {
             // Tables that they made or moved: others can have the same schema version for something else.
@@ -5066,8 +5065,7 @@ fn say_that_it_is_the_key(s3: &dyn BlockingObjectStore, db: &str, why: KeyTroubl
     };
     drop(said);
     if first {
-        let line = format!("{line} SQLite only says \"disk I/O error\" or \"unable to open database file\" about this.");
-        say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+        say_soon(&format!("{line} SQLite only says \"disk I/O error\" or \"unable to open database file\" about this."));
     }
     *error = format!("{line} ({error})");
 }
@@ -10558,7 +10556,14 @@ impl S3DbState {
 /// How long a line for stderr may wait for its reader.
 const STDERR_WAIT: Duration = Duration::from_secs(1);
 
-/// See [`litebucket_cas::stderr::say`].
+/// See [`litebucket_cas::stderr::say_soon`]. For whoever holds a database's lock, or renews its lease.
+pub(crate) fn say_soon(line: &str) -> bool {
+    #[cfg(test)]
+    WHILE_SAYING.with_borrow_mut(|act| act.iter_mut().for_each(|act| act(line)));
+    litebucket_cas::stderr::say_soon(line)
+}
+
+/// See [`litebucket_cas::stderr::say`]. NEVER with a lock in hand that a commit, an upload or a lease needs: that is for `say_soon`.
 pub fn say_on_stderr(line: &str, until: Instant) -> bool {
     #[cfg(test)]
     WHILE_SAYING.with_borrow_mut(|act| act.iter_mut().for_each(|act| act(line)));
@@ -10622,7 +10627,7 @@ fn say_why_nothing_opens(path: &str, why: &VfsError) {
     said.insert(kind, now);
     drop(said);
     let line = format!("'{}' can't be opened: {}. SQLite only says \"unable to open database file\" about this", path.trim_matches('/'), in_short(&why));
-    say_on_stderr(&line, now + STDERR_WAIT);
+    say_soon(&line); // SQLite is in the middle of opening, and with a shared cache, all other openings wait for that
 }
 
 /// `litebucket run` sets it for its app, and relies on it.
@@ -10642,7 +10647,7 @@ fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) {
             "{db}: LITEBUCKET_WRITE_LEASE asks for the write lease, but this process has opened the database without it. If another server \
              writes at the same time, commits that said OK can be lost. Look for write_lease=0 in the address, or for the option in the code"
         );
-        say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+        say_soon(&line);
     } else if first
         && let Ok(obj) = s3.get_object(lock_key)
         && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
@@ -10654,7 +10659,7 @@ fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) {
             "{db}: another process uses the write lease for this database: set LITEBUCKET_WRITE_LEASE=1 here too, or \
              commits can be lost"
         );
-        say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+        say_soon(&line);
     }
 }
 
@@ -11648,14 +11653,13 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
                 let mut g = wait_for_commit_publish_slot(inner);
                 if !g.mutant_hooks.skip_batched_should_flush_rollback_suppression {
                     if let Some(txid) = g.pending_ambiguous_flush.as_ref().map(|flush| flush.txid) {
-                        // An app that swallows the error leaves no other trace. In an outage, there can be many of these, and
-                        // the database is locked. So don't wait for a reader.
+                        // An app that swallows the error leaves no other trace.
                         let line = format!(
                             "{}: a COMMIT has failed (txid {txid}), but its upload may have arrived, or still arrive. Look \
                              for its rows before you write them again, both in one transaction.",
                             g.prefix.trim_matches('/')
                         );
-                        say_on_stderr(&line, Instant::now());
+                        say_soon(&line);
                         // PUT may have landed in S3 before the transient error: NEVER leave
                         // `pending_ambiguous_flush` or restore `prev_staged` while SQLite rolls
                         // back this transaction — fence so the next op catches up cleanly from S3!
@@ -12856,7 +12860,7 @@ fn say_that_some_are_missing(prefix: &str, first: u64, taken: u64) {
         prefix.trim_matches('/'),
         taken - 1
     );
-    say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+    say_soon(&line);
 }
 
 /// A database below `folder`, an `ltx/`, that has come as far as `last`. Up to v0.8.1, the one above has counted its commits, too.
@@ -12907,7 +12911,7 @@ fn with_the_one_below(s3: &Arc<dyn BlockingObjectStore>, ltx_prefix: &str, e: Vf
 fn say_once_per_process(why: &str) {
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) {
-        say_on_stderr(why, Instant::now() + STDERR_WAIT);
+        say_soon(why);
     }
 }
 
@@ -13486,7 +13490,7 @@ fn look_for_newer_commits(inner: &Arc<Mutex<DbInner>>) -> Option<bool> {
                         let said = std::mem::replace(&mut g.said_deleted, refusal) == refusal;
                         drop(g);
                         if !said {
-                            say_on_stderr(&line, Instant::now());
+                            say_soon(&line);
                         }
                         return Some(true);
                     }
@@ -13923,7 +13927,7 @@ fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
                 arc.lock().prefix.trim_matches('/'),
                 ttl_ms / 1000,
             );
-            say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+            say_soon(&line);
         }
         let renew_at = if asked.is_some() { ttl_ms * 3 / 4 } else { ttl_ms / 2 };
         let mut etag = obj.etag;
@@ -14472,7 +14476,7 @@ fn ensure_write_lease_unlocked(
                      behind ours. Commits that said OK there and weren't uploaded may be lost. As far as we know: {unsaved}.",
                     last.owner
                 );
-                say_on_stderr(&line, Instant::now());
+                say_soon(&line);
             }
         }),
     };
@@ -14697,7 +14701,7 @@ fn ensure_write_lease_unlocked(
             release_tentative_writer(&mut g);
             drop(g);
             if let Some(line) = line {
-                say_on_stderr(&line, Instant::now());
+                say_soon(&line);
             }
             Err(ffi::SQLITE_BUSY)
         }
@@ -15079,6 +15083,7 @@ fn track_open_db(
         // Nobody uploads what still waits now, or looks whether an upload without an answer has landed. An app that just
         // ends learns it from nobody else.
         let dbs: Vec<_> = open_dbs().lock().iter().filter_map(OpenDb::upgrade).collect();
+        litebucket_cas::stderr::let_them_out();
         let mut look = waits::Look::default();
         dbs.iter().for_each(|db| look.at(&db.lock()));
         look.says();
@@ -15097,6 +15102,7 @@ fn track_open_db(
                 break;
             }
         }
+        litebucket_cas::stderr::let_them_out();
     }
     unsafe extern "C" {
         fn atexit(cb: extern "C" fn()) -> c_int;
@@ -19393,7 +19399,7 @@ static SAID_ONCE: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
 /// To stderr, once for each database. The line begins with its prefix.
 fn say_line_once(bucket: &str, line: &str) {
     if SAID_ONCE.get_or_init(Mutex::default).lock().insert(format!("{bucket}/{line}")) {
-        say_on_stderr(line, Instant::now() + STDERR_WAIT);
+        say_soon(line);
     }
 }
 
@@ -20285,7 +20291,7 @@ fn say_again_after(pause: Duration, line: &str) {
     static SAID: PerProcess<Mutex<HashMap<String, Instant>>> = PerProcess::new();
     let now = Instant::now();
     if is_due(&mut SAID.get_or_init(Mutex::default).lock(), line, now, pause) {
-        say_on_stderr(line, now + STDERR_WAIT);
+        say_soon(line);
     }
 }
 

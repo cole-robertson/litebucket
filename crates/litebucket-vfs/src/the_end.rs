@@ -14,8 +14,6 @@ struct TheEnd {
     /// So many databases haven't had a try yet.
     without_a_try: AtomicUsize,
     first_error: Mutex<Option<Instant>>,
-    /// The last line had no room on stderr for a second.
-    nobody_reads: AtomicBool,
 }
 
 fn the_end() -> &'static TheEnd {
@@ -64,15 +62,6 @@ pub(super) fn tries_again(db: &Arc<Mutex<DbInner>>, error: &VfsError, failed: u3
     true
 }
 
-/// Uploads wait while this waits for room on stderr. So only the first line does, until one gets through again.
-pub(super) fn say(line: &str) -> bool {
-    let nobody_reads = &the_end().nobody_reads;
-    let wait = if nobody_reads.load(Ordering::Relaxed) { Duration::ZERO } else { STDERR_WAIT };
-    let said = say_on_stderr(line, Instant::now() + wait);
-    nobody_reads.store(!said, Ordering::Relaxed);
-    said
-}
-
 /// Once for each of these databases, until its commits are saved. Again if there are more by now. They can't be saved while the line is
 /// on its way, so that line comes after this one. One that is stuck in a query has its turn the next time.
 fn say_what_waits(dbs: &[Arc<Mutex<DbInner>>], why: &str, goes_on_until: Instant) {
@@ -89,7 +78,7 @@ fn say_what_waits(dbs: &[Arc<Mutex<DbInner>>], why: &str, goes_on_until: Instant
             waits::not_saved_yet(commits),
             goes_on_until.saturating_duration_since(Instant::now()).as_secs()
         );
-        if !say(&line) {
+        if !say_soon(&line) {
             return;
         }
         g.said_that_wait = commits;

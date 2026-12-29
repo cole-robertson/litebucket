@@ -54,7 +54,7 @@ use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, FirstCommit, GrowingBucket, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, encode_hot_page_ranges, first_commit_counts, hotlist_enabled_from_env,
     is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite_ro, open_own_sqlite,
-    is_truthy_flag, key_is_empty, parse_txid_from_key_pub, push_first_backup, restore_sqlite_file, say_on_stderr, say_that_it_is_in_clear_text,
+    is_truthy_flag, key_is_empty, parse_txid_from_key_pub, push_first_backup, restore_sqlite_file, say_soon, say_that_it_is_in_clear_text,
 };
 
 /// How much of an older commit a start fetches at first.
@@ -1581,7 +1581,7 @@ impl WalReplicator {
             return;
         }
         (self.replaced, self.takeovers) = (old, self.takeovers + 1);
-        say_on_stderr(&self.about_the_takeover(pages), Instant::now() + std::time::Duration::from_secs(1));
+        say_soon(&self.about_the_takeover(pages));
     }
 
     /// The rest of the line is the same for each of them: until when the old state can be fetched, and how. The date counts from now, because what is
@@ -2066,7 +2066,7 @@ impl WalReplicator {
         self.said_whole = Some(Instant::now());
         let size = std::fs::metadata(&self.db_path).map_or(0, |file| file.len() / 1024);
         let line = format!("{}: all of {} is uploaded again ({size} KB), because {why}", self.prefix.trim_matches('/'), self.db_path.display());
-        say_on_stderr(&line, Instant::now() + Duration::from_secs(1));
+        say_soon(&line);
     }
 
     /// Perform controlled lossless WAL checkpointing when `synced_wal_frames` reaches
@@ -2155,7 +2155,7 @@ impl WalReplicator {
         if self.side_files_were_exchanged() || has_another_shm(&self.db_path) == Some(true) {
             if !self.said_exchanged {
                 let line = format!("{}: {}", self.prefix.trim_matches('/'), exchanged_line(&self.db_path, ". The backup can stand still from now on"));
-                self.said_exchanged = say_on_stderr(&line, Instant::now() + std::time::Duration::from_secs(1));
+                self.said_exchanged = say_soon(&line);
             }
             return Ok((false, tail_pages_shipped, tail_bytes_uploaded));
         }
@@ -2375,7 +2375,7 @@ impl WalReplicator {
             if !SAID.swap(true, Ordering::Relaxed) {
                 let line = "the system gives litebucket no more threads. So it cleans up its backups while the next uploads wait, and those can take a minute longer. More threads help: \
                             TasksMax= in systemd, pids_limit in Docker Compose, ulimit -u";
-                say_on_stderr(line, Instant::now() + std::time::Duration::from_secs(1));
+                say_soon(line);
             }
         }
 
@@ -2602,7 +2602,7 @@ impl WalReplicator {
         if self.standstill.said.is_none_or(|at| at.elapsed() >= Broken::AGAIN) {
             self.standstill.said = Some(Instant::now());
             let line = Standstill::line(&self.prefix, &self.db_path, why, self.side_files_were_exchanged());
-            say_on_stderr(&line, Instant::now() + std::time::Duration::from_secs(1));
+            say_soon(&line);
         }
     }
 
@@ -2723,9 +2723,8 @@ impl WalReplicator {
                     broken.looks += 1;
                     let due = broken.lines_due(Instant::now());
                     let _ = answer.send(broken);
-                    let until = Instant::now() + std::time::Duration::from_secs(1);
                     for line in &about.lines(&missing, &Utc::now().format("%Y%m%d-%H%M").to_string())[..due] {
-                        say_on_stderr(line, until);
+                        say_soon(line);
                     }
                 }
             }
@@ -3274,7 +3273,7 @@ impl WalReplicator {
                 "THIS BACKUP IS BEING REPLACED by {path}, which looks like another database: most pages that the backup's last commits wrote (the \
                  newest at {at}) are different in it"
             );
-            say_on_stderr(&line(&what, "If that is wrong", "old"), Instant::now() + std::time::Duration::from_secs(1));
+            say_soon(&line(&what, "If that is wrong", "old"));
         });
         if self.store.supports_parallel_io() { one_after_the_other(compare) } else { compare() }
     }
@@ -4756,7 +4755,7 @@ impl WalReplicatorPool {
                             target.path.display()
                         )
                     };
-                    say_on_stderr(&line, Instant::now() + Duration::from_secs(1));
+                    say_soon(&line);
                     tracing::info!(
                         prefix = %prefix,
                         "remote prefix is empty; skipping boot auto-restore"
@@ -4927,7 +4926,6 @@ impl WalReplicatorPool {
             beside.retain(|path| !given.contains(&real_path(path)));
         }
         self.left_out = left_out.len() + closed.len();
-        let until = Instant::now() + Duration::from_secs(1);
         self.said_closed.retain(|said| closed.iter().any(|(path, _)| path == said));
         for (path, why) in closed.into_iter().filter(|(path, _)| !self.said_closed.contains(path)).collect::<Vec<_>>() {
             let line = format!(
@@ -4935,18 +4933,18 @@ impl WalReplicatorPool {
                  may read and open it. Don't restore anything into it before: a database in there can be newer than its backup",
                 path.display()
             );
-            if !say_on_stderr(&line, until) {
+            if !say_soon(&line) {
                 return;
             }
             self.said_closed.insert(path);
         }
         for (path, line) in self.what_is_left_out(&left_out, places) {
-            if !say_on_stderr(&line, until) {
+            if !say_soon(&line) {
                 return;
             }
             self.said_left_out.insert(path);
         }
-        if let Some(line) = self.what_is_beside(&beside) && say_on_stderr(&line, until) {
+        if let Some(line) = self.what_is_beside(&beside) && say_soon(&line) {
             self.said_left_out.extend(beside.iter().filter_map(|path| path.parent().map(Path::to_path_buf)));
         }
     }
@@ -5099,7 +5097,7 @@ impl WalReplicatorPool {
         // In passive mode, it keeps none anyway.
         if too_few && !self.said_too_few && !self.config.replicator.passive_shadow && self.store.supports_parallel_io() {
             self.said_too_few = true;
-            say_on_stderr(&crate::open_files::too_few_for(active.len()), Instant::now() + std::time::Duration::from_secs(1));
+            say_soon(&crate::open_files::too_few_for(active.len()));
         }
         let open = &AtomicUsize::new(active.iter().filter(|(_, rep)| rep.read_mark_conn.is_some()).count());
 
@@ -5156,7 +5154,7 @@ impl WalReplicatorPool {
                 crashed.0,
                 crashed.1.as_deref().unwrap_or("no reason given")
             );
-            say_on_stderr(&line, Instant::now() + std::time::Duration::from_secs(1));
+            say_soon(&line);
         }
         // Whoever has nothing to upload doesn't ask the bucket, so that says nothing about it. If one fails, only a real upload shows that the bucket
         // works. And a database that is named may never fail, just as it may not be gone.

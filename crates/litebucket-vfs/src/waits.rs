@@ -62,14 +62,14 @@ impl Look {
         self.stuck.push(Stuck { db: db.prefix.trim_matches('/').into(), commits: db.commits_that_wait(), since, why });
     }
 
-    /// Whoever looks also renews the leases, so nothing here waits for stderr. What has no room there is said after the next look.
+    /// Whoever looks also renews the leases, so nothing here waits for stderr. What is left out there is said after the next look.
     pub(super) fn says(mut self) {
         static WAITS: PerProcess<Mutex<Waits>> = PerProcess::new();
         let now = Instant::now();
         if is_draining() {
             self.stuck.clear(); // At its end, the process has a line for each database.
         }
-        self.tells(&mut WAITS.get_or_init(|| Mutex::new(Waits::from(now))).lock(), now, |line| say_on_stderr(line, now));
+        self.tells(&mut WAITS.get_or_init(|| Mutex::new(Waits::from(now))).lock(), now, say_soon);
     }
 
     fn tells(mut self, waits: &mut Waits, now: Instant, say: impl Fn(&str) -> bool) {
