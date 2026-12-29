@@ -2,11 +2,13 @@
 //! litebucket_compact` used to keep the database's lock for all of it: other connections stood still,
 //! and nobody could renew the write lease.
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
@@ -176,4 +178,58 @@ fn a_commit_during_a_compaction_is_not_lost() {
     drop(db);
     let saved = ids(&open(&bucket, SyncMode::Strict, false));
     assert_eq!((said_ok, saved), (true, vec![1, 2, 3]), "(commit said OK, rows), flush ok={flushed}");
+}
+
+/// A database that compacts only when it's told to, or in the background after each commit. Whatever `refuses` says gets a 503. Counts the
+/// pieces of full copies that come into the bucket.
+fn counted(in_background: bool, refuses: impl Fn(&str) -> bool + Send + Sync + 'static) -> (Arc<common::Bucket>, S3SqliteDb, Arc<AtomicUsize>) {
+    let (bucket, pieces) = (common::Bucket::new(), Arc::new(AtomicUsize::new(0)));
+    let counts = Arc::clone(&pieces);
+    bucket.on_request(move |op, key| {
+        if op != common::Op::Put {
+            return Ok(());
+        }
+        if refuses(key) {
+            return Err(common::unavailable(key));
+        }
+        counts.fetch_add(usize::from(key.contains("/snapshots/c")), SeqCst);
+        Ok(())
+    });
+    let mut opts = S3VfsOptions::new("app");
+    (opts.compact_every_txids, opts.async_compact) = (u64::from(in_background), in_background);
+    let db = S3SqliteDb::open_with_store(bucket.clone(), opts).unwrap();
+    db.conn().execute_batch("CREATE TABLE t(v)").unwrap();
+    (bucket, db, pieces)
+}
+
+/// All pieces are up, and just then the bucket is out for a moment. Only the last step is repeated.
+#[test]
+fn a_short_outage_at_the_end_costs_no_second_copy() {
+    let asked = AtomicUsize::new(0);
+    let (bucket, db, pieces) = counted(false, move |key| key.ends_with("app/manifest.json") && asked.fetch_add(1, SeqCst) < 2);
+    db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap();
+    db.compact_and_gc().unwrap();
+    assert_eq!(pieces.load(SeqCst), 1);
+    let another = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new("app")).unwrap();
+    assert_eq!(another.conn().query_row("SELECT v FROM t", [], |r| r.get::<_, i64>(0)), Ok(1));
+}
+
+/// Each compaction that fails at the end leaves a whole copy in the bucket, for as long as restore points stay. After three of them, the next
+/// one waits, and the commits go on.
+#[test]
+fn compactions_that_are_refused_for_long_leave_few_copies() {
+    let (bucket, db, pieces) = counted(true, |key| key.ends_with("app/manifest.json"));
+    let (began, mut rows) = (Instant::now(), 0);
+    while began.elapsed() < Duration::from_secs(16) {
+        db.conn().execute("INSERT INTO t VALUES(?1)", [rows]).unwrap();
+        rows += 1;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let copies = pieces.load(SeqCst);
+    assert!((1..=3).contains(&copies), "{copies} copies");
+    let ends = Instant::now();
+    drop(db);
+    assert!(ends.elapsed() < Duration::from_secs(20), "the end waits for the pause of 30 s");
+    let another = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new("app")).unwrap();
+    assert_eq!(another.conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)), Ok(rows));
 }

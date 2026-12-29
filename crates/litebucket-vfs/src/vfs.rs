@@ -136,6 +136,10 @@ pub(crate) struct GrowingBucket {
     in_a_row: u32,
     since: Option<Instant>,
     told: bool,
+    /// After a compaction that has failed, the next one waits. It uploads its pieces under new names, and those of the failed one
+    /// stay in the bucket for as long as restore points do.
+    pause: Duration,
+    pub(crate) not_before: Option<Instant>,
 }
 
 impl GrowingBucket {
@@ -154,12 +158,22 @@ impl GrowingBucket {
         };
         self.in_a_row += 1;
         let since = *self.since.get_or_insert_with(Instant::now);
-        if self.in_a_row >= 3 && since.elapsed() >= Duration::from_secs(5) && !self.told {
+        let grows = self.in_a_row >= 3 && since.elapsed() >= Duration::from_secs(5);
+        if grows && compaction.is_err() {
+            self.pause = (2 * self.pause).clamp(Duration::from_secs(30), Duration::from_secs(3600));
+            self.not_before = Some(Instant::now() + self.pause);
+        }
+        if grows && !self.told {
             // The reason can be a whole page from a proxy.
             let why: String = why.chars().map(|c| if c.is_control() { ' ' } else { c }).take(300).collect();
             // A commit can be waiting for us. If there is no room on stderr now, the next compaction tries again.
             self.told = say_on_stderr(&format!("{}: the bucket grows, because {why}", db.trim_matches('/')), Instant::now());
         }
+    }
+
+    /// Whether the next automatic compaction may begin.
+    pub(crate) fn may_try(&self) -> bool {
+        self.not_before.is_none_or(|until| Instant::now() >= until)
     }
 }
 
@@ -4460,7 +4474,7 @@ impl DbInner {
         if self.compact_every_txids == 0 || self.commit_pages == 0 {
             return;
         }
-        if self.current_txid.saturating_sub(self.last_compacted_txid) < self.compact_every_txids {
+        if self.current_txid.saturating_sub(self.last_compacted_txid) < self.compact_every_txids || !self.growing.lock().may_try() {
             return;
         }
         if self.async_compact {
@@ -8436,37 +8450,28 @@ fn compact_and_gc_detached(
     let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
     let mkey = format!("{prefix_slash}manifest.json");
 
-    let mut applied_manifest = manifest.clone();
-    let mut cas_committed = false;
-    let mut replaced = None;
     let still_ours = || if given_up.load(Ordering::SeqCst) { Err(VfsError::Fenced) } else { Ok(()) };
-    for _ in 0..4 {
+    // The manifest that is there afterwards, and the chunks of the one that ours has replaced. `None`: somebody else has just written it.
+    type Swapped = Option<(SnapshotManifest, Option<Vec<SnapshotChunk>>)>;
+    let swap = || -> Result<Swapped, VfsError> {
         let there = s3.get_object(&mkey);
         still_ours()?;
         match there {
             Err(S3Error::NotFound(_)) => match s3.put_if_none_match(&mkey, manifest_bytes.clone()) {
-                Ok(_) => {
-                    replaced = Some(Vec::new());
-                    cas_committed = true;
-                    break;
-                }
-                Err(S3Error::PreconditionFailed(_)) => continue,
-                Err(e) => return Err(VfsError::S3(e)),
+                Ok(_) => Ok(Some((manifest.clone(), Some(Vec::new())))),
+                Err(S3Error::PreconditionFailed(_)) => Ok(None),
+                Err(e) => Err(VfsError::S3(e)),
             },
             Ok(existing) => {
                 if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
                     && cur.snapshot_txid >= txid {
-                        applied_manifest = cur;
-                        cas_committed = true;
-                        break;
+                        return Ok(Some((cur, None)));
                     }
                 let mut cas_manifest = manifest.clone();
                 let prev: SnapshotManifest = serde_json::from_slice(&existing.body)
                     .map_err(|e| VfsError::S3(S3Error::Config(format!("invalid snapshot manifest: {e}"))))?;
                 if manifest.chunks.iter().any(|c| prev.has_replaced(c)) {
-                    applied_manifest = prev; // others have just compacted, and the next one starts from there
-                    cas_committed = true;
-                    break;
+                    return Ok(Some((prev, None))); // others have just compacted, and the next one starts from there
                 }
                 if prev.wrapped_dek.is_some() {
                     cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
@@ -8482,12 +8487,9 @@ fn compact_and_gc_detached(
                             &prev.parent_prefixes,
                             &cas_manifest.parent_prefixes,
                         );
-                        replaced = Some(prev.chunks);
-                        applied_manifest = cas_manifest;
-                        cas_committed = true;
-                        break;
+                        Ok(Some((cas_manifest, Some(prev.chunks))))
                     }
-                    Err(S3Error::PreconditionFailed(_)) => continue,
+                    Err(S3Error::PreconditionFailed(_)) => Ok(None),
                     Err(e) => {
                         // Ambiguous 503 recovery: if our CAS PUT actually landed in S3 before
                         // the 503 response, release any newly retired parent branch pins!
@@ -8510,16 +8512,27 @@ fn compact_and_gc_detached(
                                 }
                             }
                         }
-                        return Err(VfsError::S3(e));
+                        Err(VfsError::S3(e))
                     }
                 }
             }
-            Err(e) => return Err(VfsError::S3(e)),
+            Err(e) => Err(VfsError::S3(e)),
         }
-    }
-    if !cas_committed {
-        return Err(VfsError::Fenced);
-    }
+    };
+    // All pieces are up. If the bucket is out for a moment just now, only this step is repeated, not the whole upload. Each time, it looks
+    // first: ours can have landed without an answer, or somebody else's has.
+    let (mut conflicts, mut pauses) = (0, [250, 1_000, 2_000].map(Duration::from_millis).into_iter());
+    let (applied_manifest, replaced) = loop {
+        match swap() {
+            Ok(Some(done)) => break done,
+            Ok(None) if conflicts < 3 => conflicts += 1,
+            Ok(None) => return Err(VfsError::Fenced),
+            Err(e) => match pauses.next() {
+                Some(pause) if matches!(&e, VfsError::S3(e) if e.is_retryable()) => std::thread::sleep(pause),
+                _ => return Err(e),
+            },
+        }
+    };
 
     let snap_txid = applied_manifest.snapshot_txid;
     let cutoff = snap_txid.saturating_sub(retain_txids.max(1));
@@ -28950,6 +28963,30 @@ mod tests {
         assert!(matches!(asks(&wrong), Join::WasALeftover));
         assert!(background.lock().given_up.load(Ordering::SeqCst));
         assert!(matches!(asks(&right), Join::WasALeftover), "nobody joins it any more");
+    }
+
+    #[test]
+    fn compactions_that_go_on_failing_wait_longer_and_longer() {
+        let db = S3SqliteDb::open_with_store(Arc::new(MemStore::default()), S3VfsOptions::new("waits-longer")).unwrap();
+        db.conn().execute_batch("CREATE TABLE t(v)").unwrap();
+        let fails = || Err(VfsError::S3(S3Error::Status { status: 503, key: "manifest.json".into(), body: String::new() }));
+        let mut growing = GrowingBucket::default();
+        (0..10).for_each(|_| growing.after("app", &fails()));
+        assert!(growing.may_try(), "that can be over in a moment");
+        growing.since = Instant::now().checked_sub(Duration::from_secs(5));
+        for pause in [30, 60, 120, 240, 480, 960, 1_920, 3_600, 3_600] {
+            growing.after("app", &fails());
+            let waits = growing.not_before.unwrap() - Instant::now();
+            assert!(!growing.may_try() && waits <= Duration::from_secs(pause) && waits > Duration::from_secs(pause - 20), "{pause}: {waits:?}");
+        }
+        growing.after("app", &db.compact_and_gc());
+        assert!(growing.may_try());
+        // From now on it begins anew: the next failures wait 30 seconds, not an hour.
+        (0..3).for_each(|_| growing.after("app", &fails()));
+        assert!(growing.may_try());
+        growing.since = Instant::now().checked_sub(Duration::from_secs(5));
+        growing.after("app", &fails());
+        assert_eq!(growing.pause, Duration::from_secs(30));
     }
 
     /// Somebody else may have the database open by now. So a compaction that is under way ends like in a process that was
