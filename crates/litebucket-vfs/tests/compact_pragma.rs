@@ -214,6 +214,34 @@ fn a_short_outage_at_the_end_costs_no_second_copy() {
     assert_eq!(another.conn().query_row("SELECT v FROM t", [], |r| r.get::<_, i64>(0)), Ok(1));
 }
 
+/// The bucket stops answering just then. The client has asked again by itself, and gives up after a long time. Nobody asks once more after that,
+/// or an app's thread for cleanups would be busy four times as long.
+#[test]
+fn a_bucket_without_an_answer_at_the_end_is_asked_once() {
+    let asked_by_a_compaction = |silent: common::Op| {
+        let (bucket, db, pieces) = counted(false, |_| false);
+        db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (up, asks) = (Arc::clone(&pieces), Arc::clone(&asked));
+        bucket.on_request(move |op, key| {
+            up.fetch_add(usize::from(op == common::Op::Put && key.contains("/snapshots/c")), SeqCst);
+            if op == silent && key.ends_with("app/manifest.json") && up.load(SeqCst) > 0 {
+                asks.fetch_add(1, SeqCst);
+                std::thread::sleep(Duration::from_millis(10_100));
+                return Err(S3Error::TooSlow(key.into()));
+            }
+            Ok(())
+        });
+        assert!(db.compact_and_gc().is_err());
+        (pieces.load(SeqCst), asked.load(SeqCst))
+    };
+    std::thread::scope(|threads| {
+        let look = threads.spawn(|| asked_by_a_compaction(common::Op::Read));
+        assert_eq!(asked_by_a_compaction(common::Op::Put), (1, 1), "(pieces, writes of the manifest)");
+        assert_eq!(look.join().unwrap(), (1, 1), "(pieces, looks at the manifest)");
+    });
+}
+
 /// Each compaction that fails at the end leaves a whole copy in the bucket, for as long as restore points stay. After three of them, the next
 /// one waits, and the commits go on.
 #[test]
