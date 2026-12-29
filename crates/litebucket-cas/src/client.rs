@@ -4793,6 +4793,26 @@ mod tests {
         assert_eq!(client.put_if_none_match("chunk", body).unwrap(), "\"v1\"");
     }
 
+    /// On a slow line, the first try can be through before the next one is. So it goes on for as long as somebody keeps it, and no longer.
+    #[test]
+    fn an_upload_whose_time_is_over_goes_on_for_as_long_as_it_is_kept() {
+        for kept in [true, false] {
+            let (ended, waits) = std::sync::mpsc::channel();
+            let ended = std::sync::Mutex::new(ended);
+            // 16 MB in 1.3 s
+            let (client, _) = client_of(30_000, move |_, _, sock, len| {
+                let _ = ended.lock().unwrap().send(take(sock, len, 64 * 1024, 5));
+            });
+            let mut on_the_way = StillOnTheWay::default();
+            let e = crate::BlockingObjectStore::put_if_none_match_again(&client, "k", vec![7; 16 * MB], Some(Duration::from_millis(300)), &mut on_the_way).unwrap_err();
+            assert!(e.is_retryable(), "{e}");
+            if !kept {
+                on_the_way.end();
+            }
+            assert_eq!(waits.recv_timeout(Duration::from_secs(30)).unwrap(), kept, "whether all of it arrives");
+        }
+    }
+
     /// Its time is over, or the answer is a no. Then we stop sending. What is on its way already goes on, so only a large file is cut off.
     #[test]
     fn we_stop_sending_an_upload_that_was_given_up() {
@@ -4862,6 +4882,8 @@ mod tests {
             assert_eq!(client.put_if_none_match("k", vec![7; MB]).unwrap(), "\"v1\"");
         }
         assert_eq!(connections.load(Ordering::SeqCst), 1);
+        // All tests share the ones that wait, so this one comes last here: it pushes out those of others.
+        assert!(Uploader::wait_after(6) <= 4);
     }
 
     #[test]

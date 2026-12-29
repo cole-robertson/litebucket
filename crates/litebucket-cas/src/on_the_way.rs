@@ -50,3 +50,22 @@ impl Drop for StillOnTheWay {
         self.end();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn one_that_is_probably_dead_makes_room_for_a_new_one() {
+        let mut on_the_way = StillOnTheWay::default();
+        let old = Arc::new(());
+        (0..MOST).for_each(|_| on_the_way.keep(Arc::clone(&old), Duration::from_millis(5)));
+        let new = Arc::new(());
+        on_the_way.keep(Arc::clone(&new), Duration::from_secs(5));
+        assert_eq!(Arc::strong_count(&new), 1, "there's no room yet");
+        std::thread::sleep(Duration::from_millis(5) * KEPT_FOR);
+        on_the_way.keep(Arc::clone(&new), Duration::from_secs(5));
+        assert_eq!((Arc::strong_count(&old), Arc::strong_count(&new)), (1, 2));
+    }
+}

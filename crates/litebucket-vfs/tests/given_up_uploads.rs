@@ -48,6 +48,8 @@ struct Bucket {
     needs: Mutex<Duration>,
     /// Whether each upload that has run out of time has ended, one after the other.
     given_up: Mutex<Vec<Arc<AtomicBool>>>,
+    /// What happens while the next one that runs out of time is on its way.
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Right after this look for a commit, whatever is still on its way arrives.
     all_arrive_after: AtomicUsize,
     looks: AtomicUsize,
@@ -112,6 +114,9 @@ impl BlockingObjectStore for Bucket {
                 let _ = objects.put(&name, &body, |there| there.is_none());
             }
         });
+        if let Some(meanwhile) = self.meanwhile.lock().unwrap().take() {
+            meanwhile();
+        }
         std::thread::sleep(limit);
         on_the_way.keep(upload, limit);
         Err(S3Error::TooSlow(format!("{key}: no answer")))
@@ -194,9 +199,9 @@ fn a_background_upload_goes_on_until_the_next_one_finds_it() {
     let mut tries = 0;
     while db.flush().is_err() {
         tries += 1;
-        assert!(tries < 5 && bucket.go_on()[0], "{:?}", bucket.go_on());
+        assert!(tries < 5 && !bucket.go_on().contains(&false), "{:?}", bucket.go_on());
     }
-    assert!(!bucket.go_on().contains(&true), "{:?}", bucket.go_on());
+    assert!(tries > 1 && !bucket.go_on().contains(&true), "{:?}", bucket.go_on());
     *bucket.needs.lock().unwrap() = Duration::from_secs(60);
     db.conn().execute_batch("INSERT INTO t VALUES (2)").unwrap();
     assert!(db.flush().is_err() && bucket.go_on().contains(&true));
@@ -224,6 +229,14 @@ fn a_commit_of_replicate_goes_on_until_a_later_pass_finds_it() {
         assert!(passes < 6 && bucket.go_on()[0], "{:?}", bucket.go_on());
     }
     assert_eq!((bucket.commits(), bucket.go_on().contains(&true)), (before + 1, false), "after {passes} passes");
+
+    // If one of them gets through, the others end.
+    *bucket.needs.lock().unwrap() = Duration::from_secs(60);
+    app.execute_batch("INSERT INTO t VALUES (3)").unwrap();
+    assert!(rep.sync_once().is_err() && bucket.go_on().contains(&true));
+    *bucket.needs.lock().unwrap() = Duration::ZERO;
+    rep.sync_once().unwrap();
+    assert!(!bucket.go_on().contains(&true), "{:?}", bucket.go_on());
 
     // In a long outage, only the first few go on. They are the furthest.
     *bucket.needs.lock().unwrap() = Duration::from_secs(60);
@@ -285,6 +298,62 @@ fn the_first_backup_of_a_closed_database_goes_on_until_a_later_pass_finds_it() {
     assert_eq!((bucket.commits(), rows_in_the_backup(&bucket)), (2, 2));
 }
 
+/// The first backup has the state from before. So the next pass has to look at the file again, although it finds what it has sent itself.
+#[test]
+fn the_app_writes_while_its_first_backup_is_on_its_way() {
+    let (bucket, folder) = (Arc::new(Bucket::default()), Folder::with_a_closed_app());
+    folder.app("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO t SELECT randomblob(900) FROM n");
+    let mut rep = folder.replicate(&bucket);
+    *bucket.needs.lock().unwrap() = Duration::from_secs(60);
+    let file = folder.0.join("app");
+    *bucket.meanwhile.lock().unwrap() = Some(Box::new(move || {
+        Connection::open(file).unwrap().execute_batch("DELETE FROM t WHERE rowid % 3 = 0; INSERT INTO t VALUES (2)").unwrap();
+    }));
+    assert!(rep.sync_once().is_err() && bucket.go_on() == [true]);
+    *bucket.needs.lock().unwrap() = Duration::ZERO;
+    bucket.all_arrive();
+    rep.sync_once().unwrap();
+    let rows = |conn: &Connection| conn.query_row("SELECT count(*), sum(length(v)), max(rowid) FROM t", [], |row| <(i64, i64, i64)>::try_from(row)).unwrap();
+    let backup = || S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new("app")).unwrap();
+    assert_eq!(rows(backup().conn()), rows(&Connection::open(folder.0.join("app")).unwrap()));
+    // And it goes on from the right state.
+    folder.app("INSERT INTO t VALUES (3)");
+    rep.sync_once().unwrap();
+    assert_eq!(rows(backup().conn()), rows(&Connection::open(folder.0.join("app")).unwrap()));
+    assert_eq!(backup().conn().query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)).unwrap(), "ok");
+}
+
+/// Nobody needs the first one any more if the next one gets through, or if somebody else has the name by now.
+#[test]
+fn the_first_backup_that_was_given_up_ends_with_the_next_one() {
+    for somebody_else in [false, true] {
+        let (bucket, folder) = (Arc::new(Bucket::default()), Folder::with_a_closed_app());
+        let mut rep = folder.replicate(&bucket);
+        *bucket.needs.lock().unwrap() = Duration::from_secs(60);
+        assert!(rep.sync_once().is_err() && bucket.go_on() == [true]);
+        *bucket.needs.lock().unwrap() = Duration::ZERO;
+        if somebody_else {
+            create_theirs(&bucket);
+        }
+        let _ = rep.sync_once();
+        assert_eq!(bucket.go_on(), [false], "somebody else: {somebody_else}");
+    }
+}
+
+/// Another server creates the database, and its cleanup frees the first number.
+fn create_theirs(bucket: &Arc<Bucket>) {
+    let mut opts = S3VfsOptions::new("app");
+    (opts.sync_mode, opts.retain_txids, opts.retain_duration_secs) = (SyncMode::Strict, 0, 0);
+    let theirs = S3SqliteDb::open_with_store(bucket.clone(), opts).unwrap();
+    theirs.conn().execute_batch("CREATE TABLE t (v)").unwrap();
+    // A cleanup deletes up to an older snapshot.
+    for v in 3..6 {
+        theirs.conn().execute("INSERT INTO t VALUES (?1)", [v]).unwrap();
+        theirs.compact_and_gc().unwrap();
+    }
+    assert!(bucket.get_object("app/ltx/0000000000000001.ltx").is_err(), "their cleanup has freed the number");
+}
+
 /// Then the bucket refuses the next upload, because there is one. That isn't a second server.
 #[test]
 fn the_first_backup_arrives_while_the_next_pass_is_under_way() {
@@ -312,17 +381,8 @@ fn the_first_backup_arrives_after_somebody_else_has_created_the_database() {
     *bucket.needs.lock().unwrap() = Duration::from_secs(60);
     assert!(rep.sync_once().is_err() && bucket.go_on() == [true]);
     *bucket.needs.lock().unwrap() = Duration::ZERO;
-    let mut opts = S3VfsOptions::new("app");
-    (opts.sync_mode, opts.retain_txids, opts.retain_duration_secs) = (SyncMode::Strict, 0, 0);
-    let theirs = S3SqliteDb::open_with_store(bucket.clone(), opts).unwrap();
-    theirs.conn().execute_batch("CREATE TABLE t (v)").unwrap();
-    // A cleanup deletes up to an older snapshot.
-    for v in 3..6 {
-        theirs.conn().execute("INSERT INTO t VALUES (?1)", [v]).unwrap();
-        theirs.compact_and_gc().unwrap();
-    }
+    create_theirs(&bucket);
     let first = "app/ltx/0000000000000001.ltx";
-    assert!(bucket.get_object(first).is_err(), "their cleanup has freed the number");
     bucket.all_arrive();
     assert!(bucket.get_object(first).is_ok());
     assert!(matches!(rep.sync_once(), Err(VfsError::Fenced)));

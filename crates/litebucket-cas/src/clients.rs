@@ -161,6 +161,14 @@ impl Uploader {
         Ok(said.recv().map_err(|_| S3Error::TooSlow("the thread of this upload has ended".into()))??)
     }
 
+    /// How many still wait after so many were busy at the same time.
+    #[cfg(test)]
+    pub(crate) fn wait_after(busy: usize) -> usize {
+        let all: Vec<_> = (0..busy).map(|_| Self::new((77, 77)).unwrap()).collect();
+        all.into_iter().for_each(Self::waits_for_the_next);
+        Self::idle().lock().unwrap().len()
+    }
+
     pub(crate) fn waits_for_the_next(self) {
         let mut idle = Self::idle().lock().unwrap_or_else(PoisonError::into_inner);
         idle.push(self);
