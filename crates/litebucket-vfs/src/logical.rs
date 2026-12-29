@@ -3340,13 +3340,15 @@ const WAIT_FOR_ROWS: Duration = Duration::from_secs(2);
 /// them wait. Then they are taken out, and put back with their new values. If a value is still taken then, it's a real conflict.
 /// A new row can wait for one of them, too. It comes last, or it could get the rowid of a row that is out.
 ///
-/// In a list that somebody has sorted by hand, a round may find only one or two rows. `waited` is the time for that, for all tables.
+/// In a list that somebody has sorted by hand, a round may find only one or two rows. `waited` is the time for that, for all tables. When it's up,
+/// the rows are taken out at once. If they can't be, there's no end in sight, and the merge is refused.
 fn write_rows(
     conn: &Connection,
     ops: &[MergeRowOp],
     write: impl Fn(&MergeRowOp) -> Result<(), VfsError>,
     may_take_out: bool,
     waited: &mut Duration,
+    limit: Duration,
 ) -> Result<(), VfsError> {
     let can_be_out = |op: &MergeRowOp| match op {
         MergeRowOp::Update { columns, .. } => may_take_out && !columns.iter().any(|c| c.eq_ignore_ascii_case("_rowid_")),
@@ -3357,9 +3359,11 @@ fn write_rows(
     // Rows that have all moved on by one need two rounds, in one direction or the other. A few more for a mix of both.
     for round in 0.. {
         let (began, before, mut why, mut still) = (Instant::now(), waiting.len(), None, Vec::new());
+        let has_an_end = waiting.iter().all(|op| can_be_out(op));
         for op in waiting {
-            if let Some(why) = last.as_ref()
-                && *waited + began.elapsed() > WAIT_FOR_ROWS
+            if !has_an_end
+                && let Some(why) = last.as_ref()
+                && *waited + began.elapsed() > limit
             {
                 return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
                     "{why}. Too many rows of '{}' take over a value from each other, and nobody else can write while the merge looks for an order. Nothing was changed",
@@ -3379,7 +3383,7 @@ fn write_rows(
         waiting = still;
         waiting.reverse();
         let stuck = waiting.len() == before;
-        if (stuck || round >= 5) && waiting.iter().all(|op| can_be_out(op)) {
+        if (stuck || round >= 5 || *waited > limit) && waiting.iter().all(|op| can_be_out(op)) {
             break;
         }
         if stuck {
@@ -3514,6 +3518,10 @@ pub fn apply_merge_plan_body_and_validate(
     plan: &LogicalMergePlan,
     validate_sql: &[String],
 ) -> Result<(), VfsError> {
+    apply_merge_plan_within(conn, plan, validate_sql, WAIT_FOR_ROWS)
+}
+
+fn apply_merge_plan_within(conn: &Connection, plan: &LogicalMergePlan, validate_sql: &[String], wait_for_rows: Duration) -> Result<(), VfsError> {
     plan.schema_parts.iter().rev().filter_map(|part| part.drop.as_ref()).try_for_each(|sql| change_schema(conn, sql))?;
     for (_, ddl) in &plan.tables_to_create {
         conn.execute(ddl, [])?;
@@ -3623,7 +3631,7 @@ pub fn apply_merge_plan_body_and_validate(
     let mut waited = Duration::ZERO;
     for ops in plan.ops.chunk_by(|a, b| a.table() == b.table()) {
         keep_own_values(conn, ops)?;
-        write_rows(conn, ops, write_row, !overlay && !has_triggers.contains(&ops[0].table().to_ascii_lowercase()), &mut waited)?;
+        write_rows(conn, ops, write_row, !overlay && !has_triggers.contains(&ops[0].table().to_ascii_lowercase()), &mut waited, wait_for_rows)?;
     }
     for tbl in &plan.tables_to_drop {
         let qtable = quote_sql_ident(tbl);
@@ -5261,6 +5269,51 @@ pub fn install_query_budget(conn: &mut Connection, timeout: Duration) -> Arc<Ato
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rows of a list that somebody has sorted by hand all move on by one. The time only decides when they are taken out, and never whether the
+    /// merge gets there. Only if they can't be, because of a trigger or in an overlay, it's refused, and nothing has changed.
+    #[test]
+    fn only_rows_that_cant_be_taken_out_are_refused_when_the_time_is_up() {
+        const NONE_LEFT: Duration = Duration::ZERO;
+        const ENOUGH: Duration = Duration::from_secs(3600);
+        for (trigger, overlay, limit, merged) in [
+            (false, false, NONE_LEFT, true),
+            (true, false, NONE_LEFT, false),
+            (false, true, NONE_LEFT, false),
+            (false, false, ENOUGH, true),
+            (true, false, ENOUGH, true),
+            (false, true, ENOUGH, true),
+        ] {
+            let what = format!("trigger {trigger}, overlay {overlay}, limit {limit:?}");
+            let [base, target, branch] = [(); 3].map(|()| Connection::open_in_memory().unwrap());
+            for c in [&base, &target, &branch] {
+                // 101 is a prime number, so each position from 1 to 100 is there once.
+                c.execute_batch(
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY, position INTEGER UNIQUE);
+                     WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 100) INSERT INTO t SELECT i, i * 37 % 101 FROM s;",
+                )
+                .unwrap();
+                if trigger {
+                    c.execute_batch("CREATE TRIGGER told AFTER UPDATE ON t BEGIN SELECT 1; END;").unwrap();
+                }
+            }
+            branch.execute_batch("UPDATE t SET position = -position; UPDATE t SET position = 1 - position;").unwrap();
+            let list = |c: &Connection| c.query_row("SELECT group_concat(position) FROM (SELECT position FROM t ORDER BY id)", [], |r| r.get::<_, String>(0)).unwrap();
+            let before = list(&target);
+            let plan = plan_three_way_merge(&base, &target, &branch, &LogicalMergeOptions::default()).unwrap();
+            if !overlay {
+                only_write_the_plan(&target).unwrap();
+            }
+            target.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let done = apply_merge_plan_within(&target, &plan, &[], limit);
+            target.execute_batch(if done.is_ok() { "COMMIT" } else { "ROLLBACK" }).unwrap();
+            assert_eq!(done.is_ok(), merged, "{what}: {done:?}");
+            assert_eq!(list(&target), if merged { list(&branch) } else { before }, "{what}");
+            if let Err(e) = done {
+                assert!(e.to_string().contains("Too many rows of 't'"), "{what}: {e}");
+            }
+        }
+    }
 
     #[test]
     fn column_level_three_way_merge_disjoint_columns_and_per_conflict_overrides_and_invariants() {

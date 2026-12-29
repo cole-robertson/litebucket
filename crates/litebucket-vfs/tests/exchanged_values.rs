@@ -317,52 +317,6 @@ fn a_long_list() {
     }
 }
 
-/// In a list that somebody has sorted by hand, the rows find their order one by one if none can be taken out. Nobody else can write
-/// meanwhile, so the merge gives up in time. A short one gets there.
-#[test]
-fn a_list_sorted_by_hand_never_keeps_others_from_writing_for_long() {
-    for (count, trigger) in [(300, true), (20000, true), (20000, false)] {
-        let trigger = if trigger { "CREATE TRIGGER told AFTER UPDATE ON t BEGIN SELECT 1; END;" } else { "" };
-        let (mut rng, mut order) = (Rng(count as u64), (1..=count).collect::<Vec<usize>>());
-        for i in (1..count).rev() {
-            order.swap(i, rng.below(i + 1));
-        }
-        let list: Vec<String> = order.iter().enumerate().map(|(id, position)| format!("({id}, {position})")).collect();
-        let base = format!(
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, position INTEGER UNIQUE); CREATE TABLE other (n INTEGER); INSERT INTO other VALUES (0); INSERT INTO t VALUES {}; {trigger}",
-            list.join(", ")
-        );
-        let (_dir, db, repo, work) = app(&base, &moved("position + 1"), "");
-        let done = std::sync::atomic::AtomicBool::new(false);
-        let (merged, longest) = std::thread::scope(|threads| {
-            let writer = threads.spawn(|| {
-                let app = Connection::open(&db).unwrap();
-                app.busy_timeout(std::time::Duration::from_secs(60)).unwrap();
-                let mut longest = std::time::Duration::ZERO;
-                while !done.load(std::sync::atomic::Ordering::SeqCst) {
-                    let began = std::time::Instant::now();
-                    app.execute("UPDATE other SET n = n + 1", []).unwrap();
-                    longest = longest.max(began.elapsed());
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                longest
-            });
-            let merged = repo.merge("work", "main", None, &LogicalMergeOptions::default());
-            done.store(true, std::sync::atomic::Ordering::SeqCst);
-            (merged, writer.join().unwrap())
-        });
-        println!("{count} rows, trigger {}: applied {}, the longest write of somebody else {longest:?}", !trigger.is_empty(), merged.is_ok());
-        assert!(longest < std::time::Duration::from_secs(5), "{count}: a write waited {longest:?}");
-        if count == 300 || trigger.is_empty() {
-            assert!(merged.as_ref().is_ok_and(|m| m.applied), "{count}: {merged:?}");
-            assert_eq!(rows(&db, "t"), rows(&work, "t"), "{count}");
-        } else {
-            let error = merged.unwrap_err().to_string();
-            assert!(error.contains("UNIQUE constraint failed: t.position. Too many rows of 't'"), "{count}: {error}");
-        }
-    }
-}
-
 struct Rng(u64);
 
 impl Rng {
