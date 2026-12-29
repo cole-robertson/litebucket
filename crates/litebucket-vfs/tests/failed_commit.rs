@@ -17,7 +17,7 @@ struct Bucket {
     tag: AtomicU64,
     /// Commit PUTs get a 503.
     down: AtomicBool,
-    /// Whoever asks for the list of commits waits a second for the answer.
+    /// Whoever asks for the list of commits waits three seconds for the answer.
     silent: AtomicBool,
     /// Some servers and proxies don't send any.
     no_etags: AtomicBool,
@@ -85,7 +85,7 @@ impl BlockingObjectStore for Bucket {
     }
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedObject>, S3Error> {
         self.answer(prefix)?;
-        for _ in 0..1_000 {
+        for _ in 0..3_000 {
             if !self.silent.load(SeqCst) {
                 break;
             }
@@ -930,16 +930,20 @@ fn a_batched_app_without_the_lease_writes_again() {
 }
 
 /// It looks in the background. While the bucket says nothing, the app can still read what it has.
+///
+/// The first read after a pause of a second waits for the look, but only for a second (`WAITS_FOR_A_LOOK`). The `COMMIT` before it takes half of that, so on a
+/// busy machine, there can be such a pause. The look here takes three seconds, so whoever waits for its answer is easy to tell from that.
 #[test]
 fn reads_go_on_while_it_looks() {
     // (With an interval of 0, the automatic refresh asks before each read, and that has to wait.)
-    for (auto, interval) in [(true, Some(100)), (true, Some(60_000)), (false, None)] {
+    for (auto, interval, busy_ms) in [(true, Some(100), 0), (true, Some(100), 700), (true, Some(60_000), 0), (false, None, 0)] {
         let case = Case::with(Cause::Outage, without_the_lease(auto, interval));
         let c = case.db.open_pooled_conn().unwrap();
         c.busy_timeout(Duration::ZERO).unwrap();
         case.spoil();
         c.execute_batch("INSERT INTO t VALUES (2, 'refused')").unwrap_err();
         case.bucket.silent.store(true, SeqCst);
+        std::thread::sleep(Duration::from_millis(busy_ms));
         let mut longest = Duration::ZERO;
         for _ in 0..60 {
             let asked = std::time::Instant::now();
@@ -950,7 +954,7 @@ fn reads_go_on_while_it_looks() {
         }
         case.bucket.silent.store(false, SeqCst);
         case.bucket.down.store(false, SeqCst);
-        assert!(longest < Duration::from_millis(500), "a read has waited {longest:?}");
+        assert!(longest < Duration::from_secs(2), "a read has waited {longest:?}");
         let since = std::time::Instant::now();
         while c.execute_batch("INSERT INTO t VALUES (4, 'now')").is_err() {
             assert!(since.elapsed() < Duration::from_secs(5), "automatic refresh {auto}: locked");
