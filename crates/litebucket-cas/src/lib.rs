@@ -4,6 +4,7 @@ pub mod credentials;
 pub mod fork;
 pub mod lease;
 pub mod sigv4;
+pub mod stderr;
 pub mod store;
 #[doc(hidden)]
 pub mod threads;
