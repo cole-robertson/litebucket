@@ -82,11 +82,11 @@ fn say_what_waits(dbs: &[Arc<Mutex<DbInner>>], why: &str, goes_on_until: Instant
         if commits <= g.said_that_wait {
             continue;
         }
-        let (n, are) = if commits == 1 { ("1 commit".into(), "isn't") } else { (format!("{commits} commits"), "aren't") };
         let line = format!(
-            "{}: {why}, and {n} that said OK {are} saved yet. Whoever kills this process now loses them. It goes on trying for up \
+            "{}: {why}, and {}. Whoever kills this process now loses them. It goes on trying for up \
              to {} s.",
             g.prefix.trim_matches('/'),
+            waits::not_saved_yet(commits),
             goes_on_until.saturating_duration_since(Instant::now()).as_secs()
         );
         if !say(&line) {

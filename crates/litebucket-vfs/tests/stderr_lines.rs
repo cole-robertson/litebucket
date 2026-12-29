@@ -52,6 +52,12 @@ const A_LONG_NO: u8 = 15;
 const LANDS_UNSEEN: u8 = 16;
 /// The next commit gets in. The one after that waits on its way.
 const ONE_GETS_IN: u8 = 17;
+/// All is well, and each commit needs a moment.
+const TAKES_A_MOMENT: u8 = 18;
+/// Nothing more fits into the bucket.
+const FULL: u8 = 19;
+/// Another request for the same commit is always under way.
+const CONFLICT: u8 = 20;
 
 struct Folder {
     path: PathBuf,
@@ -60,6 +66,9 @@ struct Folder {
     uploading: AtomicBool,
     landed: AtomicU8,
 }
+
+/// As S3 says it, with the key's id.
+const WRONG_KEY: &str = "<Error><Code>InvalidAccessKeyId</Code><AWSAccessKeyId>AKIAMADEUP</AWSAccessKeyId></Error>";
 
 fn no_answer(key: &str) -> S3Error {
     S3Error::Status { status: 503, key: key.into(), body: "no answer".into() }
@@ -100,7 +109,7 @@ impl Folder {
         let limit = Duration::from_secs(30);
         match self.state.load(SeqCst) {
             REFUSED => return Err(refused()),
-            FORBIDDEN => return Err(S3Error::Status { status: 403, key: key.into(), body: "AccessDenied".into() }),
+            FORBIDDEN => return Err(S3Error::Status { status: 403, key: key.into(), body: WRONG_KEY.into() }),
             _ => {}
         }
         let began = Instant::now();
@@ -126,6 +135,9 @@ impl Folder {
         while self.state.load(SeqCst) == UPLOADS_WAIT && key.contains("/ltx/") {
             std::thread::sleep(Duration::from_millis(2));
         }
+        if self.state.load(SeqCst) == TAKES_A_MOMENT && key.contains("/ltx/") {
+            std::thread::sleep(Duration::from_millis(30));
+        }
         if self.state.load(SeqCst) == UPLOADS_FAIL_SLOWLY && key.contains("/ltx/") {
             std::thread::sleep(Duration::from_secs(2));
             return Err(no_answer(key));
@@ -133,6 +145,10 @@ impl Folder {
         let state = self.state.load(SeqCst);
         if state == A_LONG_NO && key.contains("/ltx/") {
             return Err(S3Error::Status { status: 503, key: key.into(), body: "<p>a page from a proxy</p>\n".repeat(10_000) });
+        }
+        if state == FULL || state == CONFLICT && key.contains("/ltx/") {
+            let (status, code) = if state == FULL { (507, "XMinioStorageFull") } else { (409, "OperationAborted") };
+            return Err(S3Error::Status { status, key: key.into(), body: format!("<Error><Code>{code}</Code></Error>") });
         }
         let no_lists = state == NO_OLD_LISTS || state == NO_OLD_LISTS_LATER;
         if state == DOWN || state == UPLOADS_FAIL && key.contains("/ltx/") || no_lists && key.contains("/base-") {
@@ -257,7 +273,23 @@ fn child() {
         fill_stderr();
     }
     let bucket = Folder::new(Path::new(&std::env::var("STDERR_LINES_BUCKET").unwrap()));
+    if let Some(how) = what.strip_prefix("a fault: ") {
+        return goes_through_a_fault(&bucket, &how.split(' ').map(|n| n.parse().unwrap()).collect::<Vec<_>>());
+    }
     match what.as_str() {
+        "many databases wait" => many_databases_wait(&bucket),
+        "one is saved and one is lost" => one_is_saved_and_one_is_lost(&bucket, &["app", "more"]),
+        "all are lost" => one_is_saved_and_one_is_lost(&bucket, &["more"]),
+        "it ends as soon as the bucket is back" => {
+            let db = open_with(&bucket, "app", 100, false);
+            bucket.state.store(UPLOADS_FAIL, SeqCst);
+            db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap();
+            std::thread::sleep(LONG);
+            bucket.state.store(WORKS, SeqCst);
+            tell("ends");
+            std::process::exit(ITS_OWN_CODE);
+        }
+        "writes without a pause" => writes_without_a_pause(&bucket),
         "loses commits while it runs" => loses_commits_while_it_runs(&bucket),
         "a commit is still running" => ends_during_a_commit(&bucket),
         "a commit gets no answer" => a_commit_gives_up(&bucket),
@@ -395,6 +427,77 @@ fn closes_one_of_two(bucket: &Arc<Folder>) {
 }
 
 const AWAY: Duration = Duration::from_secs(7);
+
+/// Six seconds long. Tells for how long the oldest commit has waited at most, in milliseconds.
+fn writes_without_a_pause(bucket: &Arc<Folder>) {
+    let db = open_with(bucket, "app", 10, false);
+    bucket.state.store(TAKES_A_MOMENT, SeqCst);
+    let (began, mut longest) = (Instant::now(), 0);
+    while began.elapsed() < Duration::from_secs(6) {
+        db.conn().execute_batch("INSERT INTO t SELECT coalesce(max(id), 0) + 1 FROM t").unwrap();
+        longest = db.stats().unflushed_age_ms.max(longest);
+    }
+    db.flush().unwrap();
+    assert_eq!(db.stats().unflushed_age_ms, 0);
+    tell(&longest.to_string());
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// Until stderr says that commits wait, and a little more.
+const LONG: Duration = Duration::from_secs(12);
+
+/// `how`: the fault, for how many seconds, whether the app uses the write lease, and whether it goes on writing. Three commits say OK first.
+fn goes_through_a_fault(bucket: &Arc<Folder>, how: &[u64]) {
+    let [state, secs, write_lease, goes_on] = how else { panic!("{how:?}") };
+    let db = open_with(bucket, "app", 100, *write_lease == 1);
+    bucket.state.store(*state as u8, SeqCst);
+    let until = Instant::now() + Duration::from_secs(*secs);
+    (1..=3).for_each(|i| db.conn().execute_batch(&format!("INSERT INTO t VALUES({i})")).unwrap());
+    while *goes_on == 1 && Instant::now() < until {
+        let _ = db.conn().execute_batch("INSERT INTO t SELECT max(id) + 1 FROM t");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(until.saturating_duration_since(Instant::now()));
+    tell("ends");
+    if bucket.state.load(SeqCst) == SILENT {
+        unsafe { libc::_exit(ITS_OWN_CODE) } // Whoever has asked would wait for its 30 s.
+    }
+    bucket.state.store(WORKS, SeqCst);
+    while db.flush().is_err() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(500)); // It looks again.
+    std::process::exit(ITS_OWN_CODE);
+}
+
+fn many_databases_wait(bucket: &Arc<Folder>) {
+    let dbs: Vec<_> = (0..500).map(|i| open_with(bucket, &format!("app{i}"), 100, false)).collect();
+    bucket.state.store(UPLOADS_FAIL, SeqCst);
+    dbs.iter().for_each(|db| db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap());
+    std::thread::sleep(LONG);
+    bucket.state.store(WORKS, SeqCst);
+    dbs.iter().for_each(|db| while db.flush().is_err() {});
+    std::thread::sleep(Duration::from_millis(500));
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// While a commit waits in each of them, somebody else writes to "more".
+fn one_is_saved_and_one_is_lost(bucket: &Arc<Folder>, names: &[&str]) {
+    let dbs: Vec<_> = names.iter().map(|db| open_with(bucket, db, 100, false)).collect();
+    bucket.state.store(UPLOADS_FAIL, SeqCst);
+    dbs.iter().for_each(|db| db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap());
+    std::thread::sleep(LONG);
+    let mut opts = S3VfsOptions::new("more");
+    opts.sync_mode = SyncMode::Strict;
+    let other = S3SqliteDb::open_with_store(Folder::new(&bucket.path), opts).unwrap();
+    other.conn().execute_batch("INSERT INTO t VALUES(2)").unwrap();
+    bucket.state.store(WORKS, SeqCst);
+    std::thread::sleep(Duration::from_secs(3));
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
 
 fn ends_while_the_bucket_is_away(bucket: &Arc<Folder>, state: u8, write_lease: bool) {
     // Without the lease and without an uploader, nobody would do anything at the end.
@@ -1082,6 +1185,16 @@ fn a_commit_without_an_answer_is_reported() {
     }
 }
 
+/// Something always waits then, but nothing for long. An alert asks for that.
+#[test]
+fn what_waits_is_not_old_in_a_healthy_bucket() {
+    let mut process = Process::start("writes without a pause", Pipe::IsRead);
+    let told = process.is_about_to_end();
+    let longest: u64 = told.iter().rev().find_map(|line| line.parse().ok()).unwrap();
+    assert!((1..3_000).contains(&longest), "{longest} ms");
+    process.ends();
+}
+
 /// Nobody should have to find out from the bill. It says so once, and not because of something that was over soon. If
 /// nobody reads stderr, the app goes on all the same.
 #[test]
@@ -1115,4 +1228,132 @@ fn says_that_the_bucket_grows() {
             });
         }
     });
+}
+
+/// `{SECS}`: for so long the oldest has been waiting.
+fn waits(commits: &str, dbs: &str, why: &str) -> String {
+    format!(
+        "[litebucket] {commits} saved yet, the oldest for {{SECS}} s: {dbs}. {why}. LiteBucket goes on trying. If this process is killed \
+         before they are saved, they are lost."
+    )
+}
+
+const SAVED: &str = "[litebucket] all commits that waited are saved now: 'app'";
+
+/// Its lines, with `{SECS}` for the time if it's right: ten seconds, and a little more on a crowded machine.
+fn lines(process: &mut Process) -> Vec<String> {
+    let said = process.said();
+    let in_time = |line: &str| {
+        let (before, rest) = line.split_once("the oldest for ")?;
+        let (secs, after) = rest.split_once(" s: ")?;
+        (10..20).contains(&secs.parse::<u64>().ok()?).then(|| format!("{before}the oldest for {{SECS}} s: {after}"))
+    };
+    said.lines().map(|line| in_time(line).unwrap_or_else(|| line.into())).collect()
+}
+
+/// These commits said OK, and nobody else tells the app, or whoever stops it, that they are only in its memory.
+#[test]
+fn says_that_commits_wait_and_when_they_are_saved() {
+    let under_way = "An upload of 8 KB is under way, and has no answer yet";
+    let faults = [
+        (UPLOADS_FAIL, "The bucket said no: 503"),
+        (FORBIDDEN, "The bucket said no: 403 InvalidAccessKeyId"),
+        (FULL, "The bucket said no: 507 XMinioStorageFull"),
+        (CONFLICT, "The bucket said no: 409 OperationAborted"),
+        (UPLOADS_WAIT, under_way),
+        (SILENT, under_way),
+    ];
+    let mut processes = Vec::new();
+    for (fault, why) in faults {
+        for lease in [0, 1] {
+            processes.push((fault, why, lease, Process::start(&format!("a fault: {fault} {} {lease} 0", LONG.as_secs()), Pipe::IsRead)));
+        }
+    }
+    for (fault, why, lease, process) in &mut processes {
+        let mut expected = vec![waits("3 commits that said OK aren't", "'app' (3)", why)];
+        if *fault != SILENT {
+            expected.push(SAVED.into());
+        }
+        assert_eq!(lines(process), expected, "fault {fault}, lease {lease}");
+        process.ends();
+        if *fault != SILENT {
+            assert_eq!(process.rows("app"), [1, 2, 3], "fault {fault}, lease {lease}");
+        }
+    }
+}
+
+/// An app that goes on writing hears errors from some moment on, and there are other lines about those. This one comes all the same, once.
+#[test]
+fn says_it_beside_an_app_that_goes_on_writing() {
+    let mut processes = [UPLOADS_FAIL, FORBIDDEN, FULL, CONFLICT]
+        .map(|fault| [0, 1].map(|lease| (fault, lease, Process::start(&format!("a fault: {fault} {} {lease} 1", LONG.as_secs()), Pipe::IsRead))));
+    for (fault, lease, process) in processes.iter_mut().flatten() {
+        let said = lines(process);
+        let about = |what: &str| said.iter().filter(|line| line.contains(what)).count();
+        assert_eq!((about("saved yet, the oldest for {SECS} s: 'app' ("), about(SAVED)), (1, 1), "fault {fault}, lease {lease}: {said:?}");
+        process.ends();
+    }
+}
+
+#[test]
+fn a_healthy_bucket_and_a_short_fault_say_nothing() {
+    let mut processes = [(TAKES_A_MOMENT, 14, 1), (UPLOADS_FAIL, 8, 0), (FORBIDDEN, 8, 0), (UPLOADS_WAIT, 8, 0)]
+        .map(|(fault, secs, goes_on)| [0, 1].map(|lease| (fault, lease, Process::start(&format!("a fault: {fault} {secs} {lease} {goes_on}"), Pipe::IsRead))));
+    for (fault, lease, process) in processes.iter_mut().flatten() {
+        assert_eq!(process.said(), "", "fault {fault}, lease {lease}");
+        process.ends();
+    }
+}
+
+#[test]
+fn many_databases_get_one_line() {
+    let mut process = Process::start("many databases wait", Pipe::IsRead);
+    let some = "'app0' (1), 'app1' (1), 'app2' (1) and 497 more";
+    let saved = "[litebucket] all commits that waited are saved now: 'app0', 'app1', 'app10' and 497 more";
+    assert_eq!(lines(&mut process), [waits("500 commits that said OK aren't", some, "The bucket said no: 503"), saved.into()]);
+    process.ends();
+}
+
+/// The line about the loss comes first, and nothing says that these are saved.
+#[test]
+fn commits_that_are_lost_are_not_called_saved() {
+    let lost = |secs: &str| format!("[litebucket] more: commits that had not reached the bucket yet are lost: up to 1, from the last {secs} s. Look for their rows before you write them again.");
+    let is_lost = |line: &str| (12..20).any(|secs| line == lost(&secs.to_string()));
+    for (what, names, last) in [
+        ("one is saved and one is lost", "'app' (1), 'more' (1)", Some("[litebucket] the commits that waited are saved now in 'app', but NOT in 'more': some of those are lost")),
+        ("all are lost", "'more' (1)", None),
+    ] {
+        let mut process = Process::start(what, Pipe::IsRead);
+        let said = lines(&mut process);
+        let commits = if last.is_some() { "2 commits that said OK aren't" } else { "1 commit that said OK isn't" };
+        assert_eq!(said[0], waits(commits, names, "The bucket said no: 503"), "{said:?}");
+        assert!(is_lost(&said[1]), "{said:?}");
+        assert_eq!(said.get(2).map(String::as_str), last, "{said:?}");
+        assert!(said.len() <= 3, "{said:?}");
+        process.ends();
+        assert_eq!(process.rows("more"), [2]);
+    }
+}
+
+#[test]
+fn the_end_says_that_they_are_saved() {
+    let mut process = Process::start("it ends as soon as the bucket is back", Pipe::IsRead);
+    assert_eq!(lines(&mut process), [waits("1 commit that said OK isn't", "'app' (1)", "The bucket said no: 503"), SAVED.into()]);
+    process.ends();
+    assert_eq!(process.rows("app"), [1]);
+}
+
+/// Nobody waits for its reader. The line comes once there's room.
+#[test]
+fn a_full_stderr_gets_the_line_later() {
+    let mut process = Process::start(&format!("a fault: {UPLOADS_FAIL} 17 1 1"), Pipe::Full);
+    std::thread::sleep(Duration::from_secs(14));
+    let said = lines(&mut process);
+    let waits: Vec<_> = said.iter().filter(|line| line.contains("saved yet, the oldest for {SECS} s: 'app' (")).collect();
+    assert_eq!((waits.len(), said.iter().filter(|line| *line == SAVED).count()), (1, 1), "{said:?}");
+    process.ends();
+    // One without a reader for good.
+    let mut process = Process::start(&format!("a fault: {UPLOADS_FAIL} {} 1 1", LONG.as_secs()), Pipe::Full);
+    process.is_about_to_end();
+    assert!(process.ends() < Duration::from_secs(5), "it waited for its stderr");
 }

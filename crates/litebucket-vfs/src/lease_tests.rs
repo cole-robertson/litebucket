@@ -746,7 +746,7 @@ fn owner_that_was_cut_off(ago: i64, a_commit_waits: bool) -> (Arc<Store>, S3Sqli
     store.change(|lease| (lease.expires_at_ms, lease.yield_to) = (now() - ago, Some("other".into())));
     {
         let mut g = inner.lock();
-        g.no_upload = Some(NoUpload { since: Instant::now().checked_sub(Duration::from_secs(10)).unwrap(), failed: true });
+        g.no_upload = Some(NoUpload { since: Instant::now().checked_sub(Duration::from_secs(10)).unwrap(), failed: Some("a test says so".into()) });
         g.lease_held_until = Instant::now().checked_sub(Duration::from_millis(1));
     }
     (store, db, inner)
@@ -884,7 +884,7 @@ fn how_long_commits_say_ok_without_uploads() {
     g.flush_interval_ms = 10;
     for (failed, secs, stuck) in [(false, 9, false), (false, 10, true), (true, 9, false), (true, 10, true)] {
         let since = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
-        g.no_upload = Some(NoUpload { since, failed });
+        g.no_upload = Some(NoUpload { since, failed: failed.then(|| "a test says so".into()) });
         assert_eq!(g.is_stuck(), stuck, "failed: {failed}, {secs} s");
     }
     g.flush_interval_ms = 0;

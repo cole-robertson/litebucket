@@ -130,6 +130,8 @@ get "/ready" => ->(_env) { LiteBucket.draining? ? [503, {}, ["draining"]] : [200
 
 `/metrics` doesn't wait for a database that is busy, for example with a request to the bucket. Such a database has only `litebucket_database_busy 1`: its other numbers are missing until the next time, and the database is still there. So set an alert for `litebucket_database_busy` staying at 1, too. An alert on one of the other numbers says nothing while that number is missing.
 
+**To hear that nothing gets into the bucket any more, set an alert for `litebucket_unflushed_age_ms` above 30000.** In batched mode, that's the age of the oldest commit that said OK and isn't in the bucket yet, and `litebucket_unsaved_commits` says how many there are. If the process is killed then, they are lost. A line on stderr says so, too, after 10 seconds. **Up to v0.8.3, there is no such line, and the age also grows in a healthy bucket if the app writes without a pause.** So there, the alert also has to ask whether `litebucket_flushes_total` stands still.
+
 One wait is left in Ruby: while a `SELECT` or a strict `COMMIT` waits for the bucket, the `sqlite3` gem lets no other thread of the process run, and `/metrics` answers only after that.
 
 ## 1-Line `laravel-rust` Quick Start
