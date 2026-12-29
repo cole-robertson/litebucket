@@ -207,6 +207,30 @@ pr = repo.create_pr("agent-sales", title="Close deal #1", author="sales-agent")
 repo.merge_pr(pr["id"], granularity="column", validate_sql=["SELECT COUNT(*) FROM deals WHERE amount <= 0"], shred_after=True)
 ```
 
+### If `changeset apply` is stopped
+
+The change goes live near the beginning, in one transaction. After that, `apply` writes a copy of the database, and at 1 GB that takes most of its time. If it's killed there, or if the copy fails on a full disk, **the change is live although `apply` never said so.** Ask before you say "nothing was changed", discard it, or propose it again, because then it can be done twice:
+
+```bash
+litebucket changeset inspect ./app.sqlite3 --id cs-...
+```
+
+| `status` | Is the change live? |
+|---|---|
+| `applied` | It went live. A `revert` or a `restore` since then can have taken it back. `status_from` is `live database` if `apply` is still writing its copy, or was stopped there |
+| `open` | No |
+| `applying` | No, and it can't go live by itself. An `apply` was stopped before that |
+| `unknown`, and exit code 3 | Nobody knows, and `status_from` says why: an `apply` is still running or was stopped in the middle of its commit, the live database can't be read, or the lock of an `apply` belongs to somebody else, root for example. Everything else about the changeset is there as always |
+
+It waits up to 2 seconds for an answer. `changeset list` and `pr list` do the same, with exit code 0. With `--status`, they leave out what is `unknown` and name it on stderr. For a pull request, `merged` is what `applied` is here. In Ruby, Python and Node, `get_changeset` raises an error for `unknown`.
+
+**Don't run `apply` again just to find out.** If the change isn't live yet, that makes it live. If that's what you want, run the same `changeset apply` once more, or the same `pr merge`. Neither does a change twice, also if the other one has done it.
+
+**Older versions,** whose answer has no `status_from`, say `applying` or `open` for a change that is live. There, ask the live database itself, in one `BEGIN IMMEDIATE` transaction:
+1. If there's a table `_litebucket_applied_changesets`, look for the changeset's id in its column `changeset_id`. If the changeset has a pull request, look for `pr:` and the id of that, too. If one of them is there, the change went live.
+2. Write something in any case, also if there's no such table. `PRAGMA user_version = 7` is enough, with the number that it has already.
+3. `COMMIT`. Only now a "no" is final: without a write, a commit that was killed can still go live after a restart.
+
 ### Merging into a database with triggers
 
 `merge`, `changeset apply`, `revert` and `recover` write exactly the rows that the branch changed. **Triggers on the target can refuse a row, but they write nothing**, and `ON DELETE CASCADE` deletes nothing: what they did on the branch is already in its rows.
