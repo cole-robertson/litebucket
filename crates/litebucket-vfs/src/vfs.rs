@@ -1984,8 +1984,7 @@ struct DbInner {
     compacting_in_flight: Arc<AtomicBool>,
     /// Held during an upload. Whoever waits for it gets its turn, also while new commits keep the background busy.
     flush_gate: Arc<Mutex<()>>,
-    /// Held while pages of a commit are written into the disk cache.
-    disk_gate: Arc<Mutex<()>>,
+    to_disk: Arc<Mutex<ToDisk>>,
     bg_flush_queued: Arc<AtomicBool>,
     lease_poll_in_flight: Arc<AtomicBool>,
     refresh_in_flight: Arc<AtomicBool>,
@@ -2418,11 +2417,12 @@ impl DbInner {
         self.sync_fast_read();
     }
 
-    /// What a refresh has fetched along with the list of new pages. Only into memory: this can run on a thread that renews leases, and a write to a slow disk takes seconds.
+    /// What a refresh has fetched along with the list of new pages, for memory and disk. This can run on a thread that renews leases, so nobody waits for the disk here.
     fn keep_pages_of(&mut self, touched_pages: BTreeSet<u32>, inline_bodies: &HashMap<String, bytes::Bytes>) {
         if inline_bodies.is_empty() || self.mutant_hooks.skip_cache_invalidation {
             return;
         }
+        let mut for_disk: HashMap<Arc<str>, ForDiskCache> = HashMap::new();
         for pgno in touched_pages {
             let Some(loc) = self.page_index.get(pgno) else {
                 continue;
@@ -2446,9 +2446,17 @@ impl DbInner {
                 if pgno == 1 {
                     self.last_committed_change_counter = page1_change_counter(&plain);
                 }
+                if self.disk_cache.is_some() && !for_disk.contains_key(&loc.key) {
+                    let file = self.for_disk_cache(l2_scoped_key(&self.s3_bucket, &loc.key, loc.file, &self.object_tags));
+                    for_disk.extend(file.map(|file| (Arc::clone(&loc.key), file)));
+                }
+                if let Some(file) = for_disk.get_mut(&loc.key) {
+                    file.pages.push((loc.start, plain.clone()));
+                }
                 self.cache.insert_main(pgno, plain);
             }
         }
+        ForDiskCache::hand_over(for_disk.into_values().collect());
         self.sync_fast_read();
     }
 
@@ -4233,8 +4241,8 @@ impl DbInner {
 
     /// For the pages of the file with this name.
     fn for_disk_cache(&self, name: String) -> Option<ForDiskCache> {
-        let (l2, gate) = (Arc::clone(self.disk_cache.as_ref()?), Arc::clone(&self.disk_gate));
-        Some(ForDiskCache { l2, gate, name, key: self.encryption_key.clone(), pages: Vec::new() })
+        let (l2, queue) = (Arc::clone(self.disk_cache.as_ref()?), Arc::clone(&self.to_disk));
+        Some(ForDiskCache { l2, queue, name, key: self.encryption_key.clone(), pages: Vec::new() })
     }
 
     fn read_page_for(&mut self, pgno: u32, is_writer: bool) -> Result<Vec<u8>, VfsError> {
@@ -4990,11 +4998,19 @@ fn l2_scoped_key(bucket: &str, key: &str, file: Option<FileId>, tags: &HashMap<A
     }
 }
 
-/// Pages of a commit that is saved. They are copies, for a write after its uploader has let go of the database: on a slow disk, that can take seconds, and the write
-/// lease couldn't be renewed meanwhile.
+/// The pages of a database that are on their way into the disk cache. One thread at a time writes them, and ends when there are no more.
+#[derive(Default)]
+struct ToDisk {
+    files: VecDeque<(Vec<ForDiskCache>, std::sync::mpsc::Sender<()>)>,
+    bytes: usize,
+    has_a_thread: bool,
+}
+
+/// Pages of a commit that is saved. They are copies, for a write without the database in hand: on a slow disk, that can take seconds, and the write lease couldn't be renewed
+/// meanwhile.
 struct ForDiskCache {
     l2: Arc<DiskPageCache>,
-    gate: Arc<Mutex<()>>,
+    queue: Arc<Mutex<ToDisk>>,
     name: String,
     key: Option<EncryptionKey>,
     pages: Vec<(u64, Vec<u8>)>,
@@ -5002,18 +5018,45 @@ struct ForDiskCache {
 
 impl ForDiskCache {
     /// Waits until it's done, unless the disk hangs. Commits that have said OK would wait for their upload then, only in memory, and all of them would be lost if the
-    /// server is killed. Until the disk is through with these pages, the next ones of this database are left out.
+    /// server is killed.
     fn write(self) {
-        let (tells, is_done) = std::sync::mpsc::channel::<()>();
-        let writes = move || {
-            let _tells = tells;
-            let this = self; // goes before `_tells` does, so whoever has waited doesn't meet the cache in here any more
-            let Some(_only_one) = this.gate.try_lock() else { return };
-            this.l2.insert_batch_with_key(&this.name, this.key.as_ref(), this.pages.iter().map(|(start, page)| (*start, page.as_slice())));
-        };
-        if std::thread::Builder::new().spawn(writes).is_ok() {
+        if let Some(is_done) = Self::hand_over(vec![self]) {
             let _ = is_done.recv_timeout(crate::disk_cache::HANGS);
         }
+    }
+
+    /// If others are before them, there is nothing to wait for. An open read can need each of these pages, once its file is gone from the bucket. So they are only left out
+    /// if the disk is so far behind that they would fill the memory.
+    fn hand_over(files: Vec<Self>) -> Option<std::sync::mpsc::Receiver<()>> {
+        const AT_MOST: usize = 16 << 20;
+        let queue = Arc::clone(&files.first()?.queue);
+        let bytes: usize = files.iter().flat_map(|file| &file.pages).map(|(_, page)| page.len()).sum();
+        let (tells, is_done) = std::sync::mpsc::channel();
+        let mut waiting = queue.lock();
+        if waiting.has_a_thread {
+            if waiting.bytes + bytes <= AT_MOST {
+                waiting.bytes += bytes;
+                waiting.files.push_back((files, tells));
+            }
+            return None;
+        }
+        let its_queue = Arc::clone(&queue);
+        let writes = move || {
+            let mut next = Some((files, tells));
+            while let Some((files, _tells)) = next {
+                for file in &files {
+                    file.l2.insert_batch_with_key(&file.name, file.key.as_ref(), file.pages.iter().map(|(start, page)| (*start, page.as_slice())));
+                }
+                drop(files); // before `_tells`, so whoever has waited doesn't meet the cache in here any more
+                let mut waiting = its_queue.lock();
+                next = waiting.files.pop_front();
+                let bytes: usize = next.iter().flat_map(|(files, _)| files).flat_map(|file| &file.pages).map(|(_, page)| page.len()).sum();
+                waiting.bytes -= bytes;
+                waiting.has_a_thread = next.is_some();
+            }
+        };
+        waiting.has_a_thread = std::thread::Builder::new().spawn(writes).is_ok();
+        waiting.has_a_thread.then_some(is_done)
     }
 }
 
@@ -16101,7 +16144,7 @@ impl DbInner {
             ra_seq: 0,
             compacting_in_flight: Arc::new(AtomicBool::new(false)),
             flush_gate: Arc::default(),
-            disk_gate: Arc::default(),
+            to_disk: Arc::default(),
             bg_flush_queued: Arc::new(AtomicBool::new(false)),
             lease_poll_in_flight: Arc::new(AtomicBool::new(false)),
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
@@ -20005,7 +20048,7 @@ fn open_dynamic_uri_state(
         ra_seq: 0,
         compacting_in_flight: Arc::new(AtomicBool::new(false)),
         flush_gate: Arc::default(),
-        disk_gate: Arc::default(),
+        to_disk: Arc::default(),
         bg_flush_queued: Arc::new(AtomicBool::new(false)),
         lease_poll_in_flight: Arc::new(AtomicBool::new(false)),
         refresh_in_flight: Arc::new(AtomicBool::new(false)),
