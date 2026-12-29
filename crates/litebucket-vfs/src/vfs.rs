@@ -13,6 +13,7 @@ use chrono::Utc;
 use rusqlite::ffi;
 use rusqlite::{Connection, OpenFlags};
 use litebucket_cas::fork::{MadeIn, PerProcess, call_once};
+use litebucket_cas::settings::yes_or_no;
 use litebucket_cas::threads::beside;
 use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error, S3MetricsSnapshot};
 use serde::{Deserialize, Serialize};
@@ -796,8 +797,7 @@ fn default_allow_loopback_peer() -> bool {
     cfg!(test)
         || std::env::var("LITEBUCKET_DEV_DEFAULTS")
             .ok()
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false)
+            .is_some_and(|v| is_truthy_flag(&v))
 }
 
 /// Validate an HTTP(S) origin (`scheme://host[:port][/]`) against SSRF: blocks non-http(s)
@@ -8972,9 +8972,7 @@ pub(crate) fn open_local_sqlite_ro(path: &Path) -> Result<Connection, rusqlite::
 }
 
 pub(crate) fn hotlist_enabled_from_env() -> bool {
-    env_non_empty("LITEBUCKET_HOTLIST")
-        .map(|v| is_truthy_flag(&v))
-        .unwrap_or(true)
+    env_non_empty("LITEBUCKET_HOTLIST").and_then(|v| yes_or_no(&v)).unwrap_or(true)
 }
 
 pub(crate) fn collect_schema_root_pages(conn: &Connection) -> HashSet<u32> {
@@ -15891,8 +15889,7 @@ impl DbInner {
             envelope_encryption: opts.envelope_encryption
                 || std::env::var("LITEBUCKET_ENCRYPTION_ENVELOPE")
                     .ok()
-                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-                    .unwrap_or(false),
+                    .is_some_and(|v| is_truthy_flag(&v)),
             manifest_wrapped_dek: None,
             manifest_dek_persisted: false,
             allow_plaintext_read: opts.allow_plaintext_read,
@@ -19149,7 +19146,7 @@ fn uri_config_override_allowed() -> bool {
 }
 
 pub(crate) fn is_truthy_flag(v: &str) -> bool {
-    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    yes_or_no(v) == Some(true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19217,38 +19214,15 @@ fn resolve_dynamic_knobs(
         .and_then(|s| s.trim().parse::<usize>().ok())
         .or_else(|| env_parse::<usize>("LITEBUCKET_DISK_CACHE_MB"))
         .unwrap_or(vfs_defaults.disk_cache_mb);
-    let disk_cache_persistent = params
-        .get("disk_cache_persistent")
-        .filter(|v| !v.trim().is_empty())
-        .map(|v| is_truthy_flag(v))
-        .unwrap_or_else(|| {
-            env_non_empty("LITEBUCKET_DISK_CACHE_PERSISTENT")
-                .map(|v| is_truthy_flag(&v))
-                .unwrap_or(vfs_defaults.disk_cache_persistent)
-        });
+    let flag = |param: &str, variable: &str| params.get(param).and_then(|v| yes_or_no(v)).or_else(|| yes_or_no(&env_non_empty(variable)?));
+    let disk_cache_persistent = flag("disk_cache_persistent", "LITEBUCKET_DISK_CACHE_PERSISTENT").unwrap_or(vfs_defaults.disk_cache_persistent);
     let warmup_mode = params
         .get("warmup")
         .and_then(|v| WarmupMode::parse(v))
         .or_else(|| env_non_empty("LITEBUCKET_WARMUP").and_then(|v| WarmupMode::parse(&v)))
         .unwrap_or(vfs_defaults.warmup_mode);
-    let hotlist = params
-        .get("hotlist")
-        .filter(|v| !v.trim().is_empty())
-        .map(|v| is_truthy_flag(v))
-        .unwrap_or_else(|| {
-            env_non_empty("LITEBUCKET_HOTLIST")
-                .map(|v| is_truthy_flag(&v))
-                .unwrap_or(vfs_defaults.hotlist)
-        });
-    let write_lease_enabled = params
-        .get("write_lease")
-        .filter(|v| !v.trim().is_empty())
-        .map(|v| is_truthy_flag(v))
-        .unwrap_or_else(|| {
-            env_non_empty("LITEBUCKET_WRITE_LEASE")
-                .map(|v| is_truthy_flag(&v))
-                .unwrap_or(vfs_defaults.write_lease)
-        });
+    let hotlist = flag("hotlist", "LITEBUCKET_HOTLIST").unwrap_or(vfs_defaults.hotlist);
+    let write_lease_enabled = flag("write_lease", "LITEBUCKET_WRITE_LEASE").unwrap_or(vfs_defaults.write_lease);
 
     ResolvedDynamicKnobs {
         sync_mode,
@@ -19558,6 +19532,15 @@ fn open_dynamic_uri_state(
         .and_then(|s| s.trim().parse::<u64>().ok())
         .or_else(|| env_parse::<u64>("LITEBUCKET_FLUSH_INTERVAL_MS"))
         .unwrap_or(100);
+    // In code, somebody can want exactly that. In a variable, it looks like "at once".
+    let in_a_variable = ["LITEBUCKET_FLUSH_INTERVAL_MS", "LITEBUCKET_FLUSH_MS"].into_iter().find(|name| env_parse::<u64>(name) == Some(0));
+    if let Some(name) = in_a_variable.filter(|_| flush_interval_ms == 0 && sync_mode == SyncMode::Batched) {
+        let line = format!(
+            "{name} is 0, so commits only get into the bucket when the app closes the database or flushes it. If it is killed before, they are \
+             lost, although COMMIT said OK. Without this variable, they are uploaded after 0.1 s, and with LITEBUCKET_SYNC_MODE=strict at once"
+        );
+        say_line_once("", &line);
+    }
     let flush_max_pages = params
         .get("flush_max_pages")
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -19592,7 +19575,7 @@ fn open_dynamic_uri_state(
         .map(|v| v.trim().is_empty() || is_truthy_flag(v))
         .unwrap_or_else(|| {
             env_non_empty("LITEBUCKET_SHARED_POOL")
-                .map(|v| is_truthy_flag(&v))
+                .and_then(|v| yes_or_no(&v))
                 .unwrap_or(vfs_defaults.shared_pool)
         });
     let mut share_pool = (sync_mode == SyncMode::Batched || shared_strict)
@@ -19764,12 +19747,11 @@ fn open_dynamic_uri_state(
         given_up: Arc::default(),
         envelope_encryption: params
             .get("envelope")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .map(|v| is_truthy_flag(v))
             .unwrap_or_else(|| {
                 std::env::var("LITEBUCKET_ENCRYPTION_ENVELOPE")
                     .ok()
-                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-                    .unwrap_or(false)
+                    .is_some_and(|v| is_truthy_flag(&v))
             }),
         manifest_wrapped_dek: None,
         manifest_dek_persisted: false,

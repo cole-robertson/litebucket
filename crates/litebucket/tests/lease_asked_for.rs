@@ -69,7 +69,7 @@ fn app_without() {
 
 #[test]
 fn a_database_without_the_lease_that_the_variable_asks_for_says_so_once() {
-    for (asked, lines) in [(Some("1"), 2), (Some("0"), 0), (None, 0)] {
+    for (asked, lines) in [(Some("1"), 2), (Some("On"), 2), (Some("0"), 0), (None, 0)] {
         let (_, bucket) = small_s3::start();
         let mut app = Command::new(std::env::current_exe().unwrap());
         app.args(["--exact", "app_without", "--nocapture"]).env("LEASE_ASKED_FOR_APP", "without").env_remove("LITEBUCKET_WRITE_LEASE");

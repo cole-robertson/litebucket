@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::answer;
 use crate::client::S3Error;
 use crate::fork::PerProcess;
+use crate::settings::yes_or_no;
 
 /// Sentinel `access_key` stored in [`crate::S3Config`] when credentials are resolved dynamically
 /// from AWS IAM (ECS / EKS IRSA / EC2 IMDSv2) instead of static env vars.
@@ -310,9 +311,7 @@ where
         .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
     if !imds_disabled {
-        let imds_opt_in = non_empty("LITEBUCKET_AWS_IMDS")
-            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
+        let imds_opt_in = non_empty("LITEBUCKET_AWS_IMDS").and_then(|v| yes_or_no(&v)).unwrap_or(false);
         let explicit_ep = non_empty("AWS_EC2_METADATA_SERVICE_ENDPOINT");
         if imds_opt_in || explicit_ep.is_some() {
             let base_url = explicit_ep

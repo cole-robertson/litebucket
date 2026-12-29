@@ -347,6 +347,14 @@ fn the_app_gets_the_write_lease_of_its_database() {
     assert!(said.contains(&format!("DATABASE_URL {off} (`0`)")), "{said}");
     let (_, said) = run(&[("LITEBUCKET_WRITE_LEASE", "yes"), ("DATABASE_URL", "litebucket://shop/main?write_lease=1")]);
     assert!(!said.contains(off), "{said}");
+    // With a typo, the app gets what it would get without the variable.
+    for (written, gets) in [("on", "on"), ("sure", "1")] {
+        let (got, said) = run(&[("LITEBUCKET_WRITE_LEASE", written)]);
+        assert_eq!(got, format!("{gets} 1 litebucket://shop/main?sync=batched\n"));
+        assert!(!said.contains(off) && said.contains("neither yes nor no") == (written == "sure"), "{said}");
+    }
+    let (got, _) = run(&[("LITEBUCKET_LEASE", "off")]);
+    assert_eq!(got, "  litebucket://shop/main?sync=strict\n");
     // Without a lease of its own, `run` changes nothing.
     let (got, _) = run(&[("LITEBUCKET_LEASE", "0")]);
     assert_eq!(got, "  litebucket://shop/main?sync=strict\n");
