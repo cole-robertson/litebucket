@@ -1360,7 +1360,7 @@ async fn cmd_restore(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
         let mut report = serde_json::to_value(&rep)?;
         // The app can write again. If nobody can count, or not in time, that's no reason to call it failed.
         if let Ok(litebucket_vfs::RowsOverwritten { rows_gone: gone, rows_back: back, rows_changed: changed }) =
-            repo.count_changes(before, &rep.restored_rev.rev_id, std::time::Duration::from_secs(30))
+            repo.count_changes(before, &rep.restored_rev.rev_id, std::time::Duration::from_secs(10))
         {
             (report["rows_gone"], report["rows_back"], report["rows_changed"]) = (gone.into(), back.into(), changed.into());
             say(&format!("{gone} row(s) are gone, {back} came back, and {changed} have their old values again"));

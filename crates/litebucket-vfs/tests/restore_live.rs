@@ -318,3 +318,72 @@ fn no_command_drops_the_locks_of_its_own_process() {
     check(&mut held, "merge");
     assert!(dropped.is_empty(), "locks were dropped by {dropped:#?}");
 }
+
+/// After a restore, the database is what the revision was. So the new revision is a second name for that file, and nobody waits for one more copy.
+/// It doesn't depend on the old name, and where there can't be a second one, it's a copy.
+#[test]
+fn a_restore_makes_no_copy_of_what_it_has_restored() {
+    use std::os::unix::fs::MetadataExt;
+    for can_link in [true, false] {
+        let dir = AppDir::new("WAL", 1);
+        let db = dir.db();
+        let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+        let old = repo.checkpoint("main", Some("old")).unwrap();
+        // `prune` keeps one of a kind.
+        repo.checkpoint("main", Some("old")).unwrap();
+        let before = ids(&db);
+        Connection::open(&db).unwrap().execute_batch("INSERT INTO rows VALUES ('later', NULL)").unwrap();
+        if !can_link {
+            // A revision of an old version: nobody knows whether its file is still what it was.
+            let catalog = repo.catalog_dir().join("catalog.sqlite3");
+            Connection::open(catalog).unwrap().execute("UPDATE revisions SET sha256 = '' WHERE rev_id = ?1", [&old.rev_id]).unwrap();
+        }
+        let new = repo.restore_revision_with_options(&old.rev_id, "main", &RestoreOptions::default(), &RestoreBarrierHooks::default()).unwrap().restored_rev;
+        assert_eq!(ids(&db), before);
+        let inode = |path: &str| std::fs::metadata(path).unwrap().ino();
+        assert_eq!((inode(&new.snapshot_path) == inode(&old.snapshot_path), new.strategy == "link"), (can_link, can_link), "{new:?}");
+
+        // Two names, and the bytes of one file.
+        let size = std::fs::metadata(&new.snapshot_path).unwrap().len();
+        let prune = |dry_run| repo.prune_revisions("main", &["old".into()], 1, &[], dry_run).unwrap();
+        assert_eq!((prune(true).reclaimed_bytes, prune(false).reclaimed_bytes), if can_link { (size / 2, 0) } else { (size, size) });
+        assert!(!Path::new(&old.snapshot_path).exists());
+        let there = repo.verify(&new.rev_id).unwrap();
+        assert!(there.ok, "{there:?}");
+        Connection::open(&db).unwrap().execute_batch("DELETE FROM rows").unwrap();
+        repo.restore_revision(&new.rev_id, "main").unwrap();
+        assert_eq!(ids(&db), before, "the new revision can be restored, too");
+    }
+}
+
+/// The new revision says what the database is now, whatever it was before: only the counters in its header may be different.
+#[test]
+fn the_revision_after_a_restore_is_the_database() {
+    for (made, now, link) in [("WAL", "WAL", true), ("DELETE", "DELETE", true), ("WAL", "DELETE", true), ("DELETE", "WAL", false)] {
+        for applied_before in [false, true] {
+            let dir = AppDir::new("WAL", 1);
+            let db = dir.db();
+            let exec = |path: &Path, sql: &str| Connection::open(path).unwrap().execute_batch(sql).unwrap();
+            exec(&db, &format!("PRAGMA user_version = 3; PRAGMA journal_mode = {made}"));
+            let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+            if applied_before {
+                let work = repo.branch("main", "work", None, None, false).unwrap().path;
+                exec(Path::new(&work), "INSERT INTO rows VALUES ('of a change', NULL)");
+                let change = repo.create_changeset("work", "main", None).unwrap();
+                assert!(repo.apply_changeset(&change.id, &LogicalMergeOptions::default()).unwrap().applied);
+            }
+            let old = repo.checkpoint("main", Some("old")).unwrap();
+            exec(&db, &format!("PRAGMA journal_mode = {now}; PRAGMA user_version = 4; CREATE TABLE later (x); DELETE FROM rows"));
+            let new = repo.restore_revision_with_options(&old.rev_id, "main", &RestoreOptions::default(), &RestoreBarrierHooks::default()).unwrap().restored_rev;
+            let state = |path: &Path| {
+                let mut bytes = std::fs::read(path).unwrap();
+                [24..28, 40..44, 92..100].into_iter().for_each(|counter| bytes[counter].fill(0));
+                bytes
+            };
+            let wal = db.with_extension("sqlite3-wal");
+            assert!(!wal.exists() || std::fs::metadata(&wal).unwrap().len() == 0, "all of it is in the database");
+            assert!(state(&db) == state(Path::new(&new.snapshot_path)), "made in {made}, now {now}, {applied_before}: {new:?}");
+            assert_eq!(new.strategy == "link", link, "made in {made}, now {now}: {new:?}");
+        }
+    }
+}

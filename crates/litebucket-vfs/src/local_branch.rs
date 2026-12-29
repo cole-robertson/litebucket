@@ -154,6 +154,8 @@ impl Default for OutboxDispatchOptions {
 pub enum SnapshotStrategy {
     Reflink,
     Backup,
+    /// A second name for the file of another revision with the same state.
+    Link,
 }
 
 impl SnapshotStrategy {
@@ -161,6 +163,7 @@ impl SnapshotStrategy {
         match self {
             Self::Reflink => "reflink",
             Self::Backup => "backup",
+            Self::Link => "link",
         }
     }
 }
@@ -1066,6 +1069,23 @@ impl LocalBranchRepo {
         conn: &Connection,
         label: Option<&str>,
     ) -> Result<LocalRevisionInfo, VfsError> {
+        let copy = wip_copy_in(&self.revisions_dir())?;
+        let (strategy, bytes_copied) =
+            capture_consistent_snapshot_with_conn(br_path, conn, copy.path(), true, false)?;
+        let sha256 = stream_sha256_file(copy.path())?;
+        self.add_revision(branch_name, label, strategy, bytes_copied, sha256, |snap_path| put_in_place(&copy, snap_path))
+    }
+
+    /// A revision that `make_file` puts in place is the newest one of its branch.
+    fn add_revision(
+        &self,
+        branch_name: &str,
+        label: Option<&str>,
+        strategy: SnapshotStrategy,
+        bytes_copied: u64,
+        sha256: String,
+        make_file: impl FnOnce(&Path) -> Result<(), VfsError>,
+    ) -> Result<LocalRevisionInfo, VfsError> {
         let cat = self.open_catalog()?;
         let prev_head: String = cat
             .query_row(
@@ -1081,10 +1101,6 @@ impl LocalBranchRepo {
             })?;
         let rev_id = new_rev_id();
         let snap_path = self.revision_file(&rev_id);
-        let copy = wip_copy_in(&self.revisions_dir())?;
-        let (strategy, bytes_copied) =
-            capture_consistent_snapshot_with_conn(br_path, conn, copy.path(), true, false)?;
-        let sha256 = stream_sha256_file(copy.path())?;
         let now_ms = Utc::now().timestamp_millis();
 
         cat.execute("BEGIN IMMEDIATE", [])?;
@@ -1108,7 +1124,7 @@ impl LocalBranchRepo {
                 "UPDATE branches SET head_rev_id = ?1 WHERE name = ?2",
                 params![rev_id, branch_name],
             )?;
-            put_in_place(&copy, &snap_path)
+            make_file(&snap_path)
         })();
         if let Err(e) = res {
             let _ = cat.execute("ROLLBACK", []);
@@ -2438,9 +2454,12 @@ impl LocalBranchRepo {
 
         for (rid, safe_p, bytes_copied) in candidates {
             pruned_rev_ids.push(rid.clone());
-            let disk_size = fs::metadata(&safe_p)
-                .map(|m| m.len())
-                .unwrap_or(bytes_copied);
+            // After a restore, two revisions have the same file, and only the last one of them gives its bytes back.
+            let disk_size = fs::metadata(&safe_p).map_or(bytes_copied, |m| match names_of(&m) {
+                0 | 1 => m.len(),
+                names if dry_run => m.len() / names,
+                _ => 0,
+            });
             if dry_run {
                 reclaimed_bytes = reclaimed_bytes.saturating_add(disk_size);
                 continue;
@@ -4535,13 +4554,22 @@ impl LocalBranchRepo {
             cb();
         }
 
-        // 6. Capture post-restore revision directly from `dst_conn` BEFORE releasing lock!
-        let restored_rev = self.checkpoint_with_locked_conn(
-            target_branch,
-            &dst_path,
-            &dst_conn,
-            Some(&format!("restore:{rev_id}")),
-        )?;
+        // 6. The revision after it, still under the lock. The database is what `src_rev` was now, and the file of a revision never changes. So this one
+        //    is a second name for it: nothing is read or written, and the app doesn't wait for a whole copy. Not every disk can do that.
+        let label = format!("restore:{rev_id}");
+        let link = |snap_path: &Path| {
+            fs::hard_link(&src_rev.snapshot_path, snap_path).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            sync_parent_dir(snap_path)
+        };
+        // The header also says whether a database is in WAL mode, and SQLite keeps that of the target. Only the counters in it may be different.
+        let is_wal = |conn: &Connection| conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).map(|mode| mode == "wal");
+        let same_header = matches!((is_wal(&src_conn), is_wal(&dst_conn)), (Ok(was), Ok(is)) if was == is);
+        let linked = (same_header && !src_rev.sha256.is_empty())
+            .then(|| self.add_revision(target_branch, Some(&label), SnapshotStrategy::Link, 0, src_rev.sha256.clone(), link).ok())
+            .flatten();
+        let restored_rev = linked
+            .map_or_else(|| self.checkpoint_with_locked_conn(target_branch, &dst_path, &dst_conn, Some(&label)), Ok)
+            .map_err(|e| live_but("the restore", target_branch, "the copy of the database after it couldn't be stored", e))?;
 
         if let Some(cb) = hooks.on_before_release {
             cb();
@@ -4915,6 +4943,14 @@ fn sqlite_files_identical_clean_wal(live: &Path, snap: &Path) -> bool {
         return false;
     }
     !fs::metadata(&wal_path).map(|m| m.len() > 0).unwrap_or(false)
+}
+
+/// How many names this file has.
+fn names_of(file: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    return std::os::unix::fs::MetadataExt::nlink(file);
+    #[cfg(not(unix))]
+    return u64::from(file.is_file());
 }
 
 fn new_rev_id() -> String {

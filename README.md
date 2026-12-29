@@ -250,6 +250,15 @@ Nobody can apply it after that, and a pull request for it is closed, too. `recla
 litebucket revert ./app.sqlite3 --from-rev <base_rev_id> --to-rev <source_rev_id>
 ```
 
+### Going back to a revision
+
+```bash
+litebucket log ./app.sqlite3
+litebucket restore ./app.sqlite3 --rev <rev_id>
+```
+
+`restore` replaces the whole database. Before that it makes a copy of it, so you can go back. **As soon as stderr says `Restored`, it's done, whatever happens after that.** The same line has the command for the state before. Then `restore` counts which rows it has overwritten, for 10 seconds at most, and prints its JSON. If a program of yours ends it in that time, it has still worked.
+
 ### Merging into a database with triggers
 
 `merge`, `changeset apply`, `revert` and `recover` write exactly the rows that the branch changed. **Triggers on the target can refuse a row, but they write nothing**, and `ON DELETE CASCADE` deletes nothing: what they did on the branch is already in its rows.
