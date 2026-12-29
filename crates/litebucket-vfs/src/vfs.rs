@@ -4707,6 +4707,7 @@ impl DbInner {
                 &live_hot,
                 CHUNKS_AT_ONCE,
                 &Mutex::default(),
+                &|| Ok(()),
             )
         };
         let mut built = build(self);
@@ -7604,6 +7605,7 @@ fn build_chunked_manifest_and_upload(
     live_hot_pages: &[u32],
     chunks_at_once: usize,
     uploaded: &Mutex<Vec<String>>,
+    still_ours: &(dyn Fn() -> Result<(), VfsError> + Sync),
 ) -> Result<(SnapshotManifest, BTreeSet<u32>), VfsError> {
     let chunk_pages = chunk_pages.max(1);
     let now_ms = Utc::now().timestamp_millis();
@@ -7680,6 +7682,7 @@ fn build_chunked_manifest_and_upload(
     let upload_one_chunk = |cidx: u32,
                             dirty_slice: Option<BTreeMap<u32, Vec<u8>>>|
      -> Result<(SnapshotChunk, Option<String>, Vec<u32>), VfsError> {
+        still_ours()?;
         let start_pg = cidx * chunk_pages + 1;
         let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
         let count = (end_pg - start_pg + 1) as usize;
@@ -8566,6 +8569,7 @@ fn compact_and_gc_detached(
     live_hot_pages: &[u32],
 ) -> Result<CompactGcReport, VfsError> {
     let ours = Unpublished { s3: s3.as_ref(), keys: Mutex::default(), stay: std::cell::Cell::new(false) };
+    let still_ours = || if given_up.load(Ordering::SeqCst) { Err(VfsError::Fenced) } else { Ok(()) };
     let build = |index: &PageIndex, object_tags: &HashMap<Arc<str>, u64>| {
         build_chunked_manifest_and_upload(
             s3.as_ref(),
@@ -8586,6 +8590,7 @@ fn compact_and_gc_detached(
             live_hot_pages,
             CHUNKS_AT_ONCE,
             &ours.keys,
+            &still_ours,
         )
     };
     let mut built = build(index, object_tags);
@@ -8610,7 +8615,6 @@ fn compact_and_gc_detached(
     let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
     let mkey = format!("{prefix_slash}manifest.json");
 
-    let still_ours = || if given_up.load(Ordering::SeqCst) { Err(VfsError::Fenced) } else { Ok(()) };
     // The manifest that is there afterwards, and the chunks of the one that ours has replaced. `None`: somebody else has just written it.
     type Swapped = Option<(SnapshotManifest, Option<Vec<SnapshotChunk>>)>;
     let swap = || -> Result<Swapped, VfsError> {
@@ -8698,7 +8702,10 @@ fn compact_and_gc_detached(
                     std::thread::sleep(pause);
                 }
                 // Somebody else's write is still under way. That's no outage.
-                _ if matches!(&e, VfsError::S3(e) if e.is_refused_for_now()) => return Err(VfsError::Fenced),
+                _ if matches!(&e, VfsError::S3(e) if e.is_refused_for_now()) => {
+                    warn!(key = %mkey, error = %e, "the cleanup has given up, because the bucket says each time that somebody else is just writing the manifest");
+                    return Err(VfsError::Fenced);
+                }
                 _ => return Err(ours.unless_answered(e)),
             },
         }
@@ -11250,6 +11257,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
                 &live_hot,
                 CHUNKS_AT_ONCE,
                 &Mutex::default(),
+                &|| Ok(()),
             )
         };
         let mut built = build(&index_snap, &object_tags_snap, &mut dirty_buf);
@@ -16417,6 +16425,7 @@ impl S3SqliteDb {
             &live_hot,
             2, // four need 800 MB with pages of 16 KB
             &Mutex::default(),
+            &|| Ok(()),
         )?;
         Ok(manifest)
     }
@@ -29634,6 +29643,35 @@ mod tests {
             let commits = store.list_prefix("left-behind/ltx/").unwrap().len();
             assert_eq!((published, commits < 24), (newest, cleaned_up), "{left_behind_at}: {commits} commits");
         }
+    }
+
+    /// On a slow line, all of its pieces can take hours.
+    #[test]
+    fn a_compaction_that_is_left_behind_uploads_no_more_pieces() {
+        let store = Arc::new(Held { mem: Arc::default(), others: Mutex::default() });
+        let opts = S3VfsOptions { async_compact: true, compact_every_txids: 20, snapshot_chunk_pages: 64, ..S3VfsOptions::new("left-behind") };
+        let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
+        let (compacting, given_up) = {
+            let g = db.state.inner.lock();
+            (Arc::clone(&g.compacting_in_flight), Arc::clone(&g.given_up))
+        };
+        db.conn().execute_batch("CREATE TABLE t (v)").unwrap();
+        let (began, puts_before) = std::sync::mpsc::channel();
+        let mem = Arc::clone(&store.mem);
+        *store.others.lock() = Some(("/snapshots/", Box::new(move || {
+            given_up.store(true, Ordering::SeqCst);
+            began.send(mem.metrics_snapshot().put_requests).unwrap();
+        })));
+        // The twentieth commit starts one, with 14 pieces or more. A commit of more than 64 pages would upload pieces by itself.
+        for _ in 2..=20 {
+            db.conn().execute_batch("INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50) SELECT randomblob(4000) FROM n").unwrap();
+        }
+        let until = Instant::now() + Duration::from_secs(30);
+        while compacting.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let pieces = store.mem.metrics_snapshot().put_requests - puts_before.try_recv().expect("it began");
+        assert!((1..=CHUNKS_AT_ONCE as u64).contains(&pieces), "{pieces} of at least 14");
     }
 
     /// 700,000 rounds, so once for all who ask at the same time. Afterwards, nobody remembers the words.

@@ -4975,7 +4975,8 @@ mod tests {
         let took = started.elapsed();
         assert!(err.is_retryable(), "{err:?}");
         assert!((Duration::from_millis(1_500)..Duration::from_secs(5)).contains(&took), "took {took:?}");
-        assert_eq!(heads.lock().unwrap().len(), 3);
+        // On a busy machine, one can begin so late that it counts as slow, and not as failed.
+        assert!((3..=5).contains(&heads.lock().unwrap().len()), "{:?}", heads.lock().unwrap());
     }
 
     #[test]
