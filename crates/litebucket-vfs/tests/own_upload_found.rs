@@ -177,6 +177,16 @@ fn cases_with_b(lease: bool) -> impl Iterator<Item = Case> {
     cases([lease]).into_iter().filter(|case| !(case.reader && case.waiting))
 }
 
+/// Each of them waits for a lease to run out, so all at once.
+fn at_once<T: Send>(all: impl IntoIterator<Item = T>, run: impl Fn(T) + Sync) {
+    let run = &run;
+    std::thread::scope(|s| all.into_iter().for_each(|one| drop(s.spawn(move || run(one)))));
+}
+
+/// How long a lease of A lasts. A may write with it for three seconds. With less, a full machine takes longer for the next
+/// steps of a test, and then A does something else, rightly: it has to ask for the lease again, or a `COMMIT` uploads itself.
+const LEASE_MS: u64 = 4_000;
+
 /// A, whose upload of "a1" has landed without an answer, and whose lease has run out.
 fn after_the_outage(case: Case) -> (Arc<Bucket>, Arc<Node>, S3SqliteDb, Option<Connection>) {
     let bucket = Arc::new(Bucket::default());
@@ -185,7 +195,7 @@ fn after_the_outage(case: Case) -> (Arc<Bucket>, Arc<Node>, S3SqliteDb, Option<C
         o.sync_mode = SyncMode::Batched;
         o.flush_interval_ms = 0; // the test uploads itself
         o.write_lease = case.lease;
-        o.write_lease_ttl_ms = 1_200;
+        o.write_lease_ttl_ms = LEASE_MS as i64;
         o.auto_refresh_on_lock = case.refresh;
     });
     a.set_simulated_sigstop(true); // nothing renews the lease
@@ -204,7 +214,7 @@ fn after_the_outage(case: Case) -> (Arc<Bucket>, Arc<Node>, S3SqliteDb, Option<C
         reader.execute_batch(READ).unwrap();
         reader
     });
-    std::thread::sleep(Duration::from_millis(1_300));
+    std::thread::sleep(Duration::from_millis(LEASE_MS + 100));
     (bucket, node, a, reader)
 }
 
@@ -217,8 +227,8 @@ fn b_writes(bucket: &Arc<Bucket>, lease: bool) -> String {
 }
 
 /// A has the lease back and finds "a1", after B has written "b1". `then` is what goes wrong next.
-fn after_b_wrote(refresh: bool, then: impl Fn(&Node, String)) {
-    for case in cases_with_b(true).filter(|case| case.refresh == refresh) {
+fn after_b_wrote(refresh: bool, then: impl Fn(&Node, String) + Sync) {
+    at_once(cases_with_b(true).filter(|case| case.refresh == refresh), |case| {
         let (bucket, node, a, reader) = after_the_outage(case);
         let from_b = b_writes(&bucket, true);
         insert(a.conn(), reader.as_ref(), "x").expect_err("A takes the lease back, and sees that somebody has written");
@@ -238,7 +248,7 @@ fn after_b_wrote(refresh: bool, then: impl Fn(&Node, String)) {
         a.flush().unwrap();
         let expected = ["a0", "a1", "b1", "a3", "a4"].into_iter().filter(|v| *v != "a3" || ok);
         assert_eq!(durable(&bucket), expected.collect::<Vec<_>>(), "{case:?}");
-    }
+    });
 }
 
 #[test]
@@ -279,7 +289,7 @@ fn a_loss_right_after_the_look_is_reported() {
 
 #[test]
 fn an_outage_alone_locks_nobody_out() {
-    for case in cases([true, false]) {
+    at_once(cases([true, false]), |case| {
         let (bucket, _node, a, reader) = after_the_outage(case);
         let first = insert(a.conn(), reader.as_ref(), "x").is_ok();
         a.flush().unwrap();
@@ -288,12 +298,12 @@ fn an_outage_alone_locks_nobody_out() {
         let mut expected = vec!["a0", "a1", "a2", "x", "a3"];
         expected.retain(|v| (*v != "a2" || case.waiting) && (*v != "x" || first));
         assert_eq!(durable(&bucket), expected, "{case:?}");
-    }
+    });
 }
 
 #[test]
 fn without_the_lease_a_is_not_locked_for_longer_than_before() {
-    for case in cases_with_b(false) {
+    at_once(cases_with_b(false), |case| {
         let (bucket, _node, a, reader) = after_the_outage(case);
         b_writes(&bucket, false);
         let found = a.flush();
@@ -306,13 +316,13 @@ fn without_the_lease_a_is_not_locked_for_longer_than_before() {
         drop(a);
         let reopened = open(&Node::new(&bucket), |o| o.sync_mode = SyncMode::Batched);
         assert_eq!(tries(reopened.conn(), None, "a5"), Some(1), "{case:?}");
-    }
+    });
 }
 
 /// A flush never looks for others. The first write after the outage does, because it takes the lease back.
 #[test]
 fn a_that_is_alone_looks_for_others_once_after_an_outage_and_never_otherwise() {
-    for (lease, claims) in [(true, true), (true, false), (false, true)] {
+    at_once([(true, true), (true, false), (false, true)], |(lease, claims)| {
         let case = Case { lease, refresh: false, reader: false, waiting: false };
         let (_bucket, node, a, _) = after_the_outage(case);
         if claims {
@@ -331,7 +341,7 @@ fn a_that_is_alone_looks_for_others_once_after_an_outage_and_never_otherwise() {
         looks("the next write", usize::from(lease), &write);
         looks("its flush", 0, &flush);
         looks("the write after that", 0, &write);
-    }
+    });
 }
 
 /// B commits, and with `cleanup`, it goes on until its first commit is deleted: the one that A needs next. Only that one
