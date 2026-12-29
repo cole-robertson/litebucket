@@ -110,7 +110,7 @@ pub use wal_replicator::{
     ReplicateDbTarget, ReplicatePoolConfig, ReplicatePoolSnapshot, ReplicatePoolStatus, VolumeLock, WalReplicator,
     WalReplicatorConfig, WalReplicatorMutantHooks, WalReplicatorPool, WalSyncReport,
     discover_tenant_dbs, prepare_restored_db_for_incremental_sync, real_path,
-    simulate_a_file_clock_that_stands_still, wal_pos_path_for,
+    simulate_a_file_clock_that_stands_still, wait_for_comparisons, wal_pos_path_for,
 };
 
 /// Parse a standard `litebucket://<prefix>[?key=val&...]` connection URL into its cleaned S3

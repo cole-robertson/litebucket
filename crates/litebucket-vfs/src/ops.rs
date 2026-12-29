@@ -386,6 +386,8 @@ pub(crate) struct RemoteHead {
     pub(crate) compacted: u64,
     /// The commits begin above 1 without a snapshot, or v0.8.1 or older has counted those of a database below `ltx/`, too.
     pub(crate) cannot_be_restored: bool,
+    /// The first piece of the last snapshot.
+    pub(crate) first_piece: Option<String>,
 }
 
 /// Discover only the latest remote `(txid, commit_pages)` in O(1) S3 calls (`manifest.json` +
@@ -447,7 +449,7 @@ fn remote_head(
         // An answer can be cut off, or have wrong bytes. So nothing is damaged before the second one says so, too.
         let (hdr, pgnos) = match header(store, &latest.key).or_else(|e| if nobody_can_read(&e) { header(store, &latest.key) } else { Err(e) }) {
             Err(e) if nobody_can_read(&e) => {
-                return Ok(Some(RemoteHead { txid: next - 1, commit_pages: Err(e), compacted: compacted(&snapshot), cannot_be_restored: true }));
+                return Ok(Some(RemoteHead { txid: next - 1, commit_pages: Err(e), compacted: compacted(&snapshot), cannot_be_restored: true, first_piece: None }));
             }
             header => header?,
         };
@@ -466,10 +468,11 @@ fn remote_head(
         }
     }
     let compacted = compacted(&snapshot);
+    let first_piece = snapshot.as_ref().and_then(|m| Some(m.chunks.first()?.key.clone()));
     check_backup_key(store, prefix, key, snapshot, &ltx_objs, newest)?;
     let below = |last| crate::vfs::one_below(store.as_ref(), &name_in_bucket(&format!("{ps}ltx/")), last).is_some();
     let cannot_be_restored = readable && gap.is_some_and(|(first, last)| first == 1 || below(last));
-    Ok(head.map(|(txid, commit_pages)| RemoteHead { txid, commit_pages: Ok(commit_pages), compacted, cannot_be_restored }))
+    Ok(head.map(|(txid, commit_pages)| RemoteHead { txid, commit_pages: Ok(commit_pages), compacted, cannot_be_restored, first_piece }))
 }
 
 type Commit = (String, LtxHeader, Vec<u32>);
