@@ -51,6 +51,15 @@ impl SideFiles {
     }
 }
 
+/// What to do about it is the same for everybody.
+pub(crate) fn exchanged_line(db_path: &Path, so: &str) -> String {
+    format!(
+        "somebody has deleted or replaced the -shm or -wal file of {} while it was in use{so}. Stop every program that uses this database, litebucket last, and start them \
+         again. Never delete these two files",
+        db_path.display()
+    )
+}
+
 #[cfg(unix)]
 fn file_id(path: &Path) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;

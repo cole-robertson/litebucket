@@ -240,6 +240,10 @@ jobs:
         run: cargo test -p litebucket-vfs --test local_branch_force --test nothing_has_changed
       - name: Forks
         run: cargo test -p litebucket-cas --lib fork
+      - name: Which files this process has open
+        # That is asked of /dev/fd, which every system lists in its own way.
+        run: |
+          cargo test -p litebucket-vfs --lib -- side_files:: our_last_connection an_upload_of_a_database_that_nobody_uses an_upload_is_refused_with_an_old_shm rows_that_only_we_still_have there_is_no_checkpoint_after_the_shm | tee /dev/stderr | grep -q "6 passed"
 
   test-node-sqlite:
     name: Node.js 24 (node:sqlite) Dual-Load VFS & WAL Replicator
