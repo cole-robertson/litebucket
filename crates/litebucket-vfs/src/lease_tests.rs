@@ -603,6 +603,29 @@ fn stored(store: &Arc<Store>) -> Vec<i64> {
     rows.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
 }
 
+/// A server stood still with a commit in its memory. Somebody else has taken the lease, written, and is gone. Without the uploader, nobody uploaded
+/// here, so that commit was never found to be lost, and every write said "database is locked" until the app flushed. An app that only flushes after a
+/// write that worked never got there.
+#[test]
+fn without_the_uploader_a_lost_commit_does_not_keep_the_app_from_writing() {
+    let (store, db, inner) = owner_with_a_waiting_commit();
+    store.change(|lease| lease.expires_at_ms = now() - 1);
+    inner.lock().lease_held_until = Instant::now().checked_sub(Duration::from_millis(1));
+    let mut o = S3VfsOptions::new("app");
+    (o.sync_mode, o.write_lease, o.write_lease_ttl_ms, o.flush_interval_ms) = (SyncMode::Batched, true, TTL, 0);
+    let other = S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap();
+    assert!((0..5).any(|_| insert(&other, 100)));
+    other.flush().unwrap();
+    drop(other);
+    db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+    assert!(insert(&db, 2), "it can never write again");
+    assert!(matches!(db.flush(), Err(VfsError::Fenced)), "it doesn't say that a commit is lost");
+    // It has been told now, and goes on.
+    assert!(insert(&db, 3));
+    db.flush().unwrap();
+    assert_eq!(stored(&store), [2, 3, 100]);
+}
+
 /// The lease goes on, but no upload gets through. After a while the app must hear it. What said OK until then waits, and is
 /// saved once the bucket is well.
 #[test]
