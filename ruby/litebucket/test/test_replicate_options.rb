@@ -94,6 +94,36 @@ class ReplicateOptionsTest < Minitest::Test
     assert_predicate status, :success?, said
   end
 
+  # Nobody heard of it: the app went on, and there was no backup.
+  def test_a_path_with_a_typo_is_named
+    code = <<~RUBY
+      rep = LiteBucket.start_replicator(dbs: [{ path: "ap.sqlite3", prefix: "#{@root}/typo" }, { path: #{@small.inspect}, prefix: "#{@root}/right" }], interval_ms: 50)
+      sleep 12
+      puts rep.status["total_errors"], rep.stop!["active_databases"]
+    RUBY
+    out, said, status = Open3.capture3(RbConfig.ruby, "-I#{LIB}", "-rlitebucket", "-e", code, chdir: @dir)
+    line = "NO BACKUP of '#{File.realpath(@dir)}/ap.sqlite3': there's no such file"
+    assert_equal [true, "0\n1\n"], [status.success?, out], said
+    assert_equal ["#{line} yet. The backup begins by itself", "#{line}, so nothing of it was backed up"], said.scan(/NO BACKUP of .*?(?:begins by itself|backed up)/)
+  end
+
+  # Without any name, the tool looks for the four databases of Rails 8. An app that has no Solid Queue doesn't miss that one.
+  def test_the_tool_names_only_what_it_was_given_or_the_first_one_if_nothing_is_there
+    Dir.mkdir(storage = File.join(File.realpath(@dir), "storage"))
+    run = lambda do |*args|
+      Open3.popen2e(RbConfig.ruby, "-I#{LIB}", EXE, "--interval-ms", "50", *args, chdir: @dir) do |_, out, tool|
+        sleep 12
+        Process.kill("TERM", tool.pid)
+        out.read.scan(/NO BACKUP of '(.*?)'/).flatten
+      end
+    end
+    empty, typo = [[storage], ["--db", "storage/ap.sqlite3", "--prefix", "#{@root}/new", "--lock-file", "another.lock"]].map { |args| Thread.new { run.call(*args) } }.map(&:value)
+    assert_equal [File.join(storage, "production.sqlite3")] * 2, empty
+    assert_equal [File.join(storage, "ap.sqlite3")] * 2, typo
+    FileUtils.mv(@small, File.join(storage, "production.sqlite3"))
+    assert_empty run.call(storage)
+  end
+
   def test_only_true_counts_for_start_replicator
     ["\"true\"", "1", "false", "nil"].each do |value|
       assert_includes start(@small, "replace_larger_backup: #{value}"), "refusing to overwrite"

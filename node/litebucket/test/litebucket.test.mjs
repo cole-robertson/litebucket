@@ -472,6 +472,15 @@ test('What the replicator says on stderr arrives in Node, and an app without one
     assert.match(failed.stdout, /^auto-restore /);
     assert.equal(failed.stderr, `[litebucket-replicate] ${failed.stdout}`);
 
+    // Nobody heard of it: the app went on, and there was no backup.
+    const typo = app(`
+      const rep = replicate(file);
+      await new Promise((r) => setTimeout(r, 12_000));
+      console.log(rep.status().total_errors);
+      rep.stop();`);
+    assert.equal(typo.stdout, '0\n');
+    assert.match(typo.stderr, /^\[litebucket\] NO BACKUP of '.+': there's no such file yet\. The backup begins by itself .+\n\[litebucket\] NO BACKUP of '.+': there's no such file, so nothing of it was backed up\. .+\n$/);
+
     const refused = app(`
       database(file, 100);
       const first = replicate(file);
