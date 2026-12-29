@@ -613,11 +613,7 @@ async fn cli_replicate_metrics_healthz_ready_and_sigterm_rpo_zero() {
     )
     .unwrap();
 
-    // Reserve an unused ephemeral port for --metrics-addr
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let metrics_port = probe.local_addr().unwrap().port();
-    drop(probe);
-    let metrics_addr = format!("127.0.0.1:{metrics_port}");
+    let metrics_addr = format!("127.0.0.1:{}", ports::port());
 
     let mut child = cli_cmd(&endpoint)
         .args([
@@ -2587,6 +2583,8 @@ async fn run_and_its_child_mean_the_same_database() {
 }
 
 #[cfg(unix)]
+#[path = "support/ports.rs"]
+mod ports;
 #[path = "support/live_app.rs"]
 mod live_app;
 #[path = "support/overlay_s3.rs"]
