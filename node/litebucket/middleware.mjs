@@ -392,7 +392,9 @@ export function createWriteForwardingMiddleware(options = {}) {
   return async function litebucketWriteForwarding(req, res, next) {
     let goOn;
     try {
-      goOn = localExecution() || (await before(req, res));
+      goOn = localExecution() || before(req, res);
+      // Only where we have to wait. Somebody in front of us may be reading along, and each step of ours would give them the body before the app.
+      if (typeof goOn !== 'boolean') goOn = await goOn;
     } catch (error) {
       if (next?.length > 0) return next(error);
       sayOnce(`error ${error?.name}`, `a request was answered with 500: ${String(error?.message).slice(0, 300)}. Each kind of error is only said once.`);
@@ -403,35 +405,38 @@ export function createWriteForwardingMiddleware(options = {}) {
     if (goOn) return next();
   };
 
-  /** Whether the request goes on to the app. Otherwise it's answered. */
-  async function before(req, res) {
+  /** Another server has committed. */
+  async function hearNotice(req, res) {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    try {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const pfx = String(parsed.prefix || '');
+      const txid = Number(parsed.txid || 0);
+      const sig = req.headers['x-litebucket-notify-sig'];
+      if (!verifyNotifyHeader(secret, sig, pfx, txid)) {
+        res.statusCode = 403;
+        res.end('forbidden');
+        return false;
+      }
+      const woken = notified(pfx, txid);
+      res.statusCode = 200;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ ok: true, woken }));
+    } catch {
+      res.statusCode = 400;
+      res.end('bad request');
+    }
+    return false;
+  }
+
+  /** Whether the request goes on to the app. Otherwise it's answered. A promise only if that takes time. */
+  function before(req, res) {
     const method = String(req.method || 'GET').toUpperCase();
     const urlPath = String(req.url || '/').split('?')[0];
 
     // 1. Primary -> Standby commit invalidation hook (`POST /_litebucket/notify`)
-    if (method === 'POST' && urlPath === COMMIT_NOTIFY_PATH) {
-      const chunks = [];
-      for await (const c of req) chunks.push(c);
-      try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        const pfx = String(parsed.prefix || '');
-        const txid = Number(parsed.txid || 0);
-        const sig = req.headers['x-litebucket-notify-sig'];
-        if (!verifyNotifyHeader(secret, sig, pfx, txid)) {
-          res.statusCode = 403;
-          res.end('forbidden');
-          return false;
-        }
-        const woken = notified(pfx, txid);
-        res.statusCode = 200;
-        res.setHeader('content-type', 'application/json');
-        res.end(JSON.stringify({ ok: true, woken }));
-      } catch {
-        res.statusCode = 400;
-        res.end('bad request');
-      }
-      return false;
-    }
+    if (method === 'POST' && urlPath === COMMIT_NOTIFY_PATH) return hearNotice(req, res);
 
     const reads = !MUTATING_METHODS.has(method);
     const [given, prefix] = prefixFor(req, options, reads);
@@ -484,42 +489,52 @@ export function createWriteForwardingMiddleware(options = {}) {
         headers['x-litebucket-peer'] = selfOrigin;
       }
 
-      // Somebody in front of us may be reading the body already. Nothing gets past us, or past the app here, while we look.
-      const [isBeingRead, wasRead] = [req.readableFlowing, req.readableDidRead];
-      if (isBeingRead) req.pause();
-      let answer = await answerOf(ownerOrigin, path, { method, headers, body: () => wholeBody(req) }, timeoutMs, prefix);
-      if (!answer && isBeingRead) req.resume();
-      // `for await` can't be paused. What it has taken meanwhile, the app here would miss.
-      if (!answer && !wasRead && req.readableDidRead) answer = plain(500, BODY_IS_GONE);
-      if (answer) {
-        res.statusCode = answer.status;
-        answer.headers.forEach((val, key) => key !== 'set-cookie' && res.setHeader(key, val));
-        if (answer.headers.has('set-cookie')) res.setHeader('set-cookie', answer.headers.getSetCookie());
-        // Sync local standby immediately if Primary stamped `X-LiteBucket-Txid`
-        const committedTxid = Number(answer.headers.get('x-litebucket-txid') || 0);
-        if (committedTxid > 0 && prefix) {
-          try {
-            catchUpToTxid(prefix, committedTxid, rywMaxWaitMs);
-          } catch {
-            try {
-              catchUpPrefix(prefix);
-            } catch {
-              // ignore
-            }
-          }
-          if (secret) {
-            const cookie = `_lb_txid=${signRywCookie(secret, String(given), committedTxid)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax`;
-            res.appendHeader
-              ? res.appendHeader('set-cookie', cookie)
-              : res.setHeader('set-cookie', cookie);
-          }
-        }
-        res.end(answer.body);
-        return false;
-      }
+      return passOn(req, res, { ownerOrigin, path, method, headers, given, prefix });
     }
 
-    // 4. Local write execution (we are Primary or just failed over): stamp TXID header + RYW cookie + push notify
+    return writeHere(res, given, prefix);
+  }
+
+  /** To the server that writes. If nobody is there, the write is done here. */
+  async function passOn(req, res, { ownerOrigin, path, method, headers, given, prefix }) {
+    // Somebody in front of us may be reading the body already. Nothing gets past us, or past the app here, while we look.
+    const [isBeingRead, wasRead] = [req.readableFlowing, req.readableDidRead];
+    if (isBeingRead) req.pause();
+    let answer = await answerOf(ownerOrigin, path, { method, headers, body: () => wholeBody(req) }, timeoutMs, prefix);
+    if (!answer && isBeingRead) req.resume();
+    // `for await` can't be paused. What it has taken meanwhile, the app here would miss.
+    if (!answer && !wasRead && req.readableDidRead) answer = plain(500, BODY_IS_GONE);
+    if (answer) {
+      res.statusCode = answer.status;
+      answer.headers.forEach((val, key) => key !== 'set-cookie' && res.setHeader(key, val));
+      if (answer.headers.has('set-cookie')) res.setHeader('set-cookie', answer.headers.getSetCookie());
+      // Sync local standby immediately if Primary stamped `X-LiteBucket-Txid`
+      const committedTxid = Number(answer.headers.get('x-litebucket-txid') || 0);
+      if (committedTxid > 0 && prefix) {
+        try {
+          catchUpToTxid(prefix, committedTxid, rywMaxWaitMs);
+        } catch {
+          try {
+            catchUpPrefix(prefix);
+          } catch {
+            // ignore
+          }
+        }
+        if (secret) {
+          const cookie = `_lb_txid=${signRywCookie(secret, String(given), committedTxid)}; Path=/; Max-Age=15; HttpOnly; SameSite=Lax`;
+          res.appendHeader
+            ? res.appendHeader('set-cookie', cookie)
+            : res.setHeader('set-cookie', cookie);
+        }
+      }
+      res.end(answer.body);
+      return false;
+    }
+    return writeHere(res, given, prefix);
+  }
+
+  /** The app here does the write (we are Primary or just failed over): stamp TXID header + RYW cookie + push notify. */
+  function writeHere(res, given, prefix) {
     const origEnd = res.end.bind(res);
     const txBefore = prefix ? effectiveTxid(prefix) : 0;
     res.end = function patchedEnd(...endArgs) {

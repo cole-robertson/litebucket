@@ -509,6 +509,9 @@ test('A variable that the app takes away after its start', () => {
   });
 });
 
+/** Nobody listens there. The port of a server that has just ended is free again: our next server could get it, or a connection to it reaches itself. */
+const CLOSED = 'http://127.0.0.1:1';
+
 /** Runs with another server that answers as `answer` says. What it has heard is in `heard`. */
 const withAnother = async (answer, run) => {
   const heard = [];
@@ -744,7 +747,7 @@ test('The path of a request that is forwarded', () => withAnother((req, res) => 
 
 test('The whole body reaches whoever does the write', (t) => withAnother((req, res) => { res.statusCode = 201; res.end(); }, async (other, heard) => {
   const long = 'x'.repeat(300_000);
-  const closed = await withAnother(() => {}, async (address) => address);
+  const closed = CLOSED;
   // The app reads the body itself, with a body parser behind us. It could do that only if nobody was there and we had not touched it.
   const read = async (stream) => { let text = ''; for await (const part of stream) text += part; return text; };
   const ways = {
@@ -858,6 +861,51 @@ test('The whole body reaches whoever does the write', (t) => withAnother((req, r
   server.close();
 }));
 
+test('The app reads the body itself, and somebody in front of us reads along', async (t) => {
+  // They get it piece by piece, whether we are ready or not. An empty write that says 200 is the one thing that must not come out of that.
+  const along = (req) => req.on('data', () => {});
+  const inFront = {
+    'before us': (req, go) => { along(req); go(); },
+    'after us': (req, go) => { go(); along(req); },
+    'and has paused it': (req, go) => { along(req); req.pause(); go(); },
+    'a pipe': (req, go) => { req.pipe(new PassThrough().resume()); go(); },
+    'nobody': (req, go) => go(),
+  };
+  const reads = {
+    'for await': async (req) => { let text = ''; for await (const part of req) text += part; return text; },
+    data: (req) => new Promise((done, fail) => { let text = ''; req.on('data', (part) => { text += part; }).on('end', () => done(text)).on('error', fail); }),
+  };
+  const now = Math.floor(Date.now() / 1000);
+  const forwarded = `x-litebucket-forwarded: ${now}.${crypto.createHmac('sha256', 's').update(`lb-fwd:${now}`).digest('hex')}\r\n`;
+  const writes = { 'this server': [() => null, ''], 'this server, for another one': [() => CLOSED, forwarded], 'the other one is gone': [() => CLOSED, ''] };
+  for (const [who, [ownerResolver, header]] of Object.entries(writes)) {
+    for (const [front, begin] of Object.entries(inFront)) {
+      for (const [how, read] of Object.entries(reads)) {
+        if (front === 'and has paused it' && how === 'data') continue; // it stays paused, also without us
+        const middleware = createWriteForwardingMiddleware({ forwardSecret: 's', ownerResolver });
+        const server = http.createServer((req, res) => begin(req, () => middleware(req, res, async () => res.end(`here: ${await read(req)}`))));
+        await new Promise((ready) => { server.listen(0, '127.0.0.1', ready); });
+        t.after(() => { server.closeAllConnections(); server.close(); });
+        for (const together of [true, false]) {
+          const answer = await new Promise((done, fail) => {
+            let text = '';
+            const socket = net.connect(server.address().port, '127.0.0.1', () => {
+              const head = `POST / HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-length: 8\r\n${header}\r\n`;
+              socket.write(together ? `${head}name=ada` : head);
+              if (!together) setTimeout(() => socket.write('name=ada'), 20);
+            });
+            socket.on('data', (part) => { text += part; }).on('error', fail).on('close', () => done(text));
+          });
+          const what = `${who} writes, ${front}, ${how}, ${together ? 'in one piece' : 'later'}`;
+          // Nobody can hold it back for the app while we look for the other server.
+          const isError = who === 'the other one is gone' && front === 'after us' && together;
+          assert.match(answer, isError ? /^HTTP\/1\.1 500 [^]*its body was read before/ : /^HTTP\/1\.1 200 [^]*here: name=ada/, what);
+        }
+      }
+    }
+  }
+});
+
 test('The client is slower than the other server waits', async (t) => {
   // It closes a connection on which nothing comes. Nothing has been asked there, so a new one is safe.
   const heard = [];
@@ -899,7 +947,7 @@ test('A write is done once', () => withAnother((req, res) => {
   else res.writeHead(Number(req.url.slice(1))).end();
 }, async (other, heard) => {
   // Nobody is there any more. It can't have been done, so it's done here.
-  const closed = await withAnother(() => {}, async (address) => address);
+  const closed = CLOSED;
   for (const [kind, make] of Object.entries(makers)) {
     const ask = (owner, url) => make({ ownerResolver: () => owner, timeoutMs: 300 })('POST', { url });
     for (const [url, status] of [['/no-answer', 504], ['/half-an-answer', 502], ['/gone', 502], ['/500', 500], ['/502', 502], ['/503', 503]]) {

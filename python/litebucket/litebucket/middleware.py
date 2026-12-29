@@ -341,6 +341,7 @@ class WriteForwardingMiddleware:
         )
 
         replay_body: bytes | None = None
+        is_whole = True
         if owner_origin and owner_origin != self_origin:
             target = _request_target(path, scope.get("query_string", b""))
             if target is None:
@@ -402,6 +403,8 @@ class WriteForwardingMiddleware:
             nonlocal body_sent
             if replay_body is None:
                 return await receive()
+            if not is_whole:
+                return {"type": "http.disconnect"}  # an error for whoever reads it, and not an empty write
             if not body_sent:
                 body_sent = True
                 return {"type": "http.request", "body": replay_body, "more_body": False}
