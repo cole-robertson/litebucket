@@ -198,6 +198,16 @@ jobs:
         run: |
           [ "$(git grep -nF 'say_on_stderr(' -- crates/litebucket-vfs/src ':!*/'{given_files,local_branch,ops,wip_copy}.rs | tee /dev/stderr | wc -l)" = 7 ]
 
+      - name: What runs inside an app doesn't write to stderr by itself
+        # If nobody reads there, it waits for good. Use `say_soon`, or `Log` for a program of ours.
+        run: |
+          git ls-files crates/litebucket-{cas,ext,node,vfs}/src | grep '\.rs$' | grep -vE '(_tests|/main|/stderr)\.rs$' | xargs perl -ne '
+            $tests = 0 if $. == 1;
+            $tests = 1 if /^(pub(\(crate\))? )?mod \w*tests \{/;
+            if (/\beprint(ln)?!|\bstderr\(\)(?!\.as_fd)/ && !$tests && !m{^\s*//}) { print "$ARGV:$.: $_"; $bad = 1; }
+            close ARGV if eof;
+            END { exit $bad }'
+
       - name: No fs::copy and no io::copy
         # On btrfs they clone, and a clone can lack pages that were just written (`clones_can_lack_pages`). Read and write,
         # or say in a `// may clone: ` comment right above why that can't happen there.
