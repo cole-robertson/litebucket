@@ -270,6 +270,9 @@ pub struct LocalGcReport {
     pub reaped_branches: Vec<String>,
     pub skipped_live_children: Vec<String>,
     pub reclaimed_revisions: usize,
+    /// Changes that are live and could be taken back until now. Their copies are among the reclaimed ones.
+    #[serde(default)]
+    pub without_a_way_back: Vec<String>,
     pub dry_run: bool,
 }
 
@@ -2161,13 +2164,17 @@ impl LocalBranchRepo {
         let mut pinned_revs: BTreeSet<String> = BTreeSet::new();
         {
             let mut s = cat.prepare(
-                "SELECT head_rev_id, fork_rev_id FROM branches WHERE status = 'active'",
+                "SELECT head_rev_id, fork_rev_id, name FROM branches WHERE status = 'active'",
             )?;
             let rows = s.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?))
             })?;
             for r in rows {
-                let (h, f) = r?;
+                let (h, f, name) = r?;
+                // Without `--dry-run`, these are deleted by now.
+                if dry_run && reaped_branches.contains(&name) {
+                    continue;
+                }
                 pinned_revs.insert(h);
                 if let Some(fv) = f {
                     pinned_revs.insert(fv);
@@ -2215,6 +2222,19 @@ impl LocalBranchRepo {
             }
         }
         let reclaimed_revisions = orphan_revs.len();
+        // An old `pr` has no changeset. If one of its two copies is gone already, there's no way back to lose.
+        let without_a_way_back = cat
+            .prepare(
+                "SELECT id, base, source FROM (SELECT id, base_rev_id AS base, source_rev_id AS source FROM changesets WHERE status = 'applied'
+                 UNION ALL SELECT id, base_rev_id, reviewed_rev_id FROM data_prs WHERE status = 'merged' AND changeset_id = '')
+                 WHERE base IN (SELECT rev_id FROM revisions) AND source IN (SELECT rev_id FROM revisions)",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, [r.get(1)?, r.get(2)?])))?
+            .filter_map(|change: rusqlite::Result<(String, [String; 2])>| match change {
+                Ok((id, copies)) => copies.iter().any(|copy| orphan_revs.contains(copy)).then_some(Ok(id)),
+                Err(e) => Some(Err(e)),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         if !dry_run {
             for rid in &orphan_revs {
                 cat.execute("DELETE FROM revisions WHERE rev_id = ?1", params![rid])?;
@@ -2236,6 +2256,7 @@ impl LocalBranchRepo {
             reaped_branches,
             skipped_live_children,
             reclaimed_revisions,
+            without_a_way_back,
             dry_run,
         })
     }

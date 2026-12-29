@@ -249,7 +249,7 @@ Nobody can apply it after that, and a pull request for it is closed, too. `recla
 `changeset apply --no-copy` leaves out the copy that `apply` writes once the change is live. In Ruby and Python that's `no_copy`, in Node `noCopy`. The change itself is as safe as with it.
 
 - **You give up the way back to the moment right after the change.** `new_target_rev_id` is `null`, `log` doesn't have that moment, and `diff` and `restore --rev` can't use it. `restore --expect-head` doesn't notice that something was applied.
-- **`revert` can still take back the change itself,** with the changeset's own two revisions. `changeset inspect` names them. They are there until the branch is deleted and `gc-branches` has run, with or without `--no-copy`.
+- **`revert` can still take back the change itself,** with the changeset's own two revisions. `changeset inspect` names them. They are there until the branch is deleted and `gc-branches` has run, with or without `--no-copy`. **After that, nobody can take the change back.** `gc-branches` says how many live changes that happens to, and names them in `without_a_way_back`. Look at `litebucket gc-branches ./app.sqlite3 --dry-run` first.
 - **If `apply` is killed in the middle,** the change is live completely or not at all, and `changeset inspect` says which, as without the option.
 
 ```bash

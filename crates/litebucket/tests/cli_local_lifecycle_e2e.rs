@@ -870,6 +870,59 @@ fn a_command_says_that_its_change_is_live_before_it_copies() {
     }
 }
 
+/// `gc-branches` deletes the copies that a `revert` needs, once the branch is deleted. It says so, and the dry run names the same changes.
+#[test]
+fn gc_says_which_live_changes_have_no_way_back_after_it() {
+    let dir = std::env::temp_dir().join(format!("way-back-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("app.sqlite3");
+    let db_s = db.to_str().unwrap();
+    Connection::open(&db).unwrap().execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, stock INTEGER); INSERT INTO items VALUES (1, 10), (2, 10), (3, 10), (4, 10);").unwrap();
+    let run = |args: &[&str]| {
+        let (ok, out, err) = run_cli(args);
+        assert!(ok, "{args:?}: {err}");
+        (serde_json::from_str::<Value>(&out).unwrap(), err)
+    };
+    run(&["init", db_s]);
+    let mut changes = Vec::new();
+    for (row, name) in [(1, "deleted"), (2, "expired"), (3, "there"), (4, "waits")] {
+        let work = run(&["branch", db_s, "--to", name]).0["path"].as_str().unwrap().to_string();
+        Connection::open(work).unwrap().execute("UPDATE items SET stock = 5 WHERE id = ?1", [row]).unwrap();
+        let change = run(&["changeset", "create", db_s, "--from", name]).0;
+        if name != "waits" {
+            run(&["changeset", "apply", db_s, "--id", change["id"].as_str().unwrap()]);
+        }
+        changes.push(change);
+    }
+    let [deleted, expired, there, waits] = changes.try_into().unwrap();
+    let nobody = run(&["gc-branches", db_s, "--dry-run"]);
+    assert_eq!((nobody.0["without_a_way_back"].clone(), nobody.1.contains("can take back")), (serde_json::json!([]), false), "{nobody:?}");
+
+    run(&["shred", db_s, "--branch", "deleted", "--yes"]);
+    run(&["shred", db_s, "--branch", "waits", "--yes"]);
+    Connection::open(dir.join(".litebucket/app.sqlite3/catalog.sqlite3")).unwrap().execute("UPDATE branches SET expires_at_ms = 1 WHERE name = 'expired'", []).unwrap();
+    let take_back = |change: &Value| run_cli(&["revert", db_s, "--from-rev", change["base_rev_id"].as_str().unwrap(), "--to-rev", change["source_rev_id"].as_str().unwrap(), "--dry-run"]).0;
+    assert_eq!([&deleted, &expired, &there].map(take_back), [true; 3]);
+
+    let (planned, said) = run(&["gc-branches", db_s, "--dry-run"]);
+    assert!(said.contains("After this without --dry-run, nobody can take back 2 change(s) that are live"), "{said}");
+    assert_eq!([&deleted, &expired, &there].map(take_back), [true; 3], "a dry run has deleted something");
+    let (done, said) = run(&["gc-branches", db_s]);
+    assert!(said.contains("Nobody can take back 2 change(s) that are live"), "{said}");
+    for (what, names) in [("without_a_way_back", serde_json::json!([deleted["id"], expired["id"]])), ("reclaimed_revisions", 4.into())] {
+        assert_eq!((&planned[what], &done[what]), (&names, &names), "{what}");
+    }
+    assert_eq!([&deleted, &expired, &there].map(take_back), [false, false, true]);
+    run(&["changeset", "apply", db_s, "--id", waits["id"].as_str().unwrap()]);
+
+    // One of the two copies is gone already, so its way back isn't lost only now.
+    run(&["shred", db_s, "--branch", "there", "--yes"]);
+    Connection::open(dir.join(".litebucket/app.sqlite3/catalog.sqlite3")).unwrap().execute("DELETE FROM revisions WHERE rev_id = ?1", [there["source_rev_id"].as_str().unwrap()]).unwrap();
+    let (done, _) = run(&["gc-branches", db_s]);
+    assert_eq!((&done["without_a_way_back"], &done["reclaimed_revisions"]), (&serde_json::json!([waits["id"]]), &3.into()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `restore` overwrites everything, and `recover --include-modified` what was edited since. Both say how many rows that are, and `restore` how to go back.
 #[test]
 fn restore_and_recover_say_what_they_overwrite() {
