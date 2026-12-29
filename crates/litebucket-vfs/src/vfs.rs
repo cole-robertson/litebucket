@@ -8819,8 +8819,12 @@ fn compact_and_gc_detached(
             }
             drop(g);
             // Reads went on meanwhile, and what they have fetched is in the disk cache under its old name. As the youngest, it would push out the new pages. What was
-            // there before goes by age: an open read of another connection can still need it, and its file may soon be gone from the bucket.
-            for chunk in applied_manifest.chunks.iter().filter(|chunk| chunk.txid == txid) {
+            // there before goes by age: an open read of another connection can still need it, and its file may soon be gone from the bucket. With `sync=strict`, each
+            // connection has a state of its own. It still knows the old names, and its next read can begin with them, too. So nothing is forgotten then.
+            let its_cache = disk_cache.map(|l2| Arc::as_ptr(l2) as usize);
+            let is_another = |open: &OpenDb| open.disk_cache == its_cache && open.prefix.trim_matches('/') == prefix_slash.trim_matches('/') && !open.db.ptr_eq(weak);
+            let others_know_them = open_dbs().lock().iter().any(|open| is_another(open) && open.strong_count() > 0);
+            for chunk in applied_manifest.chunks.iter().filter(|chunk| chunk.txid == txid && !others_know_them) {
                 let first = chunk.chunk_idx * applied_manifest.chunk_pages + 1;
                 for loc in (first..first + chunk.page_count).filter_map(|pgno| index.get(pgno)) {
                     if let Some(l2) = disk_cache {
@@ -10809,6 +10813,8 @@ fn shared_batched() -> &'static RwLock<HashMap<String, Weak<Mutex<DbInner>>>> {
 #[derive(Clone)]
 struct OpenDb {
     prefix: String,
+    /// The address of the one that it uses.
+    disk_cache: Option<usize>,
     db: Weak<Mutex<DbInner>>,
 }
 
@@ -15222,9 +15228,10 @@ fn track_open_db(
     }
 
     {
+        let disk_cache = inner.lock().disk_cache.as_ref().map(|l2| Arc::as_ptr(l2) as usize);
         let mut list = open_dbs().lock();
         list.retain(|w| w.strong_count() > 0);
-        list.push(OpenDb { prefix, db: Arc::downgrade(inner) });
+        list.push(OpenDb { prefix, disk_cache, db: Arc::downgrade(inner) });
     }
     if (sync_mode == SyncMode::Batched && flush_interval_ms > 0) || write_lease_enabled {
         call_once(&ATEXIT_INIT, || unsafe {
