@@ -155,8 +155,15 @@ ENVIRONMENT (ONLY required for S3/R2 cloud commands — local branching needs ZE
     );
 }
 
+fn main() -> ExitCode {
+    if std::env::args_os().nth(1).is_some_and(|command| command == "replicate") {
+        litebucket_vfs::malloc::keep_little();
+    }
+    with_threads()
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn with_threads() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
