@@ -38,6 +38,8 @@ litebucket replicate /rails/storage
 # A local file next to it needs file: and ?vfs=unix: ATTACH 'file:/data/import.db?vfs=unix' AS x, VACUUM INTO 'file:/data/copy.db?vfs=unix'.
 # With v0.8.1 and older, never leave them out: ATTACH '/data/import.db' opens your production database there, and a DELETE empties it.
 # More: https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md
+# If the bucket is away for more than about 2.5 seconds, it usually kills your app, also with a single server. Commits that said OK shortly before or
+# during that time are lost then. With LITEBUCKET_SYNC_MODE=strict, a COMMIT only says OK once it's in the bucket, so none is lost
 litebucket run -- ./your-app
 
 # Push, inspect, time-travel query, and pull/restore
