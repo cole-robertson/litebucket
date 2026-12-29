@@ -18,12 +18,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use litebucket_cas::S3Error;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -51,6 +51,14 @@ thread_local! {
     static FAIL_DURABLE_SYNC_FOR_TEST: Cell<bool> = const { Cell::new(false) };
     /// Is told when a command has made a copy, or has its revision, and the row that needs it doesn't exist yet. Tests stop the command there.
     static AT_PLACE_FOR_TEST: Cell<fn(&str)> = const { Cell::new(|_| ()) };
+}
+
+static SAY_WHEN_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// From now on, a merge, an `apply` or a revert says on stderr when it's live, before it writes its copy. For the command line: somebody may end that
+/// while it copies, and only the answer after it said that it had worked.
+pub fn say_when_live() {
+    SAY_WHEN_LIVE.store(true, Ordering::Relaxed);
 }
 
 #[doc(hidden)]
@@ -1434,7 +1442,7 @@ impl LocalBranchRepo {
             Err(branch_err) => self
                 .get_revision(target)
                 .map(|rev| PathBuf::from(rev.snapshot_path))
-                .map_err(|_| branch_err),
+                .map_err(|e| if matches!(e, VfsError::S3(S3Error::NotFound(_))) { branch_err } else { e }),
         }
     }
 
@@ -1998,6 +2006,7 @@ impl LocalBranchRepo {
         }
         restore_fk(&target_conn);
         drop(target_conn);
+        self.say_that_it_is_live(target_branch, names, copy_after);
 
         let mut new_rev = None;
         if copy_after {
@@ -2856,6 +2865,21 @@ impl LocalBranchRepo {
                 Ok(false) => return Ok(mark),
             }
         }
+    }
+
+    fn say_that_it_is_live(&self, target: &str, names: &[String], copies: bool) {
+        if !SAY_WHEN_LIVE.load(Ordering::Relaxed) {
+            return;
+        }
+        let db = in_quotes(&self.main_path.display().to_string());
+        let what_is_left = if copies { ". Only the copy of the database after it is still being written" } else { "" };
+        let how_to_ask = match names.iter().find(|name| !name.starts_with("pr:")) {
+            Some(id) => format!(". Ask at any time: litebucket changeset inspect {db} --id {id}"),
+            // An old `pr` has no changeset.
+            None if !names.is_empty() => format!(". Ask at any time: litebucket pr list {db}"),
+            None => String::new(),
+        };
+        crate::vfs::say_on_stderr(&format!("It's live in '{target}'{what_is_left}{how_to_ask}"), Instant::now() + Duration::from_secs(1));
     }
 
     /// The names of a change in the live database, and whether anybody has begun to make it live. It has its own, and one of each `pr` for it.
@@ -4403,6 +4427,7 @@ impl LocalBranchRepo {
             if prev_fk != 0 { "ON" } else { "OFF" }
         ));
         drop(target_conn);
+        self.say_that_it_is_live(target_branch, &[], true);
 
         let new_rev = self.checkpoint(
             target_branch,
@@ -5792,13 +5817,16 @@ fn check_new_snapshot(snap: &Path) -> Result<(), VfsError> {
     });
     let problem = match check {
         Ok(ok) if ok == "ok" => return Ok(()),
-        Ok(problem) => problem,
-        Err(e) => e.to_string(),
+        Ok(problem) => Ok(problem),
+        Err(e) if matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)) => Ok(e.to_string()),
+        Err(e) => Err(e),
     };
     let _ = fs::remove_file(snap);
-    Err(VfsError::S3(S3Error::Config(format!(
-        "the snapshot is damaged, so it was not stored ({problem}). If this happens again, the database itself is damaged: see `litebucket verify`"
-    ))))
+    Err(VfsError::S3(S3Error::Config(match problem {
+        Ok(problem) => format!("the snapshot is damaged, so it was not stored ({problem}). If this happens again, the database itself is damaged: see `litebucket verify`"),
+        // On a full disk, SQLite can't even open it.
+        Err(e) => format!("nobody could check the snapshot, so it was not stored ({e})"),
+    })))
 }
 
 /// Copy a revision. Not with `fs::copy` or `io::copy`: they clone where they can, see `clones_can_lack_pages`.
@@ -6053,6 +6081,32 @@ pub use crate::logical::{
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    /// On a full disk, SQLite can't open a copy, and the catalog can't be read. Neither says anything about the database or the revision.
+    #[test]
+    fn a_step_that_fails_is_no_damage_and_no_missing_revision() {
+        let dir = std::env::temp_dir().join(format!("no-damage-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let (gone, damaged) = (dir.join("gone"), dir.join("damaged"));
+        fs::write(&damaged, "not a database".repeat(100)).unwrap();
+        for (copy, is_damage) in [(gone, false), (damaged, true)] {
+            let error = check_new_snapshot(&copy).unwrap_err().to_string();
+            assert_eq!((error.contains("is damaged"), error.contains("nobody could check")), (is_damage, !is_damage), "{error}");
+        }
+
+        let db = dir.join("app.sqlite3");
+        Connection::open(&db).unwrap().execute_batch("CREATE TABLE t (x)").unwrap();
+        let (repo, first) = LocalBranchRepo::init(&db).unwrap();
+        let compare = || repo.diff("main", &first.initial_rev_id, true, false, 1).map(|_| ()).map_err(|e| e.to_string());
+        assert_eq!(compare(), Ok(()));
+        repo.open_catalog().unwrap().execute("UPDATE revisions SET bytes_copied = 'unreadable'", []).unwrap();
+        let error = compare().unwrap_err();
+        assert!(!error.contains("not found"), "{error}");
+        repo.open_catalog().unwrap().execute("DELETE FROM revisions", []).unwrap();
+        let error = compare().unwrap_err();
+        assert!(error.contains("not found"), "{error}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// An app that writes without a pause. A small database is copied in one step, and a larger one only when the app stops: until then it's never held up.
     #[test]

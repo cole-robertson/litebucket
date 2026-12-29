@@ -200,6 +200,9 @@ async fn with_threads() -> ExitCode {
         args.insert(0, "overlay".into());
     }
     let runs_an_app = args[0] == "run";
+    if matches!(args[0].as_str(), "merge" | "changeset" | "pr" | "revert") {
+        litebucket_vfs::say_when_live();
+    }
     let res = match args[0].as_str() {
         "overlay" | "worktree" | "speculate" | "repro" | "impact" => {
             tokio::task::spawn_blocking(move || workflows::dispatch(&args))
