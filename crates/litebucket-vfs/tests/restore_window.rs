@@ -465,7 +465,9 @@ fn what_a_start_reads(retain_txids: u64, whole_uploads: bool, commit: fn(u64) ->
     let (by, bucket) = (reads.clone(), s.clone());
     s.is_parallel.store(true, Relaxed);
     s.on_request(move |op, key| {
-        if op != common::Op::Read || !key.starts_with("app/ltx/") {
+        // After its upload, a start looks whether the backup can be restored. Nobody waits for that, and it can begin before we stop counting.
+        let is_in_the_background = std::thread::current().name() == Some("litebucket-wal-look");
+        if op != common::Op::Read || !key.starts_with("app/ltx/") || is_in_the_background {
             return Ok(());
         }
         let Some(name) = key.strip_prefix("app/ltx/").filter(|name| !name.is_empty()) else {
