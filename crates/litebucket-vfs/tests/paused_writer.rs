@@ -153,6 +153,8 @@ fn commits_after_waking_up_are_kept() {
 fn flush_after_waking_up_does_not_call_a_lost_commit_safe() {
     let (bucket, db) = woken_up(0);
     let number = db.current_txid() + 1;
+    // A second try would begin an upload itself, and the flush has to find out alone.
+    db.conn().busy_timeout(Duration::ZERO).unwrap();
     insert(&db, "new").expect_err("it takes the lease back, and has to catch up first");
     assert!(db.holds_write_lease());
     let flushed = db.flush();

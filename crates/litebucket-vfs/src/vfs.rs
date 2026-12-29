@@ -14348,8 +14348,12 @@ fn ensure_write_lease_unlocked(
             return Ok(());
         }
         if g.fenced && prev_lock >= ffi::SQLITE_LOCK_SHARED {
-            // Must drop SHARED so `main_lock(SHARED)` catches up cleanly before writing.
+            // Must drop SHARED so `main_lock(SHARED)` catches up cleanly before writing. It doesn't while commits wait here that have lost their
+            // place to somebody else's. An upload settles that, and without the uploader (`flush_interval_ms` 0), nobody else begins one.
             release_tentative_writer(&mut g);
+            if g.has_staged() {
+                enqueue_global_flush(inner, &g.bg_flush_queued, usize::MAX);
+            }
             return Err(ffi::SQLITE_BUSY);
         }
         // If this connection ALREADY held `RESERVED` and the lease expired while yielding,
