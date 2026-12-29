@@ -205,6 +205,8 @@ Both modes read and write the **exact same S3 LTX1 bucket format**, so you can r
 
 If `with_durable_commit` raises an error during an outage of the bucket, the row is still there and gets uploaded later. Don't simply write it again: look first whether it's there, or use a unique key. `LiteBucket::LostCommitError` means that another process took over and the commit is gone; look there too, because in rare cases it isn't. Look and write in one transaction that starts with `BEGIN IMMEDIATE`, and if it fails, start again with the look: very rarely, the lost commit only arrives after you have looked, and the row would then be there twice.
 
+**A query that fails inside a transaction with `SQLite3::AbortException: query aborted` leaves the transaction open.** It needed something from the bucket and got an error: `LiteBucket.last_error` says which. In Rails, that's an `ActiveRecord::StatementInvalid`. **Up to v0.8.3, it's `SQLite3::IOException: disk I/O error`, and you must not rescue it inside a `transaction` block and go on:** what was written before the query is gone by then, and what is written after it is saved by itself. Let the error leave the block, and run the whole block again. The same goes for a statement that writes, also in newer versions.
+
 **`SQLite3::IOException: disk I/O error` after a `COMMIT`** is about the bucket, not your disk: it didn't answer, or it said no. The transaction may have been saved all the same, so look here, too, before you write again. `LiteBucket.last_error` says more.
 
 In Rails, that is one `transaction` block that looks and writes. If it fails, run the whole block again:

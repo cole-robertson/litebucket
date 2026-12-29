@@ -102,6 +102,7 @@ jobs:
           --test envelope_killed
           --test exchanged_values
           --test failed_commit
+          --test failed_query
           --test open_write_transaction
           --test reads_in_a_silent_outage
           --test failed_reload
