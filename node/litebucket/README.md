@@ -43,6 +43,8 @@ db.exec('PRAGMA busy_timeout = 5000'); // wait while another process hands the l
 
 **A query that fails inside a transaction with `query aborted` leaves the transaction open.** It needed something from the bucket and got an error: `lastError()` says which. Ask again, or roll back. **Up to v0.8.3, it says `disk I/O error`, and you must not go on:** what you wrote before the query is gone by then, and what you write after it is saved by itself. Run `ROLLBACK`, ignore its error, and begin the transaction again. The same goes for a statement that writes, also in newer versions.
 
+**With FTS5: up to v0.8.3, a write that fails with `disk I/O error` can damage the full-text index,** and the connection's next write saves the damage. So close the connection after such an error, and then open a new one. The old one must not write any more, also not later from a pool. In newer versions, that's only needed with `PRAGMA locking_mode = EXCLUSIVE`. An index that is damaged has empty ranks, and later each `DELETE` and `UPDATE` in that table says `database disk image is malformed`. For a table `docs`, `INSERT INTO docs(docs, rank) VALUES ('integrity-check', 1)` finds it, and `INSERT INTO docs(docs) VALUES ('rebuild')` repairs it.
+
 ## `disk I/O error` after a `COMMIT`
 
 This is about the bucket, not your disk: it didn't answer, or it said no. SQLite has no text of its own for that. `lastError()` says more.

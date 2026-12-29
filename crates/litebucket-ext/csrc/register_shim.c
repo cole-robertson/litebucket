@@ -29,15 +29,15 @@ int litebucket_c_host_txn_state(sqlite3 *db, const char *name) {
     return host->libversion_number() >= 3034000 ? host->txn_state(db, name) : -2;
 }
 
-/* As `own_only_queries` in the VFS. Before 3.20, a statement can have no text for another reason. */
-int litebucket_c_host_only_queries(sqlite3 *db) {
-    int queries = 0;
-    if (host->get_autocommit(db)) return 0;
+/* As `own_at_work` in the VFS. Before 3.20, a statement can have no text for another reason. */
+int litebucket_c_host_at_work(sqlite3 *db) {
+    int queries = 0, others = host->get_autocommit(db), blob = 0;
     for (sqlite3_stmt *s = host->next_stmt(db, 0); s; s = host->next_stmt(db, s)) {
         if (!host->stmt_busy(s)) continue;
-        int is_blob = host->libversion_number() >= 3020000 && !host->sql(s);
-        if (!host->stmt_readonly(s) || (host->column_count(s) == 0 && !is_blob)) return 0;
-        queries = 1;
+        int is_blob = !host->sql(s);
+        if (host->stmt_readonly(s) && (host->column_count(s) || (is_blob && host->libversion_number() >= 3020000))) queries = 1;
+        else others = 1;
+        blob |= is_blob;
     }
-    return queries;
+    return queries && !others ? 1 : blob ? 2 : 0;
 }

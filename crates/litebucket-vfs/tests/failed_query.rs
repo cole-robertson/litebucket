@@ -287,10 +287,7 @@ fn a_statement_that_fails_after_writing_ends_the_transaction() {
                     // An app that doesn't look at errors.
                     let _ = c.execute_batch("COMMIT");
                     let is = if ends { before } else { before.replacen(" |", "1 |", 1) };
-                    // After a write that has failed, SQLite's full-text search finds its own index malformed, on this connection only.
-                    if !sql.contains("docs") {
-                        assert_eq!(all(c), is, "{what}");
-                    }
+                    assert_eq!(all(c), is, "{what}");
                     db.flush().unwrap();
                     assert_eq!(all(open(&bucket, MODES[0]).conn()), is, "{what}: in the bucket");
                 }
@@ -610,4 +607,136 @@ fn beside_an_open_query_a_statement_that_writes_ends_the_transaction() {
         }
         assert!(ended > 0, "{others}: nothing that writes has failed, so it shows nothing");
     }
+}
+
+const FULL_TEXT: &str = "
+    CREATE TABLE notes(id INTEGER PRIMARY KEY, text TEXT);
+    CREATE VIRTUAL TABLE found USING fts5(text, content='notes', content_rowid='id');
+    CREATE TRIGGER adds AFTER INSERT ON notes BEGIN INSERT INTO found(rowid, text) VALUES (new.id, new.text); END;
+    CREATE TRIGGER takes AFTER DELETE ON notes BEGIN INSERT INTO found(found, rowid, text) VALUES ('delete', old.id, old.text); END;
+    CREATE VIRTUAL TABLE bare USING fts5(text, content='');
+    INSERT INTO notes SELECT id, 'word and ' || hex(randomblob(1500)) FROM cold;
+    INSERT INTO bare SELECT text FROM notes;";
+
+/// Whether a full-text index is right. SQLite's own check doesn't look at the numbers for the ranks if the texts are nowhere, so they're compared here.
+fn index(c: &Connection, table: &str) -> Result<(), String> {
+    let numbers = |block: Vec<u8>| {
+        let (mut all, mut n) = (Vec::new(), 0u64);
+        for b in block {
+            n = n << 7 | u64::from(b & 127);
+            if b < 128 {
+                all.push(std::mem::take(&mut n));
+            }
+        }
+        all
+    };
+    let says = numbers(c.query_row(&format!("SELECT block FROM {table}_data WHERE id = 1"), [], |r| r.get(0)).unwrap());
+    let mut sizes = c.prepare(&format!("SELECT sz FROM {table}_docsize")).unwrap();
+    let words: Vec<u64> = sizes.query_map([], |r| Ok(numbers(r.get(0)?)[0])).unwrap().map(Result::unwrap).collect();
+    let there = [words.len() as u64, words.iter().sum()];
+    let check = c.execute_batch(&format!("INSERT INTO {table}({table}, rank) VALUES ('integrity-check', 1)"));
+    if check.is_ok() && says == there { Ok(()) } else { Err(format!("{check:?}, texts and words: it says {says:?}, there are {there:?}")) }
+}
+
+/// First, FTS5 reads how many texts and words there are. If this read failed, SQLite rolled everything back in the middle of it, and FTS5 went on with
+/// "none". The connection's next write saved that, and the index was damaged for everybody. Most apps fill such a table by triggers.
+#[test]
+fn a_write_that_fails_does_not_damage_a_full_text_index() {
+    let first = made();
+    open(&first, MODES[0]).conn().execute_batch(FULL_TEXT).unwrap();
+    let mut refused = 0;
+    for (table, sql) in [
+        ("docs", "INSERT INTO docs VALUES ('one more')"),
+        ("found", "INSERT INTO notes(text) VALUES ('one more')"),
+        ("found", "DELETE FROM notes WHERE id = (SELECT max(id) FROM notes)"),
+        ("bare", "INSERT INTO bare VALUES ('one more')"),
+    ] {
+        for begins in ["", "BEGIN", "BEGIN; INSERT INTO log VALUES (1, 'before'); SAVEPOINT s", "a query is open"] {
+            let mut failed = 0;
+            for at in 0.. {
+                let what = format!("{sql}, {begins:?}, read {at}");
+                let bucket = like(&first);
+                let db = open(&bucket, MODES[at as usize % 4]);
+                let c = db.conn();
+                let mut query = c.prepare("SELECT id FROM cold NOT INDEXED").unwrap();
+                let mut rows = query.query([]).unwrap();
+                let is_open = begins == "a query is open";
+                if is_open {
+                    rows.next().unwrap();
+                } else {
+                    c.execute_batch(begins).unwrap();
+                }
+                if no(c, &bucket, at, sql).is_none() {
+                    break;
+                }
+                failed += 1;
+                let _ = c.execute_batch("ROLLBACK");
+                if let Err(no) = c.execute_batch(sql) {
+                    // As long as the query is open, SQLite can't set its full-text search up anew.
+                    assert_eq!((is_open, no.sqlite_error_code()), (true, Some(ErrorCode::DatabaseBusy)), "{what}: {no}");
+                    refused += 1;
+                }
+                drop(rows);
+                for _ in 0..2 {
+                    c.execute_batch(sql).unwrap_or_else(|no| panic!("{what}: the next one: {no}"));
+                }
+                index(c, table).unwrap_or_else(|no| panic!("{what}: {no}"));
+                db.flush().unwrap();
+                index(open(&bucket, MODES[0]).conn(), table).unwrap_or_else(|no| panic!("{what}, in the bucket: {no}"));
+            }
+            assert!(failed > 0, "{sql}, {begins:?}: no read has failed, so it shows nothing");
+        }
+    }
+    assert!(refused > 0, "no write had to wait for the open query, so it shows nothing about that");
+    // Only a write of FTS5 leaves something behind. After anything else that has failed, nobody has to wait for the query.
+    for (i, sql) in ["UPDATE cold SET n = n + 1", "SELECT count(text) FROM docs WHERE docs MATCH 'word3' ORDER BY rank"].into_iter().cycle().take(8).enumerate() {
+        let bucket = like(&first);
+        let db = open(&bucket, MODES[i / 2]);
+        let mut query = db.conn().prepare("SELECT id FROM cold NOT INDEXED").unwrap();
+        let mut rows = query.query([]).unwrap();
+        rows.next().unwrap();
+        for at in 0..4 {
+            no(db.conn(), &bucket, at, sql).unwrap();
+            db.conn().execute_batch("INSERT INTO log(who) VALUES ('after')").unwrap_or_else(|no| panic!("{sql}, read {at}: {no}"));
+        }
+    }
+}
+
+/// Here nothing is wrong with the bucket. To make room for that page, SQLite has to write another one first, and the local disk is full.
+#[test]
+fn a_full_disk_does_not_damage_a_full_text_index() {
+    if std::env::var_os("THE_DISK_IS_FULL").is_none() {
+        // The limit is for the whole process.
+        let mut this = std::process::Command::new(std::env::current_exe().unwrap());
+        let said = this.args(["--exact", "a_full_disk_does_not_damage_a_full_text_index", "--nocapture"]).env("THE_DISK_IS_FULL", "1").output().unwrap();
+        assert!(said.status.success(), "{}{}", String::from_utf8_lossy(&said.stdout), String::from_utf8_lossy(&said.stderr));
+        return;
+    }
+    let files_up_to = |bytes| unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit);
+        limit.rlim_cur = limit.rlim_max.min(bytes);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+    };
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+    let first = made();
+    let mut failed = 0;
+    for size in 5..20 {
+        let bucket = like(&first);
+        let mut o = S3VfsOptions::new("db");
+        (o.sync_mode, o.cache_pages, o.readahead_pages, o.dirty_spill_pages) = (SyncMode::Strict, 4, 1, 16);
+        let db = S3SqliteDb::open_with_store(bucket.clone(), o).unwrap();
+        let c = db.conn();
+        c.execute_batch(&format!("PRAGMA cache_size = {size}; BEGIN; UPDATE cold SET x = zeroblob(3100) WHERE id < 20")).unwrap();
+        files_up_to(1);
+        let said = c.execute_batch("INSERT INTO docs VALUES ('one more')");
+        files_up_to(libc::RLIM_INFINITY);
+        if said.is_ok() {
+            continue;
+        }
+        failed += 1;
+        c.execute_batch("INSERT INTO docs VALUES ('one more')").unwrap();
+        index(open(&bucket, MODES[0]).conn(), "docs").unwrap_or_else(|no| panic!("cache {size}: {no}"));
+    }
+    assert!(failed > 0, "no write has failed, so it shows nothing");
 }

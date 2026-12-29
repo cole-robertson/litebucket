@@ -10837,8 +10837,8 @@ pub struct HostSqlite {
     pub db_filename: unsafe extern "C" fn(*mut ffi::sqlite3, *const c_char) -> *const c_char,
     /// `sqlite3_txn_state`, or -2 before SQLite 3.34, which doesn't have it.
     pub txn_state: unsafe extern "C" fn(*mut ffi::sqlite3, *const c_char) -> c_int,
-    /// Whether nothing but queries runs right now, in a transaction that the app has begun.
-    pub only_queries: unsafe extern "C" fn(*mut ffi::sqlite3) -> c_int,
+    /// What runs right now: [`ONLY_QUERIES`], [`FULL_TEXT`], or 0 for anything else.
+    pub at_work: unsafe extern "C" fn(*mut ffi::sqlite3) -> c_int,
 }
 
 /// The SQLite that loaded this library as an extension: the VFS it was given, and its functions. No lock: a child that is forked
@@ -10862,28 +10862,33 @@ unsafe extern "C" fn own_txn_state(db: *mut ffi::sqlite3, name: *const c_char) -
     unsafe { ffi::sqlite3_txn_state(db, name) }
 }
 
-/// If it isn't certain, it's no. SQLite says that `ROLLBACK TO` only reads, too, but if one stops half-way, the transaction has to end. It gives no
-/// columns, and a query always does. So does a blob that is open for reading, which full-text search uses, but that one has no text.
-unsafe extern "C" fn own_only_queries(db: *mut ffi::sqlite3) -> c_int {
+/// Queries and nothing else, in a transaction that the app has begun.
+pub const ONLY_QUERIES: c_int = 1;
+/// Something else, and a blob is open: FTS5 reads for itself.
+pub const FULL_TEXT: c_int = 2;
+
+/// If it isn't certain, it's not [`ONLY_QUERIES`]. SQLite says that `ROLLBACK TO` only reads, too, but if one stops half-way, the transaction has to end.
+/// It gives no columns, and a query always does. So does a blob that is open for reading, which full-text search uses, but that one has no text.
+/// A statement counts from its first step until it's done or reset, also while it only holds a row: SQLite doesn't say which one asks right now. For
+/// [`FULL_TEXT`], that's what we need: the statement behind a blob holds a row the whole time, and the blob reads without it.
+unsafe extern "C" fn own_at_work(db: *mut ffi::sqlite3) -> c_int {
     unsafe {
-        let mut queries = false;
+        let (mut queries, mut others, mut blob) = (false, ffi::sqlite3_get_autocommit(db) != 0, false);
         let mut statement = ffi::sqlite3_next_stmt(db, ptr::null_mut());
         while !statement.is_null() {
             if ffi::sqlite3_stmt_busy(statement) != 0 {
                 let is_blob = ffi::sqlite3_sql(statement).is_null();
-                if ffi::sqlite3_stmt_readonly(statement) == 0 || ffi::sqlite3_column_count(statement) == 0 && !is_blob {
-                    return 0;
-                }
-                queries = true;
+                let is_query = ffi::sqlite3_stmt_readonly(statement) != 0 && (ffi::sqlite3_column_count(statement) != 0 || is_blob);
+                (queries, others, blob) = (queries || is_query, others || !is_query, blob || is_blob);
             }
             statement = ffi::sqlite3_next_stmt(db, statement);
         }
-        c_int::from(queries && ffi::sqlite3_get_autocommit(db) == 0)
+        if queries && !others { ONLY_QUERIES } else if blob { FULL_TEXT } else { 0 }
     }
 }
 
 fn sqlite_for(vfs: *mut ffi::sqlite3_vfs) -> HostSqlite {
-    let own = HostSqlite { text: own_sqlite_text, db_filename: own_db_filename, txn_state: own_txn_state, only_queries: own_only_queries };
+    let own = HostSqlite { text: own_sqlite_text, db_filename: own_db_filename, txn_state: own_txn_state, at_work: own_at_work };
     // Somebody can register a copy of our VFS under another name. Only what is registered in our own SQLite belongs to it.
     let is_own = || [c"litebucket", c"litebucket-router"].iter().any(|name| unsafe { ffi::sqlite3_vfs_find(name.as_ptr()) } == vfs);
     let host = unsafe { HOST.load(Ordering::Acquire).as_ref() };
@@ -17074,6 +17079,9 @@ struct S3MainFile {
     schema_given: u32,
     /// The list of tables in it, see [`tables_on_page_1`]. `None`: SQLite has no page 1 yet.
     tables: Option<Option<u64>>,
+    /// A page was missing while FTS5 read how many texts and words there are. SQLite rolls everything back at once then, and FTS5 goes on with "none":
+    /// the next write would save that, and the full-text index is damaged. With another list of tables, SQLite sets it up anew, and it reads it again.
+    forgets_its_tables: bool,
     /// `PRAGMA locking_mode = EXCLUSIVE`
     exclusive: bool,
     sqlite: HostSqlite,
@@ -17143,12 +17151,13 @@ impl S3MainFile {
     /// The error for a page that we can't give to SQLite. After an I/O error, it ends the transaction by itself. If the app catches the error and goes on,
     /// each of its next writes is a transaction of its own, and what it wrote before is gone: half of it would be saved. A query can fail without that. A
     /// statement that writes can't: after any other error, SQLite would keep what it has done so far. As above, only while SQLite is at work.
-    unsafe fn no_such_page(&self) -> c_int {
+    unsafe fn no_such_page(&mut self) -> c_int {
         let connection = unsafe { self.connection() } as *mut ffi::sqlite3;
-        let only_queries = !connection.is_null() && unsafe { (self.sqlite.only_queries)(connection) } != 0;
+        let at_work = if connection.is_null() { 0 } else { unsafe { (self.sqlite.at_work)(connection) } };
+        self.forgets_its_tables |= at_work == FULL_TEXT && self.lock_level >= ffi::SQLITE_LOCK_RESERVED;
         // "Query aborted". Not one of the kind "locked" or "busy", although a transaction survives those as well: SQLite's backup takes them for "try again",
         // goes on with the next page, and leaves this one out. A query that is still open beside the backup looks to us as if it asked for the page.
-        if only_queries { ffi::SQLITE_ABORT } else { ffi::SQLITE_IOERR_READ }
+        if at_work == ONLY_QUERIES { ffi::SQLITE_ABORT } else { ffi::SQLITE_IOERR_READ }
     }
 
     /// Others have overtaken this transaction, here or in another one of its databases. As above, only while SQLite is at work.
@@ -17705,7 +17714,7 @@ unsafe extern "C" fn main_write(
     if i_amt < 0 || i_ofst < 0 || file.is_null() || buf.is_null() {
         return ffi::SQLITE_IOERR_WRITE;
     }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let f = unsafe { &mut *(file as *mut S3MainFile) };
         if f.state.is_null() {
             return ffi::SQLITE_IOERR_WRITE;
@@ -17801,7 +17810,11 @@ unsafe extern "C" fn main_write(
         }
         ffi::SQLITE_OK
     }))
-    .unwrap_or(ffi::SQLITE_IOERR_WRITE)
+    .unwrap_or(ffi::SQLITE_IOERR_WRITE);
+    if result == ffi::SQLITE_IOERR_WRITE {
+        let _ = unsafe { (*(file as *mut S3MainFile)).no_such_page() }; // to read a page, SQLite can have to write another one first
+    }
+    result
 }
 
 unsafe extern "C" fn main_truncate(
@@ -18030,6 +18043,10 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
         }
 
         if e_lock >= ffi::SQLITE_LOCK_RESERVED {
+            if prev == ffi::SQLITE_LOCK_SHARED && f.forgets_its_tables {
+                set_last_vfs_error("a write to a full-text table has failed, and a query from before is still open on this connection: end it first");
+                return ffi::SQLITE_BUSY;
+            }
             if prev == ffi::SQLITE_LOCK_NONE {
                 let mut g = state.inner.lock();
                 let _ = g.apply_pending_refresh_if_idle();
@@ -18201,6 +18218,10 @@ unsafe extern "C" fn main_unlock(file: *mut ffi::sqlite3_file, e_lock: c_int) ->
         f.lock_level = e_lock;
         if e_lock == ffi::SQLITE_LOCK_NONE {
             f.recorded_data_read = false;
+            if std::mem::take(&mut f.forgets_its_tables) {
+                // Its next transaction finds that page 1 has changed, and another list of tables in it.
+                (f.tables, f.last_seen_reset_gen) = (f.tables.map(|_| Some(u64::MAX)), f.last_seen_reset_gen.wrapping_sub(1));
+            }
         }
         if e_lock <= ffi::SQLITE_LOCK_SHARED {
             f.committed_since_unlock = false;
@@ -20284,6 +20305,7 @@ unsafe extern "C" fn vfs_open(
                 f.schema_shift = 0;
                 f.schema_given = 0;
                 f.tables = None;
+                f.forgets_its_tables = false;
                 f.exclusive = false;
                 f.sqlite = sqlite_for(vfs);
                 f.unclear = ptr::null_mut();
@@ -20361,6 +20383,7 @@ unsafe extern "C" fn vfs_open(
                     f.schema_shift = 0;
                     f.schema_given = 0;
                     f.tables = None;
+                    f.forgets_its_tables = false;
                     f.exclusive = false;
                     f.sqlite = sqlite_for(vfs);
                     f.unclear = unclear.map_or(ptr::null_mut(), |name| Box::into_raw(Box::new(name)));
