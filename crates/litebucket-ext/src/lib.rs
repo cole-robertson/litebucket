@@ -1059,7 +1059,7 @@ unsafe fn replicate_start_here(
                 let (at, fenced) = (&told.0, &snap.fenced_prefixes);
                 if !fenced.is_empty() && (told.1 != *fenced || at.elapsed().as_secs() >= 60) {
                     say_soon(&format!(
-                        "NOTHING IS BACKED UP ANY MORE for {}: another replicator has written to this backup. Once no other one is running, restart this app",
+                        "NOTHING IS BACKED UP ANY MORE for {}: another replicator has written to this backup. First make sure that no other one is running, and only then restart this app",
                         fenced.join(", ")
                     ));
                     told = (std::time::Instant::now(), fenced.clone());
