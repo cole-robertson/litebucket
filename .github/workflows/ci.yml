@@ -111,6 +111,7 @@ jobs:
           --test open_race
           --test other_page_sizes
           --test overtaken_compaction
+          --test own_key_while_an_app_runs
           --test own_leftover
           --test own_upload_found
           --test own_upload_orders
