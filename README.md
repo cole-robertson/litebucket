@@ -444,7 +444,7 @@ litebucket replicate --lock-file storage/litebucket.lock \
 > mv yesterday.sqlite3 production.sqlite3
 > ```
 >
-> Otherwise SQLite can play the old `-wal` into the new file. Then the database is damaged, or has rows of both, and `integrity_check` doesn't always find that. It isn't enough to stop only the app: while `replicate` reads the database, the old `-wal` stays there.
+> Otherwise SQLite can play the old `-wal` into the new file. Then the database is damaged, or has rows of both, and `integrity_check` doesn't always find that. It isn't enough to stop only the app: while `replicate` reads the database, the old `-wal` stays there. Up to v0.8.3, `replicate` itself can write it into the new file, and then the backup is damaged as well.
 >
 > **To copy a database, stop everything and take its `-wal` along, or let SQLite make the copy (`VACUUM INTO`).** Never copy the `.sqlite3` file alone: the newest rows can be only in the `-wal`, also after everything has stopped.
 
