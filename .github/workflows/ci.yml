@@ -165,6 +165,7 @@ jobs:
           --test two_databases
           --test verify_deep
           --test whole_check_memory
+          --test wait_outside
           --test writer_without_lease
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
@@ -389,6 +390,20 @@ jobs:
             ruby -Ilib "$test"
           done
           gem build litebucket.gemspec -o /tmp/litebucket-ci.gem
+      # `waits_outside.rb` hooks into private methods of Rails.
+      - name: Rails 8.0 and 8.1
+        working-directory: ruby/litebucket
+        env:
+          LITEBUCKET_EXT_PATH: ${{ github.workspace }}/target/release/liblitebucket.so
+        run: |
+          scripts/test-with-rails.sh '"~> 8.0.0"'
+          scripts/test-with-rails.sh '"~> 8.1.0"'
+      - name: The next Rails (may fail, and tells us what is coming)
+        continue-on-error: true
+        working-directory: ruby/litebucket
+        env:
+          LITEBUCKET_EXT_PATH: ${{ github.workspace }}/target/release/liblitebucket.so
+        run: scripts/test-with-rails.sh 'github: "rails/rails", branch: "main"'
       - name: Start RustFS S3 container
         run: |
           docker run -d --name ci-rustfs -p 127.0.0.1:8989:9000 \

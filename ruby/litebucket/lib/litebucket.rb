@@ -6,6 +6,7 @@ require_relative "litebucket/native_abi"
 require_relative "litebucket/write_forwarding_middleware"
 require_relative "litebucket/metrics_endpoint"
 require_relative "litebucket/durable_commits"
+require_relative "litebucket/waits_outside"
 require_relative "litebucket/local_repo"
 require_relative "litebucket/overlay"
 
@@ -1178,13 +1179,45 @@ module LiteBucket
 
     # Force an immediate S3/R2 durability barrier (`PRAGMA litebucket_flush`) on the given connection.
     # Raises LostCommitError if a commit that the connection made since its last flush is gone.
+    #
+    # If it raises because the bucket doesn't answer, the commit is still there and gets uploaded later. (A `COMMIT` that raises is taken back.)
     def flush!(connection = default_connection)
+      upload_own_commits(connection)
       exec_pragma(connection, "PRAGMA litebucket_flush;")
     end
 
+    # See {WaitsOutside}. Only if other threads can go on during the wait: `fiddle` can't do that.
+    def waits_outside?
+      return false unless @loaded && NativeABI::BACKEND == :ffi
+
+      [fiddle_statement_begins_fn, fiddle_statement_ends_fn, fiddle_wait_for_commits_fn].all?
+    end
+
+    def statement_begins = fiddle_statement_begins_fn.call
+
+    def statement_ends(in_vain) = fiddle_statement_ends_fn.call(in_vain ? 1 : 0) == 1
+
+    # The PRAGMA after it runs inside SQLite, where it would keep Ruby's lock during the upload. Now it has nothing left to do, and says what has
+    # become of the commits, as always.
+    def upload_own_commits(connection)
+      return unless waits_outside? && fiddle_upload_own_commits_fn && connection.respond_to?(:pool)
+      return unless (name = connection.pool.db_config.database.to_s[/\Afile:([^?]+)\?(?=.*vfs=litebucket)/, 1])
+      return if fiddle_upload_own_commits_fn.call(URI.decode_uri_component(name)).zero?
+
+      begin
+        raise SQLite3::IOException, "disk I/O error"
+      rescue SQLite3::IOException => e
+        raise ActiveRecord::StatementInvalid, "#{e.class}: #{e.message}"
+      end
+    end
+    private :upload_own_commits
+
+    # SQLite's code: 0, or 5 if another process was faster, or 10 if nobody can tell. With a minus if only rows are gone that the thread has read.
+    def wait_for_commits = fiddle_wait_for_commits_fn.call
+
     # Flush staged writes for `prefix` (or all open DBs when `nil`) WITHOUT releasing the
     # active write lease. When `connection:` is supplied, executes `PRAGMA litebucket_flush;`
-    # through `sqlite3` (which releases Ruby's GVL during S3 I/O!).
+    # through `sqlite3`, which keeps Ruby's lock during the upload: every other thread waits, too.
     def flush_staged!(prefix = nil, connection: nil)
       prefix = check_name!(prefix) unless prefix.nil? || prefix.to_s.empty? # empty has always meant that none is given
       return nil unless @loaded
@@ -1207,7 +1240,7 @@ module LiteBucket
 
     # Synchronously catch up open read-replica DB(s) matching `prefix` (or all open DBs when `nil`)
     # from S3/R2 so immediately-following reads see remote commits (read-your-writes after
-    # horizontal write forwarding!). Pass `connection:` to execute via GVL-releasing SQLite PRAGMA.
+    # horizontal write forwarding!). Pass `connection:` to ask on that connection. `sqlite3` keeps Ruby's lock meanwhile.
     # Returns `nil` when it has not caught up. With `connection:` that includes an open transaction, and
     # batched commits that wait for their upload: `flush!` first.
     def catch_up_prefix!(prefix = nil, connection: nil)
@@ -1546,6 +1579,22 @@ module LiteBucket
 
     def fiddle_flush_staged_fn
       bind_native(:@fiddle_flush_staged_fn, "litebucket_flush_staged", %i[string], :int64, blocking: true)
+    end
+
+    def fiddle_statement_begins_fn
+      bind_native(:@fiddle_statement_begins_fn, "litebucket_statement_begins", [], :void)
+    end
+
+    def fiddle_statement_ends_fn
+      bind_native(:@fiddle_statement_ends_fn, "litebucket_statement_ends", %i[int], :int)
+    end
+
+    def fiddle_wait_for_commits_fn
+      bind_native(:@fiddle_wait_for_commits_fn, "litebucket_wait_for_commits", [], :int, blocking: true)
+    end
+
+    def fiddle_upload_own_commits_fn
+      bind_native(:@fiddle_upload_own_commits_fn, "litebucket_upload_own_commits", %i[string], :int, blocking: true)
     end
 
     def fiddle_catch_up_prefix_fn

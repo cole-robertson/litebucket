@@ -295,6 +295,48 @@ pub unsafe extern "C" fn litebucket_flush_staged(prefix: *const c_char) -> i64 {
     })
 }
 
+/// The calling thread begins a statement and promises to call `litebucket_wait_for_commits` after it, if `litebucket_statement_ends` returns 1.
+/// Then a `COMMIT` that has to wait for its upload doesn't do that inside SQLite.
+#[unsafe(no_mangle)]
+pub extern "C" fn litebucket_statement_begins() {
+    ffi_catch((), litebucket_vfs::statement_begins);
+}
+
+/// Returns 1 if the calling thread has to wait: for its own commit, or for one whose rows it could read. `in_vain` is 1 if the statement has failed
+/// and no transaction is open.
+#[unsafe(no_mangle)]
+pub extern "C" fn litebucket_statement_ends(in_vain: i32) -> i32 {
+    ffi_catch(1, || i32::from(litebucket_vfs::statement_ends(in_vain != 0)))
+}
+
+/// Waits until those commits are in the bucket. Returns SQLite's code: 0, 5 (`SQLITE_BUSY`) if another process was faster, or 10
+/// (`SQLITE_IOERR`) if the upload got no clear answer. With a minus, no commit of the calling thread is gone, only rows that it has read.
+#[unsafe(no_mangle)]
+pub extern "C" fn litebucket_wait_for_commits() -> i32 {
+    ffi_catch(10, || match litebucket_vfs::wait_for_commits() {
+        Ok(()) => 0,
+        Err((e, own)) => (if matches!(e, litebucket_vfs::VfsError::Fenced) { 5 } else { 10 }) * if own { 1 } else { -1 },
+    })
+}
+
+/// Uploads what the calling thread has committed to the database at `prefix`, before `PRAGMA litebucket_flush` on the same thread: that one runs
+/// inside SQLite, and has nothing to wait for then. Returns 0, or 10 (`SQLITE_IOERR`) if the upload failed. The commits stay, and go up later.
+///
+/// # Safety
+/// `prefix` must point to a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_upload_own_commits(prefix: *const c_char) -> i32 {
+    ffi_catch(10, || {
+        if prefix.is_null() {
+            return 0;
+        }
+        match unsafe { CStr::from_ptr(prefix) }.to_str().map(litebucket_vfs::upload_own_commits) {
+            Ok(Err(_)) => 10,
+            _ => 0,
+        }
+    })
+}
+
 /// C-ABI export synchronously catching up open read-replica DB(s) matching `prefix` (or all open
 /// DBs when `prefix` is NULL) from S3/R2 so immediately-following reads observe freshly committed
 /// writes (read-your-writes after horizontal write forwarding). Returns the highest `txid`
