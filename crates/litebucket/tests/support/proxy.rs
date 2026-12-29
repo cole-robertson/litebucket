@@ -1,4 +1,4 @@
-//! `litebucket-proxy` with an app, and with a stand-in for Litestream: a script that copies the database when it's asked to sync.
+//! `litebucket-proxy` with an app, and with a stand-in for Litestream: a script that copies the database when it's asked to sync, or fails with `$SYNC_FAILS`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -12,14 +12,14 @@ use litebucket_vfs::rusqlite::Connection;
 use crate::small_s3::{self, Objects};
 
 #[path = "ports.rs"]
-mod ports;
+pub mod ports;
 
 const LITESTREAM: &str = r#"#!/bin/sh
 for last; do :; done
 copy=$(dirname "$0")/copy
 case $1 in
   replicate) touch "$(sed -n 's/^  path: "\(.*\)"$/\1/p' "$3")"; trap 'touch "$copy-ended"; exit 0' TERM; while :; do sleep 0.05; done;;
-  sync) cp "$last" "$copy"; if [ -s "$last-wal" ]; then cp "$last-wal" "$copy-wal"; fi; echo '{"txid":"7"}';;
+  sync) [ -z "$SYNC_FAILS" ] || { echo "no bucket" >&2; exit 1; }; cp "$last" "$copy"; if [ -s "$last-wal" ]; then cp "$last-wal" "$copy-wal"; fi; echo '{"txid":"7"}';;
 esac
 "#;
 
