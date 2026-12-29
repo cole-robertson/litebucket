@@ -44,6 +44,8 @@ litebucket repro --from prod/main --at 2026-12-23T12:59:59Z \
   litebucket sql --rw 'UPDATE items SET qty=0 WHERE id=1'
 ```
 
+**If the app runs v0.7.x or older, update it before you use `worktree push` or `overlay push`.** Its cleanup doesn't know about these previews. It deletes files that a preview needs as soon as the app's own database doesn't need them any more, and then nobody can read the preview. A `branch` isn't affected.
+
 Worktree state lives in the per-worktree Git directory, keyed by branch or detached HEAD. Detach preserves the old file. Evaluate only output from a trusted checkout. Unset the worktree environment before using live maintenance commands, even with an explicit prefix. Repro records the SHA as provenance and never changes your checkout. Choose `--txid` or `--at` for a remote pin. Repro writes the retained overlay path, Git metadata and logical diff to standard output as JSON. Relative times such as `--at=-5m` resolve once. Local time travel uses the last retained main checkpoint at or before that time. A bare local database has no historical timeline until you use `litebucket init` and `litebucket checkpoint`.
 
 ## Run an application and review its changes
