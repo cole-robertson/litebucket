@@ -19,7 +19,7 @@
 //! - **Strict split-brain fencing**: maps S3 `412 Precondition Failed` directly to
 //!   [`VfsError::Fenced`] so a duplicate writer halts cleanly instead of retrying blindly.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -53,6 +53,9 @@ use crate::vfs::{
     is_truthy_flag, parse_txid_from_key_pub, push_sqlite_file_with_store_opts, restore_sqlite_file, say_on_stderr,
     say_that_it_is_in_clear_text,
 };
+
+/// How much of an older commit a start fetches at first.
+const BEGINNING: u64 = 256 * 1024;
 
 const WAL_MAGIC_LE: u32 = 0x377f_0682;
 const WAL_MAGIC_BE: u32 = 0x377f_0683;
@@ -3086,12 +3089,54 @@ impl WalReplicator {
     /// the pages that were uploaded last are others. But if the last two uploads were whole ones, and as different, that is usual here.
     fn has_the_last_pages_of_the_backup(&self, now: &[(u32, Vec<u8>)]) -> Result<bool, VfsError> {
         let commits = format!("{}ltx/", prefix_slash(&self.prefix));
-        let before = format!("{commits}{:016x}.ltx", self.current_txid.saturating_sub(16));
-        let commits = list_own_files_after(self.store.as_ref(), &commits, Some(&before))?;
-        let mut commits = commits.iter().rev().map(|commit| {
-            let (header, pages) = decode_ltx_pages_with_key(&self.store.get_object(&commit.key)?.body, self.encryption_key.as_ref())?;
-            Ok::<_, VfsError>((pages.len() == header.commit_pages as usize, pages))
-        });
+        let key = |txid| format!("{commits}{txid:016x}.ltx");
+        let first = self.current_txid.saturating_sub(16);
+        match self.has_the_last_pages_of(((first + 1)..=self.current_txid).map(key).collect(), now) {
+            // Some have been merged, and have other names since. Without the right to list everything, Amazon S3 says 403 for a missing one.
+            Err(VfsError::S3(S3Error::NotFound(_) | S3Error::Status { status: 403, .. })) => {
+                let commits = list_own_files_after(self.store.as_ref(), &commits, Some(&key(first)))?;
+                self.has_the_last_pages_of(commits.into_iter().map(|commit| commit.key).collect(), now)
+            }
+            known => known,
+        }
+    }
+
+    /// The beginning of each of these commits, side by side. Most commits are small, so that is all of it.
+    fn beginnings(&self, commits: &[String]) -> Vec<Result<bytes::Bytes, S3Error>> {
+        let store = &self.store;
+        let read = |commit: &String| store.get_range(commit, 0, BEGINNING - 1);
+        if commits.len() < 2 || !self.store.supports_parallel_io() {
+            return commits.iter().map(read).collect();
+        }
+        std::thread::scope(|scope| {
+            let reads: Vec<_> = commits.iter().map(|commit| scope.spawn(move || read(commit))).collect();
+            reads.into_iter().map(|read| read.join().unwrap_or_else(|_| Err(S3Error::Config("a download has crashed".into())))).collect()
+        })
+    }
+
+    /// Mostly the last commit is enough. If not, it takes a few round trips for all the others together: with many databases, each counts.
+    ///
+    /// One that can't be read only matters if the comparison gets there. And of a large one, up to 16 MB, only the beginning is fetched until then.
+    fn has_the_last_pages_of(&self, mut commits: Vec<String>, now: &[(u32, Vec<u8>)]) -> Result<bool, VfsError> {
+        // The last one is needed in any case, so all of it.
+        let last = commits.pop().map(|last| (self.store.get_object(&last).map(|commit| commit.body), last));
+        let (mut fetched, mut at_once) = (VecDeque::from_iter(last), 2);
+        /// Whether it has the whole database, and its pages.
+        type Commit = (bool, Vec<(u32, Vec<u8>)>);
+        let mut next = || -> Result<Option<Commit>, VfsError> {
+            if fetched.is_empty() {
+                let batch: Vec<_> = commits.drain(commits.len().saturating_sub(at_once)..).rev().collect();
+                fetched.extend(self.beginnings(&batch).into_iter().zip(batch));
+                at_once = 4;
+            }
+            let Some((beginning, commit)) = fetched.pop_front() else { return Ok(None) };
+            let mut body = beginning?;
+            if body.len() as u64 == BEGINNING {
+                body = self.store.get_object(&commit)?.body;
+            }
+            let (header, pages) = decode_ltx_pages_with_key(&body, self.encryption_key.as_ref())?;
+            Ok(Some((pages.len() == header.commit_pages as usize, pages)))
+        };
         let mostly_the_same = |old: &[(u32, Vec<u8>)], new: &[(u32, Vec<u8>)]| {
             // Empty tables look the same in every database, so equal pages count once.
             let mut contents = HashSet::new();
@@ -3102,7 +3147,7 @@ impl WalReplicator {
         let (mut last, mut numbers, mut is_whole) = (Vec::new(), HashSet::new(), false);
         while last.len() < 16
             && !is_whole
-            && let Some(commit) = commits.next().transpose()?
+            && let Some(commit) = next()?
         {
             is_whole = commit.0;
             last.extend(commit.1.into_iter().filter(|(pgno, _)| numbers.insert(*pgno)));
@@ -3111,7 +3156,7 @@ impl WalReplicator {
         if mostly_the_same(&last, now) {
             return Ok(true);
         }
-        let earlier = if is_whole { commits.next().transpose()? } else { None };
+        let earlier = if is_whole { next()? } else { None };
         Ok(earlier.is_some_and(|(is_whole, pages)| is_whole && !mostly_the_same(&pages, &last)))
     }
 
