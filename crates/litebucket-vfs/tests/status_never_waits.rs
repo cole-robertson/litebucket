@@ -223,9 +223,10 @@ fn looking_for_a_database_waits_for_no_other_one() {
     assert_eq!(meanwhile, before);
 }
 
-/// A batched one that nobody uploads in the background.
+/// A batched one that nobody uploads in the background. It has the write lease: without it, no shutdown tries twice.
 fn open_batched(bucket: &Arc<Bucket>, prefix: &str) -> S3SqliteDb {
     let mut o = S3VfsOptions::new(prefix);
+    o.write_lease = true;
     (o.disk_cache_bytes, o.sync_mode, o.flush_interval_ms) = (0, SyncMode::Batched, 0);
     S3SqliteDb::open_with_store(bucket.clone(), o).unwrap()
 }

@@ -44,8 +44,14 @@ const REFUSED: u8 = 11;
 const FORBIDDEN: u8 = 12;
 /// The next commit gets a no, and after that everything works.
 const ONE_NO: u8 = 13;
+/// The same as `UPLOADS_FAIL`, but each no takes two seconds.
+const UPLOADS_FAIL_SLOWLY: u8 = 14;
+/// The same as `UPLOADS_FAIL`, but the no is a page that is larger than a pipe.
+const A_LONG_NO: u8 = 15;
 /// Whatever is written lands, and gets no answer. Nobody can look for it either.
-const LANDS_UNSEEN: u8 = 14;
+const LANDS_UNSEEN: u8 = 16;
+/// The next commit gets in. The one after that waits on its way.
+const ONE_GETS_IN: u8 = 17;
 
 struct Folder {
     path: PathBuf,
@@ -120,7 +126,14 @@ impl Folder {
         while self.state.load(SeqCst) == UPLOADS_WAIT && key.contains("/ltx/") {
             std::thread::sleep(Duration::from_millis(2));
         }
+        if self.state.load(SeqCst) == UPLOADS_FAIL_SLOWLY && key.contains("/ltx/") {
+            std::thread::sleep(Duration::from_secs(2));
+            return Err(no_answer(key));
+        }
         let state = self.state.load(SeqCst);
+        if state == A_LONG_NO && key.contains("/ltx/") {
+            return Err(S3Error::Status { status: 503, key: key.into(), body: "<p>a page from a proxy</p>\n".repeat(10_000) });
+        }
         let no_lists = state == NO_OLD_LISTS || state == NO_OLD_LISTS_LATER;
         if state == DOWN || state == UPLOADS_FAIL && key.contains("/ltx/") || no_lists && key.contains("/base-") {
             let page = if no_lists { "<p>a page from a proxy</p>\n".repeat(400) } else { "no answer".into() };
@@ -130,6 +143,11 @@ impl Folder {
             return Err(S3Error::PreconditionFailed(key.into()));
         }
         std::fs::write(self.file(key), body).unwrap();
+        if state == ONE_GETS_IN && key.contains("/ltx/") {
+            self.uploading.store(false, SeqCst);
+            self.state.store(UPLOADS_WAIT, SeqCst);
+            return Ok(etag(body));
+        }
         if state == ONE_NO && key.contains("/ltx/") {
             self.state.store(WORKS, SeqCst);
             return Err(no_answer(key));
@@ -245,18 +263,39 @@ fn child() {
         "a commit gets no answer" => a_commit_gives_up(&bucket),
         "beside a flush, a commit gets no answer" => a_commit_gives_up_beside_a_flush(&bucket, UPLOADS_FAIL),
         "beside a flush, a commit lands without an answer" => a_commit_gives_up_beside_a_flush(&bucket, LANDS_UNSEEN),
+        "it ends beside a refused commit" => ends_beside_a_refused_commit(&bucket),
         "closed, and nobody uploads" => closes_without_an_uploader(&bucket),
-        "a no for a while" => ends_while_the_bucket_is_away(&bucket, UPLOADS_FAIL),
+        "one of two is closed, and nobody uploads" => closes_one_of_two(&bucket),
+        "a no for a while" => ends_while_the_bucket_is_away(&bucket, UPLOADS_FAIL, true),
+        "a no for a while, without the lease" => ends_while_the_bucket_is_away(&bucket, UPLOADS_FAIL, false),
+        "slow for a while, and the app holds stderr" => {
+            std::mem::forget(std::io::stderr().lock());
+            ends_while_the_bucket_is_away(&bucket, UPLOADS_WAIT, true);
+        }
+        "a long no for a while" => ends_while_the_bucket_is_away(&bucket, A_LONG_NO, true),
+        "a no for good, for many databases" => ends_with_many_databases(&bucket, UPLOADS_FAIL_SLOWLY),
+        "slow for a while, for many databases, and stderr gets full" => {
+            let back = Arc::clone(&bucket);
+            std::thread::spawn(move || {
+                while !back.uploading.load(SeqCst) || back.state.load(SeqCst) != UPLOADS_WAIT {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                std::thread::sleep(Duration::from_millis(6_500)); // the lines come after five
+                fill_stderr();
+                back.state.store(WORKS, SeqCst);
+            });
+            ends_with_many_databases(&bucket, UPLOADS_WAIT);
+        }
         "a single no" => ends_twice(&bucket, ONE_NO),
         "a connection is closed in a silence" => closes_in_a_silence(&bucket, true),
         "a database is dropped in a silence" => closes_in_a_silence(&bucket, false),
         "one is stuck in a read" => ends_while_one_is_stuck(&bucket),
         "a no for good" => ends_twice(&bucket, UPLOADS_FAIL),
-        "silent for a while" => ends_while_the_bucket_is_away(&bucket, SILENT),
+        "silent for a while" => ends_while_the_bucket_is_away(&bucket, SILENT, true),
         "commits go on meanwhile" => commits_go_on_during_a_flush(&bucket),
-        "nobody is there" => ends_while_the_bucket_is_away(&bucket, REFUSED),
-        "forbidden" => ends_while_the_bucket_is_away(&bucket, FORBIDDEN),
-        "loses one that has waited" => loses_a_commit_that_has_waited(&bucket),
+        "nobody is there" => ends_while_the_bucket_is_away(&bucket, REFUSED, true),
+        "forbidden" => ends_while_the_bucket_is_away(&bucket, FORBIDDEN, true),
+        "loses commits that have waited" => loses_commits_that_have_waited(&bucket),
         "commits stay" => compacts(&bucket, COMMITS_STAY, Duration::MAX),
         "commits stay for a moment" => compacts(&bucket, COMMITS_STAY, Duration::from_secs(3)),
         "no old lists" => compacts(&bucket, NO_OLD_LISTS, Duration::MAX),
@@ -328,10 +367,24 @@ fn closes_without_an_uploader(bucket: &Arc<Folder>) {
     std::process::exit(ITS_OWN_CODE);
 }
 
+/// Its commit doesn't get through while the first connection is closed. The second one saves it.
+fn closes_one_of_two(bucket: &Arc<Folder>) {
+    let [db, _more] = ["app", "more"].map(|db| open(bucket, db, 0));
+    let other = db.open_pooled_conn().unwrap();
+    bucket.state.store(UPLOADS_FAIL, SeqCst);
+    db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap();
+    drop(db);
+    bucket.state.store(WORKS, SeqCst);
+    other.execute_batch("PRAGMA litebucket_flush").unwrap();
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
 const AWAY: Duration = Duration::from_secs(7);
 
-fn ends_while_the_bucket_is_away(bucket: &Arc<Folder>, state: u8) {
-    let dbs = ["app", "more"].map(|db| open(bucket, db, 0));
+fn ends_while_the_bucket_is_away(bucket: &Arc<Folder>, state: u8, write_lease: bool) {
+    // Without the lease and without an uploader, nobody would do anything at the end.
+    let dbs = ["app", "more"].map(|db| open_with(bucket, db, if write_lease { 0 } else { 100 }, write_lease));
     bucket.state.store(state, SeqCst);
     dbs.iter().for_each(|db| db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap());
     dbs[1].conn().execute_batch("INSERT INTO t VALUES(2)").unwrap();
@@ -387,6 +440,17 @@ fn ends_twice(bucket: &Arc<Folder>, state: u8) {
     std::process::exit(ITS_OWN_CODE);
 }
 
+/// It uploads 16 at a time, so with two seconds for each no, one round of tries takes 12 s here.
+fn ends_with_many_databases(bucket: &Arc<Folder>, state: u8) {
+    let dbs: Vec<_> = (0..96).map(|i| open(bucket, &format!("app{i}"), 0)).collect();
+    bucket.uploading.store(false, SeqCst);
+    bucket.state.store(state, SeqCst);
+    dbs.iter().for_each(|db| db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap());
+    tell("ends");
+    begin_shutdown_drain();
+    unsafe { libc::_exit(ITS_OWN_CODE) }
+}
+
 /// The process doesn't end. Something in it has only asked for an upload. Without the lease, a `COMMIT` says OK for as long as the
 /// bucket is away.
 fn commits_go_on_during_a_flush(bucket: &Arc<Folder>) {
@@ -409,27 +473,26 @@ fn commits_go_on_during_a_flush(bucket: &Arc<Folder>) {
     std::process::exit(ITS_OWN_CODE);
 }
 
-/// An upload takes 3 s, and a commit waits behind it. The upload gets through, and then another writer takes the next number.
-fn loses_a_commit_that_has_waited(bucket: &Arc<Folder>) {
+/// An upload takes 6 s, and a second commit waits behind it. Then another writer takes the number. Both are lost, and the process goes on.
+fn loses_commits_that_have_waited(bucket: &Arc<Folder>) {
     let db = open_with(bucket, "app", 0, false);
-    db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap();
     bucket.state.store(UPLOADS_WAIT, SeqCst);
-    bucket.uploading.store(false, SeqCst);
+    db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap();
     std::thread::scope(|s| {
         let flush = s.spawn(litebucket_vfs::flush_all_open_dbs);
-        while !bucket.uploading.swap(false, SeqCst) {
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        std::thread::sleep(Duration::from_millis(6_200));
         db.conn().execute_batch("INSERT INTO t VALUES(2)").unwrap();
-        std::thread::sleep(Duration::from_millis(3_200));
+        let mut opts = S3VfsOptions::new("app");
+        opts.sync_mode = SyncMode::Strict;
+        let other = S3SqliteDb::open_with_store(Folder::new(&bucket.path), opts).unwrap();
+        other.conn().execute_batch("INSERT INTO t VALUES(3)").unwrap();
         bucket.state.store(WORKS, SeqCst);
         flush.join().unwrap();
     });
-    let mut opts = S3VfsOptions::new("app");
-    opts.sync_mode = SyncMode::Strict;
-    let other = S3SqliteDb::open_with_store(Arc::clone(bucket) as _, opts).unwrap();
-    other.conn().execute_batch("INSERT INTO t VALUES(3)").unwrap();
     db.flush().unwrap_err();
+    db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+    db.conn().execute_batch("INSERT INTO t VALUES(4)").unwrap();
+    db.flush().unwrap();
     tell("ends");
     std::process::exit(ITS_OWN_CODE);
 }
@@ -493,6 +556,34 @@ fn a_commit_gives_up_beside_a_flush(bucket: &Arc<Folder>, upload: u8) {
     tell(if failed { "failed" } else { "said OK" });
     db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
     db.conn().execute_batch("INSERT INTO t VALUES(2)").unwrap();
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// The process is about to end, and the bucket says no. One commit has said OK. A second one uploads itself, gets a no as well, and waits for a query
+/// before it says so.
+fn ends_beside_a_refused_commit(bucket: &Arc<Folder>) {
+    let db = open(bucket, "app", 0);
+    let reads = db.open_pooled_conn().unwrap();
+    db.conn().execute_batch("INSERT INTO t VALUES(1)").unwrap();
+    bucket.state.store(UPLOADS_FAIL, SeqCst);
+    let drain = std::thread::spawn(begin_shutdown_drain);
+    std::thread::sleep(Duration::from_millis(300));
+    let commit = std::thread::spawn(move || (db.conn().execute_batch("INSERT INTO t VALUES(2)").is_err(), db));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!((drain.is_finished(), commit.is_finished()), (false, false), "nobody goes on trying");
+    bucket.uploading.store(false, SeqCst);
+    bucket.state.store(ONE_GETS_IN, SeqCst);
+    while bucket.state.load(SeqCst) != UPLOADS_WAIT || !bucket.uploading.load(SeqCst) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    reads.execute_batch("BEGIN; SELECT * FROM t").unwrap();
+    bucket.state.store(UPLOADS_FAIL, SeqCst);
+    let began = Instant::now();
+    drain.join().unwrap();
+    tell(&format!("drained after {} s", began.elapsed().as_secs()));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!commit.is_finished(), "it didn't wait for the query, so this tests nothing");
     tell("ends");
     std::process::exit(ITS_OWN_CODE);
 }
@@ -682,7 +773,13 @@ fn nothing_is_reported_if_everything_is_saved() {
 #[test]
 fn a_process_that_ends_waits_for_the_bucket_and_says_so() {
     std::thread::scope(|s| {
-        for (what, why) in [("a no for a while", "the bucket says no ("), ("silent for a while", "an upload gets no answer, ")] {
+        // Without an answer, the first try takes 30 s, also if the bucket is back before that.
+        for (what, why, first_line, limit) in [
+            ("a no for a while", "the bucket says no (", 2, 11),
+            ("silent for a while", "an upload gets no answer, ", 6, 33),
+            // `let mut err = stderr().lock(); writeln!(err, "...")?; exit(1)` is an ordinary end for a Rust program.
+            ("slow for a while, and the app holds stderr", "an upload gets no answer, ", 6, 11),
+        ] {
             s.spawn(move || {
                 let mut process = Process::start(what, Pipe::IsRead);
                 process.is_about_to_end();
@@ -690,20 +787,30 @@ fn a_process_that_ends_waits_for_the_bucket_and_says_so() {
                 let began = Instant::now();
                 let lines: Vec<_> = stderr.lines().map(|line| (began.elapsed(), line.unwrap())).collect();
                 let took = process.ends();
-                // Without an answer, the first try takes 30 s, also if the bucket is back before that.
-                let limit = if what.starts_with("a no") { AWAY + Duration::from_millis(4_500) } else { Duration::from_secs(33) };
-                assert!(took > AWAY - Duration::from_secs(1) && took < limit, "{what}: {took:?}");
+                assert!(took > AWAY - Duration::from_secs(1) && took < Duration::from_secs(limit), "{what}: {took:?}");
                 assert_eq!((process.rows("app"), process.rows("more")), (vec![1], vec![1, 2]), "{what}: {lines:?}");
                 for (db, commits) in [("app", "1 commit that said OK isn't saved yet"), ("more", "2 commits that said OK aren't saved yet")] {
                     let of: Vec<_> = lines.iter().filter(|(_, line)| line.starts_with(&format!("[litebucket] {db}: "))).collect();
                     let [(at, first), (_, last)] = of[..] else { panic!("{what}: {lines:?}") };
                     assert!(first.contains(why) && first.contains(commits) && first.contains("kills this process now loses them"), "{first}");
-                    assert!(*at < Duration::from_secs(if what.starts_with("a no") { 2 } else { 6 }), "{what}: only after {at:?}");
+                    assert!(*at < Duration::from_secs(first_line), "{what}: only after {at:?}");
                     assert_eq!(*last, format!("[litebucket] {db}: its commits are saved now"));
                 }
             });
         }
     });
+}
+
+/// Without the lease, others may have written by then, and an upload that gets through so late would cost them their commits.
+#[test]
+fn without_the_write_lease_it_does_not_go_on_trying() {
+    let mut process = Process::start("a no for a while, without the lease", Pipe::IsRead);
+    process.is_about_to_end();
+    let took = process.ends();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert_eq!((process.rows("app"), process.rows("more")), (vec![], vec![]));
+    let said = process.said();
+    assert!(said.lines().count() == 2 && said.contains(&not_confirmed("app")), "{said}");
 }
 
 /// The next try gets through a moment later, so there is nothing to say.
@@ -751,6 +858,15 @@ fn it_goes_on_for_25_seconds_after_an_error() {
     assert!(said.contains("up to 24 s") && said.contains(&not_confirmed("app")), "{said}");
 }
 
+/// Those that were refused in the first round wait for a second one. Once the 25 s are over, there is none.
+#[test]
+fn it_goes_on_for_25_seconds_with_many_databases_too() {
+    let mut process = Process::start("a no for good, for many databases", Pipe::HasNoReader);
+    process.is_about_to_end();
+    let took = process.ends();
+    assert!(took > Duration::from_secs(22) && took < Duration::from_secs(33), "{took:?}");
+}
+
 /// Waiting doesn't help against these.
 #[test]
 fn a_no_that_stays_a_no_ends_it_at_once() {
@@ -765,12 +881,15 @@ fn a_no_that_stays_a_no_ends_it_at_once() {
 }
 
 #[test]
-fn the_line_about_lost_commits_says_how_old_they_are() {
-    let mut process = Process::start("loses one that has waited", Pipe::IsRead);
+fn the_line_about_lost_commits_says_how_many_and_how_old_they_are() {
+    let mut process = Process::start("loses commits that have waited", Pipe::IsRead);
     let said = process.said();
     process.ends();
-    assert_eq!(process.rows("app"), [1, 3], "{said}");
-    assert!(said.contains("are lost: up to 1, from the last 4 s."), "{said}");
+    assert_eq!(process.rows("app"), [3, 4], "{said}");
+    let [waits, lost] = said.lines().collect::<Vec<_>>()[..] else { panic!("it says more, or less: {said}") };
+    assert!(waits.contains("an upload gets no answer, and 1 commit that said OK isn't saved yet."), "{said}");
+    let age = lost.split_once("are lost: up to 2, from the last ").and_then(|(_, s)| s.split(' ').next()?.parse::<u64>().ok());
+    assert!(age.is_some_and(|s| s >= 7), "the first one has waited for more than 6 s: {said}");
 }
 
 /// Whoever kills the process reads the last line, and looks for that many.
@@ -792,6 +911,7 @@ fn a_database_that_is_closed_without_an_uploader_says_what_may_be_lost() {
     let line = "[litebucket] app: closed, and the upload of commits that said OK isn't confirmed: up to 1. Nobody tries it again, so \
                 they may be lost. Look for their rows before you write them again.\n";
     assert_eq!(ends("closed, and nobody uploads"), (line.to_string(), 0));
+    assert_eq!(ends("one of two is closed, and nobody uploads"), (String::new(), 1), "the other connection has saved it");
 }
 
 #[test]
@@ -838,6 +958,30 @@ fn a_full_stderr_does_not_hold_a_process_that_ends() {
     assert!(took < Duration::from_millis(1_900), "once for all databases: {took:?}");
 }
 
+/// Its line says what the bucket has answered. If that didn't fit into the pipe, writing it would wait for a reader for good.
+#[test]
+fn a_long_no_does_not_hold_a_process_that_ends() {
+    let mut process = Process::start("a long no for a while", Pipe::IsRead);
+    process.is_about_to_end();
+    let took = process.ends(); // so far, nobody has read anything
+    assert!(took < AWAY + Duration::from_secs(4), "{took:?}");
+    assert_eq!((process.rows("app"), process.rows("more")), (vec![1], vec![1, 2]));
+    let said = process.said();
+    assert!(said.lines().count() == 4 && said.lines().all(|line| line.len() < 500), "{said}");
+}
+
+/// Each of 96 databases has something to say when it's saved, and nobody reads it.
+#[test]
+fn a_stderr_that_gets_full_holds_up_the_last_uploads_only_once() {
+    let mut process = Process::start("slow for a while, for many databases, and stderr gets full", Pipe::IsRead);
+    process.is_about_to_end();
+    let took = process.ends();
+    assert!((0..96).all(|i| process.rows(&format!("app{i}")) == [1]));
+    let said = process.said();
+    assert_eq!(said.matches("an upload gets no answer, and 1 commit that said OK isn't saved yet.").count(), 96, "{said}");
+    assert!(took > Duration::from_secs(6) && took < Duration::from_secs(11), "{took:?}");
+}
+
 #[test]
 fn a_stderr_without_a_reader_does_not_change_how_a_process_ends() {
     let mut process = Process::start("uploads fail until the end", Pipe::HasNoReader);
@@ -875,6 +1019,19 @@ fn beside_a_flush_a_commit_without_an_answer_is_reported() {
                     for its rows before you write them again, both in one transaction.\n";
         assert_eq!((process.said().as_str(), &process.rows("app")[..]), (line, rows), "{what}");
     }
+}
+
+/// The drain goes on trying for the one that has said OK, and not for the other one: that has its own answer.
+#[test]
+fn a_shutdown_does_not_go_on_for_a_refused_commit() {
+    let mut process = Process::start("it ends beside a refused commit", Pipe::IsRead);
+    let stdout = process.is_about_to_end();
+    let took = process.ends();
+    let said = process.said();
+    assert!(stdout.iter().any(|line| line == "drained after 0 s") && took < Duration::from_secs(3), "{took:?}, {stdout:?}: {said}");
+    assert_eq!(process.rows("app"), [1], "{said}");
+    let lines: Vec<_> = said.lines().collect();
+    assert!(matches!(lines[..], [no, saved] if no.contains("and 1 commit that said OK isn't saved yet") && saved == "[litebucket] app: its commits are saved now"), "{said}");
 }
 
 /// It only failed for the app: the upload can still arrive. So the line says so, once, also while nobody reads stderr.

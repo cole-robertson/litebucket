@@ -123,7 +123,7 @@ async def add_note(text: str):
         db.execute("INSERT INTO notes VALUES (?)", (text,))
 ```
 
-**Give the app 30 seconds to stop, not Docker's 10.** When it's stopped, it uploads what still waits. If the bucket doesn't answer just then, a try takes up to 30 seconds. In our tests with 10 seconds, up to 400 of 1,000 rows from the last 2.5 seconds were gone, and none with 30 if the bucket was back by then. With Docker, that's `--stop-timeout 30`, and with Compose `stop_grace_period: 30s`. With Kamal, give the `web` role `stop-timeout: 30` under `options:` in `config/deploy.yml`. It counts for the containers that are started from then on.
+**Give the app 30 seconds to stop, not Docker's 10.** When it's stopped, it uploads what still waits. If the bucket doesn't answer just then, a try takes up to 30 seconds. In our tests with 10 seconds, up to 400 of 1,000 rows from the last 2.5 seconds were gone, and none with 30 if the bucket was back by then. **Keep the write lease on, as above:** only with it does an app that is stopped go on trying for 25 seconds after an error such as a 503. Without it, it gives up after about two seconds, and what still waits is lost. With Docker, that's `--stop-timeout 30`, and with Compose `stop_grace_period: 30s`. With Kamal, give the `web` role `stop-timeout: 30` under `options:` in `config/deploy.yml`. It counts for the containers that are started from then on.
 
 ```sh
 uvicorn main:app

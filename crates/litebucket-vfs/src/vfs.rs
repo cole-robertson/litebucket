@@ -168,8 +168,7 @@ impl GrowingBucket {
             self.not_before = Some(Instant::now() + self.pause);
         }
         if grows && !self.told {
-            // The reason can be a whole page from a proxy.
-            let why: String = why.chars().map(|c| if c.is_control() { ' ' } else { c }).take(300).collect();
+            let why = in_short(&why);
             // A commit can be waiting for us. If there is no room on stderr now, the next compaction tries again.
             self.told = say_on_stderr(&format!("{}: the bucket grows, because {why}", db.trim_matches('/')), Instant::now());
         }
@@ -4315,7 +4314,7 @@ impl DbInner {
         });
         if self.said_that_wait > 0 && self.commits_that_wait() == 0 {
             self.said_that_wait = 0;
-            say_on_stderr(&format!("{}: its commits are saved now", self.prefix.trim_matches('/')), Instant::now() + STDERR_WAIT);
+            the_end::say(&format!("{}: its commits are saved now", self.prefix.trim_matches('/')));
         }
         // One got through. If others wait, their time begins now.
         self.no_upload = (!self.unsettled_commits.is_empty()).then(NoUpload::from_now);
@@ -10281,7 +10280,25 @@ const STDERR_WAIT: Duration = Duration::from_secs(1);
 /// end every process that doesn't ignore SIGPIPE, and `eprintln!` would panic. If the pipe is full and nobody reads it
 /// until `until`, too: writing would wait for good. `false`: left out.
 pub fn say_on_stderr(line: &str, until: Instant) -> bool {
-    stderr_takes_a_line(until) && std::io::stderr().write_all(format!("[litebucket] {line}\n").as_bytes()).is_ok()
+    stderr_takes_a_line(until) && write_to_stderr(format!("[litebucket] {line}\n").as_bytes()).is_ok()
+}
+
+/// The bucket's error can be a whole page from a proxy. Then there may be no room for it on stderr, and writing would wait for good.
+fn in_short(why: &str) -> String {
+    why.chars().map(|c| if c.is_control() { ' ' } else { c }).take(300).collect()
+}
+
+/// Without the lock of `std::io::stderr()`: a thread that ends the process may hold it, and wait for this line.
+#[cfg(unix)]
+fn write_to_stderr(line: &[u8]) -> std::io::Result<()> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: never dropped, so it stays open.
+    std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(libc::STDERR_FILENO) }).write_all(line)
+}
+
+#[cfg(not(unix))]
+fn write_to_stderr(line: &[u8]) -> std::io::Result<()> {
+    std::io::stderr().write_all(line)
 }
 
 /// Why a replicator refuses to upload. Nothing changes by itself then, and every pass fails with the same words, about once a second.
@@ -10482,10 +10499,11 @@ fn hold_unsaved(inner: &Arc<Mutex<DbInner>>) -> bool {
 fn keep_until_saved(inner: &Arc<Mutex<DbInner>>) {
     // Without a background uploader, nobody would try again, and it would stay on the list for good.
     if inner.lock().flush_interval_ms == 0 {
-        let last = Arc::strong_count(inner) <= 2;
         let g = inner.lock();
         let commits = g.commits_that_wait();
-        if last && commits > 0 {
+        // Another connection that is open can still upload them.
+        let is_the_last = Arc::strong_count(&g.connections) == 2;
+        if is_the_last && commits > 0 {
             let line = format!(
                 "{}: closed, and the upload of commits that said OK isn't confirmed: up to {commits}. Nobody tries it again, so they may \
                  be lost. Look for their rows before you write them again.",
@@ -15144,25 +15162,29 @@ fn flush_all_open_dbs_inner(flush: FlushDb) -> (usize, Vec<(String, VfsError)>) 
     let flushed = AtomicUsize::new(0);
     let errors: Mutex<Vec<(String, VfsError)>> = Mutex::new(Vec::new());
     let workers = arcs.len().min(16);
-    let again: Mutex<VecDeque<usize>> = Mutex::default();
+    let again: Mutex<VecDeque<(usize, VfsError)>> = Mutex::default();
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
                 let next = next_idx.fetch_add(1, Ordering::Relaxed);
                 let is_first = next < arcs.len();
-                let i = if is_first {
+                let (i, before) = if is_first {
                     if ends {
                         the_end::one_gets_its_first_try();
                     }
-                    next
+                    (next, None)
                 } else {
-                    let Some(i) = again.lock().pop_front() else { break };
-                    i
+                    let Some((i, error)) = again.lock().pop_front() else { break };
+                    (i, Some(error))
                 };
                 let arc = &arcs[i];
-                match flush(arc) {
-                    Err(e) if is_first && ends && the_end::is_worth_a_try(&e) => {
-                        again.lock().push_back(i);
+                let result = match before {
+                    Some(error) if !the_end::is_worth_a_try(arc, &error) => Err(error),
+                    _ => flush(arc),
+                };
+                match result {
+                    Err(e) if is_first && ends => {
+                        again.lock().push_back((i, e));
                         continue;
                     }
                     Ok(true) => {
@@ -16928,13 +16950,11 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
             // On final handle close (`strong_count <= 2`), unconditionally drain ALL staged &
             // in-flight writes; when other pooled handles remain open, perform a single flush pass
             // so closing one idle pooled connection cannot spin indefinitely under active writes.
-            let says = SaysWhatWaits::of(std::slice::from_ref(&state.inner)); // it has the database, too
-            let flush_res = if Arc::strong_count(&state.inner) <= 2 {
-                drain_all_staged_unlocked(&state.inner, false)
-            } else {
-                flush_staged_unlocked(&state.inner)
+            let flush_res = {
+                let is_the_last = Arc::strong_count(&state.inner) <= 2;
+                let _says = SaysWhatWaits::of(std::slice::from_ref(&state.inner));
+                if is_the_last { drain_all_staged_unlocked(&state.inner, false) } else { flush_staged_unlocked(&state.inner) }
             };
-            drop(says);
             if let Err(e) = flush_res {
                 let prefix = state.inner.lock().prefix.clone();
                 warn!(%prefix, error = %e, "s3ltx flush on close failed");
