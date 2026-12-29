@@ -333,6 +333,9 @@ pub struct DiskPageCache {
     encryption_key: Option<EncryptionKey>,
     direct: bool,
     ring: Mutex<Ring>,
+    /// So many bytes of pages are on their way here in the background, from all databases. Not in a `static`: a forked child would get it as it was, and nobody there would
+    /// ever take these bytes off.
+    on_their_way: Mutex<usize>,
     /// Runs before each write ("write"), each read ("read"), and before the index is saved ("sync"), so a test can have a disk that hangs.
     #[cfg(test)]
     pub(crate) before_disk: Mutex<Option<BeforeDisk>>,
@@ -340,6 +343,20 @@ pub struct DiskPageCache {
 
 #[cfg(test)]
 type BeforeDisk = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub(crate) const AT_MOST_ON_THEIR_WAY: usize = 16 << 20;
+
+/// Room for pages on their way to the disk. It's given back however that ends.
+pub(crate) struct Room {
+    l2: Arc<DiskPageCache>,
+    bytes: usize,
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        *self.l2.on_their_way.lock() -= self.bytes;
+    }
+}
 
 /// If a write takes longer than this, the disk hangs. A healthy one never takes that long for a page.
 pub(crate) const HANGS: Duration = Duration::from_secs(1);
@@ -384,11 +401,14 @@ impl Ring {
         ring
     }
 
+    fn hangs(&self) -> bool {
+        self.writing.values().any(|since| since.elapsed() >= HANGS)
+    }
+
     /// Until [`Self::has_written`], it's only for the caller. `None` if the page is there, if all slots are being written, or if the disk hangs: whoever writes
     /// then would hang as well, and it's only a cache.
     fn takes_a_slot(&mut self, page: &Page) -> Option<usize> {
-        let hangs = self.writing.values().any(|since| since.elapsed() >= HANGS);
-        if hangs || self.index.contains_key(page) {
+        if self.hangs() || self.index.contains_key(page) {
             return None;
         }
         if self.free.is_empty() {
@@ -420,6 +440,19 @@ impl Ring {
     }
 }
 
+/// A slot that somebody writes to. If that panics, it's free again. Otherwise it would look like a disk that hangs, for good.
+struct Slot<'a> {
+    ring: &'a Mutex<Ring>,
+    slot: usize,
+    page: Option<Page>,
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.ring.lock().has_written(self.slot, self.page.take());
+    }
+}
+
 impl DiskPageCache {
     /// A direct-mapped ring lets separate processes share immutable base pages without
     /// a mutable side index or a process-wide writer lease. Races, collisions and torn
@@ -445,6 +478,7 @@ impl DiskPageCache {
             encryption_key: None,
             direct: true,
             ring: Mutex::default(),
+            on_their_way: Mutex::default(),
             #[cfg(test)]
             before_disk: Mutex::default(),
         })
@@ -603,6 +637,7 @@ impl DiskPageCache {
             encryption_key,
             direct: false,
             ring: Mutex::new(Ring::new(max_slots, [])),
+            on_their_way: Mutex::default(),
             #[cfg(test)]
             before_disk: Mutex::default(),
         })
@@ -737,6 +772,7 @@ impl DiskPageCache {
             encryption_key,
             direct: false,
             ring: Mutex::new(ring),
+            on_their_way: Mutex::default(),
             #[cfg(test)]
             before_disk: Mutex::default(),
         })
@@ -831,6 +867,26 @@ impl DiskPageCache {
         let there = self.contains(ltx_key, start);
         self.ring.lock().misses += u64::from(!there);
         there
+    }
+
+    /// `None`: the disk is so far behind that they would take too much memory, from all databases together. Whoever waits behind nobody always gets it, or one large commit
+    /// would keep the small ones of all others from the disk.
+    pub(crate) fn makes_room(self: &Arc<Self>, bytes: usize, waits_behind_others: bool) -> Option<Room> {
+        let mut now = self.on_their_way.lock();
+        if waits_behind_others && *now + bytes > AT_MOST_ON_THEIR_WAY {
+            return None;
+        }
+        *now += bytes;
+        Some(Room { l2: Arc::clone(self), bytes })
+    }
+
+    pub(crate) fn hangs(&self) -> bool {
+        self.ring.lock().hangs()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_their_way(&self) -> usize {
+        *self.on_their_way.lock()
     }
 
     /// The age of the page that came last.
@@ -975,8 +1031,8 @@ impl DiskPageCache {
             }
             let k = (ltx_key.to_string(), start);
             let Some(slot) = self.ring.lock().takes_a_slot(&k) else { continue };
-            let written = self.write_slot(slot, &key_hash, start, page, enc_opt, &mut frame);
-            self.ring.lock().has_written(slot, written.then_some(k));
+            let mut place = Slot { ring: &self.ring, slot, page: None };
+            place.page = self.write_slot(slot, &key_hash, start, page, enc_opt, &mut frame).then_some(k);
         }
 
         if self.persistent && self.ring.lock().inserts_since_persist >= 128 {

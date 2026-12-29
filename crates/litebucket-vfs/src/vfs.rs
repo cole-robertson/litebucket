@@ -2456,7 +2456,7 @@ impl DbInner {
                 self.cache.insert_main(pgno, plain);
             }
         }
-        ForDiskCache::hand_over(for_disk.into_values().collect());
+        let _ = ForDiskCache::hand_over(for_disk.into_values().collect());
         self.sync_fast_read();
     }
 
@@ -5001,8 +5001,7 @@ fn l2_scoped_key(bucket: &str, key: &str, file: Option<FileId>, tags: &HashMap<A
 /// The pages of a database that are on their way into the disk cache. One thread at a time writes them, and ends when there are no more.
 #[derive(Default)]
 struct ToDisk {
-    files: VecDeque<(Vec<ForDiskCache>, std::sync::mpsc::Sender<()>)>,
-    bytes: usize,
+    files: VecDeque<(Vec<ForDiskCache>, crate::disk_cache::Room, std::sync::mpsc::Sender<()>)>,
     has_a_thread: bool,
 }
 
@@ -5020,43 +5019,51 @@ impl ForDiskCache {
     /// Waits until it's done, unless the disk hangs. Commits that have said OK would wait for their upload then, only in memory, and all of them would be lost if the
     /// server is killed.
     fn write(self) {
-        if let Some(is_done) = Self::hand_over(vec![self]) {
-            let _ = is_done.recv_timeout(crate::disk_cache::HANGS);
+        let (l2, began, mut files) = (Arc::clone(&self.l2), Instant::now(), vec![self]);
+        let left = || crate::disk_cache::HANGS.saturating_sub(began.elapsed());
+        let is_done = loop {
+            files = match Self::hand_over(files) {
+                Ok(is_done) => break is_done,
+                Err(files) if !left().is_zero() && !l2.hangs() => files,
+                Err(_) => return,
+            };
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        if let Some(is_done) = is_done {
+            let _ = is_done.recv_timeout(left());
         }
     }
 
-    /// If others are before them, there is nothing to wait for. An open read can need each of these pages, once its file is gone from the bucket. So they are only left out
+    /// If others are before them, there is nothing to wait for. An open read can need each of these pages, once its file is gone from the bucket. So they only come back
     /// if the disk is so far behind that they would fill the memory.
-    fn hand_over(files: Vec<Self>) -> Option<std::sync::mpsc::Receiver<()>> {
-        const AT_MOST: usize = 16 << 20;
-        let queue = Arc::clone(&files.first()?.queue);
-        let bytes: usize = files.iter().flat_map(|file| &file.pages).map(|(_, page)| page.len()).sum();
-        let (tells, is_done) = std::sync::mpsc::channel();
+    fn hand_over(files: Vec<Self>) -> Result<Option<std::sync::mpsc::Receiver<()>>, Vec<Self>> {
+        let Some((l2, queue)) = files.first().map(|file| (Arc::clone(&file.l2), Arc::clone(&file.queue))) else { return Ok(None) };
+        let bytes = files.iter().flat_map(|file| &file.pages).map(|(_, page)| page.len()).sum();
         let mut waiting = queue.lock();
+        let Some(room) = l2.makes_room(bytes, waiting.has_a_thread) else { return Err(files) };
+        let (tells, is_done) = std::sync::mpsc::channel();
         if waiting.has_a_thread {
-            if waiting.bytes + bytes <= AT_MOST {
-                waiting.bytes += bytes;
-                waiting.files.push_back((files, tells));
-            }
-            return None;
+            waiting.files.push_back((files, room, tells));
+            return Ok(None);
         }
         let its_queue = Arc::clone(&queue);
         let writes = move || {
-            let mut next = Some((files, tells));
-            while let Some((files, _tells)) = next {
-                for file in &files {
-                    file.l2.insert_batch_with_key(&file.name, file.key.as_ref(), file.pages.iter().map(|(start, page)| (*start, page.as_slice())));
-                }
-                drop(files); // before `_tells`, so whoever has waited doesn't meet the cache in here any more
+            let mut next = Some((files, room, tells));
+            while let Some((files, room, _tells)) = next {
+                // Whatever happens, the thread goes on with those who wait behind them.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    for file in &files {
+                        file.l2.insert_batch_with_key(&file.name, file.key.as_ref(), file.pages.iter().map(|(start, page)| (*start, page.as_slice())));
+                    }
+                }));
+                drop((files, room)); // before `_tells`, so whoever has waited doesn't meet the cache in here any more
                 let mut waiting = its_queue.lock();
                 next = waiting.files.pop_front();
-                let bytes: usize = next.iter().flat_map(|(files, _)| files).flat_map(|file| &file.pages).map(|(_, page)| page.len()).sum();
-                waiting.bytes -= bytes;
                 waiting.has_a_thread = next.is_some();
             }
         };
         waiting.has_a_thread = std::thread::Builder::new().spawn(writes).is_ok();
-        waiting.has_a_thread.then_some(is_done)
+        Ok(waiting.has_a_thread.then_some(is_done))
     }
 }
 
