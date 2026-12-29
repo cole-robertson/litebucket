@@ -203,7 +203,7 @@ async fn with_threads() -> ExitCode {
         }
         args.insert(0, "overlay".into());
     }
-    let runs_an_app = args[0] == "run";
+    let ends_at_once = matches!(args[0].as_str(), "run" | "replicate");
     if matches!(args[0].as_str(), "merge" | "changeset" | "pr" | "revert") {
         litebucket_vfs::say_when_live();
     }
@@ -276,8 +276,8 @@ async fn with_threads() -> ExitCode {
             1
         }
     };
-    if runs_an_app {
-        // Without a network, a lookup of the bucket's name hangs for up to 20 s, and leaving `main` would wait for it.
+    if ends_at_once {
+        // Without a network, a lookup of the bucket's name hangs for up to 20 s, and a large backup that is being fetched takes minutes. Leaving `main` would wait for it.
         std::process::exit(code.into());
     }
     ExitCode::from(code)
@@ -1720,7 +1720,7 @@ fn app_runs(group: Option<u32>, others: &BTreeSet<i32>) -> bool {
 /// has said what that means.
 ///
 /// Whoever has started us may pass a Ctrl-C on that we've heard from the terminal ourselves. So whatever comes within a second is still the first one.
-async fn the_second_ctrl_c(group: Option<u32>, others: &BTreeSet<i32>) {
+async fn the_second_ctrl_c(app: &std::sync::OnceLock<u32>, others: &BTreeSet<i32>) {
     let ctrl_c = || async {
         if tokio::signal::ctrl_c().await.is_err() {
             std::future::pending().await
@@ -1728,7 +1728,7 @@ async fn the_second_ctrl_c(group: Option<u32>, others: &BTreeSet<i32>) {
     };
     ctrl_c().await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let (does, app) = if app_runs(group, others) {
+    let (does, app) = if app_runs(app.get().copied(), others) {
         ("it waits for the app to end, and uploads what is missing in the bucket", "the app is killed, and ")
     } else {
         ("it uploads what is missing in the bucket", "")
@@ -3530,6 +3530,16 @@ async fn wait_for_termination_signal() -> i32 {
     }
 }
 
+/// The signal that the app gets for a stop, and when that came. Also if it's a while ago, and as often as somebody asks.
+type Stop = watch::Receiver<Option<(i32, Instant)>>;
+
+async fn stopped(stop: &mut Stop) -> (i32, Instant) {
+    match stop.wait_for(Option::is_some).await.ok().and_then(|came| *came) {
+        Some(came) => came,
+        None => std::future::pending().await,
+    }
+}
+
 fn exit_status_to_code(status: std::process::ExitStatus) -> u8 {
     match status.code() {
         Some(c) if (0..=255).contains(&c) => c as u8,
@@ -3624,6 +3634,25 @@ fn safe_copy(store: &Arc<dyn litebucket_cas::BlockingObjectStore>, key: Option<E
 /// and `--tenants-dir` in one parallel pool, `--exec` process supervision, and zero-RPO `SIGTERM`
 /// final WAL drain).
 async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+    let ((came, stop), others, app) = (watch::channel(None), our_children(), std::sync::OnceLock::new());
+    // It starts no app, so a signal simply ends it.
+    if args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--once") {
+        return replicate(args, stop, &others, &app).await;
+    }
+    // From the beginning: process 1 of a container doesn't get a signal that nobody listens for, and would start the app after the stop.
+    tokio::spawn(async move { came.send_replace(Some((wait_for_termination_signal().await, Instant::now()))) });
+    tokio::select! {
+        done = replicate(args, stop, &others, &app) => done,
+        // Nothing is uploaded any more then, and nobody says that everything is fine.
+        () = the_second_ctrl_c(&app, &others) => {
+            kill_everything(app.get().copied(), &others).await;
+            std::process::exit(130);
+        }
+    }
+}
+
+/// `app`: once it runs. `others`: who was our child before it.
+async fn replicate(args: &[String], mut stop: Stop, others: &BTreeSet<i32>, app: &std::sync::OnceLock<u32>) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     // Split CLI flags before `--` from optional supervised child command after `--`.
     let (flag_args, trailing_cmd): (&[String], &[String]) =
         if let Some(pos) = args.iter().position(|a| a == "--") {
@@ -3797,9 +3826,6 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     );
     let base_key = EncryptionKey::from_env()?;
 
-    let shutdown = wait_for_termination_signal();
-    tokio::pin!(shutdown);
-
     // Optional exclusive volume flock handoff (Kamal zero-downtime deploy overlap!).
     // Waits cleanly for the previous container's replicator to drain and release its lock.
     let mut _volume_locks = Vec::new();
@@ -3825,7 +3851,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                         logged_wait = true;
                     }
                     tokio::select! {
-                        _ = &mut shutdown => {
+                        _ = stopped(&mut stop) => {
                             info!(lock = %lock_path.display(), "received termination signal while waiting for volume lock; exiting cleanly");
                             return Ok(0);
                         }
@@ -3873,8 +3899,14 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
             p.lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .restore_missing_explicit_dbs()
-        })
-        .await??;
+        });
+        let restored = tokio::select! {
+            restored = restored => restored??,
+            _ = stopped(&mut stop) => {
+                info!("asked to end before the first upload. If a backup was being fetched, the next start fetches it again");
+                return Ok(0);
+            }
+        };
         for (pfx, txid, bytes) in restored {
             info!(prefix = %pfx, txid, bytes, "restored local SQLite database from S3/R2 on boot");
         }
@@ -3945,6 +3977,21 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         }
     };
 
+    // By itself, because we only hear of the signal after the upload that is under way, and that one may hang.
+    tokio::spawn({
+        let (all_uploaded, mut stop) = (Arc::clone(&all_uploaded), stop.clone());
+        async move {
+            stopped(&mut stop).await;
+            // Later than the first upload in `uploads_until`, or it would also come if all is well.
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            let last = all_uploaded.lock().unwrap_or_else(|e| e.into_inner()).map(|at| at.elapsed().as_secs());
+            if last.is_none_or(|ago| ago > 2) {
+                let last = last.map_or("not everything has been uploaded even once".into(), |ago| format!("the last time that everything was uploaded was {ago} s ago"));
+                error!("asked to end 7 s ago, and {last}. What is missing in the bucket is only on this disk. Whoever kills this process now loses it if the disk goes, too");
+            }
+        }
+    });
+
     // Initial pass before spawning child app (or exit immediately in --once mode).
     if once {
         let pass = run_pool_pass.clone();
@@ -3973,9 +4020,16 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         Some(addr) => Some(take_port(&addr).await?),
         None => None,
     };
-    let others = our_children();
-    let mut child = spawn_replicate_child(exec_cmd.as_deref(), trailing_cmd)?;
+    // After a stop, no app begins any more. The rest is as always: what is missing goes up, and then it ends.
+    let is_too_late = stop.borrow().is_some() && (exec_cmd.is_some() || !trailing_cmd.is_empty());
+    if is_too_late {
+        info!("asked to end before the app was started, so it isn't started any more");
+    }
+    let mut child = if is_too_late { None } else { spawn_replicate_child(exec_cmd.as_deref(), trailing_cmd)? };
     let group = child.as_ref().and_then(Child::id);
+    if let Some(pid) = group {
+        let _ = app.set(pid);
+    }
     let draining_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let metrics_task = if let Some(port) = port {
         let listener = open_port(port, child.as_mut()).await?;
@@ -4002,33 +4056,16 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms.max(10)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // By itself, because the loop only hears of the signal after the upload that is under way, and that one may hang.
-    let signal_came = Arc::new(std::sync::OnceLock::new());
-    let asked = || signal_came.get().copied().unwrap_or_else(Instant::now);
-    tokio::spawn({
-        let (all_uploaded, signal_came) = (Arc::clone(&all_uploaded), Arc::clone(&signal_came));
-        async move {
-            wait_for_termination_signal().await;
-            let _ = signal_came.set(Instant::now());
-            // Later than the first upload in `uploads_until`, or it would also come if all is well.
-            tokio::time::sleep(Duration::from_secs(7)).await;
-            let last = all_uploaded.lock().unwrap_or_else(|e| e.into_inner()).map(|at| at.elapsed().as_secs());
-            if last.is_none_or(|ago| ago > 2) {
-                let last = last.map_or("not everything has been uploaded even once".into(), |ago| format!("the last time that everything was uploaded was {ago} s ago"));
-                error!("asked to end 7 s ago, and {last}. What is missing in the bucket is only on this disk. Whoever kills this process now loses it if the disk goes, too");
-            }
-        }
-    });
     let with_backup = || pool.lock().unwrap_or_else(|e| e.into_inner()).snapshot().active_databases;
-    let runs = async { Ok::<u8, Box<dyn std::error::Error + Send + Sync>>(loop {
+    let exit_code: u8 = loop {
         tokio::select! {
             // After a slow upload, the next one is due as well. The stop comes first.
             biased;
-            signal = &mut shutdown => {
+            (signal, asked) = stopped(&mut stop) => {
                 draining_flag.store(true, std::sync::atomic::Ordering::Release);
                 info!("litebucket replicate received termination signal; stopping child & running final WAL drain");
                 let code = if let Some(ref mut c) = child {
-                    uploads_until(end_all_of_it(c, group, &others, signal, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked()).await;
+                    uploads_until(end_all_of_it(c, group, others, signal, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked).await;
                     c.try_wait().ok().flatten().map(exit_status_to_code).unwrap_or(0)
                 } else {
                     0
@@ -4069,7 +4106,8 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                 draining_flag.store(true, std::sync::atomic::Ordering::Release);
                 info!(exit_code = code, "supervised process exited; running final WAL drain");
                 if let Some(ref mut c) = child {
-                    uploads_until(end_all_of_it(c, group, &others, libc::SIGTERM, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked()).await;
+                    let asked = stop.borrow().map_or_else(Instant::now, |(_, at)| at);
+                    uploads_until(end_all_of_it(c, group, others, libc::SIGTERM, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked).await;
                 }
                 for attempt in 0..3 {
                     let final_pass = run_pool_pass.clone();
@@ -4108,20 +4146,13 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                 }
             }
         }
-    }) };
-    let exit_code = tokio::select! {
-        code = runs => code?,
-        // Nothing is uploaded any more then, and nobody says that everything is fine.
-        () = the_second_ctrl_c(group, &others) => {
-            kill_everything(group, &others).await;
-            std::process::exit(130);
-        }
     };
     if let Some(task) = metrics_task {
         task.abort();
     }
     drop(_volume_locks);
-    Ok(given.at_the_end(with_backup(), exit_code))
+    // Its database may only come with the app.
+    Ok(if is_too_late { exit_code } else { given.at_the_end(with_backup(), exit_code) })
 }
 
 /// Whoever gives a folder thinks that everything in it is backed up. But that only means `production.sqlite3` and the tenants, and beside `--db` it means
