@@ -14,6 +14,7 @@ unsafe extern "C" {
     fn litebucket_c_host_text(text: *const c_char) -> *mut c_char;
     fn litebucket_c_host_db_filename(db: *mut litebucket_vfs::rusqlite::ffi::sqlite3, name: *const c_char) -> *const c_char;
     fn litebucket_c_host_txn_state(db: *mut litebucket_vfs::rusqlite::ffi::sqlite3, name: *const c_char) -> c_int;
+    fn litebucket_c_host_commits_only_main(db: *mut litebucket_vfs::rusqlite::ffi::sqlite3) -> c_int;
 }
 
 static REGISTER: Once = Once::new();
@@ -47,6 +48,7 @@ pub unsafe extern "C" fn sqlite3_litebucket_init(
                 text: litebucket_c_host_text,
                 db_filename: litebucket_c_host_db_filename,
                 txn_state: litebucket_c_host_txn_state,
+                commits_only_main: litebucket_c_host_commits_only_main,
             };
             litebucket_vfs::set_host_sqlite(vfs_ptr, host);
             let _ = litebucket_vfs::CREATE_ELSEWHERE.set(worker::create_overlay);
@@ -291,6 +293,60 @@ pub unsafe extern "C" fn litebucket_flush_staged(prefix: *const c_char) -> i64 {
         match litebucket_vfs::flush_staged_prefix_or_all(prefix_opt) {
             Ok(txid) => txid as i64,
             Err(_) => -1,
+        }
+    })
+}
+
+/// The calling thread begins a statement and promises two things. If `litebucket_statement_ends` returns 1, it calls `litebucket_wait_for_commit`:
+/// a `COMMIT` that has to wait for its upload doesn't do that inside SQLite then. And if the statement fails with `SQLITE_LOCKED`, it calls
+/// `litebucket_wait_for_the_one_before`. `writes` is 1 if the statement begins to write, so that it lets those go first who have waited to read.
+#[unsafe(no_mangle)]
+pub extern "C" fn litebucket_statement_begins(writes: i32) {
+    ffi_catch((), || litebucket_vfs::statement_begins(writes != 0));
+}
+
+/// Returns 1 if the calling thread has to wait for its commit.
+#[unsafe(no_mangle)]
+pub extern "C" fn litebucket_statement_ends() -> i32 {
+    ffi_catch(1, || i32::from(litebucket_vfs::statement_ends()))
+}
+
+/// Waits until that commit is in the bucket. Returns SQLite's code: 0, 5 (`SQLITE_BUSY`) if another process was faster, or 10 (`SQLITE_IOERR`) if
+/// the upload got no clear answer.
+#[unsafe(no_mangle)]
+pub extern "C" fn litebucket_wait_for_commit() -> i32 {
+    ffi_catch(10, || match litebucket_vfs::wait_for_commit() {
+        Ok(()) => 0,
+        Err(litebucket_vfs::VfsError::Fenced) => 5,
+        Err(_) => 10,
+    })
+}
+
+/// The statement hasn't begun, because the commit of another thread isn't in the bucket yet. Returns 1 once it can begin again, and 2 if that takes
+/// longer than `at_most_ms`: ask again. 0: that wasn't the reason, so the error belongs to the app.
+#[unsafe(no_mangle)]
+pub extern "C" fn litebucket_wait_for_the_one_before(at_most_ms: i32) -> i32 {
+    ffi_catch(0, || match litebucket_vfs::wait_for_the_one_before(std::time::Duration::from_millis(at_most_ms.max(0) as u64)) {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    })
+}
+
+/// Uploads what the calling thread has committed to the database at `prefix`, before `PRAGMA litebucket_flush` on the same thread: that one runs
+/// inside SQLite, and has nothing to wait for then. Returns 0, or 10 (`SQLITE_IOERR`) if the upload failed. The commits stay, and go up later.
+///
+/// # Safety
+/// `prefix` must point to a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn litebucket_upload_own_commits(prefix: *const c_char) -> i32 {
+    ffi_catch(10, || {
+        if prefix.is_null() {
+            return 0;
+        }
+        match unsafe { CStr::from_ptr(prefix) }.to_str().map(litebucket_vfs::upload_own_commits) {
+            Ok(Err(_)) => 10,
+            _ => 0,
         }
     })
 }

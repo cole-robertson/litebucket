@@ -168,6 +168,7 @@ jobs:
           --test two_databases
           --test verify_deep
           --test whole_check_memory
+          --test wait_outside
           --test writer_without_lease
       - name: Rustdoc (-D warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
@@ -400,7 +401,7 @@ jobs:
             ruby -Ilib "$test"
           done
           gem build litebucket.gemspec -o /tmp/litebucket-ci.gem
-      # `cut_off_statements.rb` hooks into Rails' own statement pool.
+      # `cut_off_statements.rb` hooks into Rails' own statement pool, and `waits_outside.rb` into private methods.
       - name: Rails 7.2, 8.0 and 8.1
         working-directory: ruby/litebucket
         env:

@@ -18,7 +18,7 @@ module LiteBucket
     module UnknownRails
       def initialize(...)
         super
-        return unless @config[:database].to_s.include?("vfs=litebucket")
+        return unless @config.to_h[:database].to_s.include?("vfs=litebucket") # there may be none in that version
 
         LiteBucket.send(:say_once, "cut off", "it doesn't know this version of Rails (#{ActiveRecord.version}) well enough. If a request is cut off in " \
           "the middle of a long query, others can hear \"database is locked\" for minutes. `prepared_statements: false` in config/database.yml " \

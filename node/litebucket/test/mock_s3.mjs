@@ -1,10 +1,20 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 
 const objects = new Map();
 // A bucket whose name begins with "missing" isn't there until somebody creates it.
 const created = new Set();
 const PUT_MS = Number(process.env.MOCK_S3_PUT_MS || 0);
+
+// A file with JSON, read again for each upload: `put_ms`, and `refuse` for errors on uploads of commits.
+function rules() {
+  try {
+    return JSON.parse(fs.readFileSync(process.env.MOCK_S3_RULES, 'utf8'));
+  } catch {
+    return {};
+  }
+}
 
 function makeEtag(buf) {
   return `"${crypto.createHash('md5').update(buf).digest('hex')}"`;
@@ -84,7 +94,13 @@ const server = http.createServer(async (req, res) => {
       }
       body = Buffer.from(src.body);
     }
-    if (PUT_MS) await new Promise((done) => setTimeout(done, PUT_MS));
+    const { put_ms = PUT_MS, refuse = false } = rules();
+    if (put_ms) await new Promise((done) => setTimeout(done, put_ms));
+    if (refuse && key.includes('/ltx/')) {
+      res.writeHead(503);
+      res.end('<Error><Code>SlowDown</Code></Error>');
+      return;
+    }
 
     const existing = objects.get(fullKey);
     const ifNoneMatch = req.headers['if-none-match'];

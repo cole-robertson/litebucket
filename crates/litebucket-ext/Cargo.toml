@@ -19,5 +19,6 @@ chrono.workspace = true
 litebucket-cas = { path = "../litebucket-cas" }
 litebucket-vfs = { path = "../litebucket-vfs" }
 libc = "0.2"
+libsqlite3-sys = "0.40" # for its header, see build.rs
 serde.workspace = true
 serde_json.workspace = true
