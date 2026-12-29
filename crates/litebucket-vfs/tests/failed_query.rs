@@ -495,16 +495,14 @@ fn a_statement_that_fails_after_writing_ends_the_transaction() {
                     let Some(no) = no(c, &bucket, at, sql) else { break };
                     failed += 1;
                     // Unless it has failed before it began: SQLite reads the list of tables first.
-                    let ends = no.sqlite_error_code() == Some(ErrorCode::SystemIoFailure);
-                    assert!(ends || no.sqlite_error_code() == Some(ErrorCode::OperationInterrupted), "{what}: {no}");
-                    assert_eq!(c.is_autocommit(), ends, "{what}: {no}");
+                    let ends = c.is_autocommit();
+                    let interrupted = no.sqlite_error_code() == Some(ErrorCode::OperationInterrupted);
+                    // FTS5 reads with statements of its own, and is interrupted while the statement that writes ends the transaction.
+                    assert!(interrupted || ends && no.sqlite_error_code() == Some(ErrorCode::SystemIoFailure), "{what}: {no}");
                     // An app that doesn't look at errors.
                     let _ = c.execute_batch("COMMIT");
                     let is = if ends { before } else { before.replacen(" |", "1 |", 1) };
-                    // After a write that has failed, SQLite's full-text search finds its own index malformed, on this connection only.
-                    if !sql.contains("docs") {
-                        assert_eq!(all(c), is, "{what}");
-                    }
+                    assert_eq!(all(c), is, "{what}");
                     db.flush().unwrap();
                     assert_eq!(all(open(&bucket, MODES[0]).conn()), is, "{what}: in the bucket");
                 }
@@ -832,4 +830,109 @@ fn beside_an_open_query_a_statement_that_writes_ends_the_transaction() {
         }
         assert!(ended > 0, "{others}: nothing that writes has failed, so it shows nothing");
     }
+}
+
+const FULL_TEXT: &str = "
+    CREATE TABLE notes(id INTEGER PRIMARY KEY, text TEXT);
+    CREATE VIRTUAL TABLE found USING fts5(text, content='notes', content_rowid='id');
+    CREATE TRIGGER adds AFTER INSERT ON notes BEGIN INSERT INTO found(rowid, text) VALUES (new.id, new.text); END;
+    CREATE TRIGGER takes AFTER DELETE ON notes BEGIN INSERT INTO found(found, rowid, text) VALUES ('delete', old.id, old.text); END;
+    CREATE VIRTUAL TABLE bare USING fts5(text, content='');
+    INSERT INTO notes SELECT id, 'word and ' || hex(randomblob(1500)) FROM cold;
+    INSERT INTO bare SELECT text FROM notes;";
+
+/// FTS5 reads with blobs, and an app's own blob looks the same. If the app reads that one beside a write, it hears the error, and nothing else happens.
+#[test]
+fn beside_an_open_write_the_apps_own_blob_leaves_the_transaction_as_it_is() {
+    let first = made();
+    for at in 0..2 {
+        let bucket = like(&first);
+        let db = open(&bucket, MODES[at as usize]);
+        let c = db.conn();
+        c.execute_batch("BEGIN; INSERT INTO log VALUES (1, 'before'); DELETE FROM docs WHERE rowid = 3").unwrap();
+        let mut query = c.prepare("INSERT INTO docs VALUES ('another one') RETURNING rowid").unwrap();
+        let mut rows = query.query([]).unwrap();
+        rows.next().unwrap().unwrap();
+        let mut blob = c.blob_open("main", "cold", "x", 5, true).unwrap();
+        run(c, "SELECT count(*) FROM child WHERE x > ''").unwrap();
+        bucket.left.store(at, SeqCst);
+        let read = std::io::Read::read_exact(&mut blob, &mut [0; 9000]);
+        assert!(bucket.left.swap(ALL, SeqCst) < 0 && read.is_err(), "read {at}: {read:?}");
+        drop((rows, blob));
+        c.execute_batch("INSERT INTO log VALUES (2, 'after'); COMMIT").unwrap_or_else(|no| panic!("read {at}: {no}"));
+        db.flush().unwrap();
+        let other = open(&bucket, MODES[0]);
+        assert_eq!((is_right(other.conn()), all(other.conn()).starts_with("1,2 |")), (Ok(true), true), "read {at}");
+    }
+}
+
+/// Whether a full-text index is right. SQLite's own check doesn't look at the numbers for the ranks if the texts are nowhere, so they're compared here.
+fn index(c: &Connection, table: &str) -> Result<(), String> {
+    let numbers = |block: Vec<u8>| {
+        let (mut all, mut n) = (Vec::new(), 0u64);
+        for b in block {
+            n = n << 7 | u64::from(b & 127);
+            if b < 128 {
+                all.push(std::mem::take(&mut n));
+            }
+        }
+        all
+    };
+    let says = numbers(c.query_row(&format!("SELECT block FROM {table}_data WHERE id = 1"), [], |r| r.get(0)).unwrap());
+    let mut sizes = c.prepare(&format!("SELECT sz FROM {table}_docsize")).unwrap();
+    let words: Vec<u64> = sizes.query_map([], |r| Ok(numbers(r.get(0)?)[0])).unwrap().map(Result::unwrap).collect();
+    let there = [words.len() as u64, words.iter().sum()];
+    let check = c.execute_batch(&format!("INSERT INTO {table}({table}, rank) VALUES ('integrity-check', 1)"));
+    if check.is_ok() && says == there { Ok(()) } else { Err(format!("{check:?}, texts and words: it says {says:?}, there are {there:?}")) }
+}
+
+/// First, FTS5 reads how many texts and words there are. If this read failed, SQLite rolled everything back in the middle of it, and FTS5 went on with
+/// "none". The connection's next write saved that, and the index was damaged for everybody. Most apps fill such a table by triggers.
+#[test]
+fn a_write_that_fails_does_not_damage_a_full_text_index() {
+    let first = made();
+    open(&first, MODES[0]).conn().execute_batch(FULL_TEXT).unwrap();
+    let mut interrupted = 0;
+    for (table, sql) in [
+        ("docs", "INSERT INTO docs VALUES ('one more')"),
+        ("found", "INSERT INTO notes(text) VALUES ('one more')"),
+        ("found", "DELETE FROM notes WHERE id = (SELECT max(id) FROM notes)"),
+        ("bare", "INSERT INTO bare VALUES ('one more')"),
+    ] {
+        for begins in ["", "BEGIN", "BEGIN; INSERT INTO log VALUES (1, 'before'); SAVEPOINT s", "a blob is open", "PRAGMA locking_mode = EXCLUSIVE"] {
+            let mut failed = 0;
+            for at in 0.. {
+                let what = format!("{sql}, {begins:?}, read {at}");
+                let bucket = like(&first);
+                let db = open(&bucket, MODES[at as usize % 4]);
+                let c = db.conn();
+                let mut blob = None;
+                match begins {
+                    "a blob is open" => blob = Some(c.blob_open("main", "cold", "x", 1, true).unwrap()),
+                    begins => c.execute_batch(begins).unwrap(),
+                }
+                let Some(no) = no(c, &bucket, at, sql) else { break };
+                failed += 1;
+                let code = no.sqlite_error_code();
+                interrupted += u32::from(code == Some(ErrorCode::OperationInterrupted));
+                assert!(matches!(code, Some(ErrorCode::OperationInterrupted | ErrorCode::SystemIoFailure)), "{what}: {no}");
+                assert!(last_vfs_error().is_some_and(|why| why.contains("503")), "{what}: {:?}", last_vfs_error());
+                // All of its transaction is gone, not half of it.
+                assert!(c.is_autocommit(), "{what}: its transaction is still open");
+                // The app's blob stays open meanwhile.
+                for _ in 0..2 {
+                    c.execute_batch(sql).unwrap_or_else(|no| panic!("{what}: the next one: {no}"));
+                }
+                drop(blob);
+                index(c, table).unwrap_or_else(|no| panic!("{what}: {no}"));
+                assert!(all(c).starts_with(" |"), "{what}: half of it is there: {}", all(c));
+                db.flush().unwrap();
+                let other = open(&bucket, MODES[0]);
+                index(other.conn(), table).unwrap_or_else(|no| panic!("{what}, in the bucket: {no}"));
+                assert!(all(other.conn()).starts_with(" |"), "{what}: half of it is saved");
+            }
+            assert!(failed > 0, "{sql}, {begins:?}: no read has failed, so it shows nothing");
+        }
+    }
+    assert!(interrupted > 0, "no read of FTS5 has failed, so it shows nothing");
 }

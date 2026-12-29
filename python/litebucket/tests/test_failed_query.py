@@ -192,6 +192,33 @@ class TestFailedQuery(unittest.TestCase):
                 other.execute("DELETE FROM log")
                 other.close()
 
+    def test_a_write_that_fails_does_not_damage_a_full_text_index(self) -> None:
+        # FTS5 reads how many texts and words there are, and gets an error. The next write of the connection saved "none".
+        name = f"py/{uuid.uuid4().hex[:12]}"
+        db = self.connect(name, None)
+        db.execute("BEGIN")
+        db.execute("CREATE TABLE cold(id INTEGER PRIMARY KEY, x)")
+        db.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) INSERT INTO cold SELECT i, randomblob(3000) FROM n")
+        db.execute("CREATE VIRTUAL TABLE docs USING fts5(text)")
+        db.executemany("INSERT INTO docs VALUES (?)", [("some words",)] * 5)
+        db.execute("COMMIT")
+        db.close()
+        db = self.connect(name, None, readahead=1, cache_pages=4)
+        db.execute("PRAGMA cache_size = 5")
+        # FTS5 has read its numbers when it opened the table. Now they aren't in memory any more, but the texts are.
+        for sql in ("SELECT * FROM docs", "SELECT sum(length(x)) FROM cold", "SELECT * FROM docs_content", "BEGIN IMMEDIATE"):
+            db.execute(sql).fetchall()
+        with self.every_request_fails():
+            with self.assertRaisesRegex(sqlite3.OperationalError, "^interrupted$"):
+                db.execute("INSERT INTO docs VALUES ('one more')")
+            self.assertIn("503", litebucket.last_error() or "")
+        db.execute("INSERT INTO docs VALUES ('one more')")
+        db.close()
+        other = self.connect(name, None)
+        self.assertEqual(other.execute("SELECT hex(block) FROM docs_data WHERE id = 1").fetchone(), ("060C",))  # 6 texts, 12 words
+        other.execute("INSERT INTO docs(docs, rank) VALUES ('integrity-check', 1)")
+        other.close()
+
 
 if __name__ == "__main__":
     unittest.main()

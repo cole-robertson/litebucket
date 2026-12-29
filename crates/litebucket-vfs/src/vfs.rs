@@ -10930,23 +10930,32 @@ unsafe extern "C" fn own_txn_state(db: *mut ffi::sqlite3, name: *const c_char) -
 /// one can be half through with something that it writes, and that must not be saved. Full-text search, an R-Tree, and a function of the app with SQL of
 /// its own always read with a second statement.
 ///
+/// **Or statements that write, and beside them nothing but blobs that are read.** That's how FTS5 reads during a write (see `no_such_page`). A function of the
+/// app that reads a blob during a write looks the same. It hears of the error. If it keeps that to itself, the write goes on with what the function gives,
+/// as after any other error in a function. After an I/O error, SQLite would end that transaction all the same.
+///
 /// A statement counts from its first step until it's done or reset, also while it only holds a row. A query has a text and gives columns. An open blob has
 /// no text. `ROLLBACK TO` only reads for SQLite, too, but if it stops half-way, the transaction has to end: it gives no columns. With a shared cache, only
 /// this connection's statements count, and only its transaction would end.
 unsafe extern "C" fn own_may_interrupt(db: *mut ffi::sqlite3) -> c_int {
     unsafe {
-        let mut queries = 0;
+        let (mut queries, mut blobs, mut writes) = (0, 0, false);
         let mut statement = ffi::sqlite3_next_stmt(db, ptr::null_mut());
         while !statement.is_null() {
             if ffi::sqlite3_stmt_busy(statement) != 0 {
-                if ffi::sqlite3_stmt_readonly(statement) == 0 || ffi::sqlite3_sql(statement).is_null() || ffi::sqlite3_column_count(statement) == 0 {
+                if ffi::sqlite3_stmt_readonly(statement) == 0 {
+                    writes = true;
+                } else if ffi::sqlite3_sql(statement).is_null() {
+                    blobs += 1;
+                } else if ffi::sqlite3_column_count(statement) == 0 {
                     return 0;
+                } else {
+                    queries += 1;
                 }
-                queries += 1;
             }
             statement = ffi::sqlite3_next_stmt(db, statement);
         }
-        c_int::from(queries == 1 && ffi::sqlite3_get_autocommit(db) == 0)
+        c_int::from(if writes { queries == 0 && blobs > 0 } else { queries == 1 && blobs == 0 && ffi::sqlite3_get_autocommit(db) == 0 })
     }
 }
 
@@ -17250,6 +17259,11 @@ impl S3MainFile {
     /// each of its next writes is a transaction of its own, and what it wrote before is gone: half of it would be saved. After an interrupt, SQLite leaves
     /// the transaction as it is if the statement only reads. (A function that this statement has called can have written, and that stays, as after any
     /// error but an I/O error.) As above, only while SQLite is at work.
+    ///
+    /// **A write to a full-text table reads,** with a statement of its own. After an I/O error in that one, SQLite rolls everything back at once, in the
+    /// middle of FTS5's work. That then goes on with "there are no texts yet", and saves it with the next write. After an interrupt, SQLite only rolls
+    /// back when the statement that writes has ended. (SQLite 3.55.0 has cured this in FTS5.) A query that is open beside it can be the one that asked:
+    /// after an interrupt, its transaction would stay, whatever is half-written there. So then it's an I/O error, too.
     unsafe fn no_such_page(&self) -> c_int {
         let connection = unsafe { self.connection() } as *mut ffi::sqlite3;
         let interrupts = !connection.is_null() && unsafe { (self.sqlite.may_interrupt)(connection) } != 0;
