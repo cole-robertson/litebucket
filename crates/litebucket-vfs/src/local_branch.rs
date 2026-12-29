@@ -62,6 +62,14 @@ pub fn say_when_live() {
     SAY_WHEN_LIVE.store(true, Ordering::Relaxed);
 }
 
+static CHECKS_MAY_MAP: AtomicBool = AtomicBool::new(false);
+
+/// Only for a process of our own that ends after its work, see `read_large_pieces`: the `litebucket` command, and the worker of the Ruby, Python and Node
+/// packages.
+pub fn let_checks_map_files() {
+    CHECKS_MAY_MAP.store(true, Ordering::Relaxed);
+}
+
 #[doc(hidden)]
 pub fn set_at_place_for_test(at: fn(&str)) {
     AT_PLACE_FOR_TEST.set(at);
@@ -1009,7 +1017,8 @@ impl LocalBranchRepo {
         } else {
             PageMerkleIndex::compute_full(copy.path())?
         };
-        check_new_snapshot(copy.path())?;
+        // On a disk that clones files, only the changed pages have been read.
+        check_new_snapshot(copy.path(), false)?;
         let merkle_path = self.revisions_dir().join(format!("{rev_id}.merkle.json"));
         if let Ok(bytes) = serde_json::to_vec(&merkle) {
             // raw open: not a database.
@@ -3883,6 +3892,7 @@ impl LocalBranchRepo {
 
         let mut conn =
             Connection::open_with_flags(inspect_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        read_large_pieces(&conn)?;
         install_sqlite_authorizer(&mut conn, SqliteSandboxMode::ReadOnly)?;
         let integrity: String = conn
             .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
@@ -5904,8 +5914,18 @@ fn copy_beside_writers(
 fn checksum_and_check(copy: &Path) -> Result<String, VfsError> {
     let sha256 = stream_sha256_file(copy)?;
     AT_PLACE_FOR_TEST.get()("revision hashed");
-    check_new_snapshot(copy)?;
+    check_new_snapshot(copy, true)?;
     Ok(sha256)
+}
+
+/// A check goes through the tables, and asks for 4 KB at a time. On a server with little memory, a large copy isn't in memory any more by then, and a cloud
+/// disk answers 1,500 such questions in a second: that's 3 minutes per GB. With `mmap`, the system reads 128 KB around each place.
+///
+/// If the disk can't read one of them, there's no error: the process ends with SIGBUS. So this is only for a file that was read as a whole just before, and that
+/// nobody makes shorter, never for the app's. And never in the app's process: that would be the one that ends. What is mapped also counts as the process's memory,
+/// by which others decide whether to restart it.
+fn read_large_pieces(conn: &Connection) -> rusqlite::Result<()> {
+    if CHECKS_MAY_MAP.load(Ordering::Relaxed) { conn.execute_batch("PRAGMA mmap_size = 1099511627776;") } else { Ok(()) }
 }
 
 /// A snapshot that is kept has to be a whole database, whatever may have gone wrong. This takes about
@@ -5913,9 +5933,12 @@ fn checksum_and_check(copy: &Path) -> Result<String, VfsError> {
 /// the indexes, which takes ten times as long.
 ///
 /// `restore` does not ask: it must work on a damaged database too, and keeps what was there.
-fn check_new_snapshot(snap: &Path) -> Result<(), VfsError> {
+fn check_new_snapshot(snap: &Path, was_just_read: bool) -> Result<(), VfsError> {
     let check = Connection::open_with_flags(snap, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(|conn| {
         conn.execute_batch("PRAGMA cache_size = -65536;")?;
+        if was_just_read {
+            read_large_pieces(&conn)?;
+        }
         conn.query_row("PRAGMA quick_check(1);", [], |r| r.get::<_, String>(0))
     });
     let problem = match check {
@@ -6239,7 +6262,7 @@ mod tests {
         let (gone, damaged) = (dir.join("gone"), dir.join("damaged"));
         fs::write(&damaged, "not a database".repeat(100)).unwrap();
         for (copy, is_damage) in [(gone, false), (damaged, true)] {
-            let error = check_new_snapshot(&copy).unwrap_err().to_string();
+            let error = check_new_snapshot(&copy, true).unwrap_err().to_string();
             assert_eq!((error.contains("is damaged"), error.contains("nobody could check")), (is_damage, !is_damage), "{error}");
         }
 
