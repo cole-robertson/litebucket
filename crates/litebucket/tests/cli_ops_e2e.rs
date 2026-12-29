@@ -956,6 +956,93 @@ async fn cli_replicate_names_the_customers_without_a_backup() {
     assert!(code == Some(0) && !said.contains("NO BACKUP"), "{said}");
 }
 
+/// `--db` with a typo: no backup was ever made, and `replicate` ended with "completed cleanly" and 0.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicate_names_a_given_file_that_isnt_there() {
+    let s3 = MockS3::default();
+    let (addr, _srv) = s3.clone().start().await;
+    let tmp = TempDirGuard::new("replicate-typo");
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let folder = move |name: &str, files: &[&str]| {
+        let dir = root.join(name);
+        for folder in ["tenants", "closed"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        for file in files {
+            rusqlite::Connection::open(dir.join(file)).unwrap().execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (v); INSERT INTO t VALUES (1)").unwrap();
+        }
+        dir
+    };
+    // Where, what's there, the options, and after how many seconds somebody ends it. Then: its code, how many lines while it runs and at the end, and whether
+    // it says that all went well.
+    #[allow(clippy::type_complexity)]
+    let cases: [(&str, &[&str], &[&str], u64, i32, usize, usize, bool); 12] = [
+        ("typo", &["app.sqlite3"], &["--db", "ap.sqlite3=e2e/typo"], 12, 1, 1, 1, false),
+        ("one-of-two", &["app.sqlite3"], &["--db", "app.sqlite3=e2e/right", "--db", "ap.sqlite3=e2e/wrong"], 12, 0, 1, 1, false),
+        ("right", &["app.sqlite3"], &["--db", "app.sqlite3=e2e/alone"], 12, 0, 0, 0, true),
+        ("soon", &[], &["--db", "app.sqlite3=e2e/soon"], 12, 0, 0, 0, true),
+        ("later", &[], &["--db", "ap.sqlite3=e2e/later"], 16, 0, 1, 0, true),
+        ("once", &[], &["--once", "--db", "ap.sqlite3=e2e/once"], 60, 0, 0, 1, false),
+        ("the-app-fails", &[], &["--db", "ap.sqlite3=e2e/fails", "--", "sh", "-c", "exit 3"], 60, 3, 0, 1, false),
+        ("the-app-is-done", &[], &["--db", "ap.sqlite3=e2e/done", "--", "true"], 60, 1, 0, 1, false),
+        ("the-app-takes-3-s", &[], &["--db", "ap.sqlite3=e2e/slow", "--", "sh", "-c", "trap 'sleep 3; exit 0' TERM; while :; do sleep 0.1; done"], 12, 1, 1, 1, false),
+        ("not-allowed", &["closed/app.sqlite3"], &["--db", "closed/app.sqlite3=e2e/closed"], 12, 1, 1, 1, false),
+        ("only-tenants", &["tenants/acme.sqlite3"], &["."], 12, 0, 0, 0, true),
+        ("wrong-folder", &["app.sqlite3"], &["."], 12, 0, 1, 1, false),
+    ];
+    tokio::task::spawn_blocking(move || {
+        std::thread::scope(|scope| {
+            for (name, files, options, seconds, code, while_it_runs, at_the_end, well) in cases {
+                let (folder, addr) = (&folder, &addr);
+                scope.spawn(move || {
+                    let dir = folder(name, files);
+                    let may = |mode| std::fs::set_permissions(dir.join("closed"), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+                    may(0);
+                    if name == "not-allowed" && std::fs::read_dir(dir.join("closed")).is_ok() {
+                        return may(0o700); // `root` may do everything
+                    }
+                    let mut cmd = cli_cmd(&format!("http://{addr}"));
+                    cmd.current_dir(&dir).env("LITEBUCKET_PREFIX_ROOT", format!("e2e/{name}")).args(["replicate", "--interval-ms", "100"]).args(options);
+                    let child = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+                    let pid = child.id() as i32;
+                    let ended = std::thread::spawn(move || child.wait_with_output().unwrap());
+                    let began = std::time::Instant::now();
+                    while !ended.is_finished() && began.elapsed().as_secs() < seconds {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        // The app makes it: before the line comes, or after that.
+                        for (what, after, file) in [("soon", 2, "app.sqlite3"), ("later", 13, "ap.sqlite3")] {
+                            if name == what && began.elapsed().as_secs() >= after && !dir.join(file).exists() {
+                                folder(name, &[file]);
+                            }
+                        }
+                    }
+                    if !ended.is_finished() {
+                        // SAFETY: a signal to our own child, which nobody has waited for yet.
+                        unsafe { libc::kill(pid, libc::SIGTERM) };
+                    }
+                    let out = ended.join().unwrap();
+                    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+                    may(0o700);
+                    let (missing, why) = match name {
+                        "not-allowed" => ("closed/app.sqlite3", "it can't be read (Permission denied (os error 13))"),
+                        "wrong-folder" => ("production.sqlite3", "there's no such file"),
+                        _ => ("ap.sqlite3", "there's no such file"),
+                    };
+                    let line = format!("NO BACKUP of '{}': {why}", dir.join(missing).display());
+                    let (yet, all) = (said.matches("The backup begins by itself").count(), said.matches(&line).count());
+                    assert_eq!((out.status.code(), yet, all - yet, said.contains("completed cleanly")), (Some(code), while_it_runs, at_the_end, well), "{name}: {said}");
+                    assert_eq!((all, at_the_end), (said.matches("NO BACKUP").count(), said.matches("so nothing of it was backed up").count()), "{name}: {said}");
+                });
+            }
+        });
+    })
+    .await
+    .unwrap();
+    let is_there = |prefix: &str| s3.objects.lock().unwrap().keys().any(|key| key.contains(&format!("{prefix}/ltx/")));
+    assert_eq!(["e2e/right", "e2e/alone", "e2e/soon", "e2e/later", "e2e/only-tenants/tenants/acme", "e2e/typo", "e2e/wrong", "e2e/closed"].map(is_there), [true, true, true, true, true, false, false, false]);
+}
+
 /// Capistrano's `linked_files`: each release has a folder of its own, with a link to the one database.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
