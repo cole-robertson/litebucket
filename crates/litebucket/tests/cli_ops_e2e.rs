@@ -985,7 +985,7 @@ async fn replicate_names_a_given_file_that_isnt_there() {
         ("the-app-takes-3-s", &[], &["--db", "ap.sqlite3=e2e/slow", "--", "sh", "-c", "trap 'sleep 3; exit 0' TERM; while :; do sleep 0.1; done"], 12, 1, 1, 1, false),
         ("not-allowed", &["closed/app.sqlite3"], &["--db", "closed/app.sqlite3=e2e/closed"], 12, 1, 1, 1, false),
         ("only-tenants", &["tenants/acme.sqlite3"], &["."], 12, 0, 0, 0, true),
-        ("wrong-folder", &["app.sqlite3"], &["."], 12, 0, 1, 1, false),
+        ("wrong-folder", &[], &["."], 12, 0, 1, 1, false),
     ];
     tokio::task::spawn_blocking(move || {
         std::thread::scope(|scope| {
@@ -1037,6 +1037,86 @@ async fn replicate_names_a_given_file_that_isnt_there() {
     .unwrap();
     let is_there = |prefix: &str| s3.objects.lock().unwrap().keys().any(|key| key.contains(&format!("{prefix}/ltx/")));
     assert_eq!(["e2e/right", "e2e/alone", "e2e/soon", "e2e/later", "e2e/only-tenants/tenants/acme", "e2e/typo", "e2e/wrong", "e2e/closed"].map(is_there), [true, true, true, true, true, false, false, false]);
+}
+
+/// `replicate storage` leaves out the queue, and `replicate storage --db storage/jobs.sqlite3` leaves out `production.sqlite3` and all tenants. Nobody said so.
+/// What the line says is typed in a new shell and another folder. Then all of it is backed up, and what was backed up before goes on where it was.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicate_says_what_a_folder_leaves_out() {
+    let s3 = MockS3::default();
+    let (addr, _srv) = s3.clone().start().await;
+    let tmp = TempDirGuard::new("replicate-folder");
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let endpoint = format!("http://{addr}");
+    tokio::task::spawn_blocking(move || {
+        for (name, options, before, left_out) in [
+            ("folder", "storage", ["production", "tenants/acme"].as_slice(), ["jobs", "production_queue"].as_slice()),
+            ("beside", "storage --db storage/jobs.sqlite3=beside/jobs", &["jobs"], &["production", "production_queue"]),
+            ("nothing", "storage --db storage/production.sqlite3=nothing/production --db storage/jobs.sqlite3=nothing/jobs --db storage/production_queue.sqlite3=nothing/queue --tenants-dir storage/tenants --prefix-root nothing/tenants", &["production", "jobs", "queue", "tenants/acme"], &[]),
+        ] {
+            let dir = root.join(format!("it's {name}"));
+            std::fs::create_dir_all(dir.join("storage/tenants")).unwrap();
+            for file in ["production", "production_queue", "production_cache", "jobs", "tenants/acme"] {
+                let db = rusqlite::Connection::open(dir.join(format!("storage/{file}.sqlite3"))).unwrap();
+                db.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (v); INSERT INTO t VALUES (1)").unwrap();
+            }
+            // One pass with these options, typed in `from`. What it said, which places it has uploaded something to, and to which of them a whole database.
+            let replicate = |options: &str, from: &std::path::Path| {
+                let mut cmd = Command::new("sh");
+                let like = cli_cmd(&endpoint);
+                for (key, value) in like.get_envs() {
+                    match value {
+                        Some(value) => cmd.env(key, value),
+                        None => cmd.env_remove(key),
+                    };
+                }
+                let program = litebucket_vfs::in_quotes(env!("CARGO_BIN_EXE_litebucket"));
+                let out = cmd.args(["-c", &format!("{program} replicate --once {options}")]).env("LITEBUCKET_PREFIX_ROOT", name).current_dir(from).output().unwrap();
+                let said = String::from_utf8(out.stderr).unwrap();
+                assert!(out.status.success(), "{name}: {said}");
+                let reports: Vec<_> = String::from_utf8(out.stdout).unwrap().lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()).collect();
+                let places = |only_whole: bool| {
+                    let which = reports.iter().filter(|report| report["bytes_uploaded"] != 0 && (!only_whole || report["mode"] == "bootstrap"));
+                    let mut places: Vec<_> = which.map(|report| report["prefix"].as_str().unwrap().strip_prefix(&format!("{name}/")).unwrap().to_string()).collect();
+                    places.sort();
+                    places
+                };
+                (said, places(false), places(true))
+            };
+            let mut places = before.to_vec();
+            places.sort();
+            let (said, uploaded, _) = replicate(options, &dir);
+            assert_eq!(uploaded, places, "{name}: {said}");
+            let files = left_out.iter().map(|file| format!("{}/storage/{file}.sqlite3", dir.display())).map(|file| litebucket_vfs::in_quotes(&file)).collect::<Vec<_>>().join(", ");
+            let folder = litebucket_vfs::in_quotes(&format!("{}/storage", dir.display()));
+            let no_effect = format!("beside --db or --tenants-dir, the folder {folder} has no effect");
+            let line = match name {
+                "folder" => format!("[litebucket] NO BACKUP of {files}: a folder only means production.sqlite3 and the tenants in it. To back up all of it, write this instead of the folder"),
+                "beside" => format!("[litebucket] NO BACKUP of {files}, 1 database(s) in {}: {no_effect}. To back up all of it, write this instead of the folder, --db", folder.replace("storage'", "storage/tenants'")),
+                _ => format!("[litebucket] {no_effect}\n"),
+            };
+            assert!(said.contains(&line) && !said.contains("production_cache"), "{name}: {said}\n{line}");
+            let Some((_, all)) = said.split_once("and leave the rest as it is: ") else {
+                assert_eq!(name, "nothing", "{said}");
+                continue;
+            };
+            // The app goes on writing, and each new row has to get there.
+            let files = ["jobs", "production", "production_queue", "tenants/acme"];
+            for file in files {
+                rusqlite::Connection::open(dir.join(format!("storage/{file}.sqlite3"))).unwrap().execute_batch("INSERT INTO t VALUES (2)").unwrap();
+            }
+            let (said, uploaded, whole) = replicate(all.lines().next().unwrap(), std::path::Path::new("/"));
+            assert_eq!((uploaded, said.contains("NO BACKUP")), (files.map(str::to_string).to_vec(), false), "{name}: {said}");
+            assert_eq!(whole, files.into_iter().filter(|place| !before.contains(place)).collect::<Vec<_>>(), "{name}: {said}");
+        }
+    })
+    .await
+    .unwrap();
+    for name in ["folder", "beside"] {
+        let is_there = |place: &str| s3.objects.lock().unwrap().keys().any(|key| key.contains(&format!("{name}/{place}/ltx/")));
+        assert_eq!(["production", "tenants/acme", "jobs", "production_queue", "production_cache"].map(is_there), [true, true, true, true, false], "{name}");
+    }
 }
 
 /// Capistrano's `linked_files`: each release has a folder of its own, with a link to the one database.

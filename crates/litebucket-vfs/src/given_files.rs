@@ -1,9 +1,28 @@
 //! A backup of a file that isn't there.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::wal_replicator::ReplicateDbTarget;
+use crate::local_snapshot::read_db_header;
+use crate::wal_replicator::{ReplicateDbTarget, database_stem, real_path};
+
+/// Databases that lie directly in `folder`, without those that somebody has given. Whoever gives a folder thinks that everything in it is backed up.
+///
+/// Not those of Solid Cache and Solid Cable: nobody needs them back, and a line that comes at every start isn't read. Nor what we've made ourselves.
+/// Our copies end with `.txid-…`, or they are hidden.
+pub fn other_databases_in(folder: &Path, given: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen: HashSet<PathBuf> = given.iter().map(|path| real_path(path)).collect();
+    let mut files: Vec<_> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+    files.sort();
+    files.retain(|path| {
+        let is_hidden = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'));
+        let is_wanted = |stem: String| !is_hidden && !stem.ends_with("_cache") && !stem.ends_with("_cable");
+        // One that is just being made has no header yet.
+        database_stem(path).is_some_and(is_wanted) && std::fs::metadata(path).is_ok_and(|m| m.is_file()) && read_db_header(path).is_some() && seen.insert(real_path(path))
+    });
+    files
+}
 
 /// The files that somebody has given for a backup: with `--db`, as `dbs`, or `production.sqlite3` in a given folder. An app may make its database later, so a file that isn't
 /// there is no error. But a typo looks just the same, and then nobody would hear that there's no backup.
@@ -81,6 +100,28 @@ impl GivenFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_databases_in_a_folder() {
+        let dir = std::env::temp_dir().join(format!("lb-others-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("folder.sqlite3")).unwrap();
+        for name in ["production.sqlite3", "production_queue.sqlite3", "production_cache.sqlite3", "production_cable.sqlite3", "jobs.db", "production.sqlite3.txid-41", ".hidden.sqlite3"] {
+            rusqlite::Connection::open(dir.join(name)).unwrap().execute_batch("CREATE TABLE t (x)").unwrap();
+        }
+        for (name, content) in [("empty.sqlite3", ""), ("text.sqlite3", "no database"), ("notes.txt", "SQLite format 3\0")] {
+            std::fs::write(dir.join(name), content).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("production.sqlite3"), dir.join("a-link.sqlite3")).unwrap();
+        let names = |given: &[&str]| {
+            let given = given.iter().map(|name| dir.join(name)).collect::<Vec<_>>();
+            other_databases_in(&dir, &given).into_iter().map(|path| path.file_name().unwrap().to_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&["production.sqlite3"]), ["jobs.db", "production_queue.sqlite3"]);
+        assert_eq!(names(&["production.sqlite3", "jobs.db", "production_queue.sqlite3"]), [""; 0]);
+        assert_eq!(other_databases_in(&dir.join("gone"), &[]), Vec::<PathBuf>::new());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A missing file is named after 10 s, and then every 5 minutes. Not one that was there, and `production.sqlite3` only if there's nothing else.
     #[test]

@@ -21,7 +21,7 @@ mod playground;
 mod workflows;
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
@@ -3745,9 +3745,16 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     let raw_dbs = flag_vals(flag_args, "--db");
     let mut dbs: Vec<ReplicateDbTarget> = Vec::new();
     let positional_dir: Option<PathBuf> = find_replicate_positional_dir(flag_args);
+    let place_for = |stem: &str| {
+        let root = std::env::var("LITEBUCKET_PREFIX_ROOT").unwrap_or_else(|_| "litebucket".into());
+        [root.trim_matches('/'), stem].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("/")
+    };
+    // Which folder was given, or found, and whether it counts.
+    let mut folder = positional_dir.clone().map(|dir| (dir, false));
 
     if raw_dbs.is_empty() && tenants_dir.is_none() {
         let storage_dir = positional_dir
+            .clone()
             .or_else(|| std::env::var("STORAGE_ROOT").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from))
             .or_else(|| {
                 let rails = PathBuf::from("/rails/storage");
@@ -3759,23 +3766,11 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                 }
             });
         if let Some(dir) = storage_dir {
-            let pfx_root = std::env::var("LITEBUCKET_PREFIX_ROOT")
-                .unwrap_or_else(|_| "litebucket".into())
-                .trim_matches('/')
-                .to_string();
-            let primary_pfx = if pfx_root.is_empty() {
-                "production".to_string()
-            } else {
-                format!("{pfx_root}/production")
-            };
-            prefix_root = if pfx_root.is_empty() {
-                "tenants".to_string()
-            } else {
-                format!("{pfx_root}/tenants")
-            };
+            folder = Some((dir.clone(), true));
+            prefix_root = place_for("tenants");
             dbs.push(ReplicateDbTarget {
                 path: dir.join("production.sqlite3"),
-                prefix: primary_pfx,
+                prefix: place_for("production"),
                 tenant_key_id: tenant_key_id.clone(),
             });
             tenants_dir = Some(dir.join("tenants"));
@@ -3849,6 +3844,18 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         }
     }
 
+    if let Some((folder, counts)) = &folder {
+        let where_to = match (counts, &positional_dir) {
+            (true, Some(_)) => "instead of the folder",
+            (true, None) => "after `replicate`",
+            (false, _) => "instead of the folder, --db, --tenants-dir and --prefix-root",
+        };
+        let tenants = tenants_dir.as_deref().map(|dir| (dir, prefix_root.as_str()));
+        let has_a_lock = flag_val(flag_args, "--lock-file").is_some();
+        if let Some(line) = what_a_folder_leaves_out(folder, *counts, &dbs, tenants, has_a_lock, place_for, where_to) {
+            litebucket_vfs::vfs::say_on_stderr(&line, Instant::now() + Duration::from_secs(1));
+        }
+    }
     let single_explicit_mode = dbs.len() == 1 && tenants_dir.is_none();
     let mut given = GivenFiles::new(&dbs, flag_vals(flag_args, "--db").is_empty());
     let explicit_count = dbs.len();
@@ -4123,6 +4130,51 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     }
     drop(_volume_locks);
     Ok(given.at_the_end(with_backup(), exit_code))
+}
+
+/// Whoever gives a folder thinks that everything in it is backed up. But that only means `production.sqlite3` and the tenants, and beside `--db` it means
+/// nothing at all. `counts`: whether it means something. The line for stderr, with what has to stand there so that all of it is backed up, and nothing
+/// that is backed up now gets another place.
+fn what_a_folder_leaves_out(
+    folder: &Path, counts: bool, dbs: &[ReplicateDbTarget], tenants: Option<(&Path, &str)>, has_a_lock: bool, place_for: impl Fn(&str) -> String, where_to: &str,
+) -> Option<String> {
+    let whole = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.into()).display().to_string();
+    let others = litebucket_vfs::other_databases_in(folder, &dbs.iter().map(|db| db.path.clone()).collect::<Vec<_>>());
+    let its_tenants = folder.join("tenants");
+    let are_given = tenants.is_some_and(|(dir, _)| litebucket_vfs::real_path(dir) == litebucket_vfs::real_path(&its_tenants));
+    let left_out = if are_given { 0 } else { litebucket_vfs::wal_replicator::discover_tenant_dbs(&its_tenants).len() };
+    let why = if counts { "a folder only means production.sqlite3 and the tenants in it".into() } else {
+        format!("beside --db or --tenants-dir, the folder {} has no effect", litebucket_vfs::in_quotes(&whole(folder)))
+    };
+    if others.is_empty() && left_out == 0 {
+        return (!counts).then_some(why);
+    }
+    let mut names: Vec<_> = others.iter().map(|path| litebucket_vfs::in_quotes(&whole(path))).collect();
+    if left_out > 0 {
+        names.push(format!("{left_out} database(s) in {}", litebucket_vfs::in_quotes(&whole(&its_tenants))));
+    }
+
+    // We look for `production.sqlite3` by ourselves. Given with `--db`, it would be missed.
+    let mut all: Vec<_> = dbs.iter().filter(|db| !counts || db.path.exists()).map(|db| (whole(&db.path), db.prefix.clone())).collect();
+    for path in &others {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let place = place_for(&stem.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-', "-"));
+        let is_free = |place: &String| all.iter().all(|(_, taken)| taken != place);
+        let place = std::iter::once(place.clone()).chain((2..).map(|n| format!("{place}-{n}"))).find(is_free)?;
+        all.push((whole(path), place));
+    }
+    let line = format!("NO BACKUP of {}: {why}", names.join(", "));
+    if all.iter().any(|(path, _)| path.contains('=')) {
+        return Some(line); // `--db` can't take that path
+    }
+    let (dir, root) = tenants.map_or_else(|| (whole(&its_tenants), place_for("tenants")), |(dir, root)| (whole(dir), root.into()));
+    let mut flags: Vec<_> = all.iter().map(|(path, place)| ("--db", format!("{path}={place}"))).collect();
+    flags.extend([("--tenants-dir", dir), ("--prefix-root", root)]);
+    if !has_a_lock {
+        flags.push(("--lock-file", whole(&folder.join("litebucket.lock"))));
+    }
+    let flags = flags.iter().map(|(flag, value)| format!("{flag} {}", litebucket_vfs::in_quotes(value))).collect::<Vec<_>>().join(" ");
+    Some(format!("{line}. To back up all of it, write this {where_to}, and leave the rest as it is: {flags}"))
 }
 
 async fn cmd_import_litestream(
