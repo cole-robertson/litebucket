@@ -379,6 +379,8 @@ pub(crate) struct RemoteHead {
     pub(crate) txid: u64,
     /// How many pages the database has then. An error if that commit is there, and nobody can read it.
     pub(crate) commit_pages: Result<u32, VfsError>,
+    /// Up to which commit the last snapshot goes. 0: there's none.
+    pub(crate) compacted: u64,
     /// The commits begin above 1 without a snapshot, or v0.8.1 or older has counted those of a database below `ltx/`, too.
     pub(crate) cannot_be_restored: bool,
 }
@@ -436,11 +438,14 @@ fn remote_head(
         gap = gap.or((tx > next).then(|| (next, tx - 1)));
         next = next.max(tx + 1);
     }
+    let compacted = |snapshot: &Option<SnapshotManifest>| snapshot.as_ref().map_or(0, |m| m.snapshot_txid);
     let mut newest = None;
     if let Some(latest) = ltx_objs.pop() {
         // An answer can be cut off, or have wrong bytes. So nothing is damaged before the second one says so, too.
         let (hdr, pgnos) = match header(store, &latest.key).or_else(|e| if nobody_can_read(&e) { header(store, &latest.key) } else { Err(e) }) {
-            Err(e) if nobody_can_read(&e) => return Ok(Some(RemoteHead { txid: next - 1, commit_pages: Err(e), cannot_be_restored: true })),
+            Err(e) if nobody_can_read(&e) => {
+                return Ok(Some(RemoteHead { txid: next - 1, commit_pages: Err(e), compacted: compacted(&snapshot), cannot_be_restored: true }));
+            }
             header => header?,
         };
         head = Some((hdr.max_txid, hdr.commit_pages));
@@ -457,10 +462,11 @@ fn remote_head(
             newest = before.transpose()?;
         }
     }
+    let compacted = compacted(&snapshot);
     check_backup_key(store, prefix, key, snapshot, &ltx_objs, newest)?;
     let below = |last| crate::vfs::one_below(store.as_ref(), &name_in_bucket(&format!("{ps}ltx/")), last).is_some();
     let cannot_be_restored = readable && gap.is_some_and(|(first, last)| first == 1 || below(last));
-    Ok(head.map(|(txid, commit_pages)| RemoteHead { txid, commit_pages: Ok(commit_pages), cannot_be_restored }))
+    Ok(head.map(|(txid, commit_pages)| RemoteHead { txid, commit_pages: Ok(commit_pages), compacted, cannot_be_restored }))
 }
 
 type Commit = (String, LtxHeader, Vec<u32>);
