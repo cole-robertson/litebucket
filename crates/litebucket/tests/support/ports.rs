@@ -27,3 +27,12 @@ pub fn port() -> u16 {
         }
     }
 }
+
+/// A port that somebody has, for as long as the test keeps the listener. Not `port()` and then open it: a child that another test starts at the moment when
+/// `port()` looks has a copy of the open port until it runs its program.
+#[allow(dead_code)] // not every test file needs one
+pub fn taken() -> (TcpListener, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}

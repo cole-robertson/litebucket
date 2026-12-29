@@ -54,8 +54,7 @@ fn if_the_last_upload_fails_stderr_says_where_the_rows_are() {
 /// Its app would end at once, and the proxy would hand every request to whoever has the port.
 #[test]
 fn it_does_not_start_if_somebody_else_has_the_port_of_its_app() {
-    let port = proxy::ports::port();
-    let _other = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let (_other, port) = proxy::ports::taken();
     let mut proxy = Proxy::start(|command, _| {
         command.env("UPSTREAM_PORT", port.to_string());
     });
