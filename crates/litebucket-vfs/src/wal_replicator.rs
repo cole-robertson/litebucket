@@ -2101,7 +2101,7 @@ impl WalReplicator {
         if self.config.async_compact && self.store.supports_parallel_io() {
             let now_secs = Utc::now().timestamp().max(0) as u64;
             let last_err = self.bg_compact_last_err_secs.load(Ordering::Acquire);
-            if last_err > 0 && now_secs.saturating_sub(last_err) < BG_COMPACT_RETRY_BACKOFF_SECS {
+            if last_err > 0 && now_secs.saturating_sub(last_err) < BG_COMPACT_RETRY_BACKOFF_SECS || !self.growing.lock().may_try() {
                 return bg_completed;
             }
             if self
@@ -9570,6 +9570,31 @@ mod tests {
         drop(rep);
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After some that have failed, however much is uploaded meanwhile. And nobody waits for that pause at the end.
+    #[test]
+    fn a_cleanup_waits_for_its_pause() {
+        let (server, store) = (Server::new(5), Arc::new(MemStore::default()));
+        let mut replicator = server.replicator("app.db", &store, None, false);
+        (replicator.config.compact_every_txids, replicator.config.async_compact) = (2, true);
+        let cleanups_after_uploads = |replicator: &mut WalReplicator, pause| {
+            replicator.growing.lock().not_before = Some(Instant::now() + pause);
+            for _ in 0..5 {
+                server.app.execute("INSERT INTO t (v) VALUES ('new')", []).unwrap();
+                replicator.sync_once().unwrap();
+                while replicator.is_compacting() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            replicator.bg_compaction_count.load(Ordering::Acquire)
+        };
+        assert_eq!(cleanups_after_uploads(&mut replicator, Duration::from_secs(3600)), 0);
+        assert!(cleanups_after_uploads(&mut replicator, Duration::ZERO) > 0);
+        replicator.growing.lock().not_before = Some(Instant::now() + Duration::from_secs(3600));
+        let ends = Instant::now();
+        drop(replicator);
+        assert!(ends.elapsed() < Duration::from_secs(60));
     }
 
     #[test]

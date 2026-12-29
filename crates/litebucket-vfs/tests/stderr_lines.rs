@@ -263,16 +263,17 @@ fn a_commit_gives_up(bucket: &Arc<Folder>) {
     std::process::exit(ITS_OWN_CODE);
 }
 
-/// Compacts after each commit, for ten seconds. The first and the last few work, the others fail while the `trouble` lasts. That's a time,
-/// not a number of compactions: on a crowded machine, 20 of them can take longer than the five seconds after which the line is right.
+/// Compacts after each commit, for 21 seconds. The first and the last few work, the others fail while the `trouble` lasts. That's a time,
+/// not a number of compactions: on a crowded machine, 20 of them can take longer than the five seconds after which the line is right. In the
+/// background, each that fails takes more than three seconds.
 fn compacts(bucket: &Arc<Folder>, state: u8, trouble: Duration) {
     let mut opts = S3VfsOptions::new("app");
     (opts.compact_every_txids, opts.retain_txids, opts.async_compact) = (1, 1, state >= NO_OLD_LISTS_LATER);
     let db = S3SqliteDb::open_with_store(Arc::clone(bucket) as _, opts).unwrap();
     db.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
     let mut since = None;
-    for i in 0..70 {
-        let fails = (5..65).contains(&i) && since.get_or_insert_with(Instant::now).elapsed() < trouble;
+    for i in 0..140 {
+        let fails = (5..135).contains(&i) && since.get_or_insert_with(Instant::now).elapsed() < trouble;
         bucket.state.store(if fails { state } else { WORKS }, SeqCst);
         db.conn().execute_batch("INSERT INTO t VALUES(NULL)").unwrap();
         std::thread::sleep(Duration::from_millis(150));
@@ -556,7 +557,7 @@ fn says_that_the_bucket_grows() {
                         why.iter().for_each(|part| assert!(lines[0].contains(part), "{what}: {part} is missing in {said}"));
                     }
                 }
-                assert_eq!(process.rows("app").len(), 70, "{what}");
+                assert_eq!(process.rows("app").len(), 140, "{what}");
             });
         }
     });
