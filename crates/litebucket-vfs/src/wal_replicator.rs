@@ -6197,6 +6197,13 @@ mod tests {
     /// its cleanup: that one doesn't have to wait.
     #[test]
     fn whoever_is_gone_or_has_lost_its_place_gets_no_cleanup_any_more() {
+        let until = |so: &dyn Fn() -> bool| {
+            let begin = Instant::now();
+            while !so() {
+                assert!(begin.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
         for what in ["waits", "is gone", "has lost its place", "is gone, but didn't have to wait"] {
             let (server, store) = (Server::new(5), Arc::new(MemStore::default()));
             let mut replicator = server.replicator("app.db", &store, None, false);
@@ -6213,6 +6220,8 @@ mod tests {
                 };
                 line.get_in_line(Cleanup { has_failed: false, has_to_wait: true, run: Box::new(run) }).unwrap();
             }
+            // On a busy machine, a new thread can begin late, and until then its cleanup is still in line.
+            until(&|| line.0.lock().waiting.is_empty());
             let its_asked = Arc::clone(&asked);
             *store.meanwhile.write() = Some(Box::new(move || _ = its_asked.fetch_add(1, Ordering::SeqCst)));
             let upload = |replicator: &mut WalReplicator| {
@@ -6225,6 +6234,7 @@ mod tests {
                 upload(&mut replicator).unwrap();
             }
             assert_eq!(line.0.lock().waiting.iter().map(|cleanup| cleanup.has_failed).collect::<Vec<_>>(), [has_failed]);
+            let looking = Arc::clone(&replicator.looking);
             let mut replicator = Some(replicator);
             match what {
                 "is gone" | "is gone, but didn't have to wait" => replicator = None,
@@ -6235,18 +6245,15 @@ mod tests {
                 }
                 _ => {}
             }
-            // From now on, only a cleanup asks for something.
+            // From now on, only a cleanup asks for something. The look for a broken backup has a thread of its own, and that one can begin late, too.
+            until(&|| !looking.load(Ordering::Acquire));
             asked.store(0, Ordering::SeqCst);
             if what.ends_with("wait") {
                 let cleanup = line.0.lock().waiting.pop_back().unwrap();
                 (cleanup.run)(false);
             }
             held.store(false, Ordering::SeqCst);
-            let begin = Instant::now();
-            while line.0.lock().threads > 0 {
-                assert!(begin.elapsed() < Duration::from_secs(30));
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            until(&|| line.0.lock().threads == 0);
             assert_eq!(asked.load(Ordering::SeqCst) > 0, what.contains("wait"), "{what}");
             assert!(replicator.is_none_or(|replicator| !replicator.is_compacting()), "{what}");
         }
