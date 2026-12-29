@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
@@ -260,4 +260,100 @@ fn compactions_that_are_refused_for_long_leave_few_copies() {
     assert!(ends.elapsed() < Duration::from_secs(20), "the end waits for the pause of 30 s");
     let another = S3SqliteDb::open_with_store(bucket.clone(), S3VfsOptions::new("app")).unwrap();
     assert_eq!(another.conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)), Ok(rows));
+}
+
+/// Another process publishes a newer copy just while we compact, and we take over a piece of theirs. Then the bucket says no, once from each of
+/// our requests on. What only we have uploaded has to go, or it stays for as long as restore points do. What's in use has to stay, whoever has
+/// uploaded it, and so has everything once our manifest is sent: it can have arrived.
+#[test]
+fn a_compaction_that_fails_deletes_only_what_nobody_can_need() {
+    let (mut without_ours, mut with_theirs, mut sent_at_the_end) = (0, 0, 0);
+    for parallel in [false, true] {
+        for refuse_from in 0.. {
+            let bucket = common::Bucket::new();
+            bucket.is_parallel.store(parallel, SeqCst);
+            let open = || {
+                let mut opts = S3VfsOptions::new("app");
+                (opts.sync_mode, opts.compact_every_txids, opts.snapshot_chunk_pages) = (SyncMode::Strict, 0, 2);
+                (opts.auto_refresh_on_lock, opts.refresh_interval_ms, opts.hotlist) = (false, 0, false);
+                S3SqliteDb::open_with_store(bucket.clone(), opts).unwrap()
+            };
+            let theirs = open();
+            let tables: String = (0..6).map(|t| format!("CREATE TABLE t{t}(v); INSERT INTO t{t} VALUES(0);")).collect();
+            theirs.conn().execute_batch(&format!("BEGIN; {tables} COMMIT")).unwrap();
+            theirs.compact_and_gc().unwrap();
+            // Both make a copy of this commit. Ours is published first, and theirs comes in the middle of our next one.
+            theirs.conn().execute_batch("UPDATE t5 SET v = 1").unwrap();
+            let mut ours = open();
+            ours.compact_and_gc().unwrap();
+            theirs.conn().execute_batch("UPDATE t0 SET v = 2").unwrap();
+            ours.catch_up().unwrap();
+            ours.conn().execute_batch("UPDATE t0 SET v = 3").unwrap();
+            let rows = common::digest(ours.conn());
+
+            #[derive(Default)]
+            struct Seen {
+                they_are_at_it: bool,
+                they_are_done: bool,
+                requests: usize,
+                refused: bool,
+                sent: bool,
+                ours: BTreeSet<String>,
+            }
+            let seen = Arc::new(Mutex::new(Seen::default()));
+            let (sees, theirs) = (Arc::clone(&seen), Arc::new(Mutex::new(Some(theirs))));
+            let they = Arc::clone(&theirs);
+            bucket.on_request(move |op, key| {
+                let mut g = sees.lock().unwrap();
+                if g.they_are_at_it {
+                    return Ok(());
+                }
+                let is_piece = op == common::Op::Put && key.contains("/snapshots/c");
+                if is_piece && !g.they_are_done {
+                    g.they_are_at_it = true;
+                    drop(g);
+                    they.lock().unwrap().as_ref().unwrap().compact_and_gc().unwrap();
+                    g = sees.lock().unwrap();
+                    (g.they_are_at_it, g.they_are_done) = (false, true);
+                }
+                g.requests += 1;
+                if op != common::Op::Delete && g.requests > refuse_from {
+                    g.refused = true;
+                    g.sent |= op == common::Op::Put && key.ends_with("app/manifest.json");
+                    return Err(S3Error::Status { status: 403, key: key.into(), body: String::new() });
+                }
+                g.sent |= op == common::Op::Put && key.ends_with("app/manifest.json");
+                if is_piece {
+                    g.ours.insert(key.into());
+                }
+                Ok(())
+            });
+            let said = ours.compact_and_gc();
+            *bucket.hook.lock() = None;
+            let seen = std::mem::take(&mut *seen.lock().unwrap());
+            let what = format!("parallel: {parallel}, refused from request {refuse_from} on: {:?}", said.as_ref().map(|_| ()));
+            if !seen.refused {
+                assert!(said.is_ok(), "{what}");
+                break;
+            }
+            let there: BTreeSet<String> = bucket.keys("app/snapshots/c").into_iter().collect();
+            let manifest: serde_json::Value = serde_json::from_slice(&bucket.objects.lock()["app/manifest.json"].0).unwrap();
+            let used: BTreeSet<String> = manifest["chunks"].as_array().unwrap().iter().map(|c| c["key"].as_str().unwrap().to_string()).collect();
+            assert!(used.is_subset(&there), "{what}: a piece is gone that is in use");
+            let left: Vec<_> = seen.ours.iter().filter(|key| there.contains(*key) && !used.contains(*key)).collect();
+            if seen.sent {
+                sent_at_the_end += 1;
+                assert!(seen.ours.is_subset(&there), "{what}: gone, although the manifest was sent");
+            } else {
+                without_ours += usize::from(!seen.ours.is_empty());
+                assert!(left.is_empty(), "{what}: {left:?} stay");
+            }
+            with_theirs += usize::from(seen.they_are_done);
+            let fresh = open();
+            assert_eq!(common::digest(fresh.conn()), rows, "{what}");
+            fresh.compact_and_gc().unwrap();
+            assert_eq!(common::digest(open().conn()), rows, "{what}, and after the next compaction");
+        }
+    }
+    assert!(without_ours > 3 && with_theirs > 3 && sent_at_the_end > 0, "{without_ours}, {with_theirs}, {sent_at_the_end}");
 }
