@@ -3917,18 +3917,71 @@ pub struct ReplicatePoolSnapshot {
 
 /// A server that has lost its disk starts without its tenants. Restoring them takes a person, so say so.
 fn name_tenants_left_in_bucket(store: &dyn BlockingObjectStore, config: &ReplicatePoolConfig, log: &mut dyn Write) {
-    let Some(dir) = config.tenants_dir.as_deref().filter(|d| discover_tenant_dbs(d).is_empty()) else { return };
+    let Some(folder) = config.tenants_dir.as_deref() else { return };
+    let here = look_for_tenants(folder, false);
+    // Each pass looks at a folder that can't be read, and has a line for it.
+    if !here.found.is_empty() || !here.closed.is_empty() {
+        return;
+    }
     let root = format!("{}/", config.prefix_root.trim_matches('/')).trim_start_matches('/').to_string();
     let explicit = |tenant: &str| config.dbs.iter().any(|d| d.prefix.trim_matches('/') == format!("{root}{tenant}"));
     let found = store.list_prefix(&root).unwrap_or_default();
     let tenants = found.iter().filter_map(|o| o.key.strip_prefix(&root)?.split_once('/'));
     let names: BTreeSet<&str> = tenants.filter(|(t, file)| file.starts_with("ltx/") && !explicit(t)).map(|(t, _)| t).collect();
-    if !names.is_empty() {
-        let (n, dir) = (names.len(), dir.display());
-        let some = names.into_iter().take(100).collect::<Vec<_>>().join(", ");
-        let _ = writeln!(log, "[litebucket] {n} TENANTS ARE IN THE BUCKET, BUT NOT RESTORED TO {dir}: {some}. Before the app \
-            opens one, run: litebucket pull --prefix {root}<tenant> -o <its file>");
+    if names.is_empty() {
+        return;
     }
+    let (n, dir) = (names.len(), folder.display());
+    if let Some(path) = could_be_a_database(folder, &config.dbs) {
+        let _ = writeln!(log, "[litebucket] {n} TENANTS ARE IN THE BUCKET, BUT NO DATABASE WAS FOUND FOR THEM IN {dir}. Don't restore \
+            them before you have looked at {}: that could be a database, and newer than its backup", path.display());
+        return;
+    }
+    let some = names.into_iter().take(100).collect::<Vec<_>>().join(", ");
+    let _ = writeln!(log, "[litebucket] {n} TENANTS ARE IN THE BUCKET, BUT NOT RESTORED TO {dir}: {some}. First check that this is the \
+        right folder, that its volume is mounted, and which files are missing: `pull` replaces a file that is there, also a newer \
+        one. Only for a tenant whose file is missing, and before the app opens it, run: \
+        [ -s <its file> ] || litebucket pull --prefix {root}<tenant> -o <its file>");
+}
+
+/// Something in `dir` or below, except for `given`, that could be a database, also one that we don't take, or that can't be looked at.
+/// `None`: surely nothing.
+fn could_be_a_database(dir: &Path, given: &[ReplicateDbTarget]) -> Option<PathBuf> {
+    let is_none = |path: &Path| {
+        let mut first = [0; 16];
+        match std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut first)) {
+            Ok(()) => database_stem(path).is_none() && first != *b"SQLite format 3\0",
+            Err(e) => database_stem(path).is_none() && e.kind() == std::io::ErrorKind::UnexpectedEof,
+        }
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        entries => entries.ok(),
+    };
+    let Some(entries) = entries else { return Some(dir.to_path_buf()) };
+    entries.into_iter().find_map(|entry| {
+        let Ok(entry) = entry else { return Some(dir.to_path_buf()) };
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() && is_the_systems(&path) => None,
+            Ok(kind) if kind.is_dir() => could_be_a_database(&path, given),
+            Ok(kind) if kind.is_file() && (is_none(&path) || given.iter().any(|db| db.path == path)) => None,
+            _ => Some(path),
+        }
+    })
+}
+
+/// A folder that a volume or a desktop has by itself, often only for root.
+fn is_the_systems(folder: &Path) -> bool {
+    folder.file_name().is_some_and(|name| name == "lost+found" || name.as_encoded_bytes().starts_with(b"."))
+}
+
+/// The name without its ending, if it ends like that of a database.
+fn database_stem(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let without = |end: &str| name.split_at_checked(name.len().checked_sub(end.len())?).filter(|(_, last)| last.eq_ignore_ascii_case(end));
+    let (stem, _) = [".sqlite3", ".sqlite", ".db"].into_iter().find_map(without)?;
+    Some(stem.to_string())
 }
 
 /// Discover per-tenant SQLite databases under `tenants_dir`.
@@ -3947,6 +4000,8 @@ struct Tenants {
     left_out: Vec<(PathBuf, String)>,
     /// Other databases in the folder of a tenant, next to the one that is backed up. An app may want it like that.
     beside: Vec<PathBuf>,
+    /// Folders that can't be read, with the reason: `tenants_dir` itself, or that of a tenant.
+    closed: Vec<(PathBuf, std::io::Error)>,
 }
 
 /// `beside` only if somebody wants to know: a folder can have thousands of uploads.
@@ -3954,22 +4009,28 @@ fn look_for_tenants(tenants_dir: &Path, wants_beside: bool) -> Tenants {
     const A_LINK: &str = "it is a link, and in this folder links aren't followed";
     const A_NAME: &str = "a name in the bucket can only have small letters, digits, `-` and `_`, 63 at most, and begins with a letter or a digit";
     const IN_A_FOLDER: &str = "in the folder of a tenant, the database has to be called main.sqlite3, main.sqlite, production.sqlite3 or like the folder";
-    let Tenants { mut found, mut left_out, mut beside } = Tenants::default();
+    let Tenants { mut found, mut left_out, mut beside, mut closed } = Tenants::default();
     let is_link = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     // An empty one is just being created.
     let has_data = |path: &Path| std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0);
-    let files = |dir: &Path| -> Vec<PathBuf> {
-        let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+    let is_gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let files = |dir: &Path| -> std::io::Result<Vec<PathBuf>> {
+        let mut files: Vec<_> = match std::fs::read_dir(dir) {
+            Err(e) if is_gone(&e) => return Ok(Vec::new()),
+            entries => entries?.map(|entry| Ok(entry?.path())).collect::<std::io::Result<_>>()?,
+        };
         files.sort();
-        files
+        // Who may only read the folder sees the names in it, and nothing else.
+        match files.first().map(std::fs::symlink_metadata) {
+            Some(Err(e)) if !is_gone(&e) => Err(e),
+            _ => Ok(files),
+        }
     };
-    let stem = |path: &Path| {
-        let name = path.file_name()?.to_string_lossy().into_owned();
-        let without = |end: &str| name.split_at_checked(name.len().checked_sub(end.len())?).filter(|(_, last)| last.eq_ignore_ascii_case(end));
-        let (stem, _) = [".sqlite3", ".sqlite", ".db"].into_iter().find_map(without)?;
-        Some(stem.to_string())
-    };
-    for path in files(tenants_dir) {
+    let here = files(tenants_dir).unwrap_or_else(|e| {
+        closed.push((tenants_dir.to_path_buf(), e));
+        Vec::new()
+    });
+    for path in here {
         if path.is_dir() {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let tid = sanitize_tenant_id(&name);
@@ -3982,19 +4043,23 @@ fn look_for_tenants(tenants_dir: &Path, wants_beside: bool) -> Tenants {
                 (_, Some(db)) if is_link(&path) => left_out.push((db.clone(), A_LINK.to_string())),
                 (Ok(tid), Some(db)) => {
                     if wants_beside {
-                        beside.extend(files(&path).into_iter().filter(|file| file != db && stem(file).is_some() && has_data(file)));
+                        beside.extend(files(&path).into_iter().flatten().filter(|file| file != db && database_stem(file).is_some() && has_data(file)));
                     }
                     found.push((tid, db.clone()));
                 }
                 (Err(_), Some(db)) => left_out.push((db.clone(), A_NAME.to_string())),
-                (_, None) => {
-                    if let Some(db) = files(&path).into_iter().find(|file| stem(file).is_some() && has_data(file)) {
-                        let why = if is_link(&path) || is_link(&db) { A_LINK } else { IN_A_FOLDER };
-                        left_out.push((db, why.to_string()));
+                (_, None) => match files(&path) {
+                    Ok(files) => {
+                        if let Some(db) = files.into_iter().find(|file| database_stem(file).is_some() && has_data(file)) {
+                            let why = if is_link(&path) || is_link(&db) { A_LINK } else { IN_A_FOLDER };
+                            left_out.push((db, why.to_string()));
+                        }
                     }
-                }
+                    Err(_) if is_the_systems(&path) => {}
+                    Err(e) => closed.push((path, e)),
+                },
             }
-        } else if let Some(name) = stem(&path) {
+        } else if let Some(name) = database_stem(&path) {
             match sanitize_tenant_id(&name) {
                 _ if is_link(&path) => left_out.push((path, A_LINK.to_string())),
                 Ok(tid) if path.is_file() => found.push((tid, path)),
@@ -4004,7 +4069,7 @@ fn look_for_tenants(tenants_dir: &Path, wants_beside: bool) -> Tenants {
     }
     left_out.retain(|(path, _)| has_data(path));
     found.sort_by(|a, b| a.0.cmp(&b.0));
-    Tenants { found, left_out, beside }
+    Tenants { found, left_out, beside, closed }
 }
 
 /// Multi-target parallel Gear 1 WAL replicator pool managing explicit DB targets (such as a shared
@@ -4033,9 +4098,11 @@ pub struct WalReplicatorPool {
     connections: usize,
     /// It has been said that there are too few files for all.
     said_too_few: bool,
-    /// How many files in `tenants_dir` have no backup because they have no place in the bucket, and those that were named.
+    /// How many files in `tenants_dir` have no backup because they have no place in the bucket, or folders because they can't be
+    /// read, and those that were named.
     left_out: usize,
     said_left_out: HashSet<PathBuf>,
+    said_closed: HashSet<PathBuf>,
     /// When we last looked for other databases in the folders of the tenants.
     looked_beside: Option<Instant>,
     /// Files whose place is another one's, with that place. Each has a note of it, for the next start.
@@ -4096,6 +4163,7 @@ impl WalReplicatorPool {
             said_too_few: false,
             left_out: 0,
             said_left_out: HashSet::new(),
+            said_closed: HashSet::new(),
             looked_beside: None,
             lost: BTreeMap::new(),
         })
@@ -4299,7 +4367,9 @@ impl WalReplicatorPool {
     }
 
     /// Says what has no backup. What stderr doesn't take right now comes with the next pass.
-    fn say_what_has_no_backup(&mut self, mut left_out: Vec<(PathBuf, String)>, mut beside: Vec<PathBuf>, places: HashSet<String>) {
+    fn say_what_has_no_backup(
+        &mut self, mut left_out: Vec<(PathBuf, String)>, mut beside: Vec<PathBuf>, closed: Vec<(PathBuf, std::io::Error)>, places: HashSet<String>,
+    ) {
         let given: HashSet<PathBuf> = self.config.dbs.iter().map(|db| db.path.clone()).collect();
         left_out.retain(|(path, _)| !given.contains(path));
         beside.retain(|path| !given.contains(path) && path.parent().is_some_and(|folder| !self.said_left_out.contains(folder)));
@@ -4314,8 +4384,20 @@ impl WalReplicatorPool {
             });
             beside.retain(|path| !given.contains(&real_path(path)));
         }
-        self.left_out = left_out.len();
+        self.left_out = left_out.len() + closed.len();
         let until = Instant::now() + Duration::from_secs(1);
+        self.said_closed.retain(|said| closed.iter().any(|(path, _)| path == said));
+        for (path, why) in closed.into_iter().filter(|(path, _)| !self.said_closed.contains(path)).collect::<Vec<_>>() {
+            let line = format!(
+                "NO BACKUP of what is in {}: this folder can't be read: {why}. The backup begins by itself once the user who runs this program \
+                 may read and open it. Don't restore anything into it before: a database in there can be newer than its backup",
+                path.display()
+            );
+            if !say_on_stderr(&line, until) {
+                return;
+            }
+            self.said_closed.insert(path);
+        }
         for (path, line) in self.what_is_left_out(&left_out, places) {
             if !say_on_stderr(&line, until) {
                 return;
@@ -4363,13 +4445,16 @@ impl WalReplicatorPool {
             }
         }
 
+        // What was named and can't be backed up: a database whose file is gone, or the whole folder of the tenants.
+        let mut gone = false;
         // 2. Dynamically discover new per-tenant DBs under `tenants_dir` (zero restart!)
         if let Some(ref tdir) = self.config.tenants_dir {
             let wants_beside = self.looked_beside.is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
             if wants_beside {
                 self.looked_beside = Some(Instant::now());
             }
-            let Tenants { found, mut left_out, beside } = look_for_tenants(tdir, wants_beside);
+            let Tenants { found, mut left_out, beside, closed } = look_for_tenants(tdir, wants_beside);
+            gone = closed.iter().any(|(path, _)| path == tdir);
             let mut places = self.explicit_prefixes.clone();
             for same_place in found.chunk_by(|a, b| a.0 == b.0) {
                 let tid = same_place[0].0.clone();
@@ -4420,7 +4505,7 @@ impl WalReplicatorPool {
                     self.replicators.insert(prefix, rep);
                 }
             }
-            self.say_what_has_no_backup(left_out, beside, places);
+            self.say_what_has_no_backup(left_out, beside, closed, places);
         }
 
         // 3. Prune deleted dynamic tenant DBs cleanly (prevents leaks & log spam after offboarding)
@@ -4430,7 +4515,6 @@ impl WalReplicatorPool {
 
         // 4. Collect unfenced, existing replicators for parallel execution
         let mut active: Vec<(String, WalReplicator)> = Vec::new();
-        let mut gone = false;
         let keys: Vec<String> = self.replicators.keys().cloned().collect();
         for k in keys {
             if self.fenced_prefixes.contains(&k) {
@@ -4666,7 +4750,7 @@ impl ReplicatePoolStatus {
             "litebucket_wal_active_databases {}\n",
             self.pool.active_databases
         ));
-        out.push_str("# HELP litebucket_wal_databases_left_out Number of files in the tenants folder without a backup, named on stderr\n");
+        out.push_str("# HELP litebucket_wal_databases_left_out Number of files in the tenants folder without a backup, or of folders that can't be read, named on stderr\n");
         out.push_str("# TYPE litebucket_wal_databases_left_out gauge\n");
         out.push_str(&format!("litebucket_wal_databases_left_out {}\n", self.pool.databases_left_out));
         out.push_str("# HELP litebucket_wal_fenced_databases Number of split-brain fenced (412) databases\n");
@@ -7198,10 +7282,88 @@ mod tests {
         // The listing has the bucket's names, so the pool needs them, too.
         let typed = ReplicatePoolConfig { prefix_root: "app//t".into(), ..config.clone() };
         assert_eq!(WalReplicatorPool::try_new(Arc::new(MemStore::default()), None, typed).unwrap().config.prefix_root, "app/t");
+        // Its command, as it stands there: it only gets a file that is missing.
+        let command = line.trim_end().split_once("run: ").unwrap().1.replace("litebucket pull", "echo").replace("<tenant>", "acme");
+        let (there, missing) = (dir.join("its file"), dir.join("another"));
+        std::fs::write(&there, "rows").unwrap();
+        for (file, gets) in [(&there, ""), (&missing, "--prefix app/t/acme -o ")] {
+            let done = std::process::Command::new("sh").args(["-c", &command.replace("<its file>", &format!("'{}'", file.display()))]).output().unwrap();
+            let ran = String::from_utf8(done.stdout).unwrap();
+            assert!(ran.starts_with(gets) && ran.is_empty() == gets.is_empty(), "{command}: {ran}");
+        }
+        // The database that was named with its own place says nothing about the others.
+        add_tenant(&dir, "main");
+        std::fs::create_dir(dir.join("lost+found")).unwrap();
+        assert_eq!(said(), line);
         // They may have been deleted here on purpose.
         std::fs::write(dir.join("gamma.sqlite3"), "").unwrap();
         assert_eq!(said(), "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `pull` would replace a database that is newer than its backup.
+    #[cfg(unix)]
+    #[test]
+    fn nobody_is_told_to_restore_where_a_database_could_be() {
+        let store = MemStore::default();
+        store.put_object("app/t/acme/ltx/1.ltx", vec![1]).unwrap();
+        for case in ["Acme GmbH.sqlite3", "acme.data", "acme/data/app.db", "a link"] {
+            let (dir, _) = tenants_with(&[case]);
+            if case == "a link" {
+                std::fs::remove_file(dir.join(case)).unwrap();
+                std::os::unix::fs::symlink("/not/mounted/acme.sqlite3", dir.join("acme.sqlite3")).unwrap();
+            }
+            let config = ReplicatePoolConfig { tenants_dir: Some(dir.clone()), prefix_root: "app/t".into(), ..Default::default() };
+            let mut log = Vec::new();
+            name_tenants_left_in_bucket(&store, &config, &mut log);
+            let line = String::from_utf8(log).unwrap();
+            assert!(line.contains(" 1 TENANTS") && line.contains("Don't restore them before") && !line.contains("litebucket pull"), "{case}: {line}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Nobody can tell which databases are in there, so it isn't the same as a folder without any.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cant_be_read_is_not_an_empty_one() {
+        use std::os::unix::fs::PermissionsExt;
+        for (which, whole) in [("", true), ("acme", false)] {
+            for mode in [0o000, 0o400] {
+                for from_the_start in [true, false] {
+                    let (dir, store) = tenants_with(&["acme/main.sqlite3", "beta/main.sqlite3"]);
+                    std::fs::create_dir(dir.join("lost+found")).unwrap();
+                    let may = |folder: PathBuf, mode| std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+                    may(dir.join("lost+found"), 0o000);
+                    if std::fs::read_dir(dir.join("lost+found")).is_ok() {
+                        return; // root may read everything
+                    }
+                    let (what, closed) = (format!("{which:?}, {mode:o}, from the start: {from_the_start}"), dir.join(which));
+                    let mut pool = pool_for(&dir, &store, vec![]);
+                    let passes = |pool: &mut WalReplicatorPool| {
+                        pool.last_good_pass = None;
+                        assert!(pool.sync_pass().iter().all(Result::is_ok), "{what}");
+                        (pool.is_healthy(60), pool.left_out, pool.said_closed.len(), pool.replicators.len())
+                    };
+                    if !from_the_start {
+                        assert_eq!(passes(&mut pool), (true, 0, 0, 2), "{what}");
+                    }
+                    // Twice: once it could be read, it is said again.
+                    for _ in 0..2 {
+                        may(closed.clone(), mode);
+                        let now = [passes(&mut pool), passes(&mut pool)];
+                        let mut log = Vec::new();
+                        name_tenants_left_in_bucket(store.as_ref(), &pool.config, &mut log);
+                        may(closed.clone(), 0o700);
+                        assert_eq!(String::from_utf8(log).unwrap(), "", "{what}: it has a line already");
+                        assert_eq!(now, [(!whole, 1, 1, if whole { 0 } else { 1 }); 2], "{what}");
+                        assert_eq!(passes(&mut pool), (true, 0, 0, 2), "{what}");
+                    }
+                    assert_eq!(backed_up(&dir, &store).len(), 2, "{what}");
+                    may(dir.join("lost+found"), 0o700);
+                    std::fs::remove_dir_all(&dir).unwrap();
+                }
+            }
+        }
     }
 
     /// Up to v0.8.0, the newest state of a backup could be damaged.
