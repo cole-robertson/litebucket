@@ -57,7 +57,7 @@ impl Drop for S3Config {
 impl std::fmt::Debug for S3Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("S3Config")
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &answer::address(&self.endpoint))
             .field("bucket", &self.bucket)
             .field("region", &self.region)
             .field("access_key", &self.access_key)
@@ -699,15 +699,13 @@ impl S3Config {
     /// - `base_path` is `""` or a normalized leading-slash prefix (e.g. `"/s3"`) without a
     ///   trailing slash so reverse-proxy S3 endpoints preserve their path prefix.
     fn parse_endpoint(&self) -> Result<(&'static str, String, String), S3Error> {
+        let wrong = |what: &str| S3Error::Config(format!("{what}: {}", answer::address(&self.endpoint)));
         if self
             .endpoint
             .chars()
             .any(|c| c.is_control() || c.is_whitespace())
         {
-            return Err(S3Error::Config(format!(
-                "invalid endpoint (control or whitespace characters forbidden): {}",
-                self.endpoint
-            )));
+            return Err(wrong("invalid endpoint (control or whitespace characters forbidden)"));
         }
         let (scheme, rest) =
             if self.endpoint.len() >= 8 && self.endpoint[..8].eq_ignore_ascii_case("https://") {
@@ -716,10 +714,7 @@ impl S3Config {
             {
                 ("http", &self.endpoint[7..])
             } else {
-                return Err(S3Error::Config(format!(
-                    "invalid endpoint: {}",
-                    self.endpoint
-                )));
+                return Err(wrong("invalid endpoint"));
             };
         let (raw_authority, raw_path) = match rest.split_once('/') {
             Some((a, p)) => (a, p),
@@ -731,45 +726,29 @@ impl S3Config {
             || raw_authority.contains('#')
             || raw_authority.contains('\\')
         {
-            return Err(S3Error::Config(format!(
-                "invalid endpoint authority: {}",
-                self.endpoint
-            )));
+            return Err(wrong("invalid endpoint authority"));
         }
 
         let (host_lower, port_opt) = if let Some(after_lb) = raw_authority.strip_prefix('[') {
             let Some(close_idx) = after_lb.find(']') else {
-                return Err(S3Error::Config(format!(
-                    "invalid IPv6 endpoint authority: {}",
-                    self.endpoint
-                )));
+                return Err(wrong("invalid IPv6 endpoint authority"));
             };
             let ipv6_host = &raw_authority[..=close_idx + 1];
             let rem = &raw_authority[close_idx + 2..];
             let port = if rem.is_empty() {
                 None
             } else if let Some(p_str) = rem.strip_prefix(':') {
-                let p: u16 = p_str.parse().map_err(|_| {
-                    S3Error::Config(format!("invalid endpoint port: {}", self.endpoint))
-                })?;
+                let p: u16 = p_str.parse().map_err(|_| wrong("invalid endpoint port"))?;
                 Some(p)
             } else {
-                return Err(S3Error::Config(format!(
-                    "invalid IPv6 endpoint authority: {}",
-                    self.endpoint
-                )));
+                return Err(wrong("invalid IPv6 endpoint authority"));
             };
             (ipv6_host.to_ascii_lowercase(), port)
         } else if let Some((h, p_str)) = raw_authority.split_once(':') {
             if h.is_empty() {
-                return Err(S3Error::Config(format!(
-                    "invalid endpoint host: {}",
-                    self.endpoint
-                )));
+                return Err(wrong("invalid endpoint host"));
             }
-            let p: u16 = p_str.parse().map_err(|_| {
-                S3Error::Config(format!("invalid endpoint port: {}", self.endpoint))
-            })?;
+            let p: u16 = p_str.parse().map_err(|_| wrong("invalid endpoint port"))?;
             (h.to_ascii_lowercase(), Some(p))
         } else {
             (raw_authority.to_ascii_lowercase(), None)
@@ -783,10 +762,7 @@ impl S3Config {
         };
 
         if raw_path.contains('?') || raw_path.contains('#') || raw_path.contains('\\') {
-            return Err(S3Error::Config(format!(
-                "invalid endpoint path (query/fragment/backslash forbidden): {}",
-                self.endpoint
-            )));
+            return Err(wrong("invalid endpoint path (query/fragment/backslash forbidden)"));
         }
         let mut path_segments = Vec::new();
         for seg in raw_path.split('/') {
@@ -794,10 +770,7 @@ impl S3Config {
                 continue;
             }
             if seg == "." || seg == ".." {
-                return Err(S3Error::Config(format!(
-                    "invalid endpoint path ('.'/'..' traversal forbidden): {}",
-                    self.endpoint
-                )));
+                return Err(wrong("invalid endpoint path ('.'/'..' traversal forbidden)"));
             }
             path_segments.push(uri_encode(seg, true));
         }
@@ -5383,6 +5356,19 @@ mod tests {
             }
         });
         assert_eq!(client.credential_provider().refresh_count(), 2);
+    }
+
+    /// One for each reason to refuse it.
+    #[test]
+    fn no_refused_endpoint_shows_its_password() {
+        for typed in [
+            "https://me:SECRET@host name", "me:SECRET@host", "https://me:SECRET@host", "http://[::1/me:SECRET@host", "http://[::1]:x/me:SECRET@host",
+            "http://[::1]x/me:SECRET@host", "http://:9000/me:SECRET@host", "https://me:SEC/SECRET@host", "https://host/p?key=SECRET", "https://host/me:SECRET@host/../x",
+        ] {
+            let config = cfg(typed, true);
+            let (error, debug) = (config.validate().unwrap_err().to_string(), format!("{config:?}"));
+            assert!(error.contains("invalid ") && error.contains("endpoint") && !error.contains("SEC") && !debug.contains("SEC"), "{typed}: {error} {debug}");
+        }
     }
 
     #[test]

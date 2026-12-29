@@ -2,6 +2,27 @@
 //! session token is in there. Errors end up in logs and error trackers.
 use std::cmp::Reverse;
 
+/// An address that somebody has set, for a message: without a name and a password before an `@`, and without whatever follows a `?`. A password can have
+/// a `/` or an `@` in it, so the last `@` counts.
+pub(crate) fn address(typed: &str) -> String {
+    let (hidden, shown) = typed.rsplit_once('@').map_or((None, typed), |(before, after)| (Some(before), after));
+    let shown = shown.split_once('?').map_or(shown.to_string(), |(shown, _)| format!("{shown}?…"));
+    let Some(hidden) = hidden else { return shown };
+    let scheme = hidden.split_once("://").map(|(scheme, _)| scheme).filter(|scheme| scheme.len() < 8 && scheme.bytes().all(|b| b.is_ascii_alphabetic()));
+    let scheme = scheme.map_or(String::new(), |scheme| format!("{scheme}://"));
+    // The `@` can also be behind a `?`. Then what follows it is a part of that.
+    if hidden.contains('?') { format!("{scheme}…") } else { format!("{scheme}…@{shown}") }
+}
+
+/// What is wrong with a JSON text. It says so with the value that is wrong, and in an answer with credentials, that can be all of them.
+pub(crate) fn json(error: &serde_json::Error) -> String {
+    let text = error.to_string();
+    match (text.find('"'), text.rfind('"')) {
+        (Some(from), Some(to)) if from < to => format!("{}…{}", &text[..=from], &text[to..]),
+        _ => text,
+    }
+}
+
 /// Of an `<Error>`. The last two tell somebody with a wrong region or address what to change.
 const MAY_STAY: [&str; 5] = ["Code", "Message", "RequestId", "Region", "Endpoint"];
 
@@ -127,6 +148,35 @@ pub(crate) mod tests {
         assert_eq!(short("<s3:Error><s3:Code>A</s3:Code><s3:HostId>x</s3:HostId></s3:Error>"), "<Error><Code>A</Code></Error>");
         let sts = "<ErrorResponse><Error><Type>Sender</Type><Code>A</Code><Message>m</Message></Error><RequestId>r</RequestId></ErrorResponse>";
         assert_eq!(short(sts), "<Error><Code>A</Code><Message>m</Message><RequestId>r</RequestId></Error>");
+    }
+
+    #[test]
+    fn a_password_in_an_address_stays_out_of_messages() {
+        for (typed, shown) in [
+            ("127.0.0.1:9000", "127.0.0.1:9000"),
+            ("https://host:9000/path", "https://host:9000/path"),
+            ("https://me:pass@host:9000/path", "https://…@host:9000/path"),
+            ("HTTP://me:pass@host", "HTTP://…@host"),
+            ("me:pass@host", "…@host"),
+            // As a key of AWS can be.
+            ("https://me:pa/ss@host", "https://…@host"),
+            ("https://me:p@ss@host", "https://…@host"),
+            ("me:pa://ss@host", "…@host"),
+            ("https://host/pa@th", "https://…@th"),
+            ("https://host/path?key=pass", "https://host/path?…"),
+            ("https://me:pass@host?key=pass", "https://…@host?…"),
+            ("https://me:pa?ss@host", "https://…"),
+            ("https://host?key=pa@ss", "https://…"),
+        ] {
+            assert_eq!(address(typed), shown, "{typed}");
+        }
+    }
+
+    #[test]
+    fn what_is_wrong_with_a_json_text_comes_without_its_values() {
+        let error = |text: &str| json(&serde_json::from_str::<std::collections::BTreeMap<String, u8>>(text).unwrap_err());
+        assert_eq!(error("\"all \\\"of\\\" it\""), "invalid type: string \"…\", expected a map at line 1 column 15");
+        assert_eq!(error("{\"a\": "), "EOF while parsing a value at line 1 column 6");
     }
 
     #[test]

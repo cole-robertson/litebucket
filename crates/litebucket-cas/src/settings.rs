@@ -39,7 +39,6 @@ const KNOWN: &[(&str, Takes)] = &[
     ("COMMIT_PUT_TIMEOUT_MS", Number),
     ("COMPACT_EVERY", Number),
     ("DB", Text),
-    ("DEBUG", Ours),
     ("DEV_DEFAULTS", YesOrNo),
     ("DISK", Text),
     ("DISK_CACHE_DIR", Text),
