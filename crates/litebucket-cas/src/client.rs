@@ -5499,8 +5499,8 @@ mod tests {
         let busy = crate::answer::tests::server(|_: &str| (503, String::new()));
         let client = retrying(BlockingS3Client::new(cfg(&busy, true)).unwrap(), 8);
         let began = Instant::now();
-        client.get_within("k", None, None, Duration::from_secs(20), Instant::now() + Duration::from_millis(400)).unwrap_err();
-        assert!(began.elapsed() < Duration::from_millis(900), "after {:?}", began.elapsed());
+        client.get_within("k", None, None, Duration::from_secs(20), Instant::now() + Duration::from_secs(1)).unwrap_err();
+        assert!(began.elapsed() < Duration::from_secs(1), "after {:?}", began.elapsed());
     }
 
     /// Each connection needs 1.7 s for all of it, and nobody waits longer than 0.6 s for the beginning of an answer.
