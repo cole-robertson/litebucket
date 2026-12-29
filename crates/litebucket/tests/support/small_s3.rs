@@ -79,6 +79,10 @@ fn answer(mut stream: TcpStream, objects: &Objects) -> std::io::Result<()> {
             }
             "PUT" => {
                 let etag = format!("\"{}\"", uuid::Uuid::new_v4().simple());
+                // From now on, those of `409 later <bucket>/<key>` count.
+                if let Some(later) = objects.remove(&format!("409 later {key}")) {
+                    objects.insert(format!("409 {key}"), later);
+                }
                 objects.insert(key, (body, etag.clone()));
                 (200, etag, Vec::new())
             }
