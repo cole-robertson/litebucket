@@ -13,14 +13,20 @@ use std::sync::{Arc, Mutex};
 pub type Objects = Arc<Mutex<BTreeMap<String, (Vec<u8>, String)>>>;
 
 /// The objects in it, and the variables with which an app finds it.
+#[allow(dead_code)] // not every test needs both
 pub fn start() -> (Objects, Vec<(&'static str, String)>) {
+    start_with(|_| ())
+}
+
+/// As [`start`]. Each request is answered once `before` is through, which gets its path. The others don't wait for that.
+pub fn start_with(before: impl Fn(&str) + Send + Sync + 'static) -> (Objects, Vec<(&'static str, String)>) {
     let (objects, server) = (Objects::default(), TcpListener::bind("127.0.0.1:0").unwrap());
     let endpoint = format!("http://{}", server.local_addr().unwrap());
-    let shared = Arc::clone(&objects);
+    let (shared, before) = (Arc::clone(&objects), Arc::new(before));
     std::thread::spawn(move || {
         for stream in server.incoming() {
-            let objects = Arc::clone(&shared);
-            std::thread::spawn(move || answer(stream.unwrap(), &objects));
+            let (objects, before) = (Arc::clone(&shared), Arc::clone(&before));
+            std::thread::spawn(move || answer(stream.unwrap(), &objects, &*before));
         }
     });
     let given = [
@@ -31,7 +37,7 @@ pub fn start() -> (Objects, Vec<(&'static str, String)>) {
     (objects, [("AWS_ENDPOINT_URL", endpoint)].into_iter().chain(given).collect())
 }
 
-fn answer(mut stream: TcpStream, objects: &Objects) -> std::io::Result<()> {
+fn answer(mut stream: TcpStream, objects: &Objects, before: &dyn Fn(&str)) -> std::io::Result<()> {
     stream.set_nodelay(true)?; // or each answer takes 40 ms
     let mut from = BufReader::new(stream.try_clone()?);
     loop {
@@ -54,6 +60,7 @@ fn answer(mut stream: TcpStream, objects: &Objects) -> std::io::Result<()> {
         }
         let mut body = vec![0; length];
         from.read_exact(&mut body)?;
+        before(&path);
         let (path, query) = path.split_once('?').unwrap_or((&path, ""));
         let bucket = path.trim_matches('/').split('/').next().unwrap().to_string() + "/";
         let key = path.trim_start_matches('/').to_string();
