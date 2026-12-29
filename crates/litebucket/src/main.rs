@@ -342,9 +342,9 @@ impl ProxySupervisor {
                         }
                         let snap_opt = sup.active_lease.lock().await.clone();
                         let Some(snap) = snap_opt else { continue };
-                        if let Some(dl) = *sup.lease_deadline.lock().await
-                            && Instant::now() >= dl
-                        {
+                        let is_over = |deadline: Option<Instant>| deadline.is_some_and(|deadline| Instant::now() >= deadline);
+                        let deadline = *sup.lease_deadline.lock().await;
+                        if is_over(deadline) {
                             error!(node = %sup.cfg.node_id, "LOCAL LEASE TTL EXPIRED without renewal; self-fencing immediately!");
                             sup.emergency_fence_stop().await;
                             continue;
@@ -377,9 +377,8 @@ impl ProxySupervisor {
                             },
                             Err(e) => {
                                 warn!(error = %e, "lease renew error");
-                                if let Some(dl) = *sup.lease_deadline.lock().await
-                                    && Instant::now() >= dl
-                                {
+                                let deadline = *sup.lease_deadline.lock().await;
+                                if is_over(deadline) {
                                     error!(node = %sup.cfg.node_id, "LOCAL LEASE TTL EXPIRED during renew error; self-fencing!");
                                     sup.emergency_fence_stop().await;
                                 }
@@ -472,7 +471,9 @@ impl ProxySupervisor {
         // Keep renewing the lease (marked `LeaseState::Draining`) throughout the ENTIRE drain
         // pipeline (in-flight writes + worker + app + litestream sync + replicate) so no standby
         // can promote early; if fenced or local TTL expires mid-drain, SIGKILL all child pgroups!
-        if let Some(snap) = self.active_lease.lock().await.clone() {
+        // Not in the `if let`: it would hold the lock until its end, and the lease is set in there.
+        let snap = self.active_lease.lock().await.clone();
+        if let Some(snap) = snap {
             let req_start = Instant::now();
             if let Ok(draining) = self.lease.mark_draining(&snap).await {
                 *self.lease_deadline.lock().await =
@@ -566,8 +567,12 @@ async fn kill_pgroup(child: &mut Child) {
 async fn terminate_pgroup_gracefully(child: &mut Child, grace: Duration) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
+        let pid = pid as libc::pid_t;
+        // Litestream has no group of its own.
         unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+            if libc::kill(-pid, libc::SIGTERM) != 0 {
+                libc::kill(pid, libc::SIGTERM);
+            }
         }
     }
     match tokio::time::timeout(grace, child.wait()).await {
