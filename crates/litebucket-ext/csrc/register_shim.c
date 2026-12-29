@@ -29,7 +29,8 @@ int litebucket_c_host_txn_state(sqlite3 *db, const char *name) {
     return host->libversion_number() >= 3034000 ? host->txn_state(db, name) : -2;
 }
 
-/* SQLite opens the journal of a database when a transaction first writes into it, unless the journal mode is OFF. */
+/* SQLite opens the journal of a database when a transaction first writes into it, unless the journal mode is OFF. If only the temporary one has
+ * that mode, we don't see that it was written. But without a journal SQLite can't take it back either way, also if `COMMIT` waits itself. */
 static int has_a_journal(sqlite3 *db, const char *name) {
     sqlite3_file *journal = 0;
     return host->file_control(db, name, SQLITE_FCNTL_JOURNAL_POINTER, &journal) == SQLITE_OK && journal && journal->pMethods;

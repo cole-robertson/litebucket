@@ -549,6 +549,33 @@ fn a_temporary_database_that_is_only_open_changes_nothing() {
     });
 }
 
+/// Full-text search and R*Tree remember things of their own, and SQLite has told them that the commit was fine. If it is refused after that, they have
+/// to notice.
+#[test]
+fn tables_with_a_memory_of_their_own_forget_a_refused_commit() {
+    alone(|| {
+        for (kind, check) in [("fts5(a)", "INSERT INTO v(v, rank) VALUES ('integrity-check', 1)"), ("fts4(a)", "INSERT INTO v(v) VALUES ('integrity-check')"), ("rtree(id, a, b)", "SELECT 1 / (rtreecheck('v') = 'ok')")] {
+            let (_objects, server, db) = shared();
+            let c = db.conn();
+            let rows = |ids: std::ops::Range<i64>| match kind {
+                "rtree(id, a, b)" => ids.map(|i| format!("INSERT INTO v VALUES ({i}, {i}, {i});")).collect::<String>(),
+                _ => ids.map(|i| format!("INSERT INTO v(rowid, a) VALUES ({i}, 'same');")).collect(),
+            };
+            let count = || c.query_row(if kind.starts_with("rtree") { "SELECT count(*) FROM v WHERE a >= 0" } else { "SELECT count(*) FROM v WHERE v MATCH 'same'" }, [], |r| r.get::<_, i64>(0)).unwrap();
+            c.execute_batch(&format!("CREATE VIRTUAL TABLE v USING {kind}; BEGIN; {} COMMIT", rows(0..60))).unwrap();
+            assert_eq!(count(), 60);
+            server.fails_once.store(true, SeqCst);
+            statement_begins(true);
+            c.execute_batch(&format!("BEGIN IMMEDIATE; {} DELETE FROM v WHERE rowid = 7; COMMIT", rows(100..160))).unwrap();
+            assert!(statement_ends() && wait_for_commit().is_err(), "{kind}");
+            assert_eq!(count(), 60, "{kind}");
+            soon("it never wrote again", || write(|| c.execute_batch(&format!("BEGIN IMMEDIATE; {} COMMIT", rows(200..300)))).is_ok());
+            assert_eq!(count(), 160, "{kind}");
+            c.execute_batch(check).unwrap();
+        }
+    });
+}
+
 /// A thread is stopped before it waits for its commit. The next statement on that thread belongs to somebody else.
 #[test]
 fn who_breaks_the_promise_leaves_nothing_for_the_next_one() {
