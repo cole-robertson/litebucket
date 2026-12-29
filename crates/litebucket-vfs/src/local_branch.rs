@@ -39,10 +39,10 @@ use crate::logical::{
     plan_three_way_merge_inner, quote_sql_ident, read_full_or_eof, read_sqlite_file_page, read_sqlite_header,
     widen_non_rowid_pk_scopes,
 };
-use crate::local_snapshot::{borrow_main_file, committed_wal_frames};
-use crate::ops::format_ts_iso;
+use crate::local_snapshot::{borrow_main_file, committed_wal_frames, main_file_len, read_into_memory};
+use crate::ops::{format_ts_iso, in_quotes};
 use crate::vfs::VfsError;
-use crate::wal_replicator::{has_uncounted_commit, wal_path_for};
+use crate::wal_replicator::{has_uncounted_commit, quoted_path, wal_path_for};
 use crate::wip_copy::WipCopy;
 
 thread_local! {
@@ -1780,9 +1780,7 @@ impl LocalBranchRepo {
             )?;
             let actual_tgt_sha = hash_as(expected_tgt_sha, snap_target.path())?;
             if actual_tgt_sha != expected_tgt_sha {
-                return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-                    "target branch '{target_branch}' advanced since exact changeset review (expected target sha {expected_tgt_sha}, got {actual_tgt_sha}, fence_intact=false); renewed approval required"
-                ))));
+                return Err(VfsError::S3(S3Error::PreconditionFailed(self.not_exactly_as_it_was(target_branch, branch_label))));
             }
             if plan_opts.dirty_tables_hint.is_none() && branch_file_is_current {
                 let c_tpre =
@@ -3061,10 +3059,7 @@ impl LocalBranchRepo {
         {
             let actual_tgt_sha = hash_as(&binding.target_head_sha256, sim_target.path())?;
             if actual_tgt_sha != binding.target_head_sha256 {
-                let err_msg = format!(
-                    "target branch '{}' advanced since exact changeset review (expected target sha {}, got {}); renewed approval required",
-                    rec.target_branch, binding.target_head_sha256, actual_tgt_sha
-                );
+                let err_msg = self.not_exactly_as_it_was(&rec.target_branch, &rec.branch_name);
                 return Ok(ChangesetValidationReport {
                     changeset_id: rec.id,
                     target_branch: rec.target_branch,
@@ -3602,8 +3597,8 @@ impl LocalBranchRepo {
                 && state_hash(live.path())? != state_hash(&self.revision_file(&pr.reviewed_rev_id))?
             {
                 return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-                    "Data PR '{pr_id}' branch '{}' was modified after review (expected fingerprint {}, got {}); refresh PR before merging",
-                    pr.branch_name, pr.expected_branch_fingerprint, live_fp
+                    "the branch '{}' isn't what was reviewed in '{pr_id}': it was modified after review, or the reviewed copy lacks something. Look at the changes again and create a new one, with the options that it had: litebucket pr create {} --from {}{} --title {}",
+                    pr.branch_name, quoted_path(&self.main_path), in_quotes(&pr.branch_name), to_target(&pr.target_branch), in_quotes(&pr.title)
                 ))));
             }
         }
@@ -3711,6 +3706,14 @@ impl LocalBranchRepo {
             "branch file '{}' has zero bytes: its content is gone",
             path.display()
         ))))
+    }
+
+    /// An older version hashed every byte, and where it cloned the file and we can't, that hash never fits. Nobody can tell that from a change.
+    fn not_exactly_as_it_was(&self, target: &str, branch: &str) -> String {
+        format!(
+            "renewed approval required: '{target}' isn't exactly as it was when this changeset was made. Somebody has written since, or an older version of LiteBucket made it. Look at the changes again and create a new one, with the options that it had: litebucket changeset create {} --from {}{} --mode exact",
+            quoted_path(&self.main_path), in_quotes(branch), to_target(target)
+        )
     }
 
     fn copy_of(&self, branch_name: &str) -> Result<WipCopy, VfsError> {
@@ -4955,6 +4958,11 @@ fn state_hash(path: &Path) -> Result<String, VfsError> {
     })
 }
 
+/// For a command that is to be typed. Without it, the target is `main`.
+fn to_target(target: &str) -> String {
+    if target == "main" { String::new() } else { format!(" --to {}", in_quotes(target)) }
+}
+
 /// The hash of this copy, made as `expected` was: older versions hashed every byte.
 fn hash_as(expected: &str, copy: &Path) -> Result<String, VfsError> {
     let hash = state_hash(copy)?;
@@ -5333,10 +5341,11 @@ fn try_fs_reflink(src: &Path, dst: &Path, live: Option<&Connection>) -> std::io:
         if crate::wip_copy::clones_can_lack_pages(&dst_f) {
             // SAFETY: as below. It's still empty, so cloning it onto itself only says whether this file system can clone.
             if unsafe { libc::ioctl(dst_f.as_raw_fd(), FICLONE as _, dst_f.as_raw_fd()) } == 0 {
-                crate::wip_copy::say_that_it_copies();
+                crate::wip_copy::say_that_it_copies(&dst_f);
             }
             return Ok(false);
         }
+        AT_PLACE_FOR_TEST.get()("cloning");
         // SAFETY: Valid file descriptors; FICLONE is a standard Linux ioctl taking src_fd by value.
         let rc = unsafe { libc::ioctl(dst_f.as_raw_fd(), FICLONE as _, src_fd) };
         if rc == 0 {
@@ -5518,7 +5527,8 @@ fn capture_consistent_snapshot_with_conn(
                     }
                 }
             } else {
-                backup.run_to_completion(256, Duration::from_millis(2), None)?;
+                let say = |line: &str| crate::vfs::say_on_stderr(line, Instant::now());
+                copy_beside_writers(src_conn, &backup, WAIT_FOR_ALL_OF, Duration::from_secs(10), say)?;
             }
         }
         dst_conn.execute_batch("PRAGMA synchronous = FULL;")?;
@@ -5559,6 +5569,50 @@ fn wip_copy_in(dir: &Path) -> Result<WipCopy, VfsError> {
 fn put_in_place(copy: &WipCopy, snap_path: &Path) -> Result<(), VfsError> {
     fs::rename(copy.path(), snap_path).map_err(|e| VfsError::S3(S3Error::Config(format!("atomic snapshot rename failed: {e}"))))?;
     sync_parent_dir(snap_path)
+}
+
+/// For a database that isn't in WAL mode: up to this size, a busy app has to wait once until all of it is copied. At 1 GB, that took 0.5 to 2 s. Rails,
+/// Python and better-sqlite3 give up after 5 s.
+const WAIT_FOR_ALL_OF: u64 = 1024 * 1024 * 1024;
+
+/// Copy a database that isn't in WAL mode, a megabyte at a time, so that its writers hardly wait. But SQLite starts over whenever somebody has written
+/// in between, and beside a busy app that may never end. So after three times, up to the size `wait_for`, everything is copied in one step. A larger
+/// one goes on until there's a gap, and says so after `patience`.
+fn copy_beside_writers(
+    src: &Connection,
+    backup: &rusqlite::backup::Backup<'_, '_>,
+    wait_for: u64,
+    patience: Duration,
+    mut say: impl FnMut(&str) -> bool,
+) -> Result<(), VfsError> {
+    use rusqlite::backup::StepResult;
+    let (began, mut started_over, mut left, mut pages, mut said) = (Instant::now(), 0, i32::MAX, 256, false);
+    loop {
+        match backup.step(pages)? {
+            StepResult::Done => return Ok(()),
+            StepResult::More => {
+                let now = backup.progress().remaining;
+                started_over += u32::from(now >= left);
+                left = now;
+            }
+            _ => {} // somebody is writing
+        }
+        if started_over >= 3 && pages > 0 {
+            if main_file_len(src)? <= wait_for {
+                // Or writers would also wait for the disk. If it can't be read, the copy says so.
+                let _ = read_into_memory(src);
+                pages = -1;
+                continue;
+            }
+            if !said && began.elapsed() >= patience {
+                said = say(&format!(
+                    "'{}' is still being copied. An app keeps writing to it, and SQLite has started over {started_over} times because of that. The app isn't held up. The copy ends as soon as nobody writes for a moment. In WAL mode (PRAGMA journal_mode = WAL), nobody has to wait",
+                    src.path().unwrap_or_default()
+                ));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// A snapshot that is kept has to be a whole database, whatever may have gone wrong. This takes about
@@ -5833,6 +5887,85 @@ pub use crate::logical::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    /// An app that writes without a pause. A small database is copied in one step, and a larger one only when the app stops: until then it's never held up.
+    #[test]
+    fn a_copy_beside_an_app_that_never_pauses() {
+        const NEVER: Duration = Duration::from_secs(3600);
+        for (wait_for, patience, comes_first) in [(u64::MAX, NEVER, "the copy"), (0, Duration::from_millis(200), "the app's end")] {
+            let dir = std::env::temp_dir().join(format!("never-pauses-{}", uuid::Uuid::new_v4().simple()));
+            fs::create_dir_all(&dir).unwrap();
+            let open = |name: &str| {
+                let conn = Connection::open(dir.join(name)).unwrap();
+                conn.busy_timeout(Duration::from_secs(30)).unwrap();
+                conn.execute_batch("PRAGMA synchronous = OFF").unwrap();
+                conn
+            };
+            let mut app = open("app.sqlite3");
+            // SQLite would sleep longer and longer while it waits, and the copy could be done before the app wakes up.
+            app.busy_handler(Some(|_| {
+                std::thread::yield_now();
+                true
+            }))
+            .unwrap();
+            app.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) INSERT INTO t SELECT i, zeroblob(1000) FROM n").unwrap();
+            let (lines, copied, stopped) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicBool::new(false));
+            let (said, copied, stopped) = (&lines, &copied, &stopped);
+            let first = std::thread::scope(|s| {
+                s.spawn(move || {
+                    // Without a line, it only stops for the copy, or after a minute.
+                    let (began, mut since_the_line) = (Instant::now(), 0);
+                    while !copied.load(Ordering::SeqCst) && since_the_line < 200 && began.elapsed() < Duration::from_secs(60) {
+                        // Another value each time: SQLite doesn't write a row that stays the same.
+                        app.execute_batch("UPDATE t SET v = v + 1 WHERE id = 1").unwrap();
+                        since_the_line += said.load(Ordering::SeqCst).min(1);
+                    }
+                    stopped.store(true, Ordering::SeqCst);
+                });
+                let (src, mut dst) = (open("app.sqlite3"), open("copy.sqlite3"));
+                let backup = rusqlite::backup::Backup::new(&src, &mut dst).unwrap();
+                copy_beside_writers(&src, &backup, wait_for, patience, |line| {
+                    assert!(line.contains("app.sqlite3"), "{line}");
+                    said.fetch_add(1, Ordering::SeqCst);
+                    true
+                })
+                .unwrap();
+                let first = if stopped.load(Ordering::SeqCst) { "the app's end" } else { "the copy" };
+                copied.store(true, Ordering::SeqCst);
+                first
+            });
+            assert_eq!((first, lines.into_inner()), (comes_first, usize::from(wait_for == 0)));
+            let rows: i64 = open("copy.sqlite3").query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+            assert_eq!(rows, 20000);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Neither the app's file nor a revision, and not even as a try: where that works, pages can be missing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_kernel_that_can_leave_out_pages_is_never_asked_for_a_clone() {
+        thread_local! {
+            static ASKED: Cell<u32> = const { Cell::new(0) };
+        }
+        const BTRFS: u32 = 0x9123_683E;
+        AT_PLACE_FOR_TEST.set(|place| ASKED.set(ASKED.get() + u32::from(place == "cloning")));
+        for (kernel, clones) in [("7.3.7", false), ("7.3.8", true)] {
+            crate::wip_copy::AS_IF_ON.set(Some((BTRFS, kernel)));
+            let dir = std::env::temp_dir().join(format!("never-asked-{}", uuid::Uuid::new_v4().simple()));
+            fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("app.sqlite3");
+            Connection::open(&db).and_then(|c| c.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")).unwrap();
+            let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+            assert_eq!(ASKED.replace(0) > 0, clones, "init, {kernel}");
+            repo.branch("main", "b", None, None, false).unwrap();
+            assert_eq!(ASKED.replace(0) > 0, clones, "branch, {kernel}");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        crate::wip_copy::AS_IF_ON.set(None);
+        AT_PLACE_FOR_TEST.set(|_| ());
+    }
 
     #[test]
     fn a_clone_and_a_copy_by_sqlite_have_the_same_state() {

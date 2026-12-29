@@ -421,13 +421,22 @@ fn read_main_file(conn: &Connection, offset: u64, buf: &mut [u8]) -> Result<(), 
     check(unsafe { read(file, buf.as_mut_ptr().cast(), buf.len() as c_int, offset as i64) })
 }
 
-fn main_file_len(conn: &Connection) -> Result<u64, VfsError> {
+pub(crate) fn main_file_len(conn: &Connection) -> Result<u64, VfsError> {
     let (file, methods) = main_file(conn)?;
     let size = methods.xFileSize.ok_or_else(|| fail("SQLite cannot size the database file"))?;
     let mut len = 0i64;
     // SAFETY: as in `read_main_file`.
     check(unsafe { size(file, &mut len) })?;
     Ok(len as u64)
+}
+
+/// Read the whole main file once, so that it's in memory. Without a lock, so what is read is good for nothing else.
+pub(crate) fn read_into_memory(conn: &Connection) -> Result<(), VfsError> {
+    let mut buf = vec![0; 1024 * 1024];
+    for offset in (0..main_file_len(conn)?).step_by(buf.len()) {
+        read_main_file(conn, offset, &mut buf)?;
+    }
+    Ok(())
 }
 
 /// Whether the path this connection was opened with now names another file, or none.

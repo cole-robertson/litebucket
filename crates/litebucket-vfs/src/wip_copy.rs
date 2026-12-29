@@ -227,18 +227,23 @@ fn remove_if_dead(copy: &Path, lock_path: &Path) {
 /// `copy_file_range`, `fs::copy` and `io::copy` clone, too. Only reading always gives the file as it is.
 #[cfg(target_os = "linux")]
 pub(crate) fn clones_can_lack_pages(file: &File) -> bool {
-    use std::os::fd::AsRawFd;
     #[cfg(test)]
     if let Some((file_system, kernel)) = AS_IF_ON.get() {
         return can_lack_pages(file_system, kernel);
     }
+    can_lack_pages(file_system(file), &kernel())
+}
+
+#[cfg(target_os = "linux")]
+fn file_system(file: &File) -> u32 {
+    use std::os::fd::AsRawFd;
     let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: an open file and a buffer of the right type; all-zero bytes are a valid `statfs`, so it is initialized if the call fails, too.
     let st = unsafe {
         libc::fstatfs(file.as_raw_fd(), st.as_mut_ptr());
         st.assume_init()
     };
-    can_lack_pages(st.f_type as u32, &kernel())
+    st.f_type as u32
 }
 
 /// In a container, that of its host.
@@ -247,17 +252,13 @@ fn kernel() -> String {
     fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default()
 }
 
-/// Say once why a copy takes longer than a clone.
+/// Say once why this file isn't cloned. The caller may hold a lock that the app waits for, so if stderr is full, the line is left out at once.
 #[cfg(target_os = "linux")]
-pub(crate) fn say_that_it_copies() {
+pub(crate) fn say_that_it_copies(file: &File) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) {
-        let line = format!(
-            "Linux {} can leave out pages when btrfs clones a file, so LiteBucket copies the whole database instead. That takes longer, and more space. Linux 7.3.8 cures it",
-            kernel().trim()
-        );
-        crate::vfs::say_on_stderr(&line, Instant::now() + Duration::from_secs(1));
+        crate::vfs::say_on_stderr(&why_it_copies(file_system(file), kernel().trim()), Instant::now());
     }
 }
 
@@ -265,6 +266,16 @@ pub(crate) fn say_that_it_copies() {
 thread_local! {
     /// For tests: another file system and kernel than this machine has.
     pub(crate) static AS_IF_ON: std::cell::Cell<Option<(u32, &'static str)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+fn why_it_copies(file_system: u32, kernel: &str) -> String {
+    let instead = "copies the whole database instead. That takes more space, and it can take longer. Linux 7.3.8 cures it";
+    if file_system == 0x9123_683E {
+        format!("Linux {kernel} can leave out pages when it clones a file on btrfs, as here, so LiteBucket {instead}")
+    } else {
+        format!("Linux {kernel} can leave out pages when it clones a file on btrfs. Only on XFS can LiteBucket be sure that it isn't btrfs, so here it {instead}")
+    }
 }
 
 /// Anything but XFS can be btrfs: in a container, it's behind an overlayfs. A number we can't read counts as one with the fault, and so does
@@ -661,6 +672,11 @@ mod tests {
         for (kernel, faulty) in [("7.2.5-3-omarchy", true), ("7.3.8-2-omarchy", false)] {
             AS_IF_ON.set(Some((OVERLAY, kernel)));
             assert_eq!(clones_can_lack_pages(&file), faulty, "{kernel}");
+        }
+        // Nobody blames btrfs where it's another one. ZFS: 0x2FC1_2FC1.
+        assert!(why_it_copies(BTRFS, "7.2.5").contains("btrfs, as here"));
+        for other in [OVERLAY, 0x2FC1_2FC1] {
+            assert!(!why_it_copies(other, "7.2.5").contains("as here"));
         }
         AS_IF_ON.set(None);
         assert!(kernel().starts_with(|c: char| c.is_ascii_digit()), "{:?}", kernel());
