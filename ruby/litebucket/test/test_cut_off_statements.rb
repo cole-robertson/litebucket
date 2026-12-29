@@ -125,9 +125,11 @@ class CutOffStatementsTest < Minitest::Test
     known.const_set(:StatementPool, Class.new { def []=(sql, statement); end })
     LiteBucket::CutOffStatements.install!(known)
     assert_includes known.ancestors, LiteBucket::CutOffStatements
-    strange = Class.new { private def build_statement_pool(limit) = limit }
+    strange = Class.new { def initialize(config) = @config = config; private def build_statement_pool(limit) = limit }
     strange.const_set(:StatementPool, known::StatementPool)
-    assert_output("", /doesn't know this version of Rails .* `prepared_statements: false`/) { LiteBucket::CutOffStatements.install!(strange) }
+    LiteBucket::CutOffStatements.install!(strange)
+    assert_output("", "") { strange.new({ database: "storage/production.sqlite3" }) } # it only uses `replicate`, or nothing of us yet
+    assert_output("", /\A.*doesn't know this version of Rails .* `prepared_statements: false`.*\n\z/) { 2.times { strange.new({ database: LiteBucket.database_uri("app") }) } }
     refute_includes strange.ancestors, LiteBucket::CutOffStatements
   end
 
