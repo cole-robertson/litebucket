@@ -587,13 +587,42 @@ ${table(['Format', 'Example', 'Notes'], [
 ])}
 
 ${h3('key-rotation', 'Key rotation')}
-<p>Changing the key needs no downtime: with both keys set, the app reads old and new pages. Only while <code>rekey</code> runs, nothing else may write.</p>
+<p>Changing the key needs no downtime, but three deploys. In a deploy, old and new processes run side by side for a while. Once somebody has written with the new key, a process that doesn't know it can't read anything any more, and every query there ends with <code>disk I/O error</code>. So first, every process has to know both keys.</p>
 <ol class="steps">
-  <li><strong>Give the app both keys.</strong> Put the new key in <code>LITEBUCKET_ENCRYPTION_KEY</code> and the old one in <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>, and restart it. New writes use the new key; reads fall back to the old one.</li>
-  <li><strong>Stop the writes, and re-encrypt.</strong> Run <code>litebucket rekey --prefix prod/main</code> (or <code>sqlite:rekey</code>) with both keys set. It checks <code>PRAGMA integrity_check</code>, re-encrypts every chunk under the new key at <code>head + 1</code>, and commits atomically. Add <code>--tenant-key-id acme</code> for tenant databases. If others write meanwhile, it is refused.</li>
-  <li><strong>Check it with only the new key.</strong> Without <code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>, <code>litebucket verify --prefix prod/main --deep</code> has to end without an error. Then the app can write again.</li>
-  <li><strong>Take the old key out of the app,</strong> but keep it somewhere safe as long as you may want to go back to a point in time from before the rotation.</li>
+  <li><strong>First deploy: everybody learns the new key.</strong> A process reads with both keys and writes with the one in <code>LITEBUCKET_ENCRYPTION_KEY</code>. That's still the old one. Go on when no process from before is running any more.
+${code(`
+LITEBUCKET_ENCRYPTION_KEY=<old key>
+LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=<new key>`, 'dotenv', '.env, first deploy')}</li>
+  <li><strong>Second deploy: swap the two.</strong> From now on, new writes use the new key. If something goes wrong, you can go back to the first deploy, but no further.
+${code(`
+LITEBUCKET_ENCRYPTION_KEY=<new key>
+LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=<old key>`, 'dotenv', '.env, second deploy')}</li>
+  <li><strong>Stop the writes, and re-encrypt.</strong> Go on when no process from the first deploy is running any more, and set both keys as in the second one. <code>rekey</code> checks <code>PRAGMA integrity_check</code>, re-encrypts every chunk under the new key at <code>head + 1</code>, and commits atomically. If others write meanwhile, it is refused. Add <code>--tenant-key-id acme</code> to both commands for tenant databases, and <code>--envelope</code> to <code>rekey</code> if the database has a key of its own. If you give it one that way for the first time, restart the app right after it: a process that is running may not be able to read the database any more. Without the old key, <code>verify</code> has to end without an error. Then the app can write again.
+${code(`
+litebucket rekey --prefix prod/main
+env -u LITEBUCKET_PREVIOUS_ENCRYPTION_KEY litebucket verify --prefix prod/main --deep`, 'bash')}</li>
+  <li><strong>Third deploy: take the old key out of the app,</strong> but only once <code>verify</code> was fine. Before that, the app can't read what is still encrypted with the old key. If it happens all the same, set the old key again as in the second deploy, and everything is there. Keep the old key somewhere safe as long as you may want to go back to a point in time from before the rotation. Only a database with a key of its own doesn't need it for that.</li>
 </ol>
+<p>If you stop the old process before the new one starts, you can leave out the first deploy.</p>
+<p><strong>If each customer has a key,</strong> run both commands for every customer, and look at each exit code. Run them for all again until each one was fine: whoever was refused still has the old key. Only then comes the third deploy.</p>
+<p><strong>With <code>litebucket replicate</code>, do this instead.</strong> Your app doesn't read the backup, so it needs no deploy. Stop the replicator, and start it with only the new key and under a new name, for example with another <code>LITEBUCKET_PREFIX_ROOT</code> (<code>litebucket</code> by default). It uploads the whole database there.</p>
+${code(`
+LITEBUCKET_ENCRYPTION_KEY=<new key>
+LITEBUCKET_PREFIX_ROOT=<new name>`, 'dotenv', '.env of the replicator')}
+<p>Keep the old backup and the old key as long as you may want to go back to a point in time from before. If you run <code>rekey</code> on the backup all the same, stop the replicator first, and then start it with the new key. One that is still running says <code>SPLIT-BRAIN FENCED</code>, and backs up nothing more until you start it again. After <code>rekey --envelope</code>, nothing is uploaded under the old name any more.</p>
+
+${h3('key-lost', 'If the key is lost')}
+<p>Without the key, nobody can read the database, and nobody can make a new key for it. At the start, the app only says <code>disk I/O error</code> or <code>unable to open database file</code>. <code>litebucket inspect --prefix prod/main</code> needs no key and shows whether the database is encrypted.</p>
+${callout('Don\'t restart or redeploy the app', '<p>As long as it runs, the key is still there. Once the last process with the key has ended, the rows are lost.</p>')}
+<ol class="steps">
+  <li><strong>Read the key out of the running process,</strong> as root or as the user that the app runs as. <code>&lt;pid&gt;</code> is its process number. It isn't there if the app reads the key from a file itself. Then look in that file.
+${code(`
+tr '\\0' '\\n' < /proc/<pid>/environ | grep ENCRYPTION_KEY`, 'bash')}</li>
+  <li><strong>Save it in two places, and try it.</strong> With this key set, <code>litebucket verify --prefix prod/main --deep</code> has to end without an error. After that, you can restart the app.</li>
+</ol>
+<p><strong>If the key isn't there, but the app can still read,</strong> let the app itself make a copy with SQLite's backup function, from inside the running process. The copy isn't encrypted. Put it into the bucket under a new name and with a new key. What is saved after the copy isn't in it.</p>
+<p><strong>With <code>litebucket replicate</code></strong>, your database is an ordinary file on the server, so nothing is lost while you have that file. Set a new key, and start the replicator under a new name. Nobody can read the old backup any more.</p>
+<p><strong>If the app has ended,</strong> look for copies: files from <code>litebucket pull</code> aren't encrypted. If you have the key from before the last rotation, it still opens the points in time from before it, but not if the database has a key of its own.</p>
 `);
 
 section('pitr', 'PITR & cloning', 'Point-in-time recovery', 'Go back to an <em>earlier commit</em>.',
@@ -971,7 +1000,7 @@ ${table(['Variable', 'Default', 'Purpose'], [
   ['<code>LITEBUCKET_ENCRYPTION_ENVELOPE</code>', 'off', 'Wrap a random per-DB DEK in <code>manifest.json</code> so future KEK rotations take 1 S3 PUT (<code>rekey --envelope</code>).'],
   ['<code>LITEBUCKET_AWS_IMDS</code>', 'off', 'Enable EC2 IMDSv2 dynamic IAM credentials (ECS Task Roles &amp; EKS IRSA auto-detect automatically).'],
   ['<code>LITEBUCKET_METRICS_ADDR</code>', 'off', 'Expose Gear 1 Prometheus <code>/metrics</code>, <code>/healthz</code>, and <code>/ready</code> HTTP endpoints in <code>litebucket replicate</code>. <code>/ready</code> answers 200 once the first pass was good, and 503 if the last good one is more than <code>--max-lag-secs</code> ago, also because <code>production.sqlite3</code> or a <code>--db</code> file was there and is gone. It stays at 200 if only one of several databases keeps failing: set an alert for <code>litebucket_wal_prefix_failing</code>, which says 1 for that one.'],
-  ['<code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>', '—', 'Old key, read-only fallback during rotation.'],
+  ['<code>LITEBUCKET_PREVIOUS_ENCRYPTION_KEY</code>', '—', 'A second key, only for reading: the new one in the first deploy of a <a href="#key-rotation">rotation</a>, the old one after that.'],
   ['<code>LITEBUCKET_TENANT_KEY_ID</code>', '—', 'Default tenant for CLI and Artisan key derivation.'],
   ['<code>LITEBUCKET_ADVERTISE_ADDR</code>', '—', 'This replica\'s private URL; enables HMAC write forwarding, push invalidations &amp; RYW cookies.'],
   ['<code>LITEBUCKET_STANDBY_PEERS</code>', 'auto-discovered', 'Optional comma-separated private URLs of standby replicas for immediate Primary→Standby commit push invalidations (<code>POST /_litebucket/notify</code>).'],

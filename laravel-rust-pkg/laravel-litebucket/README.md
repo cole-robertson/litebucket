@@ -80,7 +80,7 @@ Need local SQLite in dev/tests and R2 in production? Use `t.litebucket_from_env(
 - `sqlite:pitr` — read-only time-travel query at `--txid` or `--at=-10m`
 - `sqlite:restore` — non-destructive in-place PITR rollback (`head + 1`)
 - `sqlite:pull` — download a consistent local `.sqlite3` copy (live or PITR `--at` / `--txid`)
-- `sqlite:rekey` — Re-encrypts under a new key. With both keys set, the app reads old and new pages, but stop its writes while this runs, and check with `sqlite:verify` and only the new key before you remove the old one (also takes `--tenant-key-id`)
+- `sqlite:rekey` — Re-encrypts under a new key. **Two deploys come before it, in this order:** add the new key as `LITEBUCKET_PREVIOUS_ENCRYPTION_KEY`, then swap the two. Otherwise the old processes can't read anything any more. Stop the app's writes while this runs, and remove the old key only once `sqlite:verify` was fine with only the new one ([every step](https://litebucket.dev/#key-rotation)) (also takes `--tenant-key-id`)
 - `sqlite:clone` — zero-download S3 `CopyObject` or redacted SQL clone
 - `sqlite:branch` — instant 1-PUT virtual CoW database branch (0 chunk copies, fail-closed parent GC pins; `--copy` to materialize via `CopyObject`, `--at`/`--txid` for PITR)
 - `sqlite:shred` — delete a database from the bucket, with its older states. Its branches below that name go as well. If other databases lie below it, nothing is deleted, and the error names them: with `--with-databases-below`, they go as well. Close the database in every process first, or it can come back with all of its rows. Old versions that the bucket keeps, and copies, stay: [more](https://github.com/cole-robertson/litebucket#delete-a-database-for-good).
