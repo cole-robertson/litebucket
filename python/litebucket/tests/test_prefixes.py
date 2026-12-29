@@ -858,7 +858,8 @@ class TestPrefixes(unittest.TestCase):
         empty = lambda: [{"type": "http.request", "body": b""}, {"type": "http.disconnect"}]  # noqa: E731
         for headers in ({"content-length": "8"}, chunked):
             self.assertEqual(run(empty(), headers, True), ([500, b"gone"], [], [None]))
-            self.assertEqual(run(empty(), headers, False)[0], [200])  # as without us
+            # Nobody else is there. The app hears that the body doesn't come. It can go on if it doesn't need it.
+            self.assertEqual(run(empty(), headers, False), ([200], [{"type": "http.disconnect"}] * 2, []))
         for headers in ({}, {"content-length": "0"}):
             self.assertEqual(run(empty(), headers, True), ([201, b""], [], [b""]))
         # The client goes away in the middle.
