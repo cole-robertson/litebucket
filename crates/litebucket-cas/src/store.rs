@@ -117,6 +117,13 @@ pub trait BlockingObjectStore: Send + Sync {
     fn bucket_scope(&self) -> Option<String> {
         None
     }
+    /// The names of the folders directly below `prefix`. Real buckets answer it with one request, and have at most 1,000 in it. It gives up
+    /// after `timeout`. The default has no limit, for backends in memory.
+    fn folders(&self, prefix: &str, _timeout: std::time::Duration) -> Result<Vec<String>, S3Error> {
+        let below = self.list_prefix(prefix)?;
+        let names = below.iter().filter_map(|object| Some(object.key.strip_prefix(prefix)?.split_once('/')?.0.to_string()));
+        Ok(names.collect::<std::collections::BTreeSet<_>>().into_iter().collect())
+    }
 }
 
 impl BlockingObjectStore for BlockingS3Client {
@@ -211,5 +218,8 @@ impl BlockingObjectStore for BlockingS3Client {
     }
     fn bucket_scope(&self) -> Option<String> {
         Some(self.bucket_scope_id())
+    }
+    fn folders(&self, prefix: &str, timeout: std::time::Duration) -> Result<Vec<String>, S3Error> {
+        BlockingS3Client::folders(self, prefix, timeout)
     }
 }

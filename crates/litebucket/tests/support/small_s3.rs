@@ -1,5 +1,8 @@
 //! As much of S3 as one app needs. A bucket whose name begins with "missing" isn't there until somebody creates it, and is then an object
 //! `<bucket>/`. If the name goes on with "-mute", nobody says why.
+//!
+//! With an object `silent`, the first question for folders gets no answer: `folders`, and neither do later ones. `all`: nor anything else after
+//! it. `begun`: the same, but its answer has begun.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -56,6 +59,19 @@ fn answer(mut stream: TcpStream, objects: &Objects) -> std::io::Result<()> {
         let key = path.trim_start_matches('/').to_string();
         let whole_bucket = key.trim_end_matches('/').len() < bucket.len();
         let mut objects = objects.lock().unwrap();
+        if let Some((how, asked)) = objects.get_mut("silent")
+            && (query.contains("delimiter=/") || how != b"folders" && !asked.is_empty())
+        {
+            let begins = how == b"begun" && asked.is_empty();
+            *asked = "asked".into();
+            drop(objects);
+            if begins {
+                stream.write_all(b"HTTP/1.1 200 X\r\ncontent-length: 1000\r\n\r\n<ListBucketResult>")?;
+            }
+            loop {
+                std::thread::park();
+            }
+        }
         let there = objects.get(&key).cloned();
         let is_missing = bucket.starts_with("missing") && !objects.contains_key(&bucket);
         let (status, etag, body) = match method.as_str() {
@@ -68,13 +84,18 @@ fn answer(mut stream: TcpStream, objects: &Objects) -> std::io::Result<()> {
             "GET" if whole_bucket => {
                 let prefix = query.split('&').find_map(|q| q.strip_prefix("prefix=")).unwrap_or("");
                 let there = objects.iter().filter_map(|(key, object)| Some((key.strip_prefix(&bucket)?, object)));
-                let found = there.filter(|(key, _)| !key.is_empty() && key.starts_with(prefix)).map(|(key, (body, etag))| {
+                let there = there.filter(|(key, _)| !key.is_empty() && key.starts_with(prefix));
+                // Asked for folders, it only has what is directly below.
+                let (deeper, there): (Vec<_>, Vec<_>) = there.partition(|(key, _)| query.contains("delimiter=/") && key[prefix.len()..].contains('/'));
+                let folders: std::collections::BTreeSet<_> = deeper.iter().map(|(key, _)| key[prefix.len()..].split('/').next().unwrap()).collect();
+                let folders: String = folders.iter().map(|folder| format!("<CommonPrefixes><Prefix>{prefix}{folder}/</Prefix></CommonPrefixes>")).collect();
+                let found = there.into_iter().map(|(key, (body, etag))| {
                     let etag = etag.replace('"', "&quot;");
                     let key = key.replace('\'', "&#39;"); // as MinIO and others written in Go do it
                     format!("<Contents><Key>{key}</Key><Size>{}</Size><ETag>{etag}</ETag></Contents>", body.len())
                 });
                 let found = found.collect::<String>();
-                let list = format!("<ListBucketResult>{found}<IsTruncated>false</IsTruncated></ListBucketResult>");
+                let list = format!("<ListBucketResult>{found}{folders}<IsTruncated>false</IsTruncated></ListBucketResult>");
                 (200, String::new(), list.into_bytes())
             }
             "PUT" if whole_bucket => (200, String::new(), Vec::new()),

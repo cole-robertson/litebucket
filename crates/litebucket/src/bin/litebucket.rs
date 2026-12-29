@@ -1118,7 +1118,7 @@ async fn cmd_verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error + S
         return Ok(if rep.ok { 0 } else { 1 });
     }
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args)?;
+    let prefix = that_is_there(&s3_cfg, default_prefix(args)?).await?;
     let eff_key = resolve_encryption_key(args)?;
     let sample_pages = flag_val(args, "--sample-pages").and_then(|s| s.trim().parse::<u32>().ok());
     let deep = args.iter().any(|a| a == "--deep") || sample_pages.is_some();
@@ -1196,7 +1196,7 @@ async fn cmd_verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error + S
 
 async fn cmd_repair(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args)?;
+    let prefix = that_is_there(&s3_cfg, default_prefix(args)?).await?;
     let eff_key = resolve_encryption_key(args)?;
 
     let report = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
@@ -1223,9 +1223,23 @@ async fn cmd_repair(args: &[String]) -> Result<u8, Box<dyn std::error::Error + S
     Ok(if report["ok"].as_bool().unwrap_or(false) { 0 } else { 1 })
 }
 
+/// For a command that needs a database which is there already. If there's none, the most likely reason is a typo in the name.
+async fn that_is_there(s3_cfg: &S3Config, prefix: String) -> Result<String, String> {
+    let s3_cfg = s3_cfg.clone();
+    let look = move || {
+        let (bucket, store) = (s3_cfg.bucket.clone(), BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        // The open after this one doesn't ask again.
+        match litebucket_vfs::s3_prefix_exists_and_prefetch(&store, &bucket, &prefix).map_err(|e| e.to_string())? {
+            true => Ok(prefix),
+            false => Err(litebucket_vfs::no_such_database(&store, &prefix)),
+        }
+    };
+    tokio::task::spawn_blocking(look).await.map_err(|e| e.to_string())?
+}
+
 async fn cmd_compact(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args)?;
+    let prefix = that_is_there(&s3_cfg, default_prefix(args)?).await?;
     let retain: u64 = flag_val(args, "--retain")
         .or_else(|| env_non_empty("LITEBUCKET_RETAIN_TXIDS"))
         .and_then(|s| s.trim().parse().ok())
@@ -1289,7 +1303,7 @@ fn resolve_cli_target_txid(
 
 async fn cmd_history(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args)?;
+    let prefix = that_is_there(&s3_cfg, default_prefix(args)?).await?;
     let limit = flag_val(args, "--limit").and_then(|s| s.trim().parse::<usize>().ok());
 
     let frames = tokio::task::spawn_blocking(move || {
@@ -1306,7 +1320,7 @@ async fn cmd_history(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
 
 async fn cmd_pitr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args)?;
+    let prefix = that_is_there(&s3_cfg, default_prefix(args)?).await?;
     let txid_flag = flag_val(args, "--txid");
     let at_flag = flag_val(args, "--at");
     if txid_flag.is_none() && at_flag.is_none() {
@@ -1389,7 +1403,7 @@ async fn cmd_restore(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
         return Ok(0);
     }
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args)?;
+    let prefix = that_is_there(&s3_cfg, default_prefix(args)?).await?;
     let txid_flag = flag_val(args, "--txid");
     let at_flag = flag_val(args, "--at");
     if txid_flag.is_none() && at_flag.is_none() {
@@ -1461,6 +1475,7 @@ async fn cmd_clone(
         Some(raw) => Some(litebucket_vfs::parse_ttl_duration_secs(&raw)?),
         None => None,
     };
+    let from_prefix = that_is_there(&s3_cfg, from_prefix).await?;
     let use_virtual_branch = default_virtual_branch && !materialize_copy && redact_path.is_none();
 
     let base_key = EncryptionKey::from_env()?;
@@ -2129,7 +2144,7 @@ fn parse_push_args(args: &[String]) -> Result<(PathBuf, bool, bool), &'static st
 
 async fn cmd_pull(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args)?;
+    let prefix = that_is_there(&s3_cfg, default_prefix(args)?).await?;
     let txid_flag = flag_val(args, "--txid");
     let at_flag = flag_val(args, "--at");
     let out_path = PathBuf::from(
@@ -2536,7 +2551,7 @@ fn prefix_for_an_app(args: &[String]) -> String {
 
 async fn cmd_inspect(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
-    let prefix = default_prefix(args)?;
+    let prefix = that_is_there(&s3_cfg, default_prefix(args)?).await?;
     let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let client = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
         inspect_prefix_with_store(client, &prefix).map_err(|e| e.to_string())
@@ -2632,6 +2647,7 @@ async fn cmd_diff(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
         .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables] [--rows] [--limit <N>]")?;
     let to = flag_val(args, "--to")
         .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables] [--rows] [--limit <N>]")?;
+    let (from, to) = (that_is_there(&s3_cfg, from).await?, that_is_there(&s3_cfg, to).await?);
     let key = EncryptionKey::from_env()?;
     let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
@@ -3156,6 +3172,7 @@ async fn cmd_cloud_sql(
     }
     let sql = sql_arg.ok_or("usage: litebucket sql [--prefix <p>] [--at <ts>|--txid <N>] [--rw] \"<SQL>\"")?;
     let tenant_key_id = resolve_tenant_key_id(args);
+    let prefix = if rw { prefix } else { that_is_there(&s3_cfg, prefix).await? };
 
     let output = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let pin_txid = resolve_cli_target_txid(&s3_cfg, &prefix, txid_flag, at_flag)?

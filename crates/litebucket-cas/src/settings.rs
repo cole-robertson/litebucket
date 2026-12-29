@@ -181,7 +181,7 @@ fn is_like_word(word: &str, our: &str) -> bool {
 }
 
 /// At most `most` letters are missing, too many, wrong, or swapped with the next one.
-fn differs_little(a: &[u8], b: &[u8], most: usize) -> bool {
+pub fn differs_little(a: &[u8], b: &[u8], most: usize) -> bool {
     match (a, b) {
         ([x, a_rest @ ..], [y, b_rest @ ..]) if x == y => differs_little(a_rest, b_rest, most),
         ([x, a_rest @ ..], [y, b_rest @ ..]) if most > 0 => {

@@ -7,9 +7,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use litebucket_cas::fork::PerProcess;
+use litebucket_cas::settings::differs_little;
 use litebucket_cas::{BlockingObjectStore, BlockingS3Client, ListedObject, S3Config, S3Error};
 use serde::{Deserialize, Serialize};
 
@@ -280,6 +282,69 @@ pub fn parse_pitr_timestamp(spec: &str, now_ms: i64) -> Result<i64, String> {
 /// it is: the client says why.
 pub(crate) fn name_in_bucket(typed: &str) -> String {
     S3Config::validate_and_normalize_prefix(typed).unwrap_or_else(|_| typed.to_string())
+}
+
+/// For whoever wanted to read `name`, and nothing is there: most likely it has a typo.
+pub fn no_such_database(store: &dyn BlockingObjectStore, name: &str) -> String {
+    let there = databases_like(store, name, TO_FIND_A_NAME);
+    let hint = if there.is_empty() { "Check the name, and the bucket".to_string() } else { format!("Did you mean {}?", named(&there)) };
+    format!("there's no database '{}' in the bucket '{}'. {hint}", name.trim(), bucket_name(store))
+}
+
+pub(crate) fn bucket_name(store: &dyn BlockingObjectStore) -> String {
+    let scope = store.bucket_scope().unwrap_or_default();
+    scope.rsplit('|').next().unwrap_or_default().to_string()
+}
+
+pub(crate) fn named(databases: &[String]) -> String {
+    databases.iter().map(|name| format!("'{name}'")).collect::<Vec<_>>().join(" or ")
+}
+
+/// So long may the search for a similar name take. It's only for a hint, and an app can be waiting for its start.
+pub(crate) const TO_FIND_A_NAME: Duration = Duration::from_secs(3);
+
+/// Up to five databases that are really in the bucket and have nearly this name: with other capitals, with a typo, or a folder too many or
+/// too few. Only for a message, so a bucket that doesn't answer is no error here. At most about twenty requests, and `limit` in all.
+pub(crate) fn databases_like(store: &dyn BlockingObjectStore, name: &str, limit: Duration) -> Vec<String> {
+    const MOST: usize = 5;
+    let looks_like = |part: &str, folder: &str| {
+        let (part, folder) = (part.to_lowercase(), folder.to_lowercase());
+        let shorter = part.len().min(folder.len());
+        part == folder || shorter > 3 && (part.starts_with(&folder) || folder.starts_with(&part) || differs_little(part.as_bytes(), folder.as_bytes(), 1 + folder.len() / 8))
+    };
+    let began = std::time::Instant::now();
+    let folders = |path: &str| {
+        let left = limit.saturating_sub(began.elapsed());
+        if left.is_zero() { Vec::new() } else { store.folders(path, left).unwrap_or_default() }
+    };
+    let is_database = |path: &String| !path.is_empty() && folders(path).iter().any(|folder| folder == "ltx" || folder == "snapshots");
+    let below = |path: &str| folders(path).into_iter().map(|folder| format!("{path}{folder}/")).collect::<Vec<_>>();
+    let name = name.trim().trim_start_matches("litebucket://");
+    let parts: Vec<_> = name.split('/').map(|part| part.trim_matches(|c: char| !c.is_alphanumeric())).filter(|part| !part.is_empty()).collect();
+    let Some(last) = parts.last() else { return Vec::new() };
+    let similar_in = |path: &str, part: &str| {
+        let mut similar: Vec<_> = folders(path).into_iter().filter(|folder| looks_like(part, folder)).collect();
+        if similar.iter().any(|folder| folder == part) {
+            similar.retain(|folder| folder == part);
+        }
+        similar.into_iter().take(MOST).map(|folder| format!("{path}{folder}/")).collect::<Vec<_>>()
+    };
+    let (mut places, mut on_the_way) = (vec![String::new()], Vec::new());
+    for part in &parts {
+        on_the_way.extend(places.clone());
+        places = places.iter().flat_map(|path| similar_in(path, part)).take(MOST).collect();
+    }
+    let mut found: Vec<_> = places.iter().filter(|path| is_database(path)).cloned().collect();
+    if found.is_empty() {
+        found.extend(on_the_way.into_iter().filter(is_database));
+        found.extend(places.iter().flat_map(|path| below(path)).take(MOST).filter(is_database));
+    }
+    // `production`, and it is in `litebucket/production`.
+    if found.is_empty() {
+        found.extend(below("").iter().take(MOST).flat_map(|path| similar_in(path, last)).take(MOST).filter(is_database));
+    }
+    found.truncate(MOST);
+    found.iter().map(|path| path.trim_end_matches('/').to_string()).collect()
 }
 
 /// The name of a database that somebody typed. Whoever keeps it as it was typed compares it with names from the bucket sooner
