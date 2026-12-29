@@ -2,6 +2,8 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 
 const objects = new Map();
+// A bucket whose name begins with "missing" isn't there until somebody creates it.
+const created = new Set();
 const PUT_MS = Number(process.env.MOCK_S3_PUT_MS || 0);
 
 function makeEtag(buf) {
@@ -19,6 +21,17 @@ const server = http.createServer(async (req, res) => {
   const bucket = slashIdx === -1 ? pathname : pathname.slice(0, slashIdx);
   const key = slashIdx === -1 ? '' : pathname.slice(slashIdx + 1);
   const fullKey = `${bucket}/${key}`;
+
+  if (bucket.startsWith('missing') && !created.has(bucket)) {
+    if (!key && req.method === 'PUT') {
+      created.add(bucket);
+    } else {
+      req.resume();
+      res.writeHead(404);
+      res.end("<Error><Code>NoSuchBucket</Code><Message>It isn't there.</Message></Error>");
+      return;
+    }
+  }
 
   if (!key) {
     if (req.method === 'PUT' || req.method === 'HEAD') {

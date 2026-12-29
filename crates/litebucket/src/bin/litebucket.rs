@@ -1230,6 +1230,7 @@ async fn cmd_compact(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
         opts.retain_duration_secs = retain_hours.saturating_mul(3_600);
         opts.encryption_key = EncryptionKey::from_env()?;
         opts.tenant_key_id = tenant_key_id;
+        opts.create_bucket = false;
         let db = S3SqliteDb::open(s3_cfg, opts).map_err(|e| e.to_string())?;
         let rep = db.compact_and_gc().map_err(|e| e.to_string())?;
         Ok(serde_json::to_value(rep).unwrap())
@@ -1479,7 +1480,6 @@ async fn cmd_clone(
             None => None,
         };
         let client = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
-        client.ensure_bucket().map_err(|e| e.to_string())?;
         let rep = if use_virtual_branch {
             litebucket_vfs::branch_sqlite_prefix_with_store_ttl(
                 client,
@@ -3105,6 +3105,7 @@ async fn cmd_cloud_sql(
         opts.tenant_key_id = tenant_key_id;
         opts.sync_mode = SyncMode::Strict;
         opts.write_lease = rw;
+        opts.create_bucket = rw;
         if let Some(pin) = pin_txid {
             opts.pin_txid = Some(pin);
         }
@@ -4349,6 +4350,7 @@ async fn cmd_watch_compact(args: &[String]) -> Result<u8, Box<dyn std::error::Er
             opts.retain_txids = retain_txids;
             opts.retain_duration_secs = retain_hours.saturating_mul(3_600);
             opts.encryption_key = key_c;
+            opts.create_bucket = false;
             let db = S3SqliteDb::open_with_store(store, opts).map_err(|e| e.to_string())?;
             let rep = db.compact_and_gc().map_err(|e| e.to_string())?;
             Ok(Some(serde_json::to_value(rep).unwrap()))

@@ -150,6 +150,22 @@ class TestWorker(unittest.TestCase):
         for ours in (key, token, "x-amz-", "CanonicalRequest"):
             self.assertNotIn(ours, text)
 
+    def test_a_line_says_that_the_bucket_is_new(self) -> None:
+        """With a typo in its name, an app begins empty, and everybody else finds a bucket there afterwards."""
+        for what, code in {
+            "an app": "litebucket.open_database('shop').execute('CREATE TABLE IF NOT EXISTS t (id)')",
+            "one that only reads": "litebucket.open_database('shop', read_only=True).execute('SELECT * FROM sqlite_master').fetchall()",
+            "a replicator": "litebucket.start_replicator({'dbs': [{'path': sys.argv[2], 'prefix': 'shop'}]}); time.sleep(3)",
+        }.items():
+            bucket = f"missing-{uuid.uuid4()}"
+            line = f"[litebucket] there was no bucket '{bucket}', so LiteBucket has made one, and nothing is in it."
+            code = f"import sys, time; sys.path.insert(0, sys.argv[1]); import litebucket; {code}; print(litebucket.last_error())"
+            env = os.environ | {"LITEBUCKET_BUCKET": bucket, "LITEBUCKET_WORKER_PATH": str(self.worker)}
+            for is_new in (True, False):
+                args = [sys.executable, "-c", code, str(PKG_ROOT), str(self.tmp / "gone.sqlite3")]
+                ran = subprocess.run(args, capture_output=True, text=True, env=env)
+                self.assertEqual((ran.returncode, ran.stdout, ran.stderr.count(line)), (0, "None\n", int(is_new)), f"{what}: {ran.stderr}")
+
     def test_it_uploads_the_last_commit_of_a_killed_app_and_ends(self) -> None:
         app = self.app("""
             wait_for(lambda s: s["total_syncs"] >= 1)

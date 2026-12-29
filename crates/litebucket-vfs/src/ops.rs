@@ -743,7 +743,6 @@ pub fn clone_sqlite_prefix(
     encryption_key: Option<EncryptionKey>,
 ) -> Result<CloneReport, VfsError> {
     let client = Arc::new(BlockingS3Client::new(s3_cfg)?);
-    client.ensure_bucket()?;
     clone_sqlite_prefix_with_store(
         client,
         from_prefix,
@@ -1242,6 +1241,7 @@ pub fn repair_prefix_with_store_opts(
     opts.refresh_interval_ms = 0;
     opts.encryption_key = encryption_key;
     opts.tenant_key_id = tenant_key_id;
+    opts.create_bucket = false;
     let db = S3SqliteDb::open_with_store(store, opts)?;
     let st_init = db.stats();
     if st_init.current_txid == 0 && st_init.commit_pages == 0 {
@@ -1376,6 +1376,7 @@ fn rekey_prefix_wrapped(
     let mut opts = S3VfsOptions::new(prefix);
     opts.shared_ram_cache = Some(cache_for_a_whole_check());
     opts.encryption_key = Some(reader_key);
+    opts.create_bucket = false;
     opts.allow_plaintext_read = migrating_from_plaintext;
     opts.mutant_hooks = mutant_hooks;
     if let Some(cp) = existing_chunk_pages {

@@ -940,6 +940,27 @@ impl S3Config {
         self.full_url(&path, &[])
     }
 
+    /// Whoever has mistyped the name would only see that nothing is there. And whoever looks after them, too, because now the bucket is.
+    fn says_that_it_is_new(&self) -> bool {
+        let line = format!(
+            "there was no bucket '{0}', so LiteBucket has made one, and nothing is in it. If the name is wrong, correct it, for example in \
+             LITEBUCKET_BUCKET, and delete the bucket '{0}'",
+            self.bucket
+        );
+        crate::stderr::say(&line, Instant::now() + Duration::from_secs(1));
+        true
+    }
+
+    fn cannot_create_bucket(&self, error: S3Error) -> S3Error {
+        match error {
+            S3Error::Status { status, key, body } if status != 404 => {
+                let body = format!("there is no bucket '{}', and it can't be created: {body}", self.bucket);
+                S3Error::Status { status, key, body }
+            }
+            error => error,
+        }
+    }
+
     /// `creds`: those that the request was signed with.
     fn status_error(
         &self,
@@ -949,7 +970,11 @@ impl S3Config {
         headers: &reqwest::header::HeaderMap,
         body: &str,
     ) -> S3Error {
-        let body = answer::short(body, &creds.sent());
+        let mut body = answer::short(body, &creds.sent());
+        // Some servers say it without a body.
+        if status == 404 && (body.is_empty() || body.contains("NoSuchBucket")) {
+            body = format!("NoSuchBucket: there is no bucket '{}'. Is its name right, for example in LITEBUCKET_BUCKET?", self.bucket);
+        }
         if status == 301 {
             let actual_region = headers
                 .get("x-amz-bucket-region")
@@ -1152,6 +1177,8 @@ pub struct DoctorReport {
     pub region: String,
     pub force_path_style: bool,
     pub bucket_ok: bool,
+    /// It wasn't there, and `doctor` has made it.
+    pub bucket_created: bool,
     pub if_none_match_create_ok: bool,
     pub if_none_match_412_fence_ok: bool,
     pub if_match_cas_ok: bool,
@@ -1219,11 +1246,16 @@ impl S3Client {
     }
 
     pub async fn ensure_bucket(&self) -> Result<(), S3Error> {
+        self.create_bucket_if_missing().await.map(drop)
+    }
+
+    /// Whether it wasn't there. Then a line on stderr says so.
+    async fn create_bucket_if_missing(&self) -> Result<bool, S3Error> {
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
             match self.ensure_bucket_once().await {
-                Ok(()) => return Ok(()),
+                Ok(created) => return Ok(created),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                     token_refreshed = true;
                     let _ = self.creds.force_refresh_async().await?;
@@ -1239,7 +1271,7 @@ impl S3Client {
         }
     }
 
-    async fn ensure_bucket_once(&self) -> Result<(), S3Error> {
+    async fn ensure_bucket_once(&self) -> Result<bool, S3Error> {
         let creds = self.creds.get_async().await?;
         let path = self.config.bucket_path();
         let host = self.config.host_header()?;
@@ -1275,7 +1307,7 @@ impl S3Client {
         let head_status = head_resp.status().as_u16();
         let head_headers = head_resp.headers().clone();
         if head_status == 200 {
-            return Ok(());
+            return Ok(false);
         }
         if head_status == 301 {
             return Err(self
@@ -1285,7 +1317,7 @@ impl S3Client {
         if head_status == 403 {
             // Some object-scoped R2/IAM tokens disallow HeadBucket while permitting ListObjectsV2.
             return match self.list_prefix("__litebucket_probe__/").await {
-                Ok(_) => Ok(()),
+                Ok(_) => Ok(false),
                 Err(e) if e.is_retryable() => Err(e),
                 Err(S3Error::Status {
                     status: 301,
@@ -1353,12 +1385,10 @@ impl S3Client {
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         if status == 200 || status == 409 {
-            Ok(())
+            Ok(status == 200 && self.config.says_that_it_is_new())
         } else {
             let body = resp.text().await.unwrap_or_default();
-            Err(self
-                .config
-                .status_error(&creds, status, &self.config.bucket, &headers, &body))
+            Err(self.config.cannot_create_bucket(self.config.status_error(&creds, status, &self.config.bucket, &headers, &body)))
         }
     }
 
@@ -2027,6 +2057,7 @@ impl S3Client {
             region: self.config.region.clone(),
             force_path_style: self.config.force_path_style,
             bucket_ok: false,
+            bucket_created: false,
             if_none_match_create_ok: false,
             if_none_match_412_fence_ok: false,
             if_match_cas_ok: false,
@@ -2039,11 +2070,13 @@ impl S3Client {
         };
 
         let probe_key = format!("_ephemeral_doctor/{}.probe", uuid::Uuid::new_v4());
-        if let Err(e) = self.ensure_bucket().await {
-            report.error = Some(format!("ensure_bucket failed: {e}"));
-            return report;
+        match self.create_bucket_if_missing().await {
+            Ok(created) => (report.bucket_ok, report.bucket_created) = (true, created),
+            Err(e) => {
+                report.error = Some(format!("ensure_bucket failed: {e}"));
+                return report;
+            }
         }
-        report.bucket_ok = true;
 
         let t0 = Instant::now();
         let etag1 = match self
@@ -2303,11 +2336,16 @@ impl BlockingS3Client {
     }
 
     pub fn ensure_bucket(&self) -> Result<(), S3Error> {
+        self.create_bucket_if_missing().map(drop)
+    }
+
+    /// Whether it wasn't there. Then a line on stderr says so.
+    fn create_bucket_if_missing(&self) -> Result<bool, S3Error> {
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
             match self.ensure_bucket_once() {
-                Ok(()) => return Ok(()),
+                Ok(created) => return Ok(created),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                     token_refreshed = true;
                     let _ = self.creds.force_refresh_blocking()?;
@@ -2323,7 +2361,7 @@ impl BlockingS3Client {
         }
     }
 
-    fn ensure_bucket_once(&self) -> Result<(), S3Error> {
+    fn ensure_bucket_once(&self) -> Result<bool, S3Error> {
         let creds = self.request_creds()?;
         let path = self.config.bucket_path();
         let host = self.config.host_header()?;
@@ -2359,7 +2397,7 @@ impl BlockingS3Client {
         let head_status = head_resp.status().as_u16();
         let head_headers = head_resp.headers().clone();
         if head_status == 200 {
-            return Ok(());
+            return Ok(false);
         }
         if head_status == 301 {
             return Err(self
@@ -2368,7 +2406,7 @@ impl BlockingS3Client {
         }
         if head_status == 403 {
             return match self.list_prefix("__litebucket_probe__/") {
-                Ok(_) => Ok(()),
+                Ok(_) => Ok(false),
                 Err(e) if e.is_retryable() => Err(e),
                 Err(S3Error::Status {
                     status: 301,
@@ -2436,12 +2474,10 @@ impl BlockingS3Client {
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         if status == 200 || status == 409 {
-            Ok(())
+            Ok(status == 200 && self.config.says_that_it_is_new())
         } else {
             let body = resp.text().unwrap_or_default();
-            Err(self
-                .config
-                .status_error(&creds, status, &self.config.bucket, &headers, &body))
+            Err(self.config.cannot_create_bucket(self.config.status_error(&creds, status, &self.config.bucket, &headers, &body)))
         }
     }
 
@@ -3280,6 +3316,7 @@ impl BlockingS3Client {
             region: self.config.region.clone(),
             force_path_style: self.config.force_path_style,
             bucket_ok: false,
+            bucket_created: false,
             if_none_match_create_ok: false,
             if_none_match_412_fence_ok: false,
             if_match_cas_ok: false,
@@ -3292,11 +3329,13 @@ impl BlockingS3Client {
         };
 
         let probe_key = format!("_ephemeral_doctor/{}.probe", uuid::Uuid::new_v4());
-        if let Err(e) = self.ensure_bucket() {
-            report.error = Some(format!("ensure_bucket failed: {e}"));
-            return report;
+        match self.create_bucket_if_missing() {
+            Ok(created) => (report.bucket_ok, report.bucket_created) = (true, created),
+            Err(e) => {
+                report.error = Some(format!("ensure_bucket failed: {e}"));
+                return report;
+            }
         }
-        report.bucket_ok = true;
 
         let t0 = Instant::now();
         let etag1 = match self.put_if_none_match(&probe_key, b"0123456789abcdef".to_vec()) {
@@ -5113,6 +5152,35 @@ mod tests {
             }
         });
         assert_eq!(client.credential_provider().refresh_count(), 2);
+    }
+
+    #[test]
+    fn a_missing_bucket_is_named() {
+        use crate::answer::tests::server;
+        const S3: &str = "<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>";
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for body in [S3, ""] {
+            let url = server(move |request| match request.starts_with("PUT /my-bucket ") {
+                true => (403, "<Error><Code>AccessDenied</Code></Error>".into()),
+                false => (404, body.into()),
+            });
+            let mut config = cfg(&url, true);
+            config.max_retries = 0;
+            let named = format!("there is no bucket '{}'", config.bucket);
+            let (blocking, client) = (BlockingS3Client::new(config.clone()).unwrap(), S3Client::new(config).unwrap());
+            for error in [
+                blocking.list_prefix("app/").unwrap_err(),
+                blocking.put_object("key", vec![1]).unwrap_err(),
+                runtime.block_on(client.list_prefix("app/")).unwrap_err(),
+            ] {
+                // The replicator looks for this word.
+                assert!(matches!(&error, S3Error::Status { status: 404, body, .. } if body.starts_with("NoSuchBucket") && body.contains(&named)), "{error}");
+            }
+            for error in [blocking.ensure_bucket().unwrap_err(), runtime.block_on(client.ensure_bucket()).unwrap_err()] {
+                let error = error.to_string();
+                assert!(error.contains(&format!("{named}, and it can't be created")) && error.contains("AccessDenied"), "{error}");
+            }
+        }
     }
 
     /// Whatever is asked, and whatever comes back: S3's own error, the same with a 200, a page from a proxy that repeats what it got, and half of one.
