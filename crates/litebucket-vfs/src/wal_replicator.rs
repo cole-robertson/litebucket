@@ -49,7 +49,8 @@ use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, GrowingBucket, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, encode_hot_page_ranges, hotlist_enabled_from_env,
     is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite_ro,
-    parse_txid_from_key_pub, push_sqlite_file_with_store_opts, restore_sqlite_file, say_on_stderr,
+    is_truthy_flag, parse_txid_from_key_pub, push_sqlite_file_with_store_opts, restore_sqlite_file, say_on_stderr,
+    say_that_it_is_in_clear_text,
 };
 
 const WAL_MAGIC_LE: u32 = 0x377f_0682;
@@ -2467,6 +2468,11 @@ impl WalReplicator {
                 && self.settle_unanswered_puts()? == NextTransaction::Ours
             {
                 continue;
+            }
+            if self.encryption_key.is_none() && result.as_ref().is_ok_and(|done| done.bytes_uploaded > 0) {
+                let envelope = std::env::var("LITEBUCKET_ENCRYPTION_ENVELOPE").is_ok_and(|on| is_truthy_flag(&on));
+                let bucket = self.store.bucket_scope().unwrap_or_default();
+                say_that_it_is_in_clear_text(&bucket, &self.prefix, self.tenant_key_id.as_deref(), envelope, false);
             }
             return result;
         }
