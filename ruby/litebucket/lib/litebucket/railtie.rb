@@ -36,6 +36,7 @@ module LiteBucket
     config.before_configuration do
       ActiveSupport.on_load(:active_record_database_configurations) { LiteBucket.check_tenant_names! }
     end
+    config.before_configuration { LiteBucket.tell_the_timeout! }
     # Again, for an app that loads the tenant gem late: then its class isn't there yet when the first one runs.
     config.before_initialize { LiteBucket.check_tenant_names! }
 

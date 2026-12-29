@@ -22,7 +22,16 @@ function xmlEscape(s) {
   return s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 }
 
+// An outage: from one SIGUSR2 to the next, every request gets a 503.
+let away = false;
+process.on('SIGUSR2', () => { away = !away; });
+
 const server = http.createServer(async (req, res) => {
+  if (away) {
+    res.writeHead(503);
+    res.end();
+    return;
+  }
   const url = new URL(req.url, 'http://127.0.0.1');
   const pathname = decodeURIComponent(url.pathname).replace(/^\/+/, '');
   const slashIdx = pathname.indexOf('/');

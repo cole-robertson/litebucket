@@ -9,6 +9,7 @@ require_relative "litebucket/durable_commits"
 require_relative "litebucket/waits_outside"
 require_relative "litebucket/local_repo"
 require_relative "litebucket/overlay"
+require_relative "litebucket/tells_the_timeout"
 
 module LiteBucket
   DEFAULT_SEARCH_PATHS = [
@@ -515,10 +516,16 @@ module LiteBucket
       boot.close
       @loaded = true
       @loaded_path = ext
+      tell_the_timeout!
       # The library's own hook runs after Ruby has closed its pipes, and Falcon kills a worker 0.1 s after that.
       # Without `begin_shutdown_drain!`, because Minitest and Sinatra run a whole program in a later `at_exit`.
       at_exit { flush_all! }
       true
+    end
+
+    # See `TellsTheTimeout`. Twice does no harm.
+    def tell_the_timeout!
+      ActiveSupport.on_load(:active_record_sqlite3adapter) { prepend LiteBucket::TellsTheTimeout } if defined?(::ActiveSupport.on_load)
     end
 
     # Strict InfoSec tenant ID validation matching LiteBucket's Rust `sanitize_tenant_id`:

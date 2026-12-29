@@ -41,9 +41,25 @@ Asking costs a LIST for each query: about 430,000 a day for an app with 5 querie
 
 **On a Linux server, set `MALLOC_ARENA_MAX=2` before the process starts,** for example with `ENV MALLOC_ARENA_MAX=2` in the Dockerfile or `Environment=MALLOC_ARENA_MAX=2` in systemd. Otherwise, glibc's malloc keeps most of the memory that LiteBucket gives back. In our test, a Python app with 31 databases that were written to all the time had 1,000 MB instead of 300, and one with a single database 490 instead of 120. Commits were just as fast.
 
+## `database table is locked`
+
+With the write lease, this is about the bucket, and nobody else has a lock: the bucket hasn't answered for ten seconds, or only with errors. Until it does, writes fail instead of waiting for `busy_timeout`. **With `sync="strict"`, the default, that can still take two minutes:** each statement asks the bucket first, and while the bucket says nothing at all, that question waits for an answer. `litebucket.last_error()` and a line on stderr say since when. Nothing of the transaction is saved, so roll it back and try again later:
+
+```python
+try:
+    with db:
+        db.execute("INSERT INTO orders (id) VALUES (?)", (order_id,))
+except sqlite3.OperationalError as e:
+    if str(e) not in ("database is locked", "database table is locked"):  # the first one comes in the first ten seconds
+        raise
+    answer_that_it_does_not_work_right_now()
+```
+
+If your app should wait for longer than ten seconds, run `PRAGMA busy_timeout = 15000`. Up to v0.8.3, every write waits each time.
+
 ## `disk I/O error` after a `COMMIT`
 
-This is about the bucket, not your disk: it didn't answer, or it said no. SQLite has no text of its own for that. `litebucket.last_error()` says more.
+This is about the bucket, not your disk: it didn't answer, or it said no. SQLite has no text of its own for that. `litebucket.last_error()` says why, and whether the transaction may have been saved all the same. (Up to v0.8.3, it only says why.)
 
 **The transaction may have been saved all the same.** Its upload can have arrived without an answer, or still arrive. So look whether the rows are there before you write them again, both in one transaction. For that, they need a key that you choose before the first try:
 

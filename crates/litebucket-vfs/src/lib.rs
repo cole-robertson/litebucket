@@ -21,6 +21,7 @@ pub mod page_index;
 mod restore_base;
 pub mod runner;
 mod side_files;
+mod silence;
 mod sync;
 pub mod vfs;
 pub mod wal_replicator;
