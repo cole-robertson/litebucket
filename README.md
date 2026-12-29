@@ -370,7 +370,7 @@ litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs
 
 # Supervise an app process with zero-RPO SIGTERM drain. On a new server, it fetches production.sqlite3 first
 # and starts the app only then.
-# Behind `migrate &&` or in a start script, write `exec litebucket …`. With systemd, or in an image of php-fpm: "SIGTERM has to reach litebucket" below
+# Behind `migrate &&` or in a start script, write `exec litebucket …`. With systemd, or in an image of PHP: "SIGTERM has to reach litebucket" below
 litebucket replicate /data -- ./your-app
 
 # Run an app in Cloud VFS mode with fenced lease handoff (sets DATABASE_URL=litebucket://<prefix>). In a deploy, the new server
@@ -443,11 +443,12 @@ litebucket replicate --lock-file storage/litebucket.lock \
 
 ### SIGTERM has to reach litebucket
 
-At a stop, `litebucket run` and `litebucket replicate` let your app end, and upload what is left. If they don't hear of the stop, they're killed together with your app. With `run`, rows that said OK can be lost then. With `replicate`, the newest ones are only on the server's disk until it starts again. Three things get in the way:
+At a stop, `litebucket run` and `litebucket replicate` let your app end, and upload what is left. If they don't hear of the stop, they're killed together with your app. With `run`, rows that said OK can be lost then. With `replicate`, the newest ones are only on the server's disk until it starts again. Some things get in the way:
 
 - **A shell in front of it.** Behind `migrate &&` and in a start script, write `exec`: `migrate && exec litebucket run -- ./your-app`. Without it, the shell gets the `SIGTERM` and doesn't pass it on.
 - **systemd.** Put `KillMode=mixed` into the unit. Without it, your app gets `SIGTERM` twice, from systemd and from `litebucket`. If it ends at once at the second one, as Node.js apps with `close-with-grace` do, `run` can lose rows that said OK.
-- **An image that stops with another signal.** The images of `php-fpm` and nginx do that with `SIGQUIT`, `php:apache` with `SIGWINCH`, and `litebucket` hears neither. Put `STOPSIGNAL SIGTERM` into your Dockerfile, or `stop_signal: SIGTERM` into `compose.yaml`. **That has a price:** at `SIGTERM`, `php-fpm`, nginx and Apache cut off the requests that are under way. Without that line, they're cut off as well, only 10 seconds later, when Docker kills everything.
+- **An image that stops with another signal.** `php:apache` does that with `SIGWINCH`, and `litebucket` doesn't hear it. Put `STOPSIGNAL SIGTERM` into your Dockerfile, or `stop_signal: SIGTERM` into `compose.yaml`. **That has a price:** at `SIGTERM`, Apache cuts off the requests that are under way. Without that line, they're cut off as well, only 10 seconds later, when Docker kills everything.
+- **The images of `php-fpm` and nginx stop with `SIGQUIT`,** and your app gets that one from `litebucket`, too. nginx finishes its requests then. `php-fpm` only does if you set `process_control_timeout`, for example to `8s`: by default it's 0, and they're cut off. **Up to v0.8.3, `litebucket` doesn't hear `SIGQUIT`,** so these images need the line from above as well.
 
 ### Is the database there?
 

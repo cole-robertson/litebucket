@@ -132,7 +132,7 @@ litebucket mcp --stdio --root ./storage --profile operator --allow-db acme --act
 
 # OPTIONAL S3/R2 WAL REPLICATION (coexists with local branching, zero split-brain!)
 # SIGTERM has to reach it, or the newest rows are missing in the bucket after a stop: `exec litebucket …` behind `migrate &&` or in a start
-# script, KillMode=mixed in a systemd unit (or the app gets it twice), STOPSIGNAL SIGTERM in an image of php-fpm, nginx or php:apache. The same goes for `litebucket run`
+# script, KillMode=mixed in a systemd unit (or the app gets it twice), STOPSIGNAL SIGTERM in an image of php:apache (up to v0.8.3 also of php-fpm or nginx). The same goes for `litebucket run`
 litebucket replicate /data --metrics-addr 127.0.0.1:9100 --max-lag-secs 30 -- ./your-app
 
 # CLOUD VFS BRANCHING, PITR, ENVELOPE REKEY & OPS

@@ -25,7 +25,9 @@ fn a_local_app() {
     }
     let Ok(more) = std::env::var("MORE") else { return };
     let asked: extern "C" fn(libc::c_int) = asked;
-    unsafe { libc::signal(libc::SIGTERM, asked as libc::sighandler_t) };
+    // As php-fpm and nginx: with `$QUIT`, it's only SIGQUIT that lets it finish.
+    let signal = if std::env::var_os("QUIT").is_some() { libc::SIGQUIT } else { libc::SIGTERM };
+    unsafe { libc::signal(signal, asked as libc::sighandler_t) };
     let mut events = std::fs::OpenOptions::new().create(true).append(true).open(std::env::var("EVENTS").unwrap()).unwrap();
     let mut note = |what: String| events.write_all(format!("{what}\n").as_bytes()).unwrap();
     note(format!("pid {}", std::process::id()));
@@ -107,7 +109,11 @@ impl Lab {
     }
 
     fn asked_to_end(&self) {
-        unsafe { libc::kill(self.replicate.id() as i32, libc::SIGTERM) };
+        self.gets(libc::SIGTERM);
+    }
+
+    fn gets(&self, signal: i32) {
+        unsafe { libc::kill(self.replicate.id() as i32, signal) };
     }
 
     fn kill_everything(&mut self) {
@@ -143,6 +149,18 @@ fn behind_a_shell_the_app_ends_first_and_nothing_is_lost() {
         let mut lab = Lab::new(how, 1_500);
         if asked { lab.asked_to_end() } else { std::fs::write(lab.dir.join("crashes"), "").unwrap() }
         assert_eq!(lab.replicate.wait().unwrap().code(), Some(code), "{}", lab.said());
+        assert!(lab.events().ends_with("ended\n"), "{how}: it was cut off");
+        assert_eq!(lab.lost(), 0, "{how}");
+    }
+}
+
+/// The images of php-fpm and nginx stop with SIGQUIT.
+#[test]
+fn sigquit_reaches_the_app_as_sigquit_and_nothing_is_lost() {
+    for how in ["export QUIT=1; exec $APP", "export QUIT=1; $APP; true"] {
+        let mut lab = Lab::new(how, 1_500);
+        lab.gets(libc::SIGQUIT);
+        lab.replicate.wait().unwrap();
         assert!(lab.events().ends_with("ended\n"), "{how}: it was cut off");
         assert_eq!(lab.lost(), 0, "{how}");
     }
