@@ -3506,25 +3506,28 @@ fn spawn_replicate_child(
 }
 
 /// Returns the signal that the app gets for it. The images of php-fpm and nginx stop with SIGQUIT, and at that one these finish their requests
-/// first. SIGTERM cuts them off.
-async fn wait_for_termination_signal() -> i32 {
+/// first. SIGTERM cuts them off. It listens from the call on, not only from the first `await`.
+fn wait_for_termination_signal() -> impl Future<Output = i32> {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
-        async fn came(kind: SignalKind) {
-            match signal(kind) {
+        use tokio::signal::unix::{Signal, SignalKind, signal};
+        async fn came(signal: std::io::Result<Signal>) {
+            match signal {
                 Ok(mut signal) => drop(signal.recv().await),
                 Err(_) => std::future::pending().await,
             }
         }
-        tokio::select! {
-            _ = came(SignalKind::terminate()) => libc::SIGTERM,
-            _ = came(SignalKind::interrupt()) => libc::SIGTERM,
-            _ = came(SignalKind::quit()) => libc::SIGQUIT,
+        let [term, ctrl_c, quit] = [SignalKind::terminate(), SignalKind::interrupt(), SignalKind::quit()].map(signal);
+        async {
+            tokio::select! {
+                _ = came(term) => libc::SIGTERM,
+                _ = came(ctrl_c) => libc::SIGTERM,
+                _ = came(quit) => libc::SIGQUIT,
+            }
         }
     }
     #[cfg(not(unix))]
-    {
+    async {
         let _ = tokio::signal::ctrl_c().await;
         libc::SIGTERM
     }
@@ -3643,7 +3646,8 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         return replicate(args, stop, &app).await;
     }
     // From the beginning: process 1 of a container doesn't get a signal that nobody listens for, and would start the app after the stop.
-    tokio::spawn(async move { came.send_replace(Some((wait_for_termination_signal().await, Instant::now()))) });
+    let signal = wait_for_termination_signal();
+    tokio::spawn(async move { came.send_replace(Some((signal.await, Instant::now()))) });
     tokio::select! {
         done = replicate(args, stop, &app) => done,
         // Nothing is uploaded any more then, and nobody says that everything is fine.
@@ -3890,13 +3894,11 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
         max_workers: 8,
         replicator: rep_cfg,
     };
-    let pool = WalReplicatorPool::try_new(store, base_key, pool_cfg)?;
-    // What the endpoints answer with. The pool itself is locked for as long as a pass takes.
-    let status = Arc::new(std::sync::Mutex::new(pool.status()));
-    let pool = Arc::new(std::sync::Mutex::new(pool));
+    let mut pool = Arc::new(std::sync::Mutex::new(WalReplicatorPool::try_new(Arc::clone(&store), base_key.clone(), pool_cfg.clone())?));
 
     // Auto-restore missing explicit DBs from S3/R2 on boot (Litestream parity!)
     // Propagate real S3/auth/decryption errors instead of silently swallowing them.
+    let mut was_given_up = false;
     {
         let p = Arc::clone(&pool);
         let restored = tokio::task::spawn_blocking(move || {
@@ -3904,17 +3906,21 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
                 .unwrap_or_else(|e| e.into_inner())
                 .restore_missing_explicit_dbs()
         });
-        let restored = tokio::select! {
-            restored = restored => restored??,
+        tokio::select! {
+            restored = restored => for (pfx, txid, bytes) in restored?? {
+                info!(prefix = %pfx, txid, bytes, "restored local SQLite database from S3/R2 on boot");
+            },
             _ = stopped(&mut stop) => {
                 info!("asked to end before the first upload. If a backup was being fetched, the next start fetches it again");
-                return Ok(0);
+                // The others can have rows that are only on this disk, so all goes on as at any other stop. The fetch doesn't let go of its pool before it's through. If that is just
+                // now, it does no harm: the file gets its name last, and is complete.
+                was_given_up = true;
+                pool = Arc::new(std::sync::Mutex::new(WalReplicatorPool::after_a_given_up_fetch(store, base_key, pool_cfg)?));
             }
-        };
-        for (pfx, txid, bytes) in restored {
-            info!(prefix = %pfx, txid, bytes, "restored local SQLite database from S3/R2 on boot");
         }
     }
+    // What the endpoints answer with. The pool itself is locked for as long as a pass takes.
+    let status = Arc::new(std::sync::Mutex::new(pool.lock().unwrap_or_else(|e| e.into_inner()).status()));
 
     // How long the last one took, and when the last one without an error began: it only has what was there by then.
     let pass_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -4112,8 +4118,8 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
                 draining_flag.store(true, std::sync::atomic::Ordering::Release);
                 info!(exit_code = code, "supervised process exited; running final WAL drain");
                 if let Some(ref mut c) = child {
-                    let asked = stop.borrow().map_or_else(Instant::now, |(_, at)| at);
-                    uploads_until(end_all_of_it(c, group, &others, libc::SIGTERM, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked).await;
+                    // No stop has come yet, or that would have been its turn.
+                    uploads_until(end_all_of_it(c, group, &others, libc::SIGTERM, Duration::from_secs(25)), &run_pool_pass, &pass_ms, Instant::now()).await;
                 }
                 for attempt in 0..3 {
                     let final_pass = run_pool_pass.clone();
@@ -4157,8 +4163,8 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
         task.abort();
     }
     drop(_volume_locks);
-    // Its database may only come with the app.
-    Ok(if is_too_late { exit_code } else { given.at_the_end(with_backup(), exit_code) })
+    // Its database may only come with the app, or was still being fetched.
+    Ok(if is_too_late || was_given_up { exit_code } else { given.at_the_end(with_backup(), exit_code) })
 }
 
 /// Whoever gives a folder thinks that everything in it is backed up. But that only means `production.sqlite3` and the tenants, and beside `--db` it means
