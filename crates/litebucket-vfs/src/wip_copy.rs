@@ -222,6 +222,66 @@ fn remove_if_dead(copy: &Path, lock_path: &Path) {
     }
 }
 
+/// Whether a clone of this file can lack pages. On btrfs with Linux 6.13 to 7.3.7, a clone of a file that was just written can hold
+/// old pages or zeros between the new ones (CVE-2026-143728), and FIEMAP asks btrfs in the same way. `fsync` before it is no cure.
+/// `copy_file_range`, `fs::copy` and `io::copy` clone, too. Only reading always gives the file as it is.
+#[cfg(target_os = "linux")]
+pub(crate) fn clones_can_lack_pages(file: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    #[cfg(test)]
+    if let Some((file_system, kernel)) = AS_IF_ON.get() {
+        return can_lack_pages(file_system, kernel);
+    }
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: an open file and a buffer of the right type; all-zero bytes are a valid `statfs`, so it is initialized if the call fails, too.
+    let st = unsafe {
+        libc::fstatfs(file.as_raw_fd(), st.as_mut_ptr());
+        st.assume_init()
+    };
+    can_lack_pages(st.f_type as u32, &kernel())
+}
+
+/// In a container, that of its host.
+#[cfg(target_os = "linux")]
+fn kernel() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default()
+}
+
+/// Say once why a copy takes longer than a clone.
+#[cfg(target_os = "linux")]
+pub(crate) fn say_that_it_copies() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        let line = format!(
+            "Linux {} can leave out pages when btrfs clones a file, so LiteBucket copies the whole database instead. That takes longer, and more space. Linux 7.3.8 cures it",
+            kernel().trim()
+        );
+        crate::vfs::say_on_stderr(&line, Instant::now() + Duration::from_secs(1));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// For tests: another file system and kernel than this machine has.
+    pub(crate) static AS_IF_ON: std::cell::Cell<Option<(u32, &'static str)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Anything but XFS can be btrfs: in a container, it's behind an overlayfs. A number we can't read counts as one with the fault, and so does
+/// every test version, because 7.4 has the cure only from rc5 on: `7.4.0-rc1`, `7.4.0-0.rc4.33.fc46`, `7.4.0-070400rc4`, but not `arch1`.
+#[cfg(target_os = "linux")]
+fn can_lack_pages(file_system: u32, kernel: &str) -> bool {
+    const XFS: u32 = 0x5846_5342;
+    let mut numbers = kernel.trim().split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().ok());
+    let mut next = || numbers.next().flatten();
+    let faulty = match (next(), next(), next()) {
+        (Some(a), Some(b), c) => ((6, 13, 0)..(7, 3, 8)).contains(&(a, b, c.unwrap_or(0))),
+        _ => true,
+    };
+    let test_version = kernel.split("rc").skip(1).any(|after| after.starts_with(|c: char| c.is_ascii_digit()));
+    file_system != XFS && (faulty || test_version)
+}
+
 /// Remove a copy and the files SQLite may have put beside it.
 fn remove_copy(path: &Path) -> io::Result<()> {
     for suffix in ["", "-journal", "-wal", "-shm"] {
@@ -580,5 +640,29 @@ mod tests {
         });
         sweep(&dir.0);
         assert_eq!(dir.names(), Vec::<String>::new());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_is_cloned_where_btrfs_can_leave_out_pages() {
+        const BTRFS: u32 = 0x9123_683E;
+        const OVERLAY: u32 = 0x794C_7630; // a container, on whatever file system
+        const XFS: u32 = 0x5846_5342;
+        for faulty in ["6.13", "6.13.0-rc1", "6.18.3", "7.0.0-1021-aws", "7.2.5-3-omarchy", "7.3.7", "7.3.7-arch1-1\n", "7.4.0-rc1", "7.4.0-rc4", "7.4.0-0.rc4.33.fc46.x86_64", "7.4.0-070400rc4-generic", "", "unknown", "7"] {
+            assert!(can_lack_pages(BTRFS, faulty) && can_lack_pages(OVERLAY, faulty), "{faulty:?}");
+            assert!(!can_lack_pages(XFS, faulty), "{faulty:?}");
+        }
+        for right in ["5.15.0", "6.8.0-149-generic", "6.12.99", "7.3.8", "7.3.8-arch1-1", "7.3.8-2-omarchy", "7.4.2-200.fc46.aarch64", "7.3.10", "7.4", "7.4.1", "7.10.0", "10.0.1"] {
+            assert!(!can_lack_pages(BTRFS, right) && !can_lack_pages(OVERLAY, right), "{right:?}");
+        }
+        // In a container on such a host, for a file.
+        let dir = Dir::new();
+        let file = File::create(dir.0.join("copy")).unwrap();
+        for (kernel, faulty) in [("7.2.5-3-omarchy", true), ("7.3.8-2-omarchy", false)] {
+            AS_IF_ON.set(Some((OVERLAY, kernel)));
+            assert_eq!(clones_can_lack_pages(&file), faulty, "{kernel}");
+        }
+        AS_IF_ON.set(None);
+        assert!(kernel().starts_with(|c: char| c.is_ascii_digit()), "{:?}", kernel());
     }
 }

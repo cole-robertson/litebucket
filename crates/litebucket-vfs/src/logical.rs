@@ -3765,7 +3765,8 @@ pub(crate) fn diff_open_sqlite_files(
     // Fast path on Linux Btrfs/XFS reflinks: query physical extents via FS_IOC_FIEMAP and skip
     // every page range backed by identical physical disk extents without reading a single byte!
     #[cfg(target_os = "linux")]
-    if let (Some(ext_a), Some(ext_b)) = (read_fiemap_extents(fa), read_fiemap_extents(fb))
+    if !crate::wip_copy::clones_can_lack_pages(fa)
+        && let (Some(ext_a), Some(ext_b)) = (read_fiemap_extents(fa), read_fiemap_extents(fb))
         && let Some(res) = diff_files_using_fiemap(fa, fb, len_a, len_b, ps_a, &ext_a, &ext_b)
     {
         return Some(res);
@@ -3828,6 +3829,10 @@ struct SafePhysicalExtent {
 #[cfg(target_os = "linux")]
 fn read_fiemap_extents(file: &std::fs::File) -> Option<Vec<SafePhysicalExtent>> {
     use std::os::unix::io::AsRawFd;
+    #[cfg(test)]
+    if ALL_SHARED.get() {
+        return Some(vec![SafePhysicalExtent { logical: 0, physical: 4096, length: file.metadata().ok()?.len() }]);
+    }
 
     // Exact Linux UAPI <linux/fiemap.h> layout (verified on x86_64 & aarch64).
     const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
@@ -4077,7 +4082,7 @@ fn decode_sqlite_page_size(hdr: &[u8; 100]) -> Option<usize> {
     }
 }
 
-fn read_full_or_eof<R: std::io::Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+pub(crate) fn read_full_or_eof<R: std::io::Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
         match r.read(&mut buf[total..])? {
@@ -5269,9 +5274,43 @@ pub fn install_query_budget(conn: &mut Connection, timeout: Duration) -> Arc<Ato
     timed_out
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// For tests: FIEMAP answers that any two files share all their pages.
+    static ALL_SHARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where btrfs can leave out pages of a file that was just written, FIEMAP can say that a changed page is still shared. It would be missing in a diff.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wrong_answer_of_fiemap_hides_no_change() {
+        const BTRFS: u32 = 0x9123_683E;
+        let dir = std::env::temp_dir().join(format!("fiemap-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (before, after) = (dir.join("before.sqlite3"), dir.join("after.sqlite3"));
+        Connection::open(&before)
+            .and_then(|c| c.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v); INSERT INTO t VALUES (1, zeroblob(9000)), (2, 'old')"))
+            .unwrap();
+        std::fs::write(&after, std::fs::read(&before).unwrap()).unwrap();
+        Connection::open(&after).and_then(|c| c.execute_batch("UPDATE t SET v = 'new' WHERE id = 2")).unwrap();
+        let changed = || diff_sqlite_file_pages_with_stats(&before, &after).unwrap();
+        let (right, _) = changed();
+        assert!(!right.is_empty());
+
+        ALL_SHARED.set(true);
+        for (kernel, asked, pages) in [("7.3.7", false, right), ("7.3.8", true, BTreeSet::new())] {
+            crate::wip_copy::AS_IF_ON.set(Some((BTRFS, kernel)));
+            let (found, stats) = changed();
+            assert_eq!((stats.fiemap_used, found), (asked, pages), "{kernel}");
+        }
+        ALL_SHARED.set(false);
+        crate::wip_copy::AS_IF_ON.set(None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Rows of a list that somebody has sorted by hand all move on by one. The time only decides when they are taken out, and never whether the
     /// merge gets there. Only if they can't be, because of a trigger or in an overlay, it's refused, and nothing has changed.
