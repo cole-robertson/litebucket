@@ -252,6 +252,68 @@ class TestWorker(unittest.TestCase):
             other.stop()
             app.communicate("end\n", timeout=30)
 
+    def full_pipe(self) -> int:
+        """Nobody reads it. Afterwards, whatever still waits there gets an error."""
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        os.set_blocking(writer, False)
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                os.write(writer, b"." * 4096)
+        os.set_blocking(writer, True)
+        return writer
+
+    def test_beside_a_full_stderr_the_others_go_on_if_one_is_shut_out(self) -> None:
+        """The line about it waited for a reader. The app's other databases had no backup any more, and `stop()` never returned."""
+        app = self.app("""
+            other = sqlite3.connect(db + "-2", isolation_level=None)
+            other.execute("PRAGMA journal_mode = WAL")
+            other.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            rep.stop()
+            rep = litebucket.start_replicator({"dbs": [{"path": db, "prefix": prefix}, {"path": db + "-2", "prefix": prefix + "-2"}], "interval_ms": 50})
+            wait_for(lambda s: s["total_syncs"] >= 1)
+            print("ready", flush=True)
+            sys.stdin.readline()
+            app.execute("INSERT INTO t DEFAULT VALUES")
+            time.sleep(3)  # it's shut out by then
+            other.execute("INSERT INTO t DEFAULT VALUES")
+            rep.stop()
+            print("stopped", flush=True)
+        """, stderr=self.full_pipe(), stdin=subprocess.PIPE)
+        self.addCleanup(app.kill)
+        assert app.stdout is not None
+        self.assertEqual(app.stdout.readline(), "ready\n")
+        copy = self.tmp / "copy.sqlite3"
+        with sqlite3.connect(self.db) as source, sqlite3.connect(copy) as target:
+            source.backup(target)
+        elsewhere = litebucket.start_replicator({"dbs": [{"path": str(copy), "prefix": self.prefix}], "interval_ms": 50})
+        self.wait_until(lambda: (elsewhere.status() or {})["total_syncs"] >= 1, "the other one did not start")
+        elsewhere.stop()
+        self.assertEqual(app.communicate("write\n", timeout=60)[0], "stopped\n")
+        cloud = litebucket.open_database(self.prefix + "-2", read_only=True, disk_cache_mb=0)
+        self.assertEqual(cloud.execute("SELECT count(*) FROM t").fetchone(), (1,))
+        cloud.close()
+
+    def test_beside_a_full_stderr_a_worker_that_died_is_started_again(self) -> None:
+        app = self.app("""
+            wait_for(lambda s: s["total_syncs"] >= 1)
+            print("ready", flush=True)
+            sys.stdin.readline()
+            app.execute("INSERT INTO t DEFAULT VALUES")
+            wait_for(lambda s: s["running"])
+            rep.stop()
+            print("stopped", flush=True)
+        """, stderr=self.full_pipe(), stdin=subprocess.PIPE)
+        self.addCleanup(app.kill)
+        assert app.stdout is not None
+        self.assertEqual(app.stdout.readline(), "ready\n")
+        [pid] = self.workers()
+        os.kill(pid, signal.SIGKILL)
+        self.assertEqual(app.communicate("write\n", timeout=60)[0], "stopped\n")
+        local, cloud = self.rows()
+        self.assertEqual((len(local), local), (1, cloud))
+
     def test_it_says_once_on_stderr_that_a_database_is_refused(self) -> None:
         """A new, small database where the backup is a large one. The app's other database goes on, whatever stderr is."""
         old = self.tmp / "old.sqlite3"

@@ -8001,7 +8001,14 @@ mod tests {
                 passes.extend(Some(watched.pass().unwrap()).filter(|mode| mode != "noop"));
                 std::thread::sleep(Duration::from_millis(5));
             }
-            assert_eq!(passes, expected, "{hole}, passive: {passive_shadow}");
+            // It was red now and then, and nobody knew which condition was in the way.
+            let r = watched.replicator();
+            let is_ours = r.own.map(|own| (own.0.is_chunk_commit(), matches!(own.look(r.store.as_ref(), "t/"), Ok(Found::Ours))));
+            let state = format!(
+                "{} looks, a look is on its way: {}, {} of at least {} pages, a place in the WAL: {}, the last commit is a piece, and ours: {is_ours:?}, a look finds {:?} missing",
+                r.broken.looks, r.look.is_some(), r.last_commit_pages, r.chunk_pages(), r.last_wal_header.is_some(), missing_for_a_restore(r.store.as_ref(), "t/", r.current_txid)
+            );
+            assert_eq!(passes, expected, "{hole}, passive: {passive_shadow}: {state}");
             if hole == "all of it" {
                 assert!(watched.store.objs.read().is_empty());
             } else {

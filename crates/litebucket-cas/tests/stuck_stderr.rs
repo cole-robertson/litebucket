@@ -214,7 +214,7 @@ fn child() {
             drop((from, to));
             assert!(!say("to nobody"));
             // Nobody waits for this one. It mustn't be written at all, or the process ends with it.
-            say_soon("to nobody either");
+            assert!(!say_soon("to nobody either"));
             let_them_out();
             let last = file("last"); // or it would get the number 2
             unsafe { libc::close(2) };

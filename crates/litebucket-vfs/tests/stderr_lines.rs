@@ -259,6 +259,7 @@ fn fill_stderr() {
 /// Between our `poll` and our `write`, another thread of an app that logs can take the room. From now on, one always does.
 static SOMEBODY_TAKES_THE_ROOM: AtomicBool = AtomicBool::new(false);
 static ROOM_IS_TAKEN: AtomicBool = AtomicBool::new(false);
+static LINES_COME_SLOWLY: AtomicBool = AtomicBool::new(false);
 
 /// In front of the system's.
 #[unsafe(no_mangle)]
@@ -266,6 +267,9 @@ unsafe extern "C" fn poll(fds: *mut libc::pollfd, n: libc::nfds_t, timeout: libc
     type Poll = unsafe extern "C" fn(*mut libc::pollfd, libc::nfds_t, libc::c_int) -> libc::c_int;
     unsafe {
         let real: Poll = std::mem::transmute(libc::dlsym(libc::RTLD_NEXT, c"poll".as_ptr()));
+        if timeout > 0 && LINES_COME_SLOWLY.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(3));
+        }
         let ready = real(fds, n, timeout);
         if n == 1 && (*fds).fd == 2 && (*fds).revents == libc::POLLOUT && SOMEBODY_TAKES_THE_ROOM.load(SeqCst) {
             // Two at once would switch the waiting on again for each other.
@@ -334,6 +338,18 @@ fn child() {
             ends_while_the_bucket_is_away(&bucket, A_LONG_NO, true)
         }
         "a line is stuck, and the app goes on" => goes_on_beside_a_stuck_line(&bucket),
+        "a no for a while, for many databases, and lines come slowly" => {
+            LINES_COME_SLOWLY.store(true, SeqCst);
+            let back = Arc::clone(&bucket);
+            std::thread::spawn(move || {
+                while !back.uploading.load(SeqCst) || back.state.load(SeqCst) != UPLOADS_FAIL {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                std::thread::sleep(Duration::from_secs(3));
+                back.state.store(WORKS, SeqCst);
+            });
+            ends_with_many_databases(&bucket, UPLOADS_FAIL);
+        }
         "a no for good, for many databases" => ends_with_many_databases(&bucket, UPLOADS_FAIL_SLOWLY),
         "slow for a while, for many databases, and stderr gets full" => {
             let back = Arc::clone(&bucket);
@@ -751,7 +767,6 @@ fn compacts(bucket: &Arc<Folder>, state: u8, trouble: Duration) {
     std::process::exit(ITS_OWN_CODE);
 }
 
-/// Its upload has failed, and it waits for a query to end before it can say so. It has not said OK, and never does.
 /// A cleanup can't delete anything, and says so. That line is stuck. The next commits in the same database have to get into the bucket all the same, and its lease
 /// has to be renewed.
 fn goes_on_beside_a_stuck_line(bucket: &Arc<Folder>) {
@@ -790,6 +805,7 @@ fn goes_on_beside_a_stuck_line(bucket: &Arc<Folder>) {
     std::process::exit(ITS_OWN_CODE);
 }
 
+/// Its upload has failed, and it waits for a query to end before it can say so. It has not said OK, and never does.
 fn ends_during_a_commit(bucket: &Arc<Folder>) {
     let db = open(bucket, "app", 0);
     let (writer, reader) = (db.open_pooled_conn().unwrap(), db.open_pooled_conn().unwrap());
@@ -1187,7 +1203,6 @@ fn a_long_no_does_not_hold_a_process_that_ends() {
     assert!(said.lines().count() == 4 && said.lines().all(|line| line.len() < 500), "{said}");
 }
 
-/// Each of 96 databases has something to say when it's saved, and nobody reads it.
 /// The bucket is back after seven seconds, and by then a line is stuck. What said OK has to be in there, and the process has to end.
 #[test]
 fn a_process_that_ends_saves_its_commits_beside_a_stuck_line() {
@@ -1229,6 +1244,7 @@ fn a_process_that_ends_does_not_wait_for_a_small_pipe() {
     drop(full);
 }
 
+/// Each of 96 databases has something to say when it's saved, and nobody reads it.
 #[test]
 fn a_stderr_that_gets_full_holds_up_the_last_uploads_only_once() {
     let mut process = Process::start("slow for a while, for many databases, and stderr gets full", Pipe::IsRead);
@@ -1238,6 +1254,17 @@ fn a_stderr_that_gets_full_holds_up_the_last_uploads_only_once() {
     let said = process.said();
     assert_eq!(said.matches("an upload gets no answer, and 1 commit that said OK isn't saved yet.").count(), 96, "{said}");
     assert!(took > Duration::from_secs(6) && took < Duration::from_secs(11), "{took:?}");
+}
+
+/// An app can end with `_exit` right after the drain. Then nothing else waits for the last lines.
+#[test]
+fn what_the_drain_has_said_is_out_when_it_returns() {
+    let mut process = Process::start("a no for a while, for many databases, and lines come slowly", Pipe::IsRead);
+    process.is_about_to_end();
+    let said = process.said();
+    process.ends();
+    let [waits, saved] = ["isn't saved yet", "its commits are saved now"].map(|what| said.matches(what).count());
+    assert!(waits > 0 && waits == saved, "{waits} wait, and {saved} are saved: {said}");
 }
 
 #[test]
