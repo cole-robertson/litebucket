@@ -1984,6 +1984,8 @@ struct DbInner {
     compacting_in_flight: Arc<AtomicBool>,
     /// Held during an upload. Whoever waits for it gets its turn, also while new commits keep the background busy.
     flush_gate: Arc<Mutex<()>>,
+    /// Held while pages of a commit are written into the disk cache.
+    disk_gate: Arc<Mutex<()>>,
     bg_flush_queued: Arc<AtomicBool>,
     lease_poll_in_flight: Arc<AtomicBool>,
     refresh_in_flight: Arc<AtomicBool>,
@@ -1994,7 +1996,7 @@ struct DbInner {
     page_index: PageIndex,
     object_tags: HashMap<Arc<str>, u64>,
     cache: DbPageCache,
-    disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
+    disk_cache: Option<Arc<DiskPageCache>>,
     warmup_mode: WarmupMode,
     hotlist_enabled: bool,
     manifest_hot_ranges: Vec<[u32; 2]>,
@@ -2416,12 +2418,11 @@ impl DbInner {
         self.sync_fast_read();
     }
 
-    /// What a refresh has fetched along with the list of new pages, for memory and disk.
+    /// What a refresh has fetched along with the list of new pages. Only into memory: this can run on a thread that renews leases, and a write to a slow disk takes seconds.
     fn keep_pages_of(&mut self, touched_pages: BTreeSet<u32>, inline_bodies: &HashMap<String, bytes::Bytes>) {
         if inline_bodies.is_empty() || self.mutant_hooks.skip_cache_invalidation {
             return;
         }
-        let mut l2_guard = self.disk_cache.as_ref().map(|l2| l2.lock());
         for pgno in touched_pages {
             let Some(loc) = self.page_index.get(pgno) else {
                 continue;
@@ -2445,14 +2446,9 @@ impl DbInner {
                 if pgno == 1 {
                     self.last_committed_change_counter = page1_change_counter(&plain);
                 }
-                if let Some(ref mut l2) = l2_guard {
-                    let l2_k = l2_scoped_key(&self.s3_bucket, &loc.key, loc.file, &self.object_tags);
-                    l2.insert_with_key(&l2_k, loc.start, &plain, self.encryption_key.as_ref());
-                }
                 self.cache.insert_main(pgno, plain);
             }
         }
-        drop(l2_guard);
         self.sync_fast_read();
     }
 
@@ -3911,11 +3907,29 @@ impl DbInner {
             return PageLookup::Hit(vec![0u8; self.page_size]);
         };
         let loc_l2_key = l2_scoped_key(&self.s3_bucket, &loc.key, loc.file, &self.object_tags);
-        if let Some(ref l2) = self.disk_cache
-            && let Some(page) = l2.lock().get_with_key(&loc_l2_key, loc.start, self.encryption_key.as_ref())
-        {
-            self.cache.insert(pgno, page.clone());
-            return PageLookup::Hit(page);
+        if let Some(ref l2) = self.disk_cache {
+            if l2.is_direct() {
+                // Only a local branch has such a cache, and that has no lease to lose.
+                if let Some(page) = l2.get_with_key(&loc_l2_key, loc.start, self.encryption_key.as_ref()) {
+                    self.cache.insert(pgno, page.clone());
+                    return PageLookup::Hit(page);
+                }
+            } else if l2.knows(&loc_l2_key, loc.start) {
+                return PageLookup::Fetch(Box::new(ColdPageFetchPlan {
+                    s3: Arc::clone(&self.s3),
+                    batch: vec![(pgno, loc.start)],
+                    batch_start: loc.start,
+                    batch_end: loc.end,
+                    slot_len: (loc.end - loc.start + 1) as usize,
+                    page_size: self.page_size,
+                    encryption_key: self.encryption_key.clone(),
+                    allow_plaintext_read: self.allow_plaintext_read,
+                    disk_cache: self.disk_cache.clone(),
+                    is_on_disk: true,
+                    loc_l2_key,
+                    loc,
+                }));
+            }
         }
 
         // Adaptive bidirectional multi-stream read-ahead (4 independent cursor streams):
@@ -4021,7 +4035,6 @@ impl DbInner {
             let max_span_bytes = (target_ra as u64).saturating_mul(slot_u64);
             let max_gap_bytes = 64u64.saturating_mul(slot_u64);
             let max_scan_steps = target_ra.saturating_mul(2).min(2048);
-            let l2_peek = self.disk_cache.as_ref().map(|d| d.lock());
             for step in 1..=max_scan_steps {
                 if batch.len() >= target_ra {
                     break;
@@ -4079,7 +4092,7 @@ impl DbInner {
                         }
                     }
                 }
-                if let Some(ref l2) = l2_peek
+                if let Some(ref l2) = self.disk_cache
                     && l2.contains(&loc_l2_key, next_loc.start)
                 {
                     continue;
@@ -4214,7 +4227,14 @@ impl DbInner {
             encryption_key: self.encryption_key.clone(),
             allow_plaintext_read: self.allow_plaintext_read,
             disk_cache: self.disk_cache.clone(),
+            is_on_disk: false,
         }))
+    }
+
+    /// For the pages of the file with this name.
+    fn for_disk_cache(&self, name: String) -> Option<ForDiskCache> {
+        let (l2, gate) = (Arc::clone(self.disk_cache.as_ref()?), Arc::clone(&self.disk_gate));
+        Some(ForDiskCache { l2, gate, name, key: self.encryption_key.clone(), pages: Vec::new() })
     }
 
     fn read_page_for(&mut self, pgno: u32, is_writer: bool) -> Result<Vec<u8>, VfsError> {
@@ -4224,10 +4244,12 @@ impl DbInner {
             PageLookup::Err(e) => return Err(e),
         };
         let started = Instant::now();
-        let bytes = match plan.fetch() {
-            Ok(b) => {
-                self.range_latency.record(started.elapsed());
-                b
+        let fetched = match plan.fetch() {
+            Ok(fetched) => {
+                if matches!(fetched, Fetched::FromBucket(_)) {
+                    self.range_latency.record(started.elapsed());
+                }
+                fetched
             }
             Err(S3Error::NotFound(_)) => {
                 // Peer container compacted & GC'd this LTX file while we held an older pointer!
@@ -4247,7 +4269,7 @@ impl DbInner {
                     )?;
                     if let Some(ref l2) = self.disk_cache {
                         let new_l2_key = l2_scoped_key(&self.s3_bucket, &new_loc.key, new_loc.file, &self.object_tags);
-                        l2.lock().insert_with_key(
+                        l2.insert_with_key(
                             &new_l2_key,
                             new_loc.start,
                             &page,
@@ -4261,7 +4283,7 @@ impl DbInner {
             }
             Err(e) => return Err(VfsError::S3(e)),
         };
-        let decoded = decode_cold_page_batch(&plan, &bytes)?;
+        let decoded = decode_cold_page_batch(&plan, fetched)?;
         let mut target_page = vec![0u8; plan.page_size];
         for (idx, (b_pgno, _b_start, page)) in decoded.into_iter().enumerate() {
             if idx == 0 {
@@ -4277,28 +4299,24 @@ impl DbInner {
 
     /// Seed L2 disk cache (if enabled) from pages already warmed into L1 during cold open, and
     /// return the set of already-cached page numbers in O(cached_pages) instead of O(commit_pages).
+    ///
+    /// Page by page, and each as a copy: all databases share the memory cache, and nobody could upload while a slow disk kept its lock.
     fn seed_l2_and_collect_skip_pages(&self) -> HashSet<u32> {
         let mut skip_pages = HashSet::new();
         if self.commit_pages == 0 || self.cache.is_empty() {
             return skip_pages;
         }
         let cached = self.cache.cached_pgnos();
-        let mut l2_guard = self.disk_cache.as_ref().map(|l2| l2.lock());
         for pgno in cached {
             if pgno == 0 || pgno > self.commit_pages {
                 continue;
             }
             if let Some(loc) = self.page_index.get(pgno) {
-                if let Some(ref mut l2_g) = l2_guard {
-                    let _ = self.cache.peek_with(pgno, |plain| {
-                        let l2_k = l2_scoped_key(&self.s3_bucket, &loc.key, loc.file, &self.object_tags);
-                        l2_g.insert_with_key(
-                            &l2_k,
-                            loc.start,
-                            plain,
-                            self.encryption_key.as_ref(),
-                        );
-                    });
+                if let Some(ref l2) = self.disk_cache
+                    && let Some(plain) = self.cache.peek_with(pgno, <[u8]>::to_vec)
+                {
+                    let l2_k = l2_scoped_key(&self.s3_bucket, &loc.key, loc.file, &self.object_tags);
+                    l2.insert_with_key(&l2_k, loc.start, &plain, self.encryption_key.as_ref());
                 }
                 skip_pages.insert(pgno);
             }
@@ -4972,6 +4990,33 @@ fn l2_scoped_key(bucket: &str, key: &str, file: Option<FileId>, tags: &HashMap<A
     }
 }
 
+/// Pages of a commit that is saved. They are copies, for a write after its uploader has let go of the database: on a slow disk, that can take seconds, and the write
+/// lease couldn't be renewed meanwhile.
+struct ForDiskCache {
+    l2: Arc<DiskPageCache>,
+    gate: Arc<Mutex<()>>,
+    name: String,
+    key: Option<EncryptionKey>,
+    pages: Vec<(u64, Vec<u8>)>,
+}
+
+impl ForDiskCache {
+    /// Waits until it's done, unless the disk hangs. Commits that have said OK would wait for their upload then, only in memory, and all of them would be lost if the
+    /// server is killed. Until the disk is through with these pages, the next ones of this database are left out.
+    fn write(self) {
+        let (tells, is_done) = std::sync::mpsc::channel::<()>();
+        let writes = move || {
+            let _tells = tells;
+            let this = self; // goes before `_tells` does, so whoever has waited doesn't meet the cache in here any more
+            let Some(_only_one) = this.gate.try_lock() else { return };
+            this.l2.insert_batch_with_key(&this.name, this.key.as_ref(), this.pages.iter().map(|(start, page)| (*start, page.as_slice())));
+        };
+        if std::thread::Builder::new().spawn(writes).is_ok() {
+            let _ = is_done.recv_timeout(crate::disk_cache::HANGS);
+        }
+    }
+}
+
 struct ColdPageFetchPlan {
     s3: Arc<dyn BlockingObjectStore>,
     loc: PageLocation,
@@ -4983,12 +5028,26 @@ struct ColdPageFetchPlan {
     page_size: usize,
     encryption_key: Option<EncryptionKey>,
     allow_plaintext_read: bool,
-    disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
+    disk_cache: Option<Arc<DiskPageCache>>,
+    /// The disk cache has it. If it's gone meanwhile, it comes from the bucket.
+    is_on_disk: bool,
+}
+
+enum Fetched {
+    FromBucket(bytes::Bytes),
+    /// The one page, as SQLite wants it.
+    FromDisk(Vec<u8>),
 }
 
 impl ColdPageFetchPlan {
-    fn fetch(&self) -> Result<bytes::Bytes, S3Error> {
-        read_file(self.s3.as_ref(), &self.loc.key, self.batch_start, self.batch_end, self.loc.file)
+    fn fetch(&self) -> Result<Fetched, S3Error> {
+        if self.is_on_disk
+            && let Some(ref l2) = self.disk_cache
+            && let Some(page) = l2.get_with_key(&self.loc_l2_key, self.loc.start, self.encryption_key.as_ref())
+        {
+            return Ok(Fetched::FromDisk(page));
+        }
+        read_file(self.s3.as_ref(), &self.loc.key, self.batch_start, self.batch_end, self.loc.file).map(Fetched::FromBucket)
     }
 }
 
@@ -5100,8 +5159,12 @@ pub(crate) fn say_that_it_is_in_clear_text(bucket: &str, db: &str, tenant: Optio
 
 fn decode_cold_page_batch(
     plan: &ColdPageFetchPlan,
-    bytes: &[u8],
+    fetched: Fetched,
 ) -> Result<Vec<(u32, u64, Vec<u8>)>, VfsError> {
+    let bytes = match fetched {
+        Fetched::FromBucket(bytes) => bytes,
+        Fetched::FromDisk(page) => return Ok(vec![(plan.batch[0].0, plan.loc.start, page)]),
+    };
     let mut out = Vec::with_capacity(plan.batch.len());
     for &(b_pgno, b_start) in &plan.batch {
         let off = b_start.saturating_sub(plan.batch_start) as usize;
@@ -5131,7 +5194,7 @@ fn decode_cold_page_batch(
         out.push((b_pgno, b_start, page?));
     }
     if let Some(ref l2) = plan.disk_cache {
-        l2.lock().insert_batch_with_key(
+        l2.insert_batch_with_key(
             &plan.loc_l2_key,
             plan.encryption_key.as_ref(),
             out.iter().map(|(_, start, page)| (*start, page.as_slice())),
@@ -7607,7 +7670,7 @@ fn build_chunked_manifest_and_upload(
     encryption_key: Option<&EncryptionKey>,
     index: &PageIndex,
     object_tags: &HashMap<Arc<str>, u64>,
-    disk_cache: Option<&Arc<Mutex<DiskPageCache>>>,
+    disk_cache: Option<&Arc<DiskPageCache>>,
     mut dirty_override: Option<&mut DirtyPageBuffer>,
     hotlist_enabled: bool,
     prev_hot_ranges: &[[u32; 2]],
@@ -7708,14 +7771,13 @@ fn build_chunked_manifest_and_upload(
         }
 
         if let Some(l2) = disk_cache {
-            let mut l2_g = l2.lock();
             for pg in start_pg..=end_pg {
                 if have_pages.contains(&pg) {
                     continue;
                 }
                 if let Some(loc) = index.get(pg) {
                     let l2_k = l2_scoped_key(s3_bucket, &loc.key, loc.file, object_tags);
-                    if let Some(p) = l2_g.get_with_key(&l2_k, loc.start, encryption_key) {
+                    if let Some(p) = l2.get_with_key(&l2_k, loc.start, encryption_key) {
                         chunk_pages_vec[(pg - start_pg) as usize] = Some(p);
                         have_pages.insert(pg);
                     }
@@ -7791,28 +7853,25 @@ fn build_chunked_manifest_and_upload(
         uploaded.lock().push(snap_key.clone());
         // Keep L2 SSD cache 100% WARM under the newly uploaded immutable chunk key so subsequent
         // bulk transactions or post-compaction queries never suffer a cold-cache cliff!
-        if let Some(l2) = disk_cache {
-            let mut l2_g = l2.lock();
-            if count <= l2_g.max_slots() {
-                let data_off = snap_hdr.data_start_offset();
-                let slot_bytes = (page_size
-                    + if snap_hdr.is_encrypted() {
-                        AES_GCM_OVERHEAD
-                    } else {
-                        0
-                    }) as u64;
-                let snap_l2_key = l2_scoped_key(s3_bucket, &snap_key, None, object_tags);
-                l2_g.insert_batch_with_key(
-                    &snap_l2_key,
-                    encryption_key,
-                    encoded_entries
-                        .iter()
-                        .enumerate()
-                        .map(|(slot, (_, plain))| {
-                            (data_off + (slot as u64) * slot_bytes, plain.as_slice())
-                        }),
-                );
-            }
+        if let Some(l2) = disk_cache && count <= l2.max_slots() {
+            let data_off = snap_hdr.data_start_offset();
+            let slot_bytes = (page_size
+                + if snap_hdr.is_encrypted() {
+                    AES_GCM_OVERHEAD
+                } else {
+                    0
+                }) as u64;
+            let snap_l2_key = l2_scoped_key(s3_bucket, &snap_key, None, object_tags);
+            l2.insert_batch_with_key(
+                &snap_l2_key,
+                encryption_key,
+                encoded_entries
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, (_, plain))| {
+                        (data_off + (slot as u64) * slot_bytes, plain.as_slice())
+                    }),
+            );
         }
         Ok((
             SnapshotChunk {
@@ -8100,7 +8159,7 @@ struct CompactionJob {
     encryption_key: Option<EncryptionKey>,
     index_snap: PageIndex,
     object_tags_snap: HashMap<Arc<str>, u64>,
-    disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
+    disk_cache: Option<Arc<DiskPageCache>>,
     db_weak: Weak<Mutex<DbInner>>,
     given_up: Arc<AtomicBool>,
     flag: Arc<AtomicBool>,
@@ -8257,7 +8316,7 @@ struct BgWarmupJob {
     inner_weak: Weak<Mutex<DbInner>>,
     s3: Arc<dyn BlockingObjectStore>,
     s3_bucket: String,
-    disk_cache: Option<Arc<Mutex<DiskPageCache>>>,
+    disk_cache: Option<Arc<DiskPageCache>>,
     index: PageIndex,
     object_tags: HashMap<Arc<str>, u64>,
     commit_pages: u32,
@@ -8400,7 +8459,7 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
             if warm_l2
                 && let Some(ref l2) = disk_cache
             {
-                l2.lock().insert_batch_with_key(
+                l2.insert_batch_with_key(
                     &l2_k,
                     encryption_key.as_ref(),
                     decoded.iter().map(|(_, s, p)| (*s, p.as_slice())),
@@ -8572,7 +8631,7 @@ fn compact_and_gc_detached(
     encryption_key: Option<&EncryptionKey>,
     index: &PageIndex,
     object_tags: &HashMap<Arc<str>, u64>,
-    disk_cache: Option<&Arc<Mutex<DiskPageCache>>>,
+    disk_cache: Option<&Arc<DiskPageCache>>,
     db_weak: Option<&Weak<Mutex<DbInner>>>,
     given_up: &AtomicBool,
     hotlist_enabled: bool,
@@ -8582,6 +8641,7 @@ fn compact_and_gc_detached(
     rollup: RollupConfig,
 ) -> Result<CompactGcReport, VfsError> {
     let ours = Unpublished { s3: s3.as_ref(), keys: Mutex::default(), stay: std::cell::Cell::new(false) };
+    let age_before = disk_cache.map_or(0, |l2| l2.age());
     let still_ours = || if given_up.load(Ordering::SeqCst) { Err(VfsError::Fenced) } else { Ok(()) };
     let build = |index: &PageIndex, object_tags: &HashMap<Arc<str>, u64>| {
         build_chunked_manifest_and_upload(
@@ -8756,6 +8816,17 @@ fn compact_and_gc_detached(
             if hotlist_enabled {
                 g.structural_pages = discovered_structural;
                 g.manifest_hot_ranges = applied_manifest.hot_page_ranges.clone();
+            }
+            drop(g);
+            // Reads went on meanwhile, and what they have fetched is in the disk cache under its old name. As the youngest, it would push out the new pages. What was
+            // there before goes by age: an open read of another connection can still need it, and its file may soon be gone from the bucket.
+            for chunk in applied_manifest.chunks.iter().filter(|chunk| chunk.txid == txid) {
+                let first = chunk.chunk_idx * applied_manifest.chunk_pages + 1;
+                for loc in (first..first + chunk.page_count).filter_map(|pgno| index.get(pgno)) {
+                    if let Some(l2) = disk_cache {
+                        l2.forget_since(age_before, &l2_scoped_key(s3_bucket, &loc.key, loc.file, object_tags), loc.start);
+                    }
+                }
             }
         }
     }
@@ -11811,6 +11882,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
             },
         };
 
+        let mut for_disk = None;
         let mut g = wait_for_commit_publish_slot(inner);
         let res = match verified_res {
             Ok(()) if g.current_txid >= next_txid => {
@@ -11821,13 +11893,11 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
                 let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
                 g.object_tags.insert(Arc::from(key.as_str()), tag);
                 let l2_k = l2_scoped_key(&g.s3_bucket, &key, Some(FileId::new(&hdr, etag)), &g.object_tags);
-                let enc_key = g.encryption_key.clone();
-                let l2_arc = g.disk_cache.clone();
-                let mut l2_guard = l2_arc.as_ref().map(|d| d.lock());
+                for_disk = g.for_disk_cache(l2_k);
                 for (slot, (pgno, page_bytes)) in dirty.into_iter().enumerate() {
                     let (start, _end) = hdr.page_byte_range(slot);
-                    if let Some(ref mut l2) = l2_guard {
-                        l2.insert_with_key(&l2_k, start, &page_bytes, enc_key.as_ref());
+                    if let Some(ref mut new) = for_disk {
+                        new.pages.push((start, page_bytes.clone()));
                     }
                     g.page_index.insert_overlay(
                         pgno,
@@ -11840,7 +11910,6 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
                     );
                     g.cache.insert_main(pgno, page_bytes);
                 }
-                drop(l2_guard);
                 g.page_index.set_file(&key, FileId::new(&hdr, etag));
                 g.page_index.retain_up_to(new_commit_pages);
                 g.cache.invalidate_above(new_commit_pages);
@@ -11898,6 +11967,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
         if res.is_ok() {
             fire_commit_push_hook(&prefix, next_txid);
         }
+        for_disk.into_iter().for_each(ForDiskCache::write);
         res
     }
 }
@@ -12556,13 +12626,11 @@ fn flush_staged_unlocked_impl(
             let tag = hdr.payload_crc64 ^ (hdr.timestamp_ms as u64);
             g.object_tags.insert(Arc::from(key.as_str()), tag);
             let l2_k = l2_scoped_key(&g.s3_bucket, &key, Some(FileId::new(&hdr, etag)), &g.object_tags);
-            let enc_key = g.encryption_key.clone();
-            let l2_arc = g.disk_cache.clone();
-            let mut l2_guard = l2_arc.as_ref().map(|d| d.lock());
+            let mut for_disk = g.for_disk_cache(l2_k);
             for (slot, (pgno, page_bytes)) in flushed.into_iter().enumerate() {
                 let (start, _end) = hdr.page_byte_range(slot);
-                if let Some(ref mut l2) = l2_guard {
-                    l2.insert_with_key(&l2_k, start, &page_bytes, enc_key.as_ref());
+                if let Some(ref mut new) = for_disk {
+                    new.pages.push((start, page_bytes.clone()));
                 }
                 g.page_index.insert_overlay(
                     pgno,
@@ -12587,7 +12655,6 @@ fn flush_staged_unlocked_impl(
                 }
             }
             g.page_index.set_file(&key, FileId::new(&hdr, etag));
-            drop(l2_guard);
             g.page_index.retain_up_to(new_commit_pages);
             g.cache.invalidate_above(new_commit_pages);
             g.commit_pages = new_commit_pages;
@@ -12609,6 +12676,8 @@ fn flush_staged_unlocked_impl(
             g.maybe_auto_compact();
             drop(g);
             fire_commit_push_hook(&prefix, next_txid);
+            // Whoever closes the database waits for `flush_gate`, so also for this.
+            for_disk.into_iter().for_each(ForDiskCache::write);
             Ok(true)
         }
         Err(VfsError::Fenced) => {
@@ -15909,10 +15978,7 @@ fn stats_from_inner(g: &DbInner) -> VfsStats {
     let (dc_pages, dc_hits, dc_misses) = g
         .disk_cache
         .as_ref()
-        .map(|d| {
-            let l2 = d.lock();
-            (l2.len(), l2.hits, l2.misses)
-        })
+        .map(|l2| (l2.len(), l2.hits(), l2.misses()))
         .unwrap_or((0, 0, 0));
     VfsStats {
         prefix: g.prefix.clone(),
@@ -16028,6 +16094,7 @@ impl DbInner {
             ra_seq: 0,
             compacting_in_flight: Arc::new(AtomicBool::new(false)),
             flush_gate: Arc::default(),
+            disk_gate: Arc::default(),
             bg_flush_queued: Arc::new(AtomicBool::new(false)),
             lease_poll_in_flight: Arc::new(AtomicBool::new(false)),
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
@@ -16256,9 +16323,8 @@ impl S3SqliteDb {
             && opts.warmup_mode != WarmupMode::Hotlist
             && inner.commit_pages > 0
             && disk_cache.as_ref().is_some_and(|l2| {
-                let l2_g = l2.lock();
-                (l2_g.is_persistent() || opts.warmup_mode == WarmupMode::Full)
-                    && logical_bytes <= l2_g.max_bytes()
+                (l2.is_persistent() || opts.warmup_mode == WarmupMode::Full)
+                    && logical_bytes <= l2.max_bytes()
             });
         let warmup_meta = if warm_l1 || warm_l2 {
             Some((
@@ -17637,9 +17703,9 @@ unsafe extern "C" fn main_read(
             drop(g);
             let started = Instant::now();
             let page = match plan.fetch() {
-                Ok(bytes) => {
-                    let elapsed = started.elapsed();
-                    let decoded = match decode_cold_page_batch(&plan, &bytes) {
+                Ok(fetched) => {
+                    let asked_the_bucket = matches!(fetched, Fetched::FromBucket(_)).then(|| started.elapsed());
+                    let decoded = match decode_cold_page_batch(&plan, fetched) {
                         Ok(d) => d,
                         Err(e) => {
                             set_last_vfs_error(format!("read decode failed for pgno {pgno}: {e}"));
@@ -17647,7 +17713,9 @@ unsafe extern "C" fn main_read(
                         }
                     };
                     let mut g_inner = state.inner.lock();
-                    g_inner.range_latency.record(elapsed);
+                    if let Some(took) = asked_the_bucket {
+                        g_inner.range_latency.record(took);
+                    }
                     let commit_pages = g_inner.commit_pages;
                     let mut target_page = None;
                     for (idx, (b_pgno, b_start, page)) in decoded.into_iter().enumerate() {
@@ -19930,6 +19998,7 @@ fn open_dynamic_uri_state(
         ra_seq: 0,
         compacting_in_flight: Arc::new(AtomicBool::new(false)),
         flush_gate: Arc::default(),
+        disk_gate: Arc::default(),
         bg_flush_queued: Arc::new(AtomicBool::new(false)),
         lease_poll_in_flight: Arc::new(AtomicBool::new(false)),
         refresh_in_flight: Arc::new(AtomicBool::new(false)),
@@ -20122,9 +20191,8 @@ fn open_dynamic_uri_state(
         && warmup_mode != WarmupMode::Hotlist
         && inner.commit_pages > 0
         && disk_cache.as_ref().is_some_and(|l2| {
-            let l2_g = l2.lock();
-            (l2_g.is_persistent() || warmup_mode == WarmupMode::Full)
-                && logical_bytes <= l2_g.max_bytes()
+            (l2.is_persistent() || warmup_mode == WarmupMode::Full)
+                && logical_bytes <= l2.max_bytes()
         });
     let warmup_meta = if warm_l1 || warm_l2 {
         Some((

@@ -2723,6 +2723,7 @@ impl BlockingS3Client {
         if_none_match: Option<&str>,
         if_match: Option<&str>,
     ) -> Result<String, S3Error> {
+        let body = Bytes::from(body);
         // Conditional PUTs (`If-None-Match` / `If-Match`) are NOT idempotent under ambiguous
         // transport/5xx errors: retrying a winning write turns it into a false 412 fence!
         // Surface the error immediately so callers can run CRC/lease recovery safely.
@@ -2758,7 +2759,7 @@ impl BlockingS3Client {
     fn put_once(
         &self,
         key: &str,
-        body: &[u8],
+        body: &Bytes,
         if_none_match: Option<&str>,
         if_match: Option<&str>,
         timeout: Option<Duration>,
@@ -2808,13 +2809,13 @@ impl BlockingS3Client {
         let of_its_own = body.len() > SMALL_UPLOAD_BYTES && self.http_1.load(Ordering::Relaxed);
         let uploader = if of_its_own { Uploader::get(&self.config).ok() } else { None };
         let answer = match &uploader {
-            Some(uploader) => uploader.put(url, &headers, body.to_vec(), timeout).map(|(version, answer)| {
+            Some(uploader) => uploader.put(url, &headers, body.clone(), timeout).map(|(version, answer)| {
                 self.heard(version);
                 answer
             }),
             None => {
                 let request = headers.iter().fold(self.http.put(url), |request, (name, value)| request.header(*name, value));
-                let answer = self.send(request.body(body.to_vec()).timeout(timeout));
+                let answer = self.send(request.body(body.clone()).timeout(timeout));
                 answer.map(|answer| (answer.status().as_u16(), answer.headers().clone(), answer.bytes().unwrap_or_default())).map_err(S3Error::from)
             }
         };
@@ -2870,15 +2871,15 @@ impl BlockingS3Client {
         body: Vec<u8>,
         timeout: Duration,
     ) -> Result<String, S3Error> {
-        self.put_new(key, &body, Some(timeout), None)
+        self.put_new(key, &body.into(), Some(timeout), None)
     }
 
     /// For whoever sends the same file again if its time runs out. The upload goes on then, for as long as `on_the_way` is there.
     pub fn put_if_none_match_again(&self, key: &str, body: Vec<u8>, timeout: Option<Duration>, on_the_way: &mut StillOnTheWay) -> Result<String, S3Error> {
-        self.put_new(key, &body, timeout, Some(on_the_way))
+        self.put_new(key, &body.into(), timeout, Some(on_the_way))
     }
 
-    fn put_new(&self, key: &str, body: &[u8], timeout: Option<Duration>, mut on_the_way: Option<&mut StillOnTheWay>) -> Result<String, S3Error> {
+    fn put_new(&self, key: &str, body: &Bytes, timeout: Option<Duration>, mut on_the_way: Option<&mut StillOnTheWay>) -> Result<String, S3Error> {
         match self.put_once(key, body, Some("*"), None, timeout, on_the_way.as_deref_mut()) {
             Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) => {
                 let _ = self.creds.force_refresh_blocking()?;

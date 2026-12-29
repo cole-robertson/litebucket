@@ -86,6 +86,7 @@ jobs:
           --test a_conflict_is_not_a_fence
           --test backups_of_v081
           --test big_rollback
+          --test branch_disk_cache
           --test branch_during_compaction
           --test branch_markers
           --test broken_backup
