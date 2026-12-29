@@ -1720,7 +1720,7 @@ fn app_runs(group: Option<u32>, others: &BTreeSet<i32>) -> bool {
 /// has said what that means.
 ///
 /// Whoever has started us may pass a Ctrl-C on that we've heard from the terminal ourselves. So whatever comes within a second is still the first one.
-async fn the_second_ctrl_c(app: &std::sync::OnceLock<u32>, others: &BTreeSet<i32>) {
+async fn the_second_ctrl_c(app: &App) {
     let ctrl_c = || async {
         if tokio::signal::ctrl_c().await.is_err() {
             std::future::pending().await
@@ -1728,7 +1728,7 @@ async fn the_second_ctrl_c(app: &std::sync::OnceLock<u32>, others: &BTreeSet<i32
     };
     ctrl_c().await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let (does, app) = if app_runs(app.get().copied(), others) {
+    let (does, app) = if app.get().is_some_and(|(pid, others)| app_runs(Some(*pid), others)) {
         ("it waits for the app to end, and uploads what is missing in the bucket", "the app is killed, and ")
     } else {
         ("it uploads what is missing in the bucket", "")
@@ -3530,6 +3530,9 @@ async fn wait_for_termination_signal() -> i32 {
     }
 }
 
+/// The app of `replicate` once it runs, and who was our child right before that.
+type App = std::sync::OnceLock<(u32, BTreeSet<i32>)>;
+
 /// The signal that the app gets for a stop, and when that came. Also if it's a while ago, and as often as somebody asks.
 type Stop = watch::Receiver<Option<(i32, Instant)>>;
 
@@ -3634,25 +3637,26 @@ fn safe_copy(store: &Arc<dyn litebucket_cas::BlockingObjectStore>, key: Option<E
 /// and `--tenants-dir` in one parallel pool, `--exec` process supervision, and zero-RPO `SIGTERM`
 /// final WAL drain).
 async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
-    let ((came, stop), others, app) = (watch::channel(None), our_children(), std::sync::OnceLock::new());
+    let ((came, stop), app) = (watch::channel(None), App::new());
     // It starts no app, so a signal simply ends it.
     if args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--once") {
-        return replicate(args, stop, &others, &app).await;
+        return replicate(args, stop, &app).await;
     }
     // From the beginning: process 1 of a container doesn't get a signal that nobody listens for, and would start the app after the stop.
     tokio::spawn(async move { came.send_replace(Some((wait_for_termination_signal().await, Instant::now()))) });
     tokio::select! {
-        done = replicate(args, stop, &others, &app) => done,
+        done = replicate(args, stop, &app) => done,
         // Nothing is uploaded any more then, and nobody says that everything is fine.
-        () = the_second_ctrl_c(&app, &others) => {
-            kill_everything(app.get().copied(), &others).await;
+        () = the_second_ctrl_c(&app) => {
+            if let Some((pid, others)) = app.get() {
+                kill_everything(Some(*pid), others).await;
+            }
             std::process::exit(130);
         }
     }
 }
 
-/// `app`: once it runs. `others`: who was our child before it.
-async fn replicate(args: &[String], mut stop: Stop, others: &BTreeSet<i32>, app: &std::sync::OnceLock<u32>) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
+async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     // Split CLI flags before `--` from optional supervised child command after `--`.
     let (flag_args, trailing_cmd): (&[String], &[String]) =
         if let Some(pos) = args.iter().position(|a| a == "--") {
@@ -4025,10 +4029,12 @@ async fn replicate(args: &[String], mut stop: Stop, others: &BTreeSet<i32>, app:
     if is_too_late {
         info!("asked to end before the app was started, so it isn't started any more");
     }
+    // Only now: whatever has put itself in the background during the first upload isn't the app's, and goes on running at a stop.
+    let others = our_children();
     let mut child = if is_too_late { None } else { spawn_replicate_child(exec_cmd.as_deref(), trailing_cmd)? };
     let group = child.as_ref().and_then(Child::id);
     if let Some(pid) = group {
-        let _ = app.set(pid);
+        let _ = app.set((pid, others.clone()));
     }
     let draining_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let metrics_task = if let Some(port) = port {
@@ -4065,7 +4071,7 @@ async fn replicate(args: &[String], mut stop: Stop, others: &BTreeSet<i32>, app:
                 draining_flag.store(true, std::sync::atomic::Ordering::Release);
                 info!("litebucket replicate received termination signal; stopping child & running final WAL drain");
                 let code = if let Some(ref mut c) = child {
-                    uploads_until(end_all_of_it(c, group, others, signal, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked).await;
+                    uploads_until(end_all_of_it(c, group, &others, signal, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked).await;
                     c.try_wait().ok().flatten().map(exit_status_to_code).unwrap_or(0)
                 } else {
                     0
@@ -4107,7 +4113,7 @@ async fn replicate(args: &[String], mut stop: Stop, others: &BTreeSet<i32>, app:
                 info!(exit_code = code, "supervised process exited; running final WAL drain");
                 if let Some(ref mut c) = child {
                     let asked = stop.borrow().map_or_else(Instant::now, |(_, at)| at);
-                    uploads_until(end_all_of_it(c, group, others, libc::SIGTERM, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked).await;
+                    uploads_until(end_all_of_it(c, group, &others, libc::SIGTERM, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked).await;
                 }
                 for attempt in 0..3 {
                     let final_pass = run_pool_pass.clone();
