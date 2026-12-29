@@ -32,7 +32,7 @@ use crate::ltx::{
 use crate::local_snapshot::main_file;
 use crate::ops::{list_own_files, list_own_files_after, name_in_bucket, own_files_and_others};
 use crate::restore_base::{self, Runs};
-use crate::side_files::{SideFiles, has_another_shm};
+use crate::side_files::{SideFiles, exchanged_line, has_another_shm};
 use crate::wal_replicator::normalize_page1_for_vfs;
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, PageIndex, PageLocation, SnapshotChunk};
 use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
@@ -8754,22 +8754,63 @@ pub(crate) fn open_existing_local_sqlite(path: &Path) -> Result<Connection, rusq
 }
 
 /// With this, SQLite does tidy up when the connection closes, as long as the files beside the database are still those that it has open. If nobody can tell, they stay.
+///
+/// If somebody has only taken the `-wal` away, and nobody has written anything into the database since, the rows that only we still have go into it that way.
 struct TidiesUp {
-    conn: Connection,
+    conn: Option<Connection>,
     db_path: PathBuf,
+    /// Without WAL mode, there is nothing to tidy up.
+    is_wal: bool,
     files: SideFiles,
+    /// The database after our checkpoint. `None`: nobody could tell later whether somebody has written into it.
+    stamp: Option<(u64, u64)>,
+}
+
+impl TidiesUp {
+    /// Whether nobody else has the database open, whichever files they have beside it. Then nobody can open it either until this connection is closed: SQLite takes the
+    /// same lock when it tidies up, and one that is there already is fine.
+    fn is_alone(conn: &Connection) -> bool {
+        let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+        // SAFETY: the connection is open, and only we use it. SQLite writes one pointer, which stays right until it is closed. In WAL mode, a connection that has read
+        // something keeps its shared lock, so asking for the exclusive one is in order.
+        unsafe {
+            ffi::sqlite3_file_control(conn.handle(), c"main".as_ptr(), ffi::SQLITE_FCNTL_FILE_POINTER, (&raw mut file).cast()) == ffi::SQLITE_OK
+                && file.as_ref().and_then(|file| file.pMethods.as_ref()).and_then(|methods| methods.xLock).is_some_and(|lock| lock(file, ffi::SQLITE_LOCK_EXCLUSIVE) == ffi::SQLITE_OK)
+        }
+    }
+
+    fn nobody_has_written(&self) -> bool {
+        let is_empty = std::fs::metadata(crate::wal_replicator::wal_path_for(&self.db_path)).map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |wal| wal.len() == 0);
+        is_empty && self.stamp.is_some() && crate::wal_replicator::file_stamp(&self.db_path) == self.stamp
+    }
 }
 
 impl Drop for TidiesUp {
     fn drop(&mut self) {
-        if !self.files.were_exchanged(&self.db_path) && has_another_shm(&self.db_path) == Some(false) {
-            let _ = self.conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
+        let Some(conn) = self.conn.take().filter(|_| self.is_wal) else { return };
+        // The lock first. Whatever we see after that stays like that. If somebody else is there, we don't get it, hold nothing, and have nothing more to ask.
+        let tidies_up = Self::is_alone(&conn)
+            && has_another_shm(&self.db_path) == Some(false)
+            && (!self.files.were_exchanged(&self.db_path) || self.nobody_has_written());
+        if tidies_up {
+            let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
+        }
+        let were_exchanged = !tidies_up && self.files.were_exchanged(&self.db_path);
+        // Until it's closed, nobody can open the database, and stderr can keep us waiting.
+        drop(conn);
+        if were_exchanged {
+            let line = exchanged_line(&self.db_path, ", and what was only in there can be missing in the database now");
+            say_on_stderr(&line, Instant::now() + Duration::from_secs(1));
         }
     }
 }
 
 #[cfg(test)]
+type WhileSaying = Box<dyn FnMut(&str)>;
+#[cfg(test)]
 thread_local! {
+    /// What a test does with each line, at the moment when it is said.
+    pub(crate) static WHILE_SAYING: std::cell::RefCell<Option<WhileSaying>> = const { std::cell::RefCell::new(None) };
     /// What somebody does while `push` checks the database. Only for the test's own thread.
     pub(crate) static DURING_THE_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
@@ -9008,13 +9049,17 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
         let _ = conn.busy_timeout(Duration::from_millis(250));
         // Avoid thrashing SQLite's default 2 MB page cache when checking multi-GB databases.
         let _ = conn.execute_batch("PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;");
-        // The app can be in this process, too. If it still has a `-shm` that somebody has deleted or replaced since, a checkpoint would write old pages over newer ones.
         let _ = conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()));
         // Now it has both files open. The check below can take minutes, and whatever lies there after that may be somebody else's.
         let files = SideFiles::of(local_path);
-        let is_old = has_another_shm(local_path) == Some(true);
+        // The app can be in this process, too. If it still has a `-shm` that somebody has deleted or replaced since, a checkpoint would write old pages over newer ones, and
+        // the backup would be a mix of both. Without WAL mode, there is no `-shm`. And Windows doesn't let anybody delete a file that is open, so nobody asks there.
+        let is_wal = conn.query_row("PRAGMA journal_mode;", [], |r| r.get::<_, String>(0)).is_ok_and(|mode| mode.eq_ignore_ascii_case("wal"));
+        if is_wal && (cfg!(unix) && !files.are_both_there() || has_another_shm(local_path) == Some(true)) {
+            return Err(VfsError::S3(S3Error::Config(exchanged_line(local_path, ", so it was not uploaded"))));
+        }
         let (busy, log_frames, ckpt_frames): (i64, i64, i64) = conn.query_row(
-            if is_old { "SELECT 0, 0, 0" } else { "PRAGMA wal_checkpoint(TRUNCATE);" },
+            "PRAGMA wal_checkpoint(TRUNCATE);",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
@@ -9023,6 +9068,8 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 "refusing to push live SQLite database while WAL checkpoint is busy (busy={busy}, log={log_frames}, checkpointed={ckpt_frames}); stop active writers or pass --force"
             ))));
         }
+        // Until here, whoever has written into the database used the same WAL as we.
+        let stamp = crate::wal_replicator::settled_file_stamp(local_path).filter(|_| !files.were_exchanged(local_path));
         #[cfg(test)]
         DURING_THE_CHECK.take().into_iter().for_each(|act| act());
         let check_pragma = match opts.integrity_check {
@@ -9055,7 +9102,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                 "litebucket push: SQLite check passed"
             );
         }
-        TidiesUp { conn, db_path: local_path.to_path_buf(), files }
+        TidiesUp { conn: Some(conn), db_path: local_path.to_path_buf(), is_wal, files, stamp }
     };
 
     // One consistent state of the database for the whole upload, whatever the app does meanwhile.
@@ -10362,6 +10409,8 @@ const STDERR_WAIT: Duration = Duration::from_secs(1);
 /// end every process that doesn't ignore SIGPIPE, and `eprintln!` would panic. If the pipe is full and nobody reads it
 /// until `until`, too: writing would wait for good. `false`: left out.
 pub fn say_on_stderr(line: &str, until: Instant) -> bool {
+    #[cfg(test)]
+    WHILE_SAYING.with_borrow_mut(|act| act.iter_mut().for_each(|act| act(line)));
     stderr_takes_a_line(until) && write_to_stderr(format!("[litebucket] {line}\n").as_bytes()).is_ok()
 }
 
