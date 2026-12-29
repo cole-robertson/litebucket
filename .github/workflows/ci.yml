@@ -41,6 +41,9 @@ jobs:
               print "$ARGV: $1\n"; $bad = 1;
             }
             END { exit $bad }'
+      - name: Cargo.lock has every dependency
+        # The release is built with --locked, and nothing else here is.
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - name: Clippy (-D warnings)
         run: cargo clippy -p litebucket-cas -p litebucket-vfs -p litebucket-ext -p litebucket-node -p litebucket --all-targets -- -D warnings
       - name: No parking_lot in an app's process
