@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
+use aes_gcm::aead::OsRng;
+use aes_gcm::aead::rand_core::RngCore;
 use chrono::Utc;
 use litebucket_cas::threads::beside;
 use litebucket_cas::{BlockingObjectStore, S3Config, S3Error};
@@ -119,6 +121,17 @@ fn which_file(path: &Path) -> Option<(u64, u64)> {
     #[cfg(not(unix))]
     let number = 0;
     Some((number, created.map_or(0, |t| t.as_nanos() as u64)))
+}
+
+/// The mark of everything that `replicate` uploads for this file, see [`LtxHeader::is_the_same_upload`]. It's the same after a restart, and another
+/// one on another server, although the app there can make the same change. Only a disk that was cloned has the same files.
+///
+/// `None`: the disk doesn't say when the file was created. Its number alone can be the same on two servers.
+fn mark_of(file: Option<(u64, u64)>, prefix: &str) -> Option<u32> {
+    let (number, created) = file.filter(|(_, created)| *created != 0)?;
+    let all = [&number.to_be_bytes()[..], &created.to_be_bytes(), prefix.trim_matches('/').as_bytes()].concat();
+    let sum = crate::ltx::checksum(&all);
+    Some(((sum >> 32) as u32 ^ sum as u32).max(1))
 }
 
 /// It stays the same if the folders above it are mounted elsewhere.
@@ -903,7 +916,7 @@ enum AmbiguousPageHashUpdate {
 #[derive(Debug, Clone)]
 struct PendingAmbiguousPut {
     txid: u64,
-    expected_crc: u64,
+    sent: LtxHeader,
     commit_pages: u32,
     next_wal_header: Option<WalHeader>,
     next_synced_wal_frames: usize,
@@ -1194,6 +1207,8 @@ pub struct WalReplicator {
     /// arrive, at any time, until that transaction is there. Then we must know our own one from a
     /// competing writer's.
     unanswered_puts: Vec<PendingAmbiguousPut>,
+    /// For a file without a [`mark_of`] its own: until the next start.
+    random_mark: u32,
     txids_since_compact: u64,
     /// So many more were there before this start, and from when on they count, see [`OLD_COMMITS_COUNT_AFTER`].
     from_before: u64,
@@ -1348,6 +1363,7 @@ impl WalReplicator {
             last_main_mtime_and_len: None,
             last_synced_change_counter: None,
             unanswered_puts: Vec::new(),
+            random_mark: OsRng.next_u32().max(1),
             txids_since_compact: 0,
             from_before: 0,
             refused_cleanups: 0,
@@ -2300,6 +2316,14 @@ impl WalReplicator {
         }
     }
 
+    /// Writes our mark into the header, and returns it.
+    fn mark_as_ours(&self, ltx: &mut [u8]) -> Result<LtxHeader, VfsError> {
+        let mark = mark_of(which_file(&self.db_path), &self.prefix).unwrap_or(self.random_mark);
+        let header = LtxHeader { mark, ..LtxHeader::decode(ltx)? };
+        ltx[..LTX_HEADER_SIZE].copy_from_slice(&header.encode());
+        Ok(header)
+    }
+
     fn remember_unanswered_put(&mut self, put: PendingAmbiguousPut) {
         // An outage can last for hours. One that is older than this many attempts has long arrived,
         // or never will.
@@ -2336,7 +2360,7 @@ impl WalReplicator {
         };
         let mut ours = std::mem::take(&mut self.unanswered_puts)
             .into_iter()
-            .filter(|put| put.expected_crc == header.payload_crc64);
+            .filter(|put| header.is_the_same_upload(&put.sent));
         // Attempts with the same content are the same transaction. The newest knows most.
         match ours.next_back() {
             Some(landed) => {
@@ -2746,7 +2770,19 @@ impl WalReplicator {
             if parsed_wal.is_none() {
                 self.warn_if_not_wal_mode();
             }
-            return self.upload_full_frame(1, parsed_wal.as_ref(), "bootstrap");
+            let before = self.unanswered_puts.clone();
+            return match self.upload_full_frame(1, parsed_wal.as_ref(), "bootstrap") {
+                // Until a commit of ours is confirmed, nobody can tell whose name this is. Somebody else can have begun at the same moment, and the
+                // next pass would take their backup for an older one of its own, and replace it. So a 409 ends it here, like a 412.
+                //
+                // Like after a 412, this upload isn't remembered: otherwise we'd look for it now, and if that look fails, its error would let the next
+                // pass begin. An earlier one that heard a 503 or nothing stays remembered. It can have landed, and then the backup is ours.
+                Err(VfsError::S3(e)) if self.current_txid == 0 && e.is_refused_for_now() => {
+                    self.unanswered_puts = before;
+                    Err(VfsError::Fenced)
+                }
+                done => done,
+            };
         }
         if let Some(unusable) = self.begin_anew_after {
             return self.begin_anew(unusable);
@@ -2962,7 +2998,7 @@ impl WalReplicator {
         let next_txid = self.current_txid + 1;
         let now_ms = Utc::now().timestamp_millis();
         let pre_upload_stamp = file_stamp(&self.db_path);
-        let ltx_bytes = encode_ltx_entries_with_key(
+        let mut ltx_bytes = encode_ltx_entries_with_key(
             LTX_FLAG_INCREMENTAL,
             hdr.page_size as u32,
             commit_pages,
@@ -2972,7 +3008,7 @@ impl WalReplicator {
             &entries,
             self.encryption_key.as_ref(),
         )?;
-        let sent = LtxHeader::decode(&ltx_bytes)?;
+        let sent = self.mark_as_ours(&mut ltx_bytes)?;
         let key = format!("{}ltx/{:016x}.ltx", prefix_slash(&self.prefix), next_txid);
         let bytes_uploaded = ltx_bytes.len();
         if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
@@ -2990,7 +3026,7 @@ impl WalReplicator {
                 });
                 self.remember_unanswered_put(PendingAmbiguousPut {
                     txid: next_txid,
-                    expected_crc: sent.payload_crc64,
+                    sent,
                     commit_pages,
                     next_wal_header: self.last_wal_header.clone(),
                     next_synced_wal_frames: self.synced_wal_frames + new_frames.len(),
@@ -3326,7 +3362,7 @@ impl WalReplicator {
                     });
                 }
 
-                let ltx_bytes = encode_ltx_entries_with_key(
+                let mut ltx_bytes = encode_ltx_entries_with_key(
                     LTX_FLAG_INCREMENTAL,
                     page_size as u32,
                     commit_pages,
@@ -3336,14 +3372,14 @@ impl WalReplicator {
                     &changed_entries,
                     self.encryption_key.as_ref(),
                 )?;
-                let sent = LtxHeader::decode(&ltx_bytes)?;
+                let sent = self.mark_as_ours(&mut ltx_bytes)?;
                 let key = format!("{pfx}ltx/{target_txid:016x}.ltx");
                 let len = ltx_bytes.len();
                 if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
                     if !matches!(e, S3Error::PreconditionFailed(_)) {
                         self.remember_unanswered_put(PendingAmbiguousPut {
                             txid: target_txid,
-                            expected_crc: sent.payload_crc64,
+                            sent,
                             commit_pages,
                             next_wal_header: next_wal_header.clone(),
                             next_synced_wal_frames: next_synced_frames,
@@ -3437,7 +3473,7 @@ impl WalReplicator {
             if replaces {
                 self.say_if_it_takes_over(commit_pages, same_file);
             }
-            let ltx_bytes = encode_ltx_entries_with_key(
+            let mut ltx_bytes = encode_ltx_entries_with_key(
                 if replaces && self.config.retain_duration_secs > 0 { LTX_FLAG_SNAPSHOT } else { LTX_FLAG_INCREMENTAL },
                 page_size as u32,
                 commit_pages,
@@ -3447,7 +3483,7 @@ impl WalReplicator {
                 &entries,
                 self.encryption_key.as_ref(),
             )?;
-            let sent = LtxHeader::decode(&ltx_bytes)?;
+            let sent = self.mark_as_ours(&mut ltx_bytes)?;
             let key = format!("{pfx}ltx/{target_txid:016x}.ltx");
             let len = ltx_bytes.len();
             if let Err(e) = self.store.put_if_none_match(&key, ltx_bytes) {
@@ -3461,7 +3497,7 @@ impl WalReplicator {
                     });
                     self.remember_unanswered_put(PendingAmbiguousPut {
                         txid: target_txid,
-                        expected_crc: sent.payload_crc64,
+                        sent,
                         commit_pages,
                         next_wal_header: next_wal_header.clone(),
                         next_synced_wal_frames: next_synced_frames,
@@ -3722,14 +3758,14 @@ impl WalReplicator {
                 life: None,
             };
             let manifest_json = serde_json::to_vec(&manifest).unwrap();
-            let ltx_bytes = encode_chunk_commit_ltx(
+            let mut ltx_bytes = encode_chunk_commit_ltx(
                 page_size as u32,
                 commit_pages,
                 target_txid,
                 now_ms,
                 &manifest_json,
             );
-            let sent = LtxHeader::decode(&ltx_bytes)?;
+            let sent = self.mark_as_ours(&mut ltx_bytes)?;
             total_uploaded += ltx_bytes.len();
             let ltx_key = format!("{pfx}ltx/{target_txid:016x}.ltx");
             // The pieces may have taken minutes.
@@ -3745,7 +3781,7 @@ impl WalReplicator {
                     });
                     self.remember_unanswered_put(PendingAmbiguousPut {
                         txid: target_txid,
-                        expected_crc: sent.payload_crc64,
+                        sent,
                         commit_pages,
                         next_wal_header: next_wal_header.clone(),
                         next_synced_wal_frames: next_synced_frames,
@@ -10783,6 +10819,22 @@ mod tests {
         pool.replicators.get_mut("tenants/t2").unwrap().mutants.after_opening = None;
         assert!(pool.sync_pass().iter().all(Result::is_ok));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn everything_from_one_file_has_the_same_mark() {
+        let (file, prefix) = (Some((17, 1_798_000_000_123_456_789)), "app");
+        let mark = mark_of(file, prefix).unwrap();
+        assert_eq!(mark_of(file, "/app/"), Some(mark), "after a restart");
+        let others = [(Some((18, 1_798_000_000_123_456_789)), prefix), (Some((17, 1_798_000_000_123_456_790)), prefix), (file, "app2")];
+        assert!(others.iter().all(|(file, prefix)| mark_of(*file, prefix).unwrap() != mark));
+        // Without a time of creation, two servers can have the same number.
+        assert_eq!([mark_of(Some((17, 0)), prefix), mark_of(None, prefix)], [None, None]);
+        let no_file = || WalReplicator::new(Arc::new(MemStore::default()), "/nowhere/app.sqlite3", "app", None);
+        let ltx = || encode_chunk_commit_ltx(4096, 1, 1, 0, b"{}");
+        let (one, other) = (no_file(), no_file());
+        let marks = [&one, &one, &other].map(|rep| rep.mark_as_ours(&mut ltx()).unwrap().mark);
+        assert!(marks[0] == marks[1] && marks[0] != marks[2] && marks[0] != 0, "until the next start: {marks:?}");
     }
 
     /// Such a copy gets its name later, and what lies beside it doesn't come along.
