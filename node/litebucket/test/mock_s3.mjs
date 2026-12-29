@@ -1,5 +1,6 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 
 const objects = new Map();
 // A bucket whose name begins with "missing" isn't there until somebody creates it.
@@ -85,6 +86,12 @@ const server = http.createServer(async (req, res) => {
       body = Buffer.from(src.body);
     }
     if (PUT_MS) await new Promise((done) => setTimeout(done, PUT_MS));
+    // As long as this file is there, no commit gets in.
+    if (process.env.MOCK_S3_REFUSES && key.includes('/ltx/') && fs.existsSync(process.env.MOCK_S3_REFUSES)) {
+      res.writeHead(503);
+      res.end('<Error><Code>SlowDown</Code></Error>');
+      return;
+    }
 
     const existing = objects.get(fullKey);
     const ifNoneMatch = req.headers['if-none-match'];

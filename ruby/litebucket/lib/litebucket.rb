@@ -7,6 +7,7 @@ require_relative "litebucket/write_forwarding_middleware"
 require_relative "litebucket/metrics_endpoint"
 require_relative "litebucket/durable_commits"
 require_relative "litebucket/cut_off_statements"
+require_relative "litebucket/failed_commits"
 require_relative "litebucket/local_repo"
 require_relative "litebucket/overlay"
 
