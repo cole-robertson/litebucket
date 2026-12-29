@@ -323,10 +323,15 @@ fn the_app_writes_while_its_first_backup_is_on_its_way() {
     assert_eq!(backup().conn().query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)).unwrap(), "ok");
 }
 
-/// Nobody needs the first one any more if the next one gets through, or if somebody else has the name by now.
+/// Nobody needs the first one any more if the next one gets through. If somebody else has created the database by now, the next one has another number.
+/// Then the first one ends as well, also if the next one runs out of time, too.
 #[test]
 fn the_first_backup_that_was_given_up_ends_with_the_next_one() {
-    for somebody_else in [false, true] {
+    for (somebody_else, needs, go_on) in [
+        (false, Duration::ZERO, vec![false]),
+        (true, Duration::ZERO, vec![false]),
+        (true, Duration::from_secs(60), vec![false, true]),
+    ] {
         let (bucket, folder) = (Arc::new(Bucket::default()), Folder::with_a_closed_app());
         let mut rep = folder.replicate(&bucket);
         *bucket.needs.lock().unwrap() = Duration::from_secs(60);
@@ -335,8 +340,9 @@ fn the_first_backup_that_was_given_up_ends_with_the_next_one() {
         if somebody_else {
             create_theirs(&bucket);
         }
+        *bucket.needs.lock().unwrap() = needs;
         let _ = rep.sync_once();
-        assert_eq!(bucket.go_on(), [false], "somebody else: {somebody_else}");
+        assert_eq!(bucket.go_on(), go_on, "somebody else: {somebody_else}, and the next one needs {needs:?}");
     }
 }
 
