@@ -2,13 +2,13 @@
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
-use litebucket_cas::stderr::{let_them_out, say, say_soon};
+use litebucket_cas::stderr::{Log, let_them_out, say, say_soon};
 
 const ITS_OWN_CODE: i32 = 3;
 
@@ -130,6 +130,19 @@ fn child() {
                 drop(from); // what is stuck ends with that
             }
         }
+        "a log" => {
+            tell("slowly");
+            let threads = (0..8).map(|t| std::thread::spawn(move || (0..1000).for_each(|n| Log.write_all(format!("{t} says {n} {}\n", "x".repeat(150)).as_bytes()).unwrap())));
+            threads.collect::<Vec<_>>().into_iter().for_each(|thread| thread.join().unwrap());
+        }
+        "a log is stuck" => {
+            unsafe { libc::fcntl(2, libc::F_SETFL, libc::O_NONBLOCK) };
+            while unsafe { libc::write(2, [b'x'; 4096].as_ptr().cast(), 4096) } > 0 {}
+            unsafe { libc::fcntl(2, libc::F_SETFL, 0) };
+            let began = Instant::now();
+            (0..100).for_each(|n| Log.write_all(format!("{n}\n").as_bytes()).unwrap());
+            assert!((Duration::from_secs(4)..Duration::from_secs(8)).contains(&began.elapsed()), "{:?}", began.elapsed());
+        }
         "a fork" => {
             fills_stderr();
             // What waits here is its parent's business.
@@ -175,12 +188,27 @@ fn child() {
             stderr_goes_to(&file("first"));
             assert!(say("into a file") && content("first") == "[litebucket] into a file\n");
             stderr_goes_to(&std::fs::File::options().write(true).open("/dev/null").unwrap());
-            assert!(say("into nothing"));
+            // `poll` of a Mac says no to that one.
+            assert!(say("into nothing") || cfg!(target_vendor = "apple"));
             #[cfg(target_os = "linux")]
             {
                 stderr_goes_to(&std::fs::File::options().write(true).open("/dev/full").unwrap());
                 assert!(!say("onto a full disk"));
             }
+            let (mut from, mut to) = (0, 0);
+            assert_eq!(unsafe { libc::openpty(&mut from, &mut to, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }, 0);
+            // SAFETY: both are open, and nobody else has them.
+            let (mut screen, terminal) = unsafe { (std::fs::File::from_raw_fd(from), std::fs::File::from_raw_fd(to)) };
+            stderr_goes_to(&terminal);
+            let is_out = say("onto a terminal");
+            Log.write_all(b"a log\n").unwrap();
+            unsafe { libc::fcntl(from, libc::F_SETFL, libc::O_NONBLOCK) };
+            let (mut seen, mut page) = (Vec::new(), [0; 4096]);
+            while let Ok(n @ 1..) = screen.read(&mut page) {
+                seen.extend_from_slice(&page[..n]);
+            }
+            let seen = String::from_utf8(seen).unwrap();
+            assert!(is_out && seen == "[litebucket] onto a terminal\r\na log\r\n", "{is_out}, {seen:?}");
             let (from, to) = std::io::pipe().unwrap();
             stderr_goes_to(&to);
             drop((from, to));
@@ -317,6 +345,17 @@ fn many_lines_keep_their_order() {
 #[test]
 fn two_at_the_same_moment_dont_get_stuck() {
     run("two at once");
+}
+
+/// 1.3 MB for somebody who reads slowly, and not at all for three seconds.
+#[test]
+fn a_log_loses_nothing_as_long_as_somebody_reads() {
+    assert_eq!(of_each_thread(&run("a log")), [1000; 8]);
+}
+
+#[test]
+fn a_log_that_nobody_reads_waits_once() {
+    run("a log is stuck");
 }
 
 /// On a Mac, that limit is only about processes.

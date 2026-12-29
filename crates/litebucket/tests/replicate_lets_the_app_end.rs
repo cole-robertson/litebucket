@@ -67,6 +67,11 @@ impl Lab {
 
     /// `other`: a script that a shell runs in the background before it becomes `replicate`.
     fn beside(other: &str, how: &str, more_ms: u32, options: &[&str]) -> Self {
+        Self::with_stderr(other, how, more_ms, options, None)
+    }
+
+    /// `stderr`: otherwise, it's a file.
+    fn with_stderr(other: &str, how: &str, more_ms: u32, options: &[&str], stderr: Option<std::io::PipeWriter>) -> Self {
         let (objects, bucket) = small_s3::start();
         let dir = std::env::temp_dir().join(format!("lb-replicate-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
@@ -78,6 +83,7 @@ impl Lab {
         replicate.args(["--", "sh", "-c", &how.replace("$APP", &app)]);
         replicate.envs(bucket.iter().cloned()).env("AWS_ENDPOINT_URL", &way.url).env("DB", dir.join("app.sqlite3")).env("EVENTS", dir.join("events")).env("MORE", more_ms.to_string());
         let log = std::fs::File::create(dir.join("log")).unwrap();
+        let log = stderr.map_or(Stdio::from(log), Stdio::from);
         let replicate = replicate.env("CRASHES", dir.join("crashes")).stdout(Stdio::null()).stderr(log).spawn().unwrap();
         let lab = Self { objects, way, bucket, dir, replicate };
         let began = Instant::now();
@@ -173,6 +179,26 @@ fn behind_a_shell_the_app_ends_first_and_nothing_is_lost() {
 }
 
 /// The images of php-fpm and nginx stop with SIGQUIT.
+/// Its own log goes to stderr, and somebody else has filled that, who writes to the same pipe. Its line about SIGTERM comes before everything that it does then.
+#[test]
+fn it_ends_and_saves_everything_even_if_nobody_reads_stderr() {
+    let (from, mut to) = std::io::pipe().unwrap();
+    let mut lab = Lab::with_stderr("", "exec $APP", 1_500, &[], Some(to.try_clone().unwrap()));
+    lab.wait_for_uploads(1);
+    let fills = std::thread::spawn(move || _ = to.write_all(&vec![b'x'; 1 << 20]));
+    std::thread::sleep(Duration::from_millis(500));
+    let asked = Instant::now();
+    lab.asked_to_end();
+    while lab.replicate.try_wait().unwrap().is_none() {
+        assert!(asked.elapsed() < Duration::from_secs(20), "it doesn't end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(lab.events().ends_with("ended\n"), "it was cut off");
+    assert_eq!(lab.lost(), 0);
+    drop(from);
+    fills.join().unwrap();
+}
+
 #[test]
 fn sigquit_reaches_the_app_as_sigquit_and_nothing_is_lost() {
     for how in ["export QUIT=1; exec $APP", "export QUIT=1; $APP; true"] {

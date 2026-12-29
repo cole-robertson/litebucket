@@ -12,6 +12,8 @@ use crate::fork::PerProcess;
 
 /// With room, a line is out at once. A `write` that takes longer than this is stuck.
 const GOES_OUT_WITHIN: Duration = Duration::from_secs(1);
+/// For a program's own log. Nothing of it is left out if its reader is only slow. But Docker kills ten seconds after SIGTERM, and until then, there is still work to do.
+const LOG_WAITS_FOR: Duration = Duration::from_secs(5);
 /// So many lines at most wait for the one that is being written. Hundreds of databases can say one at the same moment.
 const AT_MOST: usize = 4096;
 
@@ -39,9 +41,23 @@ pub fn say_soon(line: &str) -> bool {
     if out.has_no_room_and_counts() {
         return false;
     }
-    match out.adds(format!("[litebucket] {line}\n").into_bytes(), false) {
+    match out.adds(format!("[litebucket] {line}\n").into_bytes(), false, false) {
         Ok(_) => true,
         Err(text) => stderr_takes_a_line(Instant::now()) && write_to_stderr(&text).is_ok(),
+    }
+}
+
+/// Where the log of our programs goes: the same way.
+pub struct Log;
+
+impl Write for Log {
+    fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+        Out::of_this_process().puts(text.to_vec(), LOG_WAITS_FOR, None);
+        Ok(text.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -76,6 +92,7 @@ struct Line {
     fate: Fate,
     /// Whoever said it waits, and takes it off the list.
     is_awaited: bool,
+    is_log: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -104,7 +121,7 @@ impl Out {
     }
 
     /// Gives it back if the system gives no thread.
-    fn adds(&'static self, text: Vec<u8>, is_awaited: bool) -> Result<(MutexGuard<'static, Lines>, u64), Vec<u8>> {
+    fn adds(&'static self, text: Vec<u8>, is_awaited: bool, is_log: bool) -> Result<(MutexGuard<'static, Lines>, u64), Vec<u8>> {
         let mut lines = self.lock();
         if !lines.has_a_thread {
             lines.has_a_thread = starts(|| self.writes());
@@ -114,14 +131,14 @@ impl Out {
         }
         lines.last_number += 1;
         let number = lines.last_number;
-        lines.list.push(Line { number, text, fate: Fate::Waits, is_awaited });
+        lines.list.push(Line { number, text, fate: Fate::Waits, is_awaited, is_log });
         self.changed.notify_all();
         Ok((lines, number))
     }
 
     /// Waits until it's out, but not if the thread has been inside of one `write` for `patience`, and not after `until`.
     fn puts(&'static self, text: Vec<u8>, patience: Duration, until: Option<Instant>) -> bool {
-        let (mut lines, number) = match self.adds(text, true) {
+        let (mut lines, number) = match self.adds(text, true, until.is_none()) {
             Ok(added) => added,
             Err(text) => return write_to_stderr(&text).is_ok(),
         };
@@ -149,12 +166,12 @@ impl Out {
     fn writes(&self) {
         let mut lines = self.lock();
         loop {
-            let (number, text) = if lines.left_out > 0 {
+            let (number, is_log, text) = if lines.left_out > 0 {
                 let missing = std::mem::take(&mut lines.left_out);
-                (0, format!("[litebucket] stderr had no room for a while, so {missing} of our lines are missing here\n").into_bytes())
+                (0, false, format!("[litebucket] stderr had no room for a while, so {missing} of our lines are missing here\n").into_bytes())
             } else if let Some(line) = lines.list.iter_mut().find(|line| line.fate == Fate::Waits) {
                 line.fate = Fate::IsWritten;
-                (line.number, std::mem::take(&mut line.text))
+                (line.number, line.is_log, std::mem::take(&mut line.text))
             } else {
                 lines = self.changed.wait(lines).unwrap_or_else(PoisonError::into_inner);
                 continue;
@@ -167,8 +184,8 @@ impl Out {
                     break is_there;
                 }
             };
-            // A Mac sends the SIGPIPE to the whole process, so it's no use that it's blocked here.
-            let is_out = has_a_reader && write_to_stderr(&text).is_ok();
+            // A Mac sends the SIGPIPE to the whole process, so it's no use that it's blocked here. Our programs ignore it, and `poll` can't tell about every device there.
+            let is_out = (has_a_reader || is_log) && write_to_stderr(&text).is_ok();
             lines = self.lock();
             lines.writes_since = None;
             lines.list.retain(|line| line.number != number || line.is_awaited);

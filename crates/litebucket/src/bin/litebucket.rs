@@ -182,7 +182,7 @@ fn main() -> ExitCode {
 
 async fn with_threads() -> ExitCode {
     tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+        .with_writer(|| litebucket_cas::stderr::Log)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info".into()),
