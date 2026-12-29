@@ -2,6 +2,7 @@ pub mod client;
 pub mod credentials;
 pub mod fork;
 pub mod lease;
+pub mod patience;
 pub mod sigv4;
 pub mod store;
 
@@ -14,4 +15,5 @@ pub use credentials::{
     detect_dynamic_source_from_lookup, is_expired_token_error,
 };
 pub use lease::{BlockingFencedLease, FencedLease, LeaseRecord, LeaseSnapshot, LeaseState};
+pub use patience::{patience, with_patience};
 pub use store::BlockingObjectStore;

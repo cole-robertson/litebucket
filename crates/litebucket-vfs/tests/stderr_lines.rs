@@ -132,6 +132,9 @@ impl BlockingObjectStore for Folder {
         litebucket_cas::S3Metrics::default().snapshot()
     }
     fn reset_metrics(&self) {}
+    fn bucket_scope(&self) -> Option<String> {
+        Some(format!("{}|shop", self.path.display()))
+    }
 }
 
 fn open(bucket: &Arc<Folder>, db: &str, flush_interval_ms: u64) -> S3SqliteDb {
@@ -180,6 +183,7 @@ fn child() {
         "no old lists, in the background" => compacts(&bucket, NO_OLD_LISTS_LATER, Duration::MAX),
         "snapshots stay" => compacts(&bucket, SNAPSHOTS_STAY, Duration::MAX),
         "asks for a WAL" => asks_for_a_wal(&bucket),
+        "goes on in an outage" => goes_on_in_an_outage(&bucket),
         _ => ends_with_commits_that_wait(&bucket, &what),
     }
 }
@@ -222,6 +226,26 @@ fn ends_with_commits_that_wait(bucket: &Arc<Folder>, what: &str) {
         }
         _ => {}
     }
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// Two commits of `app` wait, and none of `more`. The bucket is away for a moment, and then for longer. Somebody wants to write each time.
+fn goes_on_in_an_outage(bucket: &Arc<Folder>) {
+    let [app, _more] = ["app", "more"].map(|db| open(bucket, db, 0));
+    let is_locked = || app.conn().execute_batch("BEGIN IMMEDIATE").is_err();
+    app.conn().busy_timeout(Duration::ZERO).unwrap();
+    (1..3).for_each(|id| app.conn().execute_batch(&format!("INSERT INTO t VALUES({id})")).unwrap());
+    app.release_write_lease();
+    for seconds in [2, 7] {
+        bucket.state.store(DOWN, SeqCst);
+        assert!(is_locked());
+        std::thread::sleep(Duration::from_secs(seconds));
+        assert!(is_locked());
+        bucket.state.store(WORKS, SeqCst);
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    app.flush().unwrap();
     tell("ends");
     std::process::exit(ITS_OWN_CODE);
 }
@@ -440,6 +464,23 @@ fn nothing_is_reported_if_everything_is_saved() {
         assert_eq!(ends(what), (String::new(), 2), "{what}");
     }
     assert_eq!(ends("nothing waits"), (String::new(), 0));
+}
+
+/// Before anybody restarts it, and not because of something that was over soon. And whoever has read that also has to hear when it's over.
+#[test]
+fn a_process_says_what_an_outage_puts_at_risk_while_it_goes_on() {
+    let mut process = Process::start("goes on in an outage", Pipe::IsRead);
+    let said = process.said();
+    let (before, after) = said.split_once(" s, or").unwrap_or_else(|| panic!("{said}"));
+    let seconds = before.strip_prefix("[litebucket] app: the bucket hasn't answered for ").and_then(|s| s.parse::<u64>().ok());
+    assert!(seconds.is_some_and(|s| (5..9).contains(&s)), "{said}");
+    assert_eq!(
+        after,
+        " only with errors, and 2 commits that said OK aren't saved yet. They are uploaded as soon as it answers. If this process ends \
+         before that, they are lost.\n[litebucket] app: its commits are saved now\n"
+    );
+    process.ends();
+    assert_eq!(process.rows("app"), [1, 2]);
 }
 
 #[test]

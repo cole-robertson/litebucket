@@ -14,6 +14,7 @@ use crate::credentials::{
     detect_dynamic_source_from_lookup, is_expired_token_error,
 };
 use crate::fork::{MadeIn, PerProcess};
+use crate::patience;
 use crate::sigv4::{sign_request, uri_encode};
 
 #[derive(Clone)]
@@ -2283,7 +2284,7 @@ impl BlockingS3Client {
     }
 
     pub fn ensure_bucket(&self) -> Result<(), S3Error> {
-        let mut attempt = 0;
+        let (mut attempt, began) = (0, Instant::now());
         let mut token_refreshed = false;
         loop {
             match self.ensure_bucket_once() {
@@ -2293,7 +2294,7 @@ impl BlockingS3Client {
                     let _ = self.creds.force_refresh_blocking()?;
                     continue;
                 }
-                Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
+                Err(e) if e.is_retryable() && attempt < self.config.max_retries && patience::goes_on(began) => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(retry_backoff(attempt));
                     attempt += 1;
@@ -2335,7 +2336,7 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             head_req = head_req.header("x-amz-security-token", tok);
         }
-        let head_resp = head_req.send()?;
+        let head_resp = patience::limited(head_req, None).send()?;
         let head_status = head_resp.status().as_u16();
         let head_headers = head_resp.headers().clone();
         if head_status == 200 {
@@ -2411,7 +2412,7 @@ impl BlockingS3Client {
                 .header("content-type", "application/xml")
                 .body(create_body);
         }
-        let resp = req.send()?;
+        let resp = patience::limited(req, None).send()?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         if status == 200 || status == 409 {
@@ -2473,7 +2474,7 @@ impl BlockingS3Client {
         if_none_match: Option<&str>,
     ) -> Result<Option<ObjectData>, S3Error> {
         let mut got = Partial::default();
-        let mut attempt = 0;
+        let (mut attempt, began) = (0, Instant::now());
         let mut token_refreshed = false;
         loop {
             let before = got.body.len();
@@ -2487,7 +2488,7 @@ impl BlockingS3Client {
                     // On a slow network, each request brings a part. It has only failed if that's too little, or if it stopped.
                     let came = got.body.len().saturating_sub(before) as u64;
                     let failed = !matches!(e, S3Error::TooSlow(_)) || came <= got.len() / 16;
-                    if failed && attempt >= self.config.max_retries {
+                    if failed && (attempt >= self.config.max_retries || !patience::goes_on(began)) {
                         return Err(e);
                     }
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
@@ -2550,10 +2551,7 @@ impl BlockingS3Client {
         for (name, value) in &extra {
             req = req.header(name, value);
         }
-        if let Some(timeout) = timeout {
-            req = req.timeout(timeout);
-        }
-        let resp = req.send()?;
+        let resp = patience::limited(req, timeout).send()?;
         let status = resp.status().as_u16();
         if status == 304 && if_none_match.is_some() && have == 0 {
             let _ = resp.bytes();
@@ -2666,7 +2664,7 @@ impl BlockingS3Client {
                 other => return other,
             }
         }
-        let mut attempt = 0;
+        let (mut attempt, began) = (0, Instant::now());
         let mut token_refreshed = false;
         loop {
             match self.put_once(key, &body, if_none_match, if_match, None) {
@@ -2676,7 +2674,7 @@ impl BlockingS3Client {
                     let _ = self.creds.force_refresh_blocking()?;
                     continue;
                 }
-                Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
+                Err(e) if e.is_retryable() && attempt < self.config.max_retries && patience::goes_on(began) => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(retry_backoff(attempt));
                     attempt += 1;
@@ -2740,7 +2738,7 @@ impl BlockingS3Client {
             Duration::from_millis(self.config.request_timeout_ms)
                 + Duration::from_secs(body_len / SLOWEST_UPLOAD_BYTES_PER_SEC)
         });
-        let resp = req.timeout(timeout).send()?;
+        let resp = patience::limited(req, Some(timeout)).send()?;
         let status = resp.status().as_u16();
         let is_conditional = if_none_match.is_some() || if_match.is_some();
         if status == 412 || (status == 409 && is_conditional) {
@@ -2803,7 +2801,7 @@ impl BlockingS3Client {
     /// Native server-side S3/R2 `CopyObject` (`PUT` + `x-amz-copy-source`) — copies objects
     /// inside the bucket with zero client download/upload bandwidth!
     pub fn copy_object(&self, src_key: &str, dst_key: &str) -> Result<String, S3Error> {
-        let mut attempt = 0;
+        let (mut attempt, began) = (0, Instant::now());
         let mut token_refreshed = false;
         loop {
             match self.copy_object_once(src_key, dst_key) {
@@ -2813,7 +2811,7 @@ impl BlockingS3Client {
                     let _ = self.creds.force_refresh_blocking()?;
                     continue;
                 }
-                Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
+                Err(e) if e.is_retryable() && attempt < self.config.max_retries && patience::goes_on(began) => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(retry_backoff(attempt));
                     attempt += 1;
@@ -2866,7 +2864,7 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
-        let resp = req.body(Vec::new()).send()?;
+        let resp = patience::limited(req.body(Vec::new()), None).send()?;
         let status = resp.status();
         let headers = resp.headers().clone();
         if !status.is_success() {
@@ -2881,7 +2879,7 @@ impl BlockingS3Client {
     }
 
     pub fn delete_object(&self, key: &str) -> Result<(), S3Error> {
-        let mut attempt = 0;
+        let (mut attempt, began) = (0, Instant::now());
         let mut token_refreshed = false;
         loop {
             match self.delete_object_once(key) {
@@ -2891,7 +2889,7 @@ impl BlockingS3Client {
                     let _ = self.creds.force_refresh_blocking()?;
                     continue;
                 }
-                Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
+                Err(e) if e.is_retryable() && attempt < self.config.max_retries && patience::goes_on(began) => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(retry_backoff(attempt));
                     attempt += 1;
@@ -2930,7 +2928,7 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
-        let resp = req.send()?;
+        let resp = patience::limited(req, None).send()?;
         let status = resp.status().as_u16();
         if status == 204 || status == 200 || status == 404 {
             Ok(())
@@ -3010,7 +3008,7 @@ impl BlockingS3Client {
 
     fn delete_objects_batch_blocking(&self, keys: &[String]) -> Result<(), S3Error> {
         let mut remaining: Vec<String> = keys.to_vec();
-        let mut attempt = 0;
+        let (mut attempt, began) = (0, Instant::now());
         let mut token_refreshed = false;
         loop {
             match self.delete_objects_batch_once_blocking(&remaining) {
@@ -3042,7 +3040,7 @@ impl BlockingS3Client {
                     let _ = self.creds.force_refresh_blocking()?;
                     continue;
                 }
-                Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
+                Err(e) if e.is_retryable() && attempt < self.config.max_retries && patience::goes_on(began) => {
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(retry_backoff(attempt));
                     attempt += 1;
@@ -3092,7 +3090,7 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
-        let resp = req.body(xml_body).send()?;
+        let resp = patience::limited(req.body(xml_body), None).send()?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         let resp_body = resp.text().unwrap_or_default();
@@ -3136,7 +3134,7 @@ impl BlockingS3Client {
                 } else {
                     None
                 };
-                let mut attempt = 0;
+                let (mut attempt, began) = (0, Instant::now());
                 let mut token_refreshed = false;
                 loop {
                     match self.list_prefix_page(&norm_prefix, sa, continuation.as_deref()) {
@@ -3146,7 +3144,7 @@ impl BlockingS3Client {
                             let _ = self.creds.force_refresh_blocking()?;
                             continue;
                         }
-                        Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
+                        Err(e) if e.is_retryable() && attempt < self.config.max_retries && patience::goes_on(began) => {
                             self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                             std::thread::sleep(retry_backoff(attempt));
                             attempt += 1;
@@ -3222,7 +3220,7 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
-        let resp = req.send()?;
+        let resp = patience::limited(req, None).send()?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         if status != 200 {
