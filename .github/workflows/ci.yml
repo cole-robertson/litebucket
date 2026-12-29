@@ -33,12 +33,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: No new global with a lock that a forked child could inherit held
         # Use `PerProcess` from litebucket-cas instead. The allowed ones are only written while the
-        # library loads or the program starts, or belong to a test.
+        # library loads or the program starts, or belong to a test. A plain `Once` is for what a child
+        # inherits, but only with `call_once` from fork.rs: a `fork` waits for that. Its own method is red.
         run: |
           git ls-files crates/litebucket-{vfs,cas,ext}/src | xargs perl -0777 -ne '
-            while (/\bstatic\s+(\w+):\s*(?:\w+::)*(?:(?:Once|Lazy)Lock<\s*)?(?:\w+::)*(?:Mutex<|RwLock<|Once\b)/g) {
-              next if $1 =~ /^(ATEXIT_INIT|COMMIT_PUSH_HOOK|DEFAULT_INIT|DEFAULT_VFS_DEFAULTS|ENV_TEST_LOCK|HOST|REGISTERING|ROUTER_INIT|VFS_INIT)$/;
+            while (/\bstatic\s+(\w+):\s*(?:\w+::)*(?:(?:Once|Lazy)Lock<\s*)?(?:\w+::)*(?:Mutex<|RwLock<)/g) {
+              next if $1 =~ /^(COMMIT_PUSH_HOOK|DEFAULT_VFS_DEFAULTS|ENV_TEST_LOCK|HOST|REGISTERING)$/;
               print "$ARGV: $1\n"; $bad = 1;
+            }
+            next if $ARGV =~ m{/fork\.rs$};
+            while (/\b(\w+)\s*\.\s*call_once(?:_force)?\b/g) {
+              print "$ARGV: $1.call_once\n"; $bad = 1;
             }
             END { exit $bad }'
       - name: Cargo.lock has every dependency
@@ -221,6 +226,8 @@ jobs:
         env:
           LITEBUCKET_TEST_ONE_FILE: "1"
         run: cargo test -p litebucket-vfs --test local_branch_force --test nothing_has_changed
+      - name: Forks
+        run: cargo test -p litebucket-cas --lib fork
 
   test-node-sqlite:
     name: Node.js 24 (node:sqlite) Dual-Load VFS & WAL Replicator

@@ -4,7 +4,10 @@
 //! worker threads and connections exist, and a lock that another thread held stays locked forever.
 //! So nothing made before a fork is used after it: globals live in [`PerProcess`] and start again
 //! empty, and handles carry a [`MadeIn`] and refuse to work in a process that didn't make them.
+//!
+//! What a child needs from its parent, such as our VFS in SQLite, is made with [`call_once`], and a `fork` waits for that.
 
+use std::sync::Once;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// Which process made something. Checking costs one relaxed load and a compare.
@@ -23,9 +26,65 @@ impl MadeIn {
     }
 }
 
+/// Like [`Once::call_once`], for what counts in children as well. In the child of a `fork` in the middle of it, `once` would never be done, and
+/// SQLite would keep its own lock for its start. So the `fork` waits until `init` is through, for 5 seconds at most.
+///
+/// `init` must be short, and may neither fork nor call this again.
+pub fn call_once(once: &Once, init: impl FnOnce()) {
+    if !once.is_completed() {
+        let _no_fork = forks::NoFork::now();
+        once.call_once(init);
+    }
+}
+
 #[cfg(unix)]
 mod forks {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// The thread that forks right now, or that may not be interrupted by a fork. No lock of the system: the child has to let go of it, too.
+    static HOLDER: AtomicUsize = AtomicUsize::new(0);
+
+    fn me() -> usize {
+        // SAFETY: it only says which thread this is, and that's the same in the child.
+        unsafe { libc::pthread_self() as usize }
+    }
+
+    /// Twice in a row is once, see [`watch`].
+    fn take(patience: Duration) {
+        let since = Instant::now();
+        while HOLDER.compare_exchange(0, me(), Ordering::Acquire, Ordering::Relaxed).is_err_and(|holder| holder != me())
+            && since.elapsed() < patience
+        {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
+
+    /// If another thread doesn't get done with its start, the fork goes on without it, and the child can hang.
+    extern "C" fn before_fork() {
+        take(Duration::from_secs(5));
+    }
+
+    /// After a fork as well.
+    extern "C" fn let_go() {
+        let _ = HOLDER.compare_exchange(me(), 0, Ordering::Release, Ordering::Relaxed);
+    }
+
+    pub(super) struct NoFork;
+
+    impl NoFork {
+        pub(super) fn now() -> Self {
+            watch();
+            take(Duration::MAX);
+            Self
+        }
+    }
+
+    impl Drop for NoFork {
+        fn drop(&mut self) {
+            let_go();
+        }
+    }
 
     /// How many forks lie between this process and the one that loaded the library.
     static FORKS: AtomicU32 = AtomicU32::new(0);
@@ -34,14 +93,15 @@ mod forks {
     /// Runs in the child before `fork` returns, where only async-signal-safe work is allowed.
     extern "C" fn in_child() {
         FORKS.fetch_add(1, Ordering::Relaxed);
+        HOLDER.store(0, Ordering::Release);
     }
 
     /// Must come before anything is marked with the current count. No `Once`: a fork in the middle
     /// of one would block the child. Registering twice only makes a fork count twice.
     pub(super) fn watch() {
         if !WATCHING.load(Ordering::Acquire) {
-            // SAFETY: `in_child` only touches an atomic.
-            let rc = unsafe { libc::pthread_atfork(None, None, Some(in_child)) };
+            // SAFETY: `in_child` only touches atomics.
+            let rc = unsafe { libc::pthread_atfork(Some(before_fork), Some(let_go), Some(in_child)) };
             assert_eq!(rc, 0, "pthread_atfork failed");
             WATCHING.store(true, Ordering::Release);
         }
@@ -55,6 +115,12 @@ mod forks {
 
 #[cfg(not(unix))]
 mod forks {
+    pub(super) struct NoFork;
+    impl NoFork {
+        pub(super) fn now() -> Self {
+            Self
+        }
+    }
     pub(super) fn watch() {}
     #[inline]
     pub(super) fn count() -> u32 {
@@ -113,6 +179,7 @@ impl<T: Send + Sync + 'static> PerProcess<T> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
 
     /// Runs `check` in a forked child, which must not return to the test harness.
     fn passes_in_child(check: impl FnOnce() -> bool) -> bool {
@@ -143,6 +210,61 @@ mod tests {
         }));
         drop(held);
         assert_eq!(*list().lock().unwrap(), ["parent"]);
+    }
+
+    /// Otherwise the child would wait forever for a thread that it doesn't have.
+    #[test]
+    fn a_fork_waits_for_a_start_that_is_under_way() {
+        static START: Once = Once::new();
+        let (begins, has_begun) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            threads.spawn(move || {
+                call_once(&START, || {
+                    begins.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                });
+            });
+            has_begun.recv().unwrap();
+            assert!(passes_in_child(|| {
+                // SAFETY: it ends a child that hangs.
+                unsafe { libc::alarm(20) };
+                call_once(&START, || panic!("the parent has done that"));
+                START.is_completed()
+            }));
+        });
+        // The next ones find nothing in their way, in the parent and in a child of the child.
+        assert!(passes_in_child(|| passes_in_child(|| {
+            static ANOTHER: Once = Once::new();
+            call_once(&ANOTHER, || ());
+            ANOTHER.is_completed()
+        })));
+    }
+
+    /// A process that can't fork any more would be worse than a child that hangs.
+    #[test]
+    fn a_fork_doesnt_wait_forever_for_a_start_that_is_stuck() {
+        // In a process of its own: here, the other tests fork at the same time.
+        assert!(passes_in_child(|| {
+            static STUCK: Once = Once::new();
+            static HAS_BEGUN: AtomicBool = AtomicBool::new(false);
+            std::thread::spawn(|| {
+                call_once(&STUCK, || {
+                    HAS_BEGUN.store(true, Ordering::Release);
+                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                });
+            });
+            // On a Mac, a thread that has forked can't wait for another one with a channel.
+            while !HAS_BEGUN.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let since = std::time::Instant::now();
+            let works = passes_in_child(|| {
+                static ANOTHER: Once = Once::new();
+                call_once(&ANOTHER, || ());
+                ANOTHER.is_completed()
+            });
+            works && (4..60).contains(&since.elapsed().as_secs())
+        }));
     }
 
     #[test]
