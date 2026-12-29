@@ -249,6 +249,7 @@ class TestWorker(unittest.TestCase):
             self.wait_until(lambda: said in log.read_text(), "the app was not told")
             time.sleep(1)
             self.assertEqual(log.read_text().count(said), 1, "said again before a minute was over")
+            self.assertIn("First make sure that no other one is running, and only then restart this app\n", log.read_text())
             other.stop()
             app.communicate("end\n", timeout=30)
 
