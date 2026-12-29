@@ -8,7 +8,7 @@
 //!
 //! Lookup (`get(pgno)`) is O(1) with zero per-page heap allocations (`Arc<str>` key handles).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -84,6 +84,8 @@ pub(crate) struct PageIndex {
     files: Vec<Option<FileId>>,
     key_to_id: HashMap<Arc<str>, u32>,
     overlay: HashMap<u32, CompactOverlayLoc>,
+    /// The commits since the snapshot, and which file each of them is. `None`: see [`Self::is_unproven`].
+    commits: Option<BTreeMap<u64, FileId>>,
 }
 
 impl PageIndex {
@@ -98,6 +100,7 @@ impl PageIndex {
             files: Vec::new(),
             key_to_id: HashMap::new(),
             overlay: HashMap::new(),
+            commits: Some(BTreeMap::new()),
         }
     }
 
@@ -163,6 +166,9 @@ impl PageIndex {
         if let Some(&id) = self.key_to_id.get(key) {
             self.files[id as usize] = Some(file);
         }
+        if let (Some(txid), Some(commits)) = (crate::vfs::txid_in_name(key), &mut self.commits) {
+            commits.insert(txid, file);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -194,6 +200,18 @@ impl PageIndex {
                 flags,
             },
         );
+    }
+
+    /// Whether both are the same version of the same database: the same snapshot, and the same commits after it. All or nothing, and what
+    /// nobody can tell counts as another one. The names of chunks are random. The one of a commit says nothing: another can be under it by now.
+    pub fn is_the_same(&self, other: &PageIndex) -> bool {
+        self.commits.is_some() && self.commits == other.commits && self.chunks == other.chunks
+    }
+
+    /// From here on, it can't be told where the pages come from that somebody has read with this index: a part of it was read anew, and nobody
+    /// has checked that it's still the same database.
+    pub fn is_unproven(&mut self) {
+        self.commits = None;
     }
 
     /// Look up the S3 object & byte range of `pgno` in O(1) time.
@@ -289,6 +307,9 @@ impl PageIndex {
     /// `interned_keys` when bloated so steady writes with `async_compact = true` never leak RAM.
     pub fn prune_overlay_up_to_txid(&mut self, max_txid: u64) {
         self.overlay.retain(|_, loc| loc.txid > max_txid);
+        if let Some(commits) = &mut self.commits {
+            commits.retain(|txid, _| *txid > max_txid);
+        }
         if self.overlay.is_empty() {
             self.interned_keys.clear();
             self.files.clear();

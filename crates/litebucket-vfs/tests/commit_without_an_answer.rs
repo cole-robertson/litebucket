@@ -252,6 +252,7 @@ impl Case {
         if why == AfterAFailedOne {
             *node.next.lock().unwrap() = vec![Next::Vanishes];
             db.conn().execute_batch("INSERT INTO t VALUES ('failed', zeroblob(400000))").unwrap_err();
+            db.conn().execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap(); // once it has looked what became of it
         }
         let sql = match why {
             NewTable => "BEGIN IMMEDIATE; INSERT INTO t (v) VALUES ('mine'); CREATE TABLE new (v); COMMIT",
