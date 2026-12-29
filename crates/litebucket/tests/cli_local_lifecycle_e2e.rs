@@ -1116,7 +1116,7 @@ fn restore_says_that_somebody_still_has_the_database_open() {
 
     let restore = format!("litebucket restore {quoted} --rev {}", of("base_rev_id"));
     let (ok, _, said) = typed(&restore);
-    let sentence = format!("error: s3 error: config error: somebody still has {quoted} open, so it was not restored, and nothing has changed. Stop the app");
+    let sentence = format!("error: somebody still has {quoted} open, so it was not restored, and nothing has changed. Stop the app");
     assert!(!ok && said.contains(&sentence) && !said.contains("database is locked"), "{said}");
     assert_eq!((stock(), said.find("It waits for 9 more seconds. Stop the app") < said.find(&sentence)), (5, true), "{said}");
     let revert = said.lines().last().unwrap().split_once("while everything runs: ").unwrap().1.replace("<base_rev_id>", &of("base_rev_id")).replace("<source_rev_id>", &of("source_rev_id"));
