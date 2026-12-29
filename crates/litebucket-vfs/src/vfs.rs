@@ -14830,6 +14830,8 @@ fn enqueue_global_bg_task(task: GlobalBgTask) {
 fn ensure_global_scheduler_started() {
     static INIT: PerProcess<Once> = PerProcess::new();
     INIT.get_or_init(Once::new).call_once(|| {
+        // Not in the thread: if the app changes its environment just then, `getenv` reads memory that is gone, and the process crashes.
+        let idle_limit = standby_idle_timeout();
         let _ = std::thread::Builder::new()
             .name("litebucket-sched".into())
             .spawn(move || loop {
@@ -14839,7 +14841,7 @@ fn ensure_global_scheduler_started() {
                     list.retain(|w| w.strong_count() > 0);
                     list.iter().filter_map(|w| w.upgrade()).collect()
                 };
-                let (idle_limit, mut look) = (standby_idle_timeout(), waits::Look::default());
+                let mut look = waits::Look::default();
                 for arc in arcs {
                     let (
                         needs_retry_flush,
