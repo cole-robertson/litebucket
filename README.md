@@ -436,6 +436,8 @@ litebucket replicate --lock-file storage/litebucket.lock \
 
 > **Before you delete or replace a database:** Stop every app that has the database open before you `shred` it, let `gc-branches` delete it, or replace it with `--force`, also with a nightly `push --force`. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and `integrity_check` doesn't find all of that. **The replicator counts too** (`litebucket replicate`, the gem's `litebucket-replicate`, or one that your app starts): if it runs while you `shred` its backup, it goes on and says OK, but the backup can't be restored any more. To get a good backup again **as long as the live database file is there**, stop it, run `shred` once more, and start it. **If that file is gone, don't run `shred` again:** it would delete the last copy. Try `litebucket pull` of v0.8.0 first (`cargo install litebucket --version 0.6.0 --root old`). **As long as an app runs v0.8.0 or older, stop it before a `restore` too:** it could write rows into the wrong table afterwards.
 
+> **Never `mv` a database file into place while the app is running, also not right before a restart.** SQLite leaves the old `-wal` there, and the restarted app plays it into the new file. That damages the database, with or without LiteBucket. And whoever has the database open when you replace the file stays with the old one: they read old rows, and what they write is gone. **So let SQLite copy into the existing file (`.restore`, or its backup function), or stop everything that has it open first.**
+>
 > **Before you put another file in the place of a local database,** for example yesterday's copy: stop everything that has it open, the app and `replicate`, too. Move the old file away together with its `-wal` and `-shm`, put the new one there, and start again:
 >
 > ```bash
@@ -444,7 +446,7 @@ litebucket replicate --lock-file storage/litebucket.lock \
 > mv yesterday.sqlite3 production.sqlite3
 > ```
 >
-> Otherwise SQLite can play the old `-wal` into the new file. Then the database is damaged, or has rows of both, and `integrity_check` doesn't always find that. It isn't enough to stop only the app: while `replicate` reads the database, the old `-wal` stays there.
+> Otherwise SQLite can play the old `-wal` into the new file. Then the database is damaged, or has rows of both, and `integrity_check` doesn't always find that. It isn't enough to stop only the app: while `replicate` reads the database, the old `-wal` stays there. Up to v0.8.3, `replicate` itself can write it into the new file, and then the backup is damaged as well.
 >
 > **To copy a database, stop everything and take its `-wal` along, or let SQLite make the copy (`VACUUM INTO`).** Never copy the `.sqlite3` file alone: the newest rows can be only in the `-wal`, also after everything has stopped.
 
