@@ -11,6 +11,9 @@ use litebucket_vfs::rusqlite::Connection;
 
 use crate::small_s3::{self, Objects};
 
+#[path = "ports.rs"]
+mod ports;
+
 const LITESTREAM: &str = r#"#!/bin/sh
 for last; do :; done
 copy=$(dirname "$0")/copy
@@ -53,7 +56,7 @@ impl Proxy {
         std::fs::write(&litestream, LITESTREAM).unwrap();
         std::fs::set_permissions(&litestream, std::fs::Permissions::from_mode(0o700)).unwrap();
         let (bucket, variables) = small_s3::start();
-        let [port, of_the_app] = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port());
+        let [port, of_the_app] = [(); 2].map(|()| ports::port());
         let log = std::fs::File::create(dir.join("log")).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_litebucket-proxy"));
         command
@@ -111,6 +114,9 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         let _ = self.program.kill();
         let _ = self.program.wait();
+        if std::thread::panicking() {
+            println!("What the proxy said:\n{}", std::fs::read_to_string(self.dir.join("log")).unwrap_or_default());
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }

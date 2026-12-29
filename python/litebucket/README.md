@@ -203,7 +203,7 @@ with litebucket.start_replicator({"dbs": dbs}):
 
 A `SIGTERM` doesn't leave the `with` block. In a container, stop the replicator yourself when it comes, otherwise it ends together with your app: keep what `start_replicator` returns and call its `stop()`.
 
-**Moving to a new server? Stop the app on the old one first, and upload what is left there.** Check that the database files are at the paths you give: a wrong path isn't an error. Then call `start_replicator` with your `dbs` and `once` once more, and wait until `status()` says `finished`. Go on only if `total_errors` is 0 and `active_databases` is the number of your databases. Never do that after the new server has started, and keep the old files until you have checked your data.
+**Moving to a new server? Stop the app on the old one first, and upload what is left there.** Check that the database files are at the paths you give: a wrong path isn't an error, only a line on stderr (`NO BACKUP of …`). Then call `start_replicator` with your `dbs` and `once` once more, and wait until `status()` says `finished`. Go on only if `total_errors` is 0 and `active_databases` is the number of your databases. Never do that after the new server has started, and keep the old files until you have checked your data.
 
 **On the new server, fetch the backup before your app opens the database.** Otherwise the app creates an empty one, and the replicator can upload it over your backup. Starting the replicator and waiting isn't enough: with an empty bucket, its status never says that it's done.
 

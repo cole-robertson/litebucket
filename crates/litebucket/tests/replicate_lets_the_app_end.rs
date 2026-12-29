@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -25,7 +25,9 @@ fn a_local_app() {
     }
     let Ok(more) = std::env::var("MORE") else { return };
     let asked: extern "C" fn(libc::c_int) = asked;
-    unsafe { libc::signal(libc::SIGTERM, asked as libc::sighandler_t) };
+    // As php-fpm and nginx: with `$QUIT`, it's only SIGQUIT that lets it finish.
+    let signal = if std::env::var_os("QUIT").is_some() { libc::SIGQUIT } else { libc::SIGTERM };
+    unsafe { libc::signal(signal, asked as libc::sighandler_t) };
     let mut events = std::fs::OpenOptions::new().create(true).append(true).open(std::env::var("EVENTS").unwrap()).unwrap();
     let mut note = |what: String| events.write_all(format!("{what}\n").as_bytes()).unwrap();
     note(format!("pid {}", std::process::id()));
@@ -107,7 +109,11 @@ impl Lab {
     }
 
     fn asked_to_end(&self) {
-        unsafe { libc::kill(self.replicate.id() as i32, libc::SIGTERM) };
+        self.gets(libc::SIGTERM);
+    }
+
+    fn gets(&self, signal: i32) {
+        unsafe { libc::kill(self.replicate.id() as i32, signal) };
     }
 
     fn kill_everything(&mut self) {
@@ -120,13 +126,21 @@ impl Lab {
     /// Everything is killed, and the disk is gone. How many of the rows that said OK aren't in the bucket?
     fn lost(&mut self) -> usize {
         self.kill_everything();
-        let copy = self.dir.join("copy.db");
+        self.events().matches("OK ").count() - self.rows_in_the_bucket()
+    }
+
+    fn rows_in_the_bucket(&self) -> usize {
+        let copy = self.dir.join(format!("copy-{}.db", uuid::Uuid::new_v4()));
         let mut pull = Command::new(env!("CARGO_BIN_EXE_litebucket"));
         let out = pull.args(["pull", "--prefix", "shop/main", "-o"]).arg(&copy).envs(self.bucket.iter().cloned()).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let there: i64 = Connection::open(&copy).unwrap().query_row("SELECT count(*) FROM rows", [], |r| r.get(0)).unwrap();
-        self.events().matches("OK ").count() - there as usize
+        rows(&copy)
     }
+}
+
+fn rows(db: &Path) -> usize {
+    let there: i64 = Connection::open(db).unwrap().query_row("SELECT count(*) FROM rows", [], |r| r.get(0)).unwrap();
+    there as usize
 }
 
 impl Drop for Lab {
@@ -143,6 +157,18 @@ fn behind_a_shell_the_app_ends_first_and_nothing_is_lost() {
         let mut lab = Lab::new(how, 1_500);
         if asked { lab.asked_to_end() } else { std::fs::write(lab.dir.join("crashes"), "").unwrap() }
         assert_eq!(lab.replicate.wait().unwrap().code(), Some(code), "{}", lab.said());
+        assert!(lab.events().ends_with("ended\n"), "{how}: it was cut off");
+        assert_eq!(lab.lost(), 0, "{how}");
+    }
+}
+
+/// The images of php-fpm and nginx stop with SIGQUIT.
+#[test]
+fn sigquit_reaches_the_app_as_sigquit_and_nothing_is_lost() {
+    for how in ["export QUIT=1; exec $APP", "export QUIT=1; $APP; true"] {
+        let mut lab = Lab::new(how, 1_500);
+        lab.gets(libc::SIGQUIT);
+        lab.replicate.wait().unwrap();
         assert!(lab.events().ends_with("ended\n"), "{how}: it was cut off");
         assert_eq!(lab.lost(), 0, "{how}");
     }
@@ -301,6 +327,77 @@ fn with_a_slow_bucket_everything_is_through_before_docker_kills_it() {
                 lab.replicate.wait().unwrap();
                 assert!(asked.elapsed() < Duration::from_millis(at_most_ms), "{seconds} s: {:?}: {}", asked.elapsed(), lab.said());
                 assert_eq!(lab.lost(), 0);
+            });
+        }
+    });
+}
+
+const AGAIN: &str = "Press Ctrl-C again to end it now";
+
+/// Somebody at a terminal, and the bucket doesn't answer. Nobody kills `replicate` there after 10 s.
+#[test]
+fn a_second_ctrl_c_ends_everything_at_once_and_the_next_start_uploads_the_rest() {
+    // If an upload hangs already, the app hasn't heard of the first one yet.
+    const HANGS: &str = "an upload hangs already";
+    let mut cases = vec![("exec $APP", 60_000, "silent"), ("$APP; true", 60_000, HANGS), ("exec $APP", 0, "silent"), ("exec $APP", 60_000, "quick")];
+    if cfg!(target_os = "linux") {
+        // These aren't in the group of the app.
+        cases.extend(["silent", HANGS].map(|bucket| ("setsid sh -c \"$APP; true\"; true", 60_000, bucket)));
+    }
+    std::thread::scope(|all| {
+        for (how, more_ms, bucket) in cases {
+            all.spawn(move || {
+                let case = format!("{how}, it needs {more_ms} ms, bucket: {bucket}");
+                let mut lab = Lab::with(how, more_ms, &["--interval-ms", if bucket == HANGS { "200" } else { "2000" }]);
+                lab.wait_for_uploads(2);
+                lab.way.becomes(if bucket == "quick" { OPEN } else { SILENT });
+                std::thread::sleep(Duration::from_millis(500)); // for new rows
+                let first = Instant::now();
+                lab.gets(libc::SIGINT);
+                while !lab.said().contains(AGAIN) {
+                    assert!(first.elapsed() < Duration::from_secs(5), "{case}: no line: {}", lab.said());
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(lab.said().contains("the app is killed"), more_ms > 0, "{case}: {}", lab.said());
+                std::thread::sleep(Duration::from_secs(2));
+                assert!(lab.replicate.try_wait().unwrap().is_none(), "{case}: one was enough: {}", lab.said());
+                assert_eq!(lab.said().contains("received termination signal"), bucket != HANGS, "{case}: {}", lab.said());
+                let second = Instant::now();
+                lab.gets(libc::SIGINT);
+                while lab.replicate.try_wait().unwrap().is_none() {
+                    assert!(second.elapsed() < Duration::from_secs(2), "{case}: it still runs: {}", lab.said());
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(lab.replicate.wait().unwrap().code(), Some(130), "{case}: {}", lab.said());
+                assert!(!lab.said().contains("completed cleanly"), "{case}: {}", lab.said());
+                let before = lab.events();
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(lab.events() == before, "{case}: the app still runs");
+                // Nobody else has that disk, so nothing is lost.
+                let here = lab.dir.join("app.sqlite3");
+                assert!(bucket == "quick" || rows(&here) > lab.rows_in_the_bucket(), "{case}: nothing was missing, so this shows nothing");
+                let mut next = Command::new(env!("CARGO_BIN_EXE_litebucket"));
+                let next = next.args(["replicate", "--once", "--db", &format!("{}=shop/main", here.display())]).envs(lab.bucket.iter().cloned()).output().unwrap();
+                assert!(next.status.success(), "{case}: {}", String::from_utf8_lossy(&next.stderr));
+                assert_eq!(lab.rows_in_the_bucket(), rows(&here), "{case}");
+            });
+        }
+    });
+}
+
+/// The terminal sends a Ctrl-C to everybody, and whoever has started us may pass it on as well. So twice within a second is one Ctrl-C. And with SIGTERM, nothing cuts it short.
+#[test]
+fn a_doubled_ctrl_c_and_a_second_sigterm_cut_nothing_off() {
+    std::thread::scope(|all| {
+        for (signal, pause_ms, lines) in [(libc::SIGINT, 5, 1), (libc::SIGINT, 700, 1), (libc::SIGTERM, 1_500, 0)] {
+            all.spawn(move || {
+                let mut lab = Lab::new("exec $APP", 3_000);
+                lab.gets(signal);
+                std::thread::sleep(Duration::from_millis(pause_ms));
+                lab.gets(signal);
+                assert_eq!(lab.replicate.wait().unwrap().code(), Some(0), "signal {signal}, {pause_ms} ms: {}", lab.said());
+                assert!(lab.events().ends_with("ended\n"), "signal {signal}, {pause_ms} ms: it was cut off");
+                assert_eq!((lab.said().matches(AGAIN).count(), lab.lost()), (lines, 0), "signal {signal}, {pause_ms} ms");
             });
         }
     });

@@ -103,7 +103,11 @@ struct Server {
 
 impl Server {
     fn asked_to_end(&self) {
-        unsafe { libc::kill(self.run.id() as i32, libc::SIGTERM) };
+        self.gets(libc::SIGTERM);
+    }
+
+    fn gets(&self, signal: i32) {
+        unsafe { libc::kill(self.run.id() as i32, signal) };
     }
 
     /// Its exit code.
@@ -423,29 +427,33 @@ fn after_a_crash_a_worker_next_door_does_not_hold_up_the_new_server_for_long() {
     lab.nothing_is_lost(&["b", "w"]);
 }
 
-/// It counts how often it is asked, and ends a second after the first time.
-const COUNTS: &str = r#"trap 'echo "$W asked" >> "$F"; n=1' TERM; echo "$W $$ pid" >> "$F"; while [ -z "$n" ]; do sleep 0.05; done; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1; done; echo "$W ended" >> "$F""#;
+/// It counts how often it is asked with `$S`, and ends a second after the first time. Another signal ends it at once.
+const COUNTS: &str = r#"trap 'echo "$W asked" >> "$F"; n=1' "${S:-TERM}"; echo "$W $$ pid" >> "$F"; while [ -z "$n" ]; do sleep 0.05; done; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1; done; echo "$W ended" >> "$F""#;
 const NEVER_ENDS: &str = r#"trap 'echo "$W asked" >> "$F"' TERM; echo "$W $$ pid" >> "$F"; while :; do sleep 0.05; done"#;
 
 #[test]
 fn everything_that_the_app_has_started_is_asked_once_and_ends_with_it() {
     let mut cases = vec![("sh -c \"$A\"", COUNTS), ("sh -c \"$A\"; true", COUNTS), ("sh -c \"$A\"", NEVER_ENDS), ("sh -c \"$A\"; true", NEVER_ENDS)];
+    // What a shell starts with `&` doesn't hear SIGQUIT.
+    let mut quit = vec!["sh -c \"$A\"", "sh -c \"$A\"; true"];
     if cfg!(target_os = "linux") {
         // These aren't in the group of the app: a session of its own, the same behind another shell, and a group of its own.
         cases.extend([("setsid sh -c \"$A\" & wait", COUNTS), ("setsid sh -c 'sh -c \"$A\"; true' & wait", COUNTS), ("setsid sh -c \"$A\" & wait", NEVER_ENDS)]);
         cases.push(("set -m; sh -c \"$A\" & wait", COUNTS));
+        quit.push("setsid sh -c \"$A\"; true");
     }
+    let cases = cases.into_iter().map(|(how, app)| (how, app, "TERM", libc::SIGTERM)).chain(quit.into_iter().map(|how| (how, COUNTS, "QUIT", libc::SIGQUIT)));
     std::thread::scope(|s| {
-        for (how, app) in cases {
+        for (how, app, name, signal) in cases {
             s.spawn(move || {
                 let lab = Lab::new();
-                let mut server = lab.server("a", &lab.way(), how, &[("A", app)]);
+                let mut server = lab.server("a", &lab.way(), how, &[("A", app), ("S", name)]);
                 let (pid, asked) = (pid(&lab, "a"), Instant::now());
-                server.asked_to_end();
+                server.gets(signal);
                 assert_eq!(server.ends_within(10), Some(0), "{how}");
                 let (took, events) = (asked.elapsed(), lab.events());
-                assert_eq!(events.matches("a asked").count(), 1, "{how}: {events}");
-                assert_eq!(events.contains("a ended"), app == COUNTS, "{how}: {events}");
+                assert_eq!(events.matches("a asked").count(), 1, "{how}, SIG{name}: {events}");
+                assert_eq!(events.contains("a ended"), app == COUNTS, "{how}, SIG{name}: {events}");
                 assert_eq!(took > Duration::from_secs(9), app == NEVER_ENDS, "{how}: {took:?}");
                 std::thread::sleep(Duration::from_millis(100));
                 assert!(!lives(pid), "{how}: it still runs");

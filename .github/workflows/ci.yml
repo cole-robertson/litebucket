@@ -187,6 +187,11 @@ jobs:
           done
           exit ${failed:-0}
 
+      - name: No test lets go of a port and hands over its number
+        # Another test's program can take it in between, and gets the requests. Use `support/ports.rs`, or keep the listener.
+        run: |
+          ! git grep -nF '.port()' -- 'crates/*/tests/*' ':!crates/*/tests/support/ports.rs'
+
       - name: No fs::copy and no io::copy
         # On btrfs they clone, and a clone can lack pages that were just written (`clones_can_lack_pages`). Read and write,
         # or say in a `// may clone: ` comment right above why that can't happen there.
@@ -300,6 +305,9 @@ jobs:
             echo "Running $test"
             python3 -m unittest discover -s python/litebucket/tests -p "${test##*/}" -v
           done
+      # Threads of ours that are still there from one file can meet what the next one does. That crashed once, and every file alone was green.
+      - name: Run all Python tests in one process
+        run: python3 -m unittest discover -s python/litebucket/tests
 
   test-macos:
     name: macOS Opens a Cloud Database (Ruby, Node.js & Python)

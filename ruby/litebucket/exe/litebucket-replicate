@@ -209,6 +209,7 @@ opts = {
   metrics_addr: cli[:metrics_addr] || LiteBucket.env_present("LITEBUCKET_METRICS_ADDR"),
   max_lag_secs: cli[:max_lag_secs],
   auto_restore: !%w[0 false no].include?(auto_restore_raw&.downcase),
+  dbs_are_a_guess: !explicit_targets,
   once: cli[:once] || LiteBucket.truthy_env?("LITEBUCKET_REPLICATE_ONCE"),
   replace_larger_backup: cli[:force_overwrite]
 }
@@ -218,6 +219,40 @@ bucket ||= "frontier" if LiteBucket.truthy_env?("LITEBUCKET_DEV_DEFAULTS")
 db_summary = dbs.map { |d| "#{d[:prefix]}(#{File.basename(d[:path])})" }.join(",")
 tenants_summary = tenants_dir ? tenants_prefix : "disabled"
 puts "[litebucket-replicate] starting v#{LiteBucket::VERSION} bucket=#{bucket} dbs=#{db_summary} tenants=#{tenants_summary} lock=#{lock_file}"
+
+# Whoever gives a folder thinks that everything in it is backed up. As in the library (`other_databases_in`), not those of Solid Cache and Solid
+# Cable: nobody needs them back, and a line that comes at every start isn't read.
+def say_what_a_folder_leaves_out(folder, counts, dbs, tenants_dir, root)
+  whole = ->(path) { File.expand_path(path) }
+  seen = dbs.map { |db| File.realdirpath(db[:path]) }
+  others = Dir.glob("*.{sqlite3,sqlite,db}", File::FNM_CASEFOLD, base: folder).sort.map { |name| File.join(folder, name) }.select do |path|
+    next false if File.basename(path, ".*").end_with?("_cache", "_cable") || !File.file?(path)
+
+    File.binread(path, 16) == "SQLite format 3\0".b && !seen.include?(File.realpath(path)) && seen.push(File.realpath(path))
+  end
+  its_tenants = File.join(folder, "tenants")
+  tenants = tenants_dir ? [] : Dir.glob("{*,*/*}.{sqlite3,sqlite,db}", File::FNM_CASEFOLD, base: its_tenants)
+  return if counts && others.empty?
+
+  why = counts ? "a folder only means the databases of Rails and the tenants in it" : "beside given databases, the folder #{whole[folder]} has no effect"
+  return warn("[litebucket-replicate] #{why}") if others.empty? && tenants.empty?
+
+  # Those that we only look for would be missed if they were given.
+  all = dbs.select { |db| !counts || File.exist?(db[:path]) }.map { |db| [whole[db[:path]], db[:prefix]] }
+  others.each do |path|
+    place = join_prefix(root, File.basename(path, ".*").downcase.gsub(/[^a-z0-9_-]/, "-"))
+    all << [whole[path], [place, *2.upto(99).map { |n| "#{place}-#{n}" }].find { |free| all.none? { |_, taken| taken == free } }]
+  end
+  names = others.map { |path| "'#{whole[path]}'" } + (tenants.empty? ? [] : ["#{tenants.size} database(s) in '#{whole[its_tenants]}'"])
+  line = "[litebucket-replicate] NO BACKUP of #{names.join(", ")}: #{why}"
+  return warn(line) if all.any? { |path, _| path.match?(/[=,]/) } # the variable can't take that path
+
+  given = { "LITEBUCKET_REPLICATE_DBS" => all.map { |pair| pair.join("=") }.join(","), "LITEBUCKET_TENANTS_DIR" => whole[tenants_dir || its_tenants] }
+  warn "#{line}. To back up all of it, set this, and leave the rest as it is: #{given.map { |name, value| "#{name}='#{value.gsub("'") { "'\\''" }}'" }.join(" ")}"
+rescue SystemCallError
+  nil # The backup doesn't depend on this line.
+end
+say_what_a_folder_leaves_out(storage_root, !explicit_targets, dbs, tenants_dir, prefix_root) if arg_dir || !explicit_targets
 
 handle = begin
   LiteBucket.start_replicator(**opts)

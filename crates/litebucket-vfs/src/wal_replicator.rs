@@ -54,7 +54,7 @@ use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, FirstCommit, GrowingBucket, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, encode_hot_page_ranges, first_commit_counts, hotlist_enabled_from_env,
     is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite_ro, open_own_sqlite,
-    is_truthy_flag, parse_txid_from_key_pub, push_first_backup, restore_sqlite_file, say_on_stderr, say_that_it_is_in_clear_text,
+    is_truthy_flag, key_is_empty, parse_txid_from_key_pub, push_first_backup, restore_sqlite_file, say_on_stderr, say_that_it_is_in_clear_text,
 };
 
 /// How much of an older commit a start fetches at first.
@@ -2751,7 +2751,7 @@ impl WalReplicator {
             if self.encryption_key.is_none() && result.as_ref().is_ok_and(|done| done.bytes_uploaded > 0) {
                 let envelope = std::env::var("LITEBUCKET_ENCRYPTION_ENVELOPE").is_ok_and(|on| is_truthy_flag(&on));
                 let bucket = self.store.bucket_scope().unwrap_or_default();
-                say_that_it_is_in_clear_text(&bucket, &self.prefix, self.tenant_key_id.as_deref(), envelope, false);
+                say_that_it_is_in_clear_text(&bucket, &self.prefix, self.tenant_key_id.as_deref(), envelope, key_is_empty(), false);
             }
             return result;
         }
@@ -4481,7 +4481,7 @@ fn is_the_systems(folder: &Path) -> bool {
 }
 
 /// The name without its ending, if it ends like that of a database.
-fn database_stem(path: &Path) -> Option<String> {
+pub(crate) fn database_stem(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_string_lossy().into_owned();
     let without = |end: &str| name.split_at_checked(name.len().checked_sub(end.len())?).filter(|(_, last)| last.eq_ignore_ascii_case(end));
     let (stem, _) = [".sqlite3", ".sqlite", ".db"].into_iter().find_map(without)?;

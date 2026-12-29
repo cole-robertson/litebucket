@@ -94,6 +94,64 @@ class ReplicateOptionsTest < Minitest::Test
     assert_predicate status, :success?, said
   end
 
+  # Nobody heard of it: the app went on, and there was no backup.
+  def test_a_path_with_a_typo_is_named
+    code = <<~RUBY
+      rep = LiteBucket.start_replicator(dbs: [{ path: "ap.sqlite3", prefix: "#{@root}/typo" }, { path: #{@small.inspect}, prefix: "#{@root}/right" }], interval_ms: 50)
+      sleep 12
+      puts rep.status["total_errors"], rep.stop!["active_databases"]
+    RUBY
+    out, said, status = Open3.capture3(RbConfig.ruby, "-I#{LIB}", "-rlitebucket", "-e", code, chdir: @dir)
+    line = "NO BACKUP of '#{File.realpath(@dir)}/ap.sqlite3': there's no such file"
+    assert_equal [true, "0\n1\n"], [status.success?, out], said
+    assert_equal ["#{line} yet. The backup begins by itself", "#{line}, so nothing of it was backed up"], said.scan(/NO BACKUP of .*?(?:begins by itself|backed up)/)
+  end
+
+  # Without any name, the tool looks for the four databases of Rails 8. An app that has no Solid Queue doesn't miss that one.
+  def test_the_tool_names_only_what_it_was_given_or_the_first_one_if_nothing_is_there
+    Dir.mkdir(storage = File.join(File.realpath(@dir), "storage"))
+    run = lambda do |*args|
+      Open3.popen2e(RbConfig.ruby, "-I#{LIB}", EXE, "--interval-ms", "50", *args, chdir: @dir) do |_, out, tool|
+        sleep 12
+        Process.kill("TERM", tool.pid)
+        out.read.scan(/NO BACKUP of '(.*?)'/).flatten
+      end
+    end
+    empty, typo = [[storage], ["--db", "storage/ap.sqlite3", "--prefix", "#{@root}/new", "--lock-file", "another.lock"]].map { |args| Thread.new { run.call(*args) } }.map(&:value)
+    assert_equal [File.join(storage, "production.sqlite3")] * 2, empty
+    assert_equal [File.join(storage, "ap.sqlite3")] * 2, typo
+    FileUtils.mv(@small, File.join(storage, "production.sqlite3"))
+    assert_empty run.call(storage)
+  end
+
+  # Whoever gives a folder thinks that everything in it is backed up. What the line says is typed in a new shell and another folder.
+  def test_the_tool_says_what_a_folder_leaves_out
+    [["alone", []], ["beside", ["--db", "it's beside/jobs.sqlite3"]]].each do |name, options|
+      root, folder = "#{@root}-#{name}", File.join(File.realpath(@dir), "it's #{name}")
+      FileUtils.mkdir_p(File.join(folder, "tenants"))
+      %w[production production_queue production_cache jobs tenants/acme].each { |file| FileUtils.cp(@small, File.join(folder, "#{file}.sqlite3")) }
+      run = lambda do |line, from|
+        tool = "#{RbConfig.ruby} '-I#{LIB}' '#{EXE}' --once --prefix #{root}"
+        Open3.capture2e("sh", "-c", line.sub("TOOL", tool), chdir: from).tap { |said, status| assert_predicate status, :success?, said }.first
+      end
+      said = run.call("TOOL #{options.map { |o| %("#{o}") }.join(" ")} \"it's #{name}\"", @dir)
+      line = said.lines.grep(/NO BACKUP/)
+      assert_equal 1, line.size, said
+      left_out = name == "alone" ? ["jobs"] : %w[production production_queue]
+      assert_includes line[0], "NO BACKUP of #{left_out.map { |file| "'#{folder}/#{file}.sqlite3'" }.join(", ")}"
+      refute_includes said.lines.grep(/NO BACKUP/)[0].split(". To back up")[0], "production_cache"
+      assert_equal name == "beside", line[0].include?("1 database(s) in '#{folder}/tenants': beside given databases, the folder #{folder} has no effect")
+
+      # The app goes on writing, and each new row has to get there.
+      %w[production production_queue jobs tenants/acme].each { |file| SQLite3::Database.new(File.join(folder, "#{file}.sqlite3")) { |db| db.execute("INSERT INTO t (x) VALUES ('new')") } }
+      said = run.call("#{line[0].split("leave the rest as it is: ")[1].chomp} TOOL \"#{folder}\"", "/")
+      refute_includes said, "NO BACKUP"
+      # `--db` alone always has the place `production`.
+      places = name == "alone" ? %w[production production_queue jobs tenants/acme] : %w[production production-2 production_queue tenants/acme]
+      assert_equal [2] * 4, places.map { |place| saved("#{root}/#{place}") }, said
+    end
+  end
+
   def test_only_true_counts_for_start_replicator
     ["\"true\"", "1", "false", "nil"].each do |value|
       assert_includes start(@small, "replace_larger_backup: #{value}"), "refusing to overwrite"
@@ -181,9 +239,9 @@ class ReplicateOptionsTest < Minitest::Test
     said
   end
 
-  def saved
+  def saved(place = "#{@root}/production")
     flags = SQLite3::Constants::Open::READONLY | SQLite3::Constants::Open::URI
-    db = SQLite3::Database.new(LiteBucket.database_uri("#{@root}/production", disk_cache_mb: 0), flags: flags)
+    db = SQLite3::Database.new(LiteBucket.database_uri(place, disk_cache_mb: 0), flags: flags)
     db.get_first_value("SELECT count(*) FROM t")
   ensure
     db&.close

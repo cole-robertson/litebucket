@@ -21,13 +21,13 @@ mod playground;
 mod workflows;
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use litebucket_cas::{BlockingS3Client, FencedLease, LeaseSnapshot, LeaseState, S3Client, S3Config, S3Error};
 use litebucket_vfs::{
-    EncryptionKey, LocalBranchRepo, LogicalMergeOptions, MergeConflictPolicy, MergeGranularity,
+    EncryptionKey, GivenFiles, LocalBranchRepo, LogicalMergeOptions, MergeConflictPolicy, MergeGranularity,
     PushIntegrityCheck, PushOptions, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb,
     S3VfsOptions, SyncMode, VfsError, VolumeLock, WalReplicator, WalReplicatorConfig, WalReplicatorPool,
     clone_sqlite_prefix_with_store_keys, import_litestream_dir_with_store,
@@ -1647,19 +1647,19 @@ async fn terminate_pgroup_gracefully(child: &mut Child, grace: Duration) {
 
 /// Ends the app, and gives our turn back. Meanwhile `lease.json` says `Draining` and goes on being renewed, so that no other server begins
 /// beside it.
-async fn end_the_app(app: &mut Child, group: Option<u32>, others: &BTreeSet<i32>, turn: Option<Turn>) {
+async fn end_the_app(app: &mut Child, group: Option<u32>, others: &BTreeSet<i32>, turn: Option<Turn>, signal: i32) {
     let asked = Instant::now();
     if let Some(turn) = &turn {
         turn.phase.send_replace(Phase::Drain);
     }
-    end_all_of_it(app, group, others, DRAINS_FOR).await;
+    end_all_of_it(app, group, others, signal, DRAINS_FOR).await;
     Turn::give_back(turn, ENDS_WITHIN.saturating_sub(asked.elapsed())).await;
 }
 
 /// Everything that the app has started. A shell in between ends at once, while the server behind it still uploads, and in a container
 /// nobody outlives us. Whatever still runs after `grace` is killed. `group`: its number, also if the app itself has ended already.
 /// `others`: who was our child before the app.
-async fn end_all_of_it(app: &mut Child, group: Option<u32>, others: &BTreeSet<i32>, grace: Duration) {
+async fn end_all_of_it(app: &mut Child, group: Option<u32>, others: &BTreeSet<i32>, signal: i32, grace: Duration) {
     #[cfg(unix)]
     if let Some(group) = group.map(|pid| pid as i32) {
         // Whoever has made a session of its own (`setsid`, `set -m`) isn't in the group. Now it becomes our child once its parent has ended.
@@ -1667,33 +1667,31 @@ async fn end_all_of_it(app: &mut Child, group: Option<u32>, others: &BTreeSet<i3
         unsafe {
             libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
         }
-        unsafe { libc::kill(-group, libc::SIGTERM) };
+        unsafe { libc::kill(-group, signal) };
         let mut asked = others.clone();
         let all = async {
             let _ = app.wait().await;
-            while somebody_runs(group, others, &mut asked) {
+            while somebody_runs(group, others, &mut asked, signal) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
         if tokio::time::timeout(grace, all).await.is_ok() {
             return;
         }
-        for pid in our_children().difference(others).chain([&-group]) {
-            unsafe { libc::kill(*pid, libc::SIGKILL) };
-        }
+        kill_all_of_it(group, others);
     }
     let _ = app.kill().await;
 }
 
 #[cfg(unix)]
-fn somebody_runs(group: i32, others: &BTreeSet<i32>, asked: &mut BTreeSet<i32>) -> bool {
+fn somebody_runs(group: i32, others: &BTreeSet<i32>, asked: &mut BTreeSet<i32>, signal: i32) -> bool {
     // Those without a parent are ours, so we have to take them away once they have ended.
     while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
     let ours = &our_children() - others;
     for pid in &ours {
         // The group has been asked already. For some programs, a second time means "at once".
         if unsafe { libc::getpgid(*pid) } != group && asked.insert(*pid) {
-            unsafe { libc::kill(*pid, libc::SIGTERM) };
+            unsafe { libc::kill(*pid, signal) };
         }
     }
     !ours.is_empty() || unsafe { libc::kill(-group, 0) } == 0
@@ -1704,6 +1702,63 @@ fn our_children() -> BTreeSet<i32> {
     let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten();
     let lists = threads.filter_map(|thread| std::fs::read_to_string(thread.path().join("children")).ok());
     lists.flat_map(|pids| pids.split_whitespace().filter_map(|pid| pid.parse().ok()).collect::<Vec<_>>()).collect()
+}
+
+#[cfg(unix)]
+fn kill_all_of_it(group: i32, others: &BTreeSet<i32>) {
+    for pid in our_children().difference(others).chain([&-group]) {
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+}
+
+fn app_runs(group: Option<u32>, others: &BTreeSet<i32>) -> bool {
+    #[cfg(unix)]
+    return group.is_some_and(|group| unsafe { libc::kill(-(group as i32), 0) } == 0 || !our_children().is_subset(others));
+    #[cfg(not(unix))]
+    return group.is_some();
+}
+
+/// A container is killed after 10 s, but whoever sits at a terminal would have to wait until everything is uploaded. So a second Ctrl-C ends it at once, and before it can, stderr
+/// has said what that means.
+///
+/// Whoever has started us may pass a Ctrl-C on that we've heard from the terminal ourselves. So whatever comes within a second is still the first one.
+async fn the_second_ctrl_c(group: Option<u32>, others: &BTreeSet<i32>) {
+    let ctrl_c = || async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending().await
+        }
+    };
+    ctrl_c().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (does, app) = if app_runs(group, others) {
+        ("it waits for the app to end, and uploads what is missing in the bucket", "the app is killed, and ")
+    } else {
+        ("it uploads what is missing in the bucket", "")
+    };
+    let line = format!("Ctrl-C: {does}. Press Ctrl-C again to end it now. Then {app}what is missing in the bucket is only on this disk until the next start uploads it");
+    // Not awaited: nobody may read stderr.
+    tokio::task::spawn_blocking(move || litebucket_vfs::vfs::say_on_stderr(&line, Instant::now() + Duration::from_secs(1)));
+    ctrl_c().await;
+}
+
+/// The app with all that it has started, as far as that goes within a second.
+async fn kill_everything(group: Option<u32>, others: &BTreeSet<i32>) {
+    #[cfg(unix)]
+    if let Some(pid) = group {
+        // Whoever has made a session of its own only becomes our child once its parent has ended.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
+        }
+        for _ in 0..100 {
+            kill_all_of_it(pid as i32, others);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+            if !app_runs(group, others) {
+                break;
+            }
+        }
+    }
 }
 
 async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
@@ -2207,7 +2262,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             status = migration.wait() => status?,
             _ = &mut stop => {
                 info!(node = %node_id, "asked to end during MIGRATE_CMD; draining cleanly");
-                end_the_app(&mut migration, group, &others, turn).await;
+                end_the_app(&mut migration, group, &others, turn, libc::SIGTERM).await;
                 return Ok(143);
             }
         };
@@ -2231,6 +2286,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     let group = app_child.id();
 
     // 5. The app runs until it ends, somebody ends us, or it's another server's turn
+    let mut signal = libc::SIGTERM;
     let exit_code = tokio::select! {
         status = app_child.wait() => match status {
             Ok(st) => {
@@ -2242,7 +2298,8 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                 1
             }
         },
-        _ = &mut stop => {
+        asked = &mut stop => {
+            signal = asked.unwrap_or(libc::SIGTERM);
             info!(node = %node_id, "asked to end; draining cleanly");
             0
         }
@@ -2262,7 +2319,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         },
     };
 
-    end_the_app(&mut app_child, group, &others, turn).await;
+    end_the_app(&mut app_child, group, &others, turn, signal).await;
     Ok(exit_code)
 }
 
@@ -3456,32 +3513,28 @@ fn spawn_replicate_child(
     Ok(None)
 }
 
-async fn wait_for_termination_signal() {
+/// Returns the signal that the app gets for it. The images of php-fpm and nginx stop with SIGQUIT, and at that one these finish their requests
+/// first. SIGTERM cuts them off.
+async fn wait_for_termination_signal() -> i32 {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let mut sigint = signal(SignalKind::interrupt()).ok();
+        async fn came(kind: SignalKind) {
+            match signal(kind) {
+                Ok(mut signal) => drop(signal.recv().await),
+                Err(_) => std::future::pending().await,
+            }
+        }
         tokio::select! {
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
-            _ = async {
-                if let Some(ref mut s) = sigint {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+            _ = came(SignalKind::terminate()) => libc::SIGTERM,
+            _ = came(SignalKind::interrupt()) => libc::SIGTERM,
+            _ = came(SignalKind::quit()) => libc::SIGQUIT,
         }
     }
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+        libc::SIGTERM
     }
 }
 
@@ -3619,7 +3672,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \x20 --once                      Run one replication pass (and auto-restore if absent) then exit. If a --db file isn't there and\n\
              \x20                             has no backup, stderr says so, and it's no error. Without --once, it's one at the end, if\n\
              \x20                             none of them has ever been there\n\
-             \x20 --exec \"<shell cmd>\"        Supervise app process, forward SIGTERM/SIGINT, and drain final WAL before exit\n\
+             \x20 --exec \"<shell cmd>\"        Supervise app process, end it at SIGTERM, SIGINT or SIGQUIT, and drain final WAL before exit\n\
              \x20 -- <cmd...>                 Supervise app argv directly (alternative to --exec)"
         );
         return Ok(0);
@@ -3692,9 +3745,16 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     let raw_dbs = flag_vals(flag_args, "--db");
     let mut dbs: Vec<ReplicateDbTarget> = Vec::new();
     let positional_dir: Option<PathBuf> = find_replicate_positional_dir(flag_args);
+    let place_for = |stem: &str| {
+        let root = std::env::var("LITEBUCKET_PREFIX_ROOT").unwrap_or_else(|_| "litebucket".into());
+        [root.trim_matches('/'), stem].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("/")
+    };
+    // Which folder was given, or found, and whether it counts.
+    let mut folder = positional_dir.clone().map(|dir| (dir, false));
 
     if raw_dbs.is_empty() && tenants_dir.is_none() {
         let storage_dir = positional_dir
+            .clone()
             .or_else(|| std::env::var("STORAGE_ROOT").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from))
             .or_else(|| {
                 let rails = PathBuf::from("/rails/storage");
@@ -3706,23 +3766,11 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                 }
             });
         if let Some(dir) = storage_dir {
-            let pfx_root = std::env::var("LITEBUCKET_PREFIX_ROOT")
-                .unwrap_or_else(|_| "litebucket".into())
-                .trim_matches('/')
-                .to_string();
-            let primary_pfx = if pfx_root.is_empty() {
-                "production".to_string()
-            } else {
-                format!("{pfx_root}/production")
-            };
-            prefix_root = if pfx_root.is_empty() {
-                "tenants".to_string()
-            } else {
-                format!("{pfx_root}/tenants")
-            };
+            folder = Some((dir.clone(), true));
+            prefix_root = place_for("tenants");
             dbs.push(ReplicateDbTarget {
                 path: dir.join("production.sqlite3"),
-                prefix: primary_pfx,
+                prefix: place_for("production"),
                 tenant_key_id: tenant_key_id.clone(),
             });
             tenants_dir = Some(dir.join("tenants"));
@@ -3796,6 +3844,18 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         }
     }
 
+    if let Some((folder, counts)) = &folder {
+        let where_to = match (counts, &positional_dir) {
+            (true, Some(_)) => "instead of the folder",
+            (true, None) => "after `replicate`",
+            (false, _) => "instead of the folder, --db, --tenants-dir and --prefix-root",
+        };
+        let tenants = tenants_dir.as_deref().map(|dir| (dir, prefix_root.as_str()));
+        let has_a_lock = flag_val(flag_args, "--lock-file").is_some();
+        if let Some(line) = what_a_folder_leaves_out(folder, *counts, &dbs, tenants, has_a_lock, place_for, where_to) {
+            litebucket_vfs::vfs::say_on_stderr(&line, Instant::now() + Duration::from_secs(1));
+        }
+    }
     let single_explicit_mode = dbs.len() == 1 && tenants_dir.is_none();
     let mut given = GivenFiles::new(&dbs, flag_vals(flag_args, "--db").is_empty());
     let explicit_count = dbs.len();
@@ -3968,15 +4028,15 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         }
     });
     let with_backup = || pool.lock().unwrap_or_else(|e| e.into_inner()).snapshot().active_databases;
-    let exit_code: u8 = loop {
+    let runs = async { Ok::<u8, Box<dyn std::error::Error + Send + Sync>>(loop {
         tokio::select! {
             // After a slow upload, the next one is due as well. The stop comes first.
             biased;
-            _ = &mut shutdown => {
+            signal = &mut shutdown => {
                 draining_flag.store(true, std::sync::atomic::Ordering::Release);
                 info!("litebucket replicate received termination signal; stopping child & running final WAL drain");
                 let code = if let Some(ref mut c) = child {
-                    uploads_until(end_all_of_it(c, group, &others, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked()).await;
+                    uploads_until(end_all_of_it(c, group, &others, signal, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked()).await;
                     c.try_wait().ok().flatten().map(exit_status_to_code).unwrap_or(0)
                 } else {
                     0
@@ -4017,7 +4077,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                 draining_flag.store(true, std::sync::atomic::Ordering::Release);
                 info!(exit_code = code, "supervised process exited; running final WAL drain");
                 if let Some(ref mut c) = child {
-                    uploads_until(end_all_of_it(c, group, &others, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked()).await;
+                    uploads_until(end_all_of_it(c, group, &others, libc::SIGTERM, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked()).await;
                 }
                 for attempt in 0..3 {
                     let final_pass = run_pool_pass.clone();
@@ -4056,6 +4116,14 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                 }
             }
         }
+    }) };
+    let exit_code = tokio::select! {
+        code = runs => code?,
+        // Nothing is uploaded any more then, and nobody says that everything is fine.
+        () = the_second_ctrl_c(group, &others) => {
+            kill_everything(group, &others).await;
+            std::process::exit(130);
+        }
     };
     if let Some(task) = metrics_task {
         task.abort();
@@ -4064,71 +4132,49 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     Ok(given.at_the_end(with_backup(), exit_code))
 }
 
-/// The files that somebody has given with `--db`, or `production.sqlite3` in the given folder. An app may make its database later, so a file that isn't
-/// there is no error. But a typo looks just the same, and then nobody would hear that there's no backup.
-struct GivenFiles {
-    /// And whether it has been there at some time.
-    files: Vec<(PathBuf, bool)>,
-    /// We looked for `production.sqlite3` by ourselves. If there are other databases, nobody misses it.
-    is_a_guess: bool,
-    since: Instant,
-    said: Option<Instant>,
-}
-
-impl GivenFiles {
-    const BEFORE_IT_SAYS_SO: Duration = Duration::from_secs(10);
-    const UNTIL_IT_SAYS_SO_AGAIN: Duration = Duration::from_secs(300);
-
-    fn new(dbs: &[ReplicateDbTarget], is_a_guess: bool) -> Self {
-        Self { files: dbs.iter().map(|db| (db.path.clone(), false)).collect(), is_a_guess, since: Instant::now(), said: None }
+/// Whoever gives a folder thinks that everything in it is backed up. But that only means `production.sqlite3` and the tenants, and beside `--db` it means
+/// nothing at all. `counts`: whether it means something. The line for stderr, with what has to stand there so that all of it is backed up, and nothing
+/// that is backed up now gets another place.
+fn what_a_folder_leaves_out(
+    folder: &Path, counts: bool, dbs: &[ReplicateDbTarget], tenants: Option<(&Path, &str)>, has_a_lock: bool, place_for: impl Fn(&str) -> String, where_to: &str,
+) -> Option<String> {
+    let whole = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.into()).display().to_string();
+    let others = litebucket_vfs::other_databases_in(folder, &dbs.iter().map(|db| db.path.clone()).collect::<Vec<_>>());
+    let its_tenants = folder.join("tenants");
+    let are_given = tenants.is_some_and(|(dir, _)| litebucket_vfs::real_path(dir) == litebucket_vfs::real_path(&its_tenants));
+    let left_out = if are_given { 0 } else { litebucket_vfs::wal_replicator::discover_tenant_dbs(&its_tenants).len() };
+    let why = if counts { "a folder only means production.sqlite3 and the tenants in it".into() } else {
+        format!("beside --db or --tenants-dir, the folder {} has no effect", litebucket_vfs::in_quotes(&whole(folder)))
+    };
+    if others.is_empty() && left_out == 0 {
+        return (!counts).then_some(why);
+    }
+    let mut names: Vec<_> = others.iter().map(|path| litebucket_vfs::in_quotes(&whole(path))).collect();
+    if left_out > 0 {
+        names.push(format!("{left_out} database(s) in {}", litebucket_vfs::in_quotes(&whole(&its_tenants))));
     }
 
-    /// Those that have never been there, or why we can't know. `with_backup`: how many databases there are now.
-    fn missing(&mut self, with_backup: usize) -> Vec<(String, Option<std::io::Error>)> {
-        let mut missing = Vec::new();
-        for (path, was_there) in &mut self.files {
-            let error = match path.try_exists() {
-                Ok(is_there) => {
-                    *was_there |= is_there;
-                    None
-                }
-                Err(e) => Some(e),
-            };
-            if !*was_there {
-                // The whole path: a relative one often is right in another folder.
-                let whole = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
-                missing.push((litebucket_vfs::in_quotes(&whole.display().to_string()), error));
-            }
-        }
-        if self.is_a_guess && with_backup > 0 { Vec::new() } else { missing }
+    // We look for `production.sqlite3` by ourselves. Given with `--db`, it would be missed.
+    let mut all: Vec<_> = dbs.iter().filter(|db| !counts || db.path.exists()).map(|db| (whole(&db.path), db.prefix.clone())).collect();
+    for path in &others {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let place = place_for(&stem.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-', "-"));
+        let is_free = |place: &String| all.iter().all(|(_, taken)| taken != place);
+        let place = std::iter::once(place.clone()).chain((2..).map(|n| format!("{place}-{n}"))).find(is_free)?;
+        all.push((whole(path), place));
     }
-
-    fn say(&mut self, with_backup: usize, it_is_over: bool) {
-        for (path, error) in self.missing(with_backup) {
-            let why = match (error, it_is_over) {
-                (None, false) => "there's no such file yet. The backup begins by itself as soon as it's there. If your app has made it already, this path is wrong".into(),
-                (None, true) => "there's no such file, so nothing of it was backed up. If it should be there, this path is wrong".into(),
-                (Some(e), false) => format!("it can't be read ({e}). The backup begins by itself as soon as the user who runs this may read it"),
-                (Some(e), true) => format!("it can't be read ({e}), so nothing of it was backed up"),
-            };
-            litebucket_vfs::vfs::say_on_stderr(&format!("NO BACKUP of {path}: {why}"), Instant::now() + Duration::from_secs(1));
-        }
+    let line = format!("NO BACKUP of {}: {why}", names.join(", "));
+    if all.iter().any(|(path, _)| path.contains('=')) {
+        return Some(line); // `--db` can't take that path
     }
-
-    /// After each pass.
-    fn look(&mut self, with_backup: usize) {
-        if self.said.map_or(self.since.elapsed() >= Self::BEFORE_IT_SAYS_SO, |at| at.elapsed() >= Self::UNTIL_IT_SAYS_SO_AGAIN) {
-            self.said = Some(Instant::now());
-            self.say(with_backup, false);
-        }
+    let (dir, root) = tenants.map_or_else(|| (whole(&its_tenants), place_for("tenants")), |(dir, root)| (whole(dir), root.into()));
+    let mut flags: Vec<_> = all.iter().map(|(path, place)| ("--db", format!("{path}={place}"))).collect();
+    flags.extend([("--tenants-dir", dir), ("--prefix-root", root)]);
+    if !has_a_lock {
+        flags.push(("--lock-file", whole(&folder.join("litebucket.lock"))));
     }
-
-    /// Without any backup, it hasn't ended well. The app's own error comes first.
-    fn at_the_end(&mut self, with_backup: usize, code: u8) -> u8 {
-        self.say(with_backup, true);
-        let none_was_there = !self.is_a_guess && !self.files.is_empty() && self.missing(with_backup).len() == self.files.len();
-        if none_was_there && with_backup == 0 { code.max(1) } else { code }
-    }
+    let flags = flags.iter().map(|(flag, value)| format!("{flag} {}", litebucket_vfs::in_quotes(value))).collect::<Vec<_>>().join(" ");
+    Some(format!("{line}. To back up all of it, write this {where_to}, and leave the rest as it is: {flags}"))
 }
 
 async fn cmd_import_litestream(
@@ -4502,37 +4548,6 @@ mod tests {
         for case in all {
             case.await.unwrap();
         }
-    }
-
-    /// A missing file is named after 10 s, and then every 5 minutes. Not one that was there, and `production.sqlite3` only if there's nothing else.
-    #[test]
-    fn a_given_file_that_isnt_there_is_named_again_and_again() {
-        let there = std::env::current_exe().unwrap();
-        let db = |path: &std::path::Path| ReplicateDbTarget { path: path.into(), prefix: "p".into(), tenant_key_id: None };
-        let mut given = GivenFiles::new(&[db(&there), db("typo.sqlite3".as_ref())], false);
-        let names = |missing: Vec<(String, Option<std::io::Error>)>| missing.into_iter().map(|(path, error)| (path, error.is_some())).collect::<Vec<_>>();
-        assert_eq!(names(given.missing(1)), [(format!("'{}/typo.sqlite3'", std::env::current_dir().unwrap().display()), false)]);
-        // Nobody can look into a folder that is a file. That's no typo.
-        let nobody_knows = there.join("app.sqlite3");
-        assert_eq!(names(GivenFiles::new(&[db(&nobody_knows)], false).missing(0)), [(format!("'{}'", nobody_knows.display()), true)]);
-        for (seconds, says) in [(9, false), (10, true)] {
-            given.since = Instant::now().checked_sub(Duration::from_secs(seconds)).unwrap();
-            given.look(1);
-            assert_eq!(given.said.is_some(), says, "{seconds} s");
-        }
-        for (seconds, says) in [(290, false), (300, true)] {
-            let before = Instant::now().checked_sub(Duration::from_secs(seconds)).unwrap();
-            given.said = Some(before);
-            given.look(1);
-            assert_eq!(given.said != Some(before), says, "{seconds} s");
-        }
-        assert_eq!(given.at_the_end(1, 0), 0, "the other one has a backup");
-        let mut only = GivenFiles::new(&[db("typo.sqlite3".as_ref())], false);
-        assert_eq!([0, 3].map(|code| only.at_the_end(0, code)), [1, 3]);
-        let mut guess = GivenFiles::new(&[db("production.sqlite3".as_ref())], true);
-        assert_eq!([0, 1].map(|others| (guess.missing(others).len(), guess.at_the_end(others, 0))), [(1, 0), (0, 0)]);
-        // None are given with `--tenants-dir` alone.
-        assert_eq!(GivenFiles::new(&[], true).at_the_end(0, 0), 0);
     }
 
     #[tokio::test]
