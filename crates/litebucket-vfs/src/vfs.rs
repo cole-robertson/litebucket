@@ -5069,7 +5069,7 @@ fn say_that_it_is_the_key(s3: &dyn BlockingObjectStore, db: &str, why: KeyTroubl
     };
     drop(said);
     if first {
-        say_soon(&format!("{line} SQLite only says \"disk I/O error\" or \"unable to open database file\" about this."));
+        say_soon(&format!("{line} SQLite only says \"disk I/O error\", \"interrupted\" or \"unable to open database file\" about this."));
     }
     *error = format!("{line} ({error})");
 }
@@ -10901,6 +10901,8 @@ pub struct HostSqlite {
     pub db_filename: unsafe extern "C" fn(*mut ffi::sqlite3, *const c_char) -> *const c_char,
     /// `sqlite3_txn_state`, or -2 before SQLite 3.34, which doesn't have it.
     pub txn_state: unsafe extern "C" fn(*mut ffi::sqlite3, *const c_char) -> c_int,
+    /// Whether a page that is missing may interrupt what runs right now. If not, it's an I/O error, and that ends the transaction.
+    pub may_interrupt: unsafe extern "C" fn(*mut ffi::sqlite3) -> c_int,
 }
 
 /// The SQLite that loaded this library as an extension: the VFS it was given, and its functions. No lock: a child that is forked
@@ -10924,8 +10926,41 @@ unsafe extern "C" fn own_txn_state(db: *mut ffi::sqlite3, name: *const c_char) -
     unsafe { ffi::sqlite3_txn_state(db, name) }
 }
 
+/// **Only a query that is alone,** in a transaction that the app has begun. SQLite doesn't say which statement asks for a page. If there are two, the other
+/// one can be half through with something that it writes, and that must not be saved. Full-text search, an R-Tree, and a function of the app with SQL of
+/// its own always read with a second statement.
+///
+/// **Or statements that write, and beside them nothing but blobs that are read.** That's how FTS5 reads during a write (see `no_such_page`). A function of the
+/// app that reads a blob during a write looks the same. It hears of the error. If it keeps that to itself, the write goes on with what the function gives,
+/// as after any other error in a function. After an I/O error, SQLite would end that transaction all the same.
+///
+/// A statement counts from its first step until it's done or reset, also while it only holds a row. A query has a text and gives columns. An open blob has
+/// no text. `ROLLBACK TO` only reads for SQLite, too, but if it stops half-way, the transaction has to end: it gives no columns. With a shared cache, only
+/// this connection's statements count, and only its transaction would end.
+unsafe extern "C" fn own_may_interrupt(db: *mut ffi::sqlite3) -> c_int {
+    unsafe {
+        let (mut queries, mut blobs, mut writes) = (0, 0, false);
+        let mut statement = ffi::sqlite3_next_stmt(db, ptr::null_mut());
+        while !statement.is_null() {
+            if ffi::sqlite3_stmt_busy(statement) != 0 {
+                if ffi::sqlite3_stmt_readonly(statement) == 0 {
+                    writes = true;
+                } else if ffi::sqlite3_sql(statement).is_null() {
+                    blobs += 1;
+                } else if ffi::sqlite3_column_count(statement) == 0 {
+                    return 0;
+                } else {
+                    queries += 1;
+                }
+            }
+            statement = ffi::sqlite3_next_stmt(db, statement);
+        }
+        c_int::from(if writes { queries == 0 && blobs > 0 } else { queries == 1 && blobs == 0 && ffi::sqlite3_get_autocommit(db) == 0 })
+    }
+}
+
 fn sqlite_for(vfs: *mut ffi::sqlite3_vfs) -> HostSqlite {
-    let own = HostSqlite { text: own_sqlite_text, db_filename: own_db_filename, txn_state: own_txn_state };
+    let own = HostSqlite { text: own_sqlite_text, db_filename: own_db_filename, txn_state: own_txn_state, may_interrupt: own_may_interrupt };
     // Somebody can register a copy of our VFS under another name. Only what is registered in our own SQLite belongs to it.
     let is_own = || [c"litebucket", c"litebucket-router"].iter().any(|name| unsafe { ffi::sqlite3_vfs_find(name.as_ptr()) } == vfs);
     let host = unsafe { HOST.load(Ordering::Acquire).as_ref() };
@@ -17220,6 +17255,24 @@ impl S3MainFile {
         if self.user.is_null() { 0 } else { unsafe { *self.user as usize } }
     }
 
+    /// The error for a page that we can't give to SQLite. After an I/O error, it ends the transaction by itself. If the app catches the error and goes on,
+    /// each of its next writes is a transaction of its own, and what it wrote before is gone: half of it would be saved. After an interrupt, SQLite leaves
+    /// the transaction as it is if the statement only reads. (A function that this statement has called can have written, and that stays, as after any
+    /// error but an I/O error.) As above, only while SQLite is at work.
+    ///
+    /// **A write to a full-text table reads,** with a statement of its own. After an I/O error in that one, SQLite rolls everything back at once, in the
+    /// middle of FTS5's work. That then goes on with "there are no texts yet", and saves it with the next write. After an interrupt, SQLite only rolls
+    /// back when the statement that writes has ended. (SQLite 3.55.0 has cured this in FTS5.) A query that is open beside it can be the one that asked:
+    /// after an interrupt, its transaction would stay, whatever is half-written there. So then it's an I/O error, too.
+    unsafe fn no_such_page(&self) -> c_int {
+        let connection = unsafe { self.connection() } as *mut ffi::sqlite3;
+        let interrupts = !connection.is_null() && unsafe { (self.sqlite.may_interrupt)(connection) } != 0;
+        // Not "locked" or "busy", although a transaction survives those as well: SQLite's backup takes them for "try again", goes on with the next page, and
+        // leaves this one out. A query that is still open beside the backup looks to us as if it asked for the page. And not "aborted": `sqlite3_get_table()`
+        // and `applyChangeset()` in Node take that for an answer of their own, and nobody hears of the error.
+        if interrupts { ffi::SQLITE_INTERRUPT } else { ffi::SQLITE_IOERR_READ }
+    }
+
     /// Others have overtaken this transaction, here or in another one of its databases. As above, only while SQLite is at work.
     unsafe fn may_save_nothing(&self) -> bool {
         overtaken_connections().lock().contains(&unsafe { self.connection() })
@@ -17497,8 +17550,8 @@ unsafe extern "C" fn main_read(
         }
         // SQLite begins with the version, or with all of page 1 if its cache is empty, and doesn't read them again later.
         if i_ofst != 0 && !is_header_version_probe && g.left_behind.contains(&file_id) {
-            set_last_vfs_error("a newer version was loaded in the middle of this transaction: run it again");
-            return ffi::SQLITE_IOERR_READ;
+            set_last_vfs_error("a newer version was loaded in the middle of this transaction: roll it back, and run it again");
+            return unsafe { f.no_such_page() };
         }
         // Not an I/O error: SQLite would end the transaction by itself, and the app's next statement would be one of its own.
         if let Some(gone) = g.gone_pages.get(&file_id).filter(|_| !f.exclusive && g.page_size > 0) {
@@ -17555,7 +17608,7 @@ unsafe extern "C" fn main_read(
                 CopyPageResult::Fetch(plan) => plan,
                 CopyPageResult::Err(e) => {
                     set_last_vfs_error(format!("read failed for pgno {pgno}: {e}"));
-                    return ffi::SQLITE_IOERR_READ;
+                    return unsafe { f.no_such_page() };
                 }
             };
             // Register singleflight entries for EVERY page in `plan.batch` so concurrent readers
@@ -17590,7 +17643,7 @@ unsafe extern "C" fn main_read(
                         Ok(d) => d,
                         Err(e) => {
                             set_last_vfs_error(format!("read decode failed for pgno {pgno}: {e}"));
-                            return ffi::SQLITE_IOERR_READ;
+                            return unsafe { f.no_such_page() };
                         }
                     };
                     let mut g_inner = state.inner.lock();
@@ -17651,13 +17704,13 @@ unsafe extern "C" fn main_read(
                         Ok(page) => page,
                         Err(e) => {
                             set_last_vfs_error(format!("read recovery failed for pgno {pgno}: {e}"));
-                            return ffi::SQLITE_IOERR_READ;
+                            return unsafe { f.no_such_page() };
                         }
                     }
                 }
                 Err(e) => {
                     set_last_vfs_error(format!("S3 range read failed for pgno {pgno}: {e}"));
-                    return ffi::SQLITE_IOERR_READ;
+                    return unsafe { f.no_such_page() };
                 }
             };
             out[copied..copied + take].copy_from_slice(&page[in_page..in_page + take]);

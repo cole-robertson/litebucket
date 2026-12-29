@@ -28,3 +28,16 @@ const char *litebucket_c_host_db_filename(sqlite3 *db, const char *name) {
 int litebucket_c_host_txn_state(sqlite3 *db, const char *name) {
     return host->libversion_number() >= 3034000 ? host->txn_state(db, name) : -2;
 }
+
+/* As `own_may_interrupt` in the VFS. Before 3.20, a statement can have no text for another reason. */
+int litebucket_c_host_may_interrupt(sqlite3 *db) {
+    int queries = 0, blobs = 0, writes = 0;
+    for (sqlite3_stmt *s = host->next_stmt(db, 0); s; s = host->next_stmt(db, s)) {
+        if (!host->stmt_busy(s)) continue;
+        if (!host->stmt_readonly(s)) writes = 1;
+        else if (!host->sql(s) && host->libversion_number() >= 3020000) blobs++;
+        else if (!host->sql(s) || host->column_count(s) == 0) return 0;
+        else queries++;
+    }
+    return writes ? queries == 0 && blobs > 0 : queries == 1 && blobs == 0 && !host->get_autocommit(db);
+}

@@ -15,6 +15,7 @@ unsafe extern "C" {
     fn litebucket_c_host_text(text: *const c_char) -> *mut c_char;
     fn litebucket_c_host_db_filename(db: *mut litebucket_vfs::rusqlite::ffi::sqlite3, name: *const c_char) -> *const c_char;
     fn litebucket_c_host_txn_state(db: *mut litebucket_vfs::rusqlite::ffi::sqlite3, name: *const c_char) -> c_int;
+    fn litebucket_c_host_may_interrupt(db: *mut litebucket_vfs::rusqlite::ffi::sqlite3) -> c_int;
 }
 
 static REGISTER: Once = Once::new();
@@ -48,6 +49,7 @@ pub unsafe extern "C" fn sqlite3_litebucket_init(
                 text: litebucket_c_host_text,
                 db_filename: litebucket_c_host_db_filename,
                 txn_state: litebucket_c_host_txn_state,
+                may_interrupt: litebucket_c_host_may_interrupt,
             };
             litebucket_vfs::set_host_sqlite(vfs_ptr, host);
             let _ = litebucket_vfs::CREATE_ELSEWHERE.set(worker::create_overlay);
