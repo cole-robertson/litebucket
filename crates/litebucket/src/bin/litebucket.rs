@@ -15,6 +15,8 @@
 
 #[path = "../mcp.rs"]
 mod mcp;
+#[path = "../options.rs"]
+mod options;
 #[path = "../playground.rs"]
 mod playground;
 #[path = "../workflows.rs"]
@@ -202,6 +204,21 @@ async fn with_threads() -> ExitCode {
             args[0] = "push".into();
         }
         args.insert(0, "overlay".into());
+    }
+    // These have a help of their own.
+    if options::asks_for_help(&args) && !matches!(args[0].as_str(), "replicate" | "import-litestream") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+    let wrong = options::what_is_wrong(&args);
+    if options::is_service(&args[0]) {
+        for wrong in wrong {
+            litebucket_vfs::vfs::say_on_stderr(&format!("{wrong}. It goes on without it"), std::time::Instant::now() + Duration::from_secs(1));
+        }
+    } else if !wrong.is_empty() {
+        wrong.iter().for_each(|wrong| eprintln!("error: {wrong}"));
+        eprintln!("Nothing was done");
+        return ExitCode::from(2);
     }
     let ends_at_once = matches!(args[0].as_str(), "run" | "replicate");
     if matches!(args[0].as_str(), "merge" | "changeset" | "pr" | "revert") {
