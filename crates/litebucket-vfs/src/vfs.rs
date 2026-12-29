@@ -12084,7 +12084,16 @@ fn put_commit_within(
                 info!(%prefix, %key, attempt, error = %err, "commit PUT reported an error but landed");
                 return Ok(ETag::new(&there.etag));
             }
-            Ok(_) => return Err(refused()),
+            Ok(_) => {
+                // Somebody else's. But if one of ours can have been there before, others may have gone on from it and cleaned it up, and then this
+                // number was free again. Once a snapshot has passed it, nobody knows.
+                let unclear = unclear.or(Some(err).filter(|err| err.is_retryable() && !err.is_refused_for_now()));
+                let has_passed = parse_txid_from_key(key).filter(|_| unclear.is_some()).is_some_and(|txid| {
+                    let (mkey, mut seen) = (format!("{}manifest.json", key.rsplit_once("ltx/").map_or("", |(ps, _)| ps)), None);
+                    SeenSnapshot::look_until(&mut seen, s3, &mkey, Some(until)).is_err() || seen.is_some_and(|snapshot| snapshot.txid >= txid)
+                });
+                return Err(unclear.filter(|_| has_passed).unwrap_or_else(refused));
+            }
             // Something was there, and it's cleaned up already.
             Err(S3Error::NotFound(_)) if was_there => return Err(unclear.unwrap_or(err)),
             // It can be ours, for example if somebody on the way has sent it twice.

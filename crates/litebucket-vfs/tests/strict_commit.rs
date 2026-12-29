@@ -50,6 +50,8 @@ enum Next {
     TheKeyRunsOut,
     /// It arrives. Before anybody looks, others have gone on from there, see [`others_go_on`]. It hears a 503, or `OK`.
     OthersGoOn { retained: u64, says_ok: bool },
+    /// It arrives. Before anybody looks, others have gone on from there and cleaned it up, and somebody far behind them has taken its number. It hears a 503.
+    OthersTakeItsNumber,
     /// It arrives twice. The second one hears that something is there, and whoever looks whose it is hears this status.
     ArrivesTwiceUnseen(u16),
     /// After so many seconds, it arrives, or hears that something is there. Then somebody else cleans it up.
@@ -229,6 +231,11 @@ impl BlockingObjectStore for Node {
                 if says_ok {
                     return Ok(etag);
                 }
+                Err(S3Error::Status { status: 503, key: key.into(), body: "no".into() })
+            }),
+            Some(Next::OthersTakeItsNumber) => put().and_then(|_| {
+                others_go_on(&self.bucket, 1);
+                self.bucket.put(key, b"from somebody else", |there| there.is_none())?;
                 Err(S3Error::Status { status: 503, key: key.into(), body: "no".into() })
             }),
             Some(Next::ArrivesTwiceUnseen(status)) => put().and_then(|_| {
@@ -631,18 +638,32 @@ fn others_compact_before_a_strict_commit_knows_that_it_is_saved() {
 
 /// The same if it hears a 503 at once. Then its file is gone, and the next try takes the number that's free again. Or it's still there, but the snapshot
 /// is past it, and doesn't say whether it's in there. And the same after a good answer, however fast that was: others can be faster than our look.
+/// Or somebody else has taken the number that was free again: then it's another file, and that says nothing about ours.
 #[test]
 fn others_compact_right_after_a_strict_commit_has_arrived() {
-    for (retained, says_ok) in [(1, false), (32, false), (1, true)] {
+    let go_on = |retained, says_ok| Next::OthersGoOn { retained, says_ok };
+    for (what, next) in [("a 503", go_on(1, false)), ("it's still there", go_on(32, false)), ("OK", go_on(1, true)), ("another file", Next::OthersTakeItsNumber)] {
         let (bucket, node, db) = start_strict();
-        let (ok, _, why) = a_strict_commit(&node, &db, 0, false, vec![Next::OthersGoOn { retained, says_ok }]);
-        assert!(!ok && why.contains("may have been saved"), "{retained}, {says_ok}: {ok}, {why}");
+        let (ok, _, why) = a_strict_commit(&node, &db, 0, false, vec![next]);
+        assert!(!ok && why.contains("may have been saved"), "{what}: {ok}, {why}");
         if !db.conn().is_autocommit() {
             db.conn().execute_batch("ROLLBACK").unwrap();
         }
         insert(&db, "c");
         let there = rows(&bucket);
-        assert_eq!((there.len(), there[0].as_str(), there[9].as_str()), (10, "a", "c"), "{retained}, {says_ok}: {there:?}");
+        assert_eq!((there.len(), there[0].as_str(), there[9].as_str()), (10, "a", "c"), "{what}: {there:?}");
+    }
+}
+
+/// The first upload is lost, and then somebody else is faster. Nobody has compacted, so ours was never there: that's "database is locked".
+#[test]
+fn a_lost_upload_and_somebody_else_who_is_faster_means_locked() {
+    for lost in [Next::Vanishes, Next::Refused(503)] {
+        let (bucket, node, db) = start_strict();
+        let (ok, _, why) = a_strict_commit(&node, &db, 0, false, vec![lost, Next::OthersAreFaster]);
+        node.end();
+        assert!(!ok && !why.contains("may have been saved"), "{ok}, {why}");
+        assert_eq!(rows(&bucket), ["theirs"]);
     }
 }
 
