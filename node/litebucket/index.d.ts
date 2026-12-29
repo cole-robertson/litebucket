@@ -226,9 +226,10 @@ export class LocalBranchRepo {
     options?: LogicalMergeOptions
   ): Record<string, unknown>;
   invertChangeset(changesetId: string): Record<string, unknown>;
+  /** `noCopy` leaves out the copy of the whole database after the change. `new_target_rev_id` is `null` then. */
   applyChangeset(
     changesetId: string,
-    options?: LogicalMergeOptions
+    options?: LogicalMergeOptions & { noCopy?: boolean }
   ): Record<string, unknown>;
   verify(target?: string): Record<string, unknown>;
   queryReadonly(

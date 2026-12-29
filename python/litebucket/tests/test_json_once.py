@@ -94,6 +94,13 @@ class JsonOnceTest(unittest.TestCase):
         )
         self.assertEqual(len(reverted["conflicts"]), ROWS)
 
+    def test_apply_without_a_copy(self) -> None:
+        repo = conflicting_repo(self.tmp)
+        repo.branch("c")
+        update(repo, "c", "new")
+        applied = repo.apply_changeset(repo.create_changeset("c")["id"], no_copy=True)
+        self.assertEqual((applied["applied"], applied["rows_updated"], applied["new_target_rev_id"]), (True, ROWS, None))
+
     def test_recover_selective(self) -> None:
         path = os.path.join(self.tmp, "app.db")
         tables = [f"recovered_table_with_a_long_name_{i:03}" for i in range(120)]

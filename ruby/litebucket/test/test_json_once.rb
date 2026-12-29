@@ -58,6 +58,14 @@ class JsonOnceTest < Minitest::Test
     assert_equal ROWS, reverted["conflicts"].size
   end
 
+  def test_apply_without_a_copy
+    repo = conflicting_repo
+    repo.branch("c")
+    update(repo, "c", "new")
+    applied = repo.apply_changeset(repo.create_changeset("c")["id"], no_copy: true)
+    assert_equal [true, ROWS, nil], applied.values_at("applied", "rows_updated", "new_target_rev_id")
+  end
+
   def test_recover_selective
     tables = Array.new(120) { |i| format("recovered_table_with_a_long_name_%03d", i) }
     db = SQLite3::Database.new(File.join(@dir, "app.db"))

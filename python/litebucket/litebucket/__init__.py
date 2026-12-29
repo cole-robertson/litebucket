@@ -1095,7 +1095,9 @@ class LocalBranchRepo:
         conflict_overrides: Mapping[str, str] | None = None,
         validate_sql: list[str] | tuple[str, ...] | None = None,
         dry_run: bool = False,
+        no_copy: bool = False,
     ) -> dict[str, Any]:
+        """``no_copy`` leaves out the copy of the whole database after the change. ``new_target_rev_id`` is ``None`` then."""
         payload: dict[str, Any] = {
             "op": "changeset_apply",
             "db_path": self.db_path,
@@ -1103,6 +1105,7 @@ class LocalBranchRepo:
             "granularity": granularity,
             "on_conflict": on_conflict,
             "dry_run": bool(dry_run),
+            "no_copy": bool(no_copy),
         }
         if conflict_overrides:
             payload["conflict_overrides"] = dict(conflict_overrides)

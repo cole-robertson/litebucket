@@ -337,8 +337,10 @@ fn cli_litestream_coexistence_sandbox_sql_and_compare_parity() {
         .as_str()
         .unwrap()
         .to_string();
-    let (ok, _, err) = run_cli(&["changeset", "apply", db_a_s, "--id", &cs_id, "--bound"]);
+    let (ok, applied, err) = run_cli(&["changeset", "apply", db_a_s, "--id", &cs_id, "--bound", "--no-copy"]);
     assert!(ok, "changeset apply failed: {err}");
+    let applied: Value = serde_json::from_str(&applied).unwrap();
+    assert_eq!((&applied["applied"], &applied["new_target_rev_id"]), (&Value::Bool(true), &Value::Null));
 
     let (ok_div, cmp_div_out, _) = run_cli(&["compare", db_a_s, db_b_s, "--rows"]);
     assert!(!ok_div, "compare MUST exit non-zero on diverged DBs");

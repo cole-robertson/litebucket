@@ -1602,6 +1602,7 @@ impl LocalBranchRepo {
             None,
             hooks,
             &|| check_same_branch(&self.open_catalog()?, branch_name, created_at_ms),
+            true,
         )
     }
 
@@ -1620,6 +1621,7 @@ impl LocalBranchRepo {
     ///   NEVER double-apply!
     /// - `check_source` runs once `source_snap_path` is open and nothing reads it by path any more,
     ///   before anything is planned or written. It fails if the file may not be what it was.
+    /// - `copy_after`: store the target as a revision once the merge is live.
     #[allow(clippy::too_many_arguments)]
     fn merge_from_snapshot_inner(
         &self,
@@ -1632,6 +1634,7 @@ impl LocalBranchRepo {
         exact_target_sha256: Option<&str>,
         hooks: &MergeBarrierHooks<'_>,
         check_source: &dyn Fn() -> Result<(), VfsError>,
+        copy_after: bool,
     ) -> Result<LocalMergeReport, VfsError> {
         let cat = self.open_catalog()?;
         let known: bool = cat.query_row(
@@ -1962,23 +1965,27 @@ impl LocalBranchRepo {
         restore_fk(&target_conn);
         drop(target_conn);
 
-        let new_rev = self.checkpoint(target_branch, Some(&format!("merge:{branch_label}"))).map_err(|e| live_but("the change", target_branch, "the copy of the database after it couldn't be stored", e))?;
-        if !names.is_empty()
-            && let Ok(c) = open_existing(&target_path)
-        {
-            for name in names {
-                let _ = c.execute(
-                    "UPDATE _litebucket_applied_changesets SET applied_rev_id = ?1 WHERE changeset_id = ?2",
-                    params![new_rev.rev_id, name],
-                );
+        let mut new_rev = None;
+        if copy_after {
+            let rev = self.checkpoint(target_branch, Some(&format!("merge:{branch_label}"))).map_err(|e| live_but("the change", target_branch, "the copy of the database after it couldn't be stored", e))?;
+            if !names.is_empty()
+                && let Ok(c) = open_existing(&target_path)
+            {
+                for name in names {
+                    let _ = c.execute(
+                        "UPDATE _litebucket_applied_changesets SET applied_rev_id = ?1 WHERE changeset_id = ?2",
+                        params![rev.rev_id, name],
+                    );
+                }
             }
+            new_rev = Some(rev.rev_id);
         }
         self.record_audit(
             "local",
             "merge",
             "merge",
             target_branch,
-            Some(&new_rev.rev_id),
+            new_rev.as_deref(),
             names.first().map(String::as_str),
             "allowed",
             Some(branch_label),
@@ -1990,7 +1997,7 @@ impl LocalBranchRepo {
             branch: branch_label.to_string(),
             target: target_branch.to_string(),
             base_rev_id: base_rev_id.to_string(),
-            new_target_rev_id: Some(new_rev.rev_id),
+            new_target_rev_id: new_rev,
             mode: "three_way".into(),
             applied: true,
             dry_run: false,
@@ -3106,6 +3113,12 @@ impl LocalBranchRepo {
         self.apply_changeset_with_hooks(changeset_id, opts, &MergeBarrierHooks::default())
     }
 
+    /// The same, but without storing the target as a revision afterwards. That copy takes most of the time and the space. Without it,
+    /// `new_target_rev_id` is `None`, and nobody can go back to the moment right after this change.
+    pub fn apply_changeset_without_copy(&self, changeset_id: &str, opts: &LogicalMergeOptions) -> Result<LocalMergeReport, VfsError> {
+        self.apply_changeset_inner(changeset_id, opts, &MergeBarrierHooks::default(), false)
+    }
+
     /// Apply a changeset directly using its own cryptographically bound [`ChangesetApprovalBinding`]
     /// (`policy`, `granularity`, `validator_sqls`, `conflict_overrides`, and `apply_mode`).
     pub fn apply_changeset_bound(
@@ -3113,8 +3126,13 @@ impl LocalBranchRepo {
         changeset_id: &str,
         dry_run: bool,
     ) -> Result<LocalMergeReport, VfsError> {
+        self.apply_changeset(changeset_id, &self.bound_options(changeset_id, dry_run)?)
+    }
+
+    /// The options that a changeset is bound to.
+    pub fn bound_options(&self, changeset_id: &str, dry_run: bool) -> Result<LogicalMergeOptions, VfsError> {
         let rec = self.stored_changeset(changeset_id)?;
-        let opts = match rec.changeset.binding {
+        Ok(match rec.changeset.binding {
             Some(ref b) => LogicalMergeOptions {
                 policy: b.policy,
                 granularity: b.granularity,
@@ -3128,8 +3146,7 @@ impl LocalBranchRepo {
                 dry_run,
                 ..Default::default()
             },
-        };
-        self.apply_changeset_with_hooks(changeset_id, &opts, &MergeBarrierHooks::default())
+        })
     }
 
     pub fn apply_changeset_with_hooks(
@@ -3137,6 +3154,16 @@ impl LocalBranchRepo {
         changeset_id: &str,
         opts: &LogicalMergeOptions,
         hooks: &MergeBarrierHooks<'_>,
+    ) -> Result<LocalMergeReport, VfsError> {
+        self.apply_changeset_inner(changeset_id, opts, hooks, true)
+    }
+
+    fn apply_changeset_inner(
+        &self,
+        changeset_id: &str,
+        opts: &LogicalMergeOptions,
+        hooks: &MergeBarrierHooks<'_>,
+        copy_after: bool,
     ) -> Result<LocalMergeReport, VfsError> {
         let rec = self.stored_changeset(changeset_id)?;
         if !rec.changeset.verify_digest()
@@ -3217,6 +3244,7 @@ impl LocalBranchRepo {
             exact_target_sha.as_deref(),
             hooks,
             &|| Ok(()),
+            copy_after,
         );
         if opts.dry_run { res } else { self.note_the_end(res, changeset_id, None, &rec.target_branch) }
     }
@@ -3503,6 +3531,7 @@ impl LocalBranchRepo {
             None,
             &MergeBarrierHooks::default(),
             &|| Ok(()),
+            true,
         );
         if opts.dry_run {
             return res;
