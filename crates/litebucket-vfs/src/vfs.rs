@@ -2114,6 +2114,7 @@ struct DbInner {
     /// Opened without the lease by a URI, or although the variable asks for it, and nothing written yet: see
     /// [`warn_if_others_use_the_lease`].
     look_for_lease: bool,
+    from_env: FromEnv,
     write_lease_ttl_ms: i64,
     node_id: String,
     lease_held_until: Option<Instant>,
@@ -4632,6 +4633,7 @@ impl DbInner {
 
             enqueue_global_compaction(CompactionJob {
                 s3,
+                rollup: self.from_env.rollup,
                 s3_bucket,
                 prefix_slash,
                 prefix,
@@ -4894,7 +4896,7 @@ impl DbInner {
             snap_txid.saturating_sub(self.retain_txids.max(1))
         };
 
-        let mut rollup_cfg = rollup_settings();
+        let mut rollup_cfg = self.from_env.rollup;
         rollup_cfg.skip_branch_pin_protection = self.mutant_hooks.disable_branch_pin_protection;
         let gc = gc_and_rollup_ltx_history_with_config(
             &self.s3,
@@ -5061,9 +5063,9 @@ fn say_that_it_is_the_key(s3: &dyn BlockingObjectStore, db: &str, why: KeyTroubl
 }
 
 /// Somebody writes without a key. If encryption was asked for, that isn't what they want, and nothing else says so. It goes on all the
-/// same: what starts today has to go on starting. An app can encrypt what is there, and a replicator needs a new name for that.
-pub(crate) fn say_that_it_is_in_clear_text(bucket: &str, db: &str, tenant: Option<&str>, envelope: bool, app: bool) {
-    let empty = std::env::var("LITEBUCKET_ENCRYPTION_KEY").is_ok_and(|key| key.trim().is_empty());
+/// same: what starts today has to go on starting. An app can encrypt what is there, and a replicator needs a new name for that. `empty`: see
+/// [`key_is_empty`].
+pub(crate) fn say_that_it_is_in_clear_text(bucket: &str, db: &str, tenant: Option<&str>, envelope: bool, empty: bool, app: bool) {
     let asked = match (tenant, envelope) {
         (Some(_), _) => "tenant_key_id is set, but LITEBUCKET_ENCRYPTION_KEY ",
         (None, true) => "LITEBUCKET_ENCRYPTION_ENVELOPE is set, but LITEBUCKET_ENCRYPTION_KEY ",
@@ -5303,6 +5305,26 @@ struct RollupConfig {
     skip_branch_pin_protection: bool,
     /// The new snapshot is another database. Nothing from before it may stay.
     another_database: bool,
+}
+
+/// What uploads and cleanups need of the environment. They run in threads of ours, so it's read when the app opens the database: if the app
+/// changes its environment while another thread reads it, `getenv` reads memory that is gone, and the process crashes.
+#[derive(Debug, Clone, Copy)]
+struct FromEnv {
+    rollup: RollupConfig,
+    key_is_empty: bool,
+}
+
+impl FromEnv {
+    fn read() -> Self {
+        commit_put_timeout(0); // this one is kept for the whole process
+        Self { rollup: rollup_settings(), key_is_empty: key_is_empty() }
+    }
+}
+
+/// Encryption was asked for, but the variable has no key in it.
+pub(crate) fn key_is_empty() -> bool {
+    std::env::var("LITEBUCKET_ENCRYPTION_KEY").is_ok_and(|key| key.trim().is_empty())
 }
 
 fn rollup_settings() -> RollupConfig {
@@ -6228,34 +6250,6 @@ fn collect_chunk_commit_keys_for_subset(
 ///
 /// `replaced`: the chunks of the manifest that the caller has just replaced with `manifest`, or `None` if it has
 /// not replaced one.
-#[allow(clippy::too_many_arguments)]
-fn gc_and_rollup_ltx_history(
-    s3: &Arc<dyn BlockingObjectStore>,
-    ltx_prefix: &str,
-    snapshots_prefix: &str,
-    manifest: &SnapshotManifest,
-    replaced: Option<&[SnapshotChunk]>,
-    cutoff: u64,
-    retain_duration_secs: u64,
-    encryption_key: Option<&EncryptionKey>,
-    fail_on_delete_err: bool,
-    skip_live_snap_protection: bool,
-) -> Result<GcRollupStats, VfsError> {
-    gc_and_rollup_ltx_history_with_config(
-        s3,
-        ltx_prefix,
-        snapshots_prefix,
-        manifest,
-        replaced,
-        cutoff,
-        retain_duration_secs,
-        encryption_key,
-        fail_on_delete_err,
-        skip_live_snap_protection,
-        rollup_settings(),
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn gc_and_rollup_ltx_history_with_config(
     s3: &Arc<dyn BlockingObjectStore>,
@@ -8081,6 +8075,7 @@ const MAX_CONCURRENT_PREFETCH_STREAMS: usize = 8;
 
 struct CompactionJob {
     s3: Arc<dyn BlockingObjectStore>,
+    rollup: RollupConfig,
     s3_bucket: String,
     prefix_slash: String,
     prefix: String,
@@ -8172,6 +8167,7 @@ fn ensure_global_compaction_workers_started() {
                             &job.prev_hot_ranges,
                             &job.prev_structural_pages,
                             &job.live_hot_pages,
+                            job.rollup,
                         );
                         if let Some(growing) = job.db_weak.upgrade().map(|db| Arc::clone(&db.lock().growing)) {
                             growing.lock().after(&job.prefix, &compaction);
@@ -8571,6 +8567,7 @@ fn compact_and_gc_detached(
     prev_hot_ranges: &[[u32; 2]],
     prev_structural_pages: &BTreeSet<u32>,
     live_hot_pages: &[u32],
+    rollup: RollupConfig,
 ) -> Result<CompactGcReport, VfsError> {
     let ours = Unpublished { s3: s3.as_ref(), keys: Mutex::default(), stay: std::cell::Cell::new(false) };
     let still_ours = || if given_up.load(Ordering::SeqCst) { Err(VfsError::Fenced) } else { Ok(()) };
@@ -8752,7 +8749,7 @@ fn compact_and_gc_detached(
     }
 
     still_ours()?;
-    let gc = gc_and_rollup_ltx_history(
+    let gc = gc_and_rollup_ltx_history_with_config(
         &s3,
         &format!("{prefix_slash}ltx/"),
         &format!("{prefix_slash}snapshots/"),
@@ -8763,6 +8760,7 @@ fn compact_and_gc_detached(
         encryption_key,
         false,
         false,
+        rollup,
     )?;
     let total_reduced = gc.deleted_ltx_files + gc.deleted_snapshot_files + gc.rolled_up_ltx_files;
     if total_reduced > 0
@@ -11849,8 +11847,9 @@ fn settle_first_key(inner: &Arc<Mutex<DbInner>>, used: Option<Option<WrappedDek>
         let g = inner.lock();
         if g.encryption_key.is_none() {
             let (bucket, db, tenant, envelope) = (g.s3_bucket.clone(), g.prefix.clone(), g.tenant_key_id.clone(), g.envelope_encryption);
+            let empty = g.from_env.key_is_empty;
             drop(g);
-            say_that_it_is_in_clear_text(&bucket, &db, tenant.as_deref(), envelope, true);
+            say_that_it_is_in_clear_text(&bucket, &db, tenant.as_deref(), envelope, empty, true);
         }
     }
     let (s3, prefix, mkey, seed) = {
@@ -15996,6 +15995,7 @@ impl DbInner {
             readers_drained: Arc::new(Condvar::new()),
             write_lease_enabled: opts.write_lease,
             look_for_lease: !opts.write_lease && lease_is_asked_for(),
+            from_env: FromEnv::read(),
             write_lease_ttl_ms: opts.write_lease_ttl_ms.max(1_000),
             node_id: format!("lv-{}", &uuid::Uuid::new_v4().to_string()[..12]),
             lease_held_until: None,
@@ -16947,6 +16947,7 @@ impl S3SqliteDb {
                     } else {
                         Vec::new()
                     },
+                    g.from_env.rollup,
                 ))
             }
         };
@@ -16969,6 +16970,7 @@ impl S3SqliteDb {
             prev_hot_ranges,
             prev_structural_pages,
             live_hot_pages,
+            rollup,
         )) = snap
         {
             compact_and_gc_detached(
@@ -16991,6 +16993,7 @@ impl S3SqliteDb {
                 &prev_hot_ranges,
                 &prev_structural_pages,
                 &live_hot_pages,
+                rollup,
             )
         } else {
             inner.lock().compact_and_gc()
@@ -19866,6 +19869,7 @@ fn open_dynamic_uri_state(
         readers_drained: Arc::new(Condvar::new()),
         write_lease_enabled,
         look_for_lease: !write_lease_enabled,
+        from_env: FromEnv::read(),
         write_lease_ttl_ms,
         node_id: format!("lv-{}", &uuid::Uuid::new_v4().to_string()[..12]),
         lease_held_until: None,
