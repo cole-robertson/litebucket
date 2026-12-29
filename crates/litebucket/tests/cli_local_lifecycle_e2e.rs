@@ -810,6 +810,66 @@ fn a_merge_across_a_migration_can_be_taken_back_as_it_says() {
     }
 }
 
+/// The copy after a change takes most of the time, and somebody may end the command while it's written. So stderr says before it that the change is live,
+/// and how to ask. Here the copy fails: a line that came after it would be missing.
+#[test]
+fn a_command_says_that_its_change_is_live_before_it_copies() {
+    for (way, copies) in [("apply", true), ("apply", false), ("pr merge", true), ("merge", true), ("revert", true)] {
+        let dir = std::env::temp_dir().join(format!("it's live {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.sqlite3");
+        Connection::open(&db).unwrap().execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, stock INTEGER); INSERT INTO items VALUES (1, 10);").unwrap();
+        let typed = |line: &str| {
+            let programs = std::path::Path::new(env!("CARGO_BIN_EXE_litebucket")).parent().unwrap();
+            let out = Command::new("sh").args(["-c", line]).current_dir("/").env_clear().env("PATH", format!("{}:/usr/bin:/bin", programs.display())).output().unwrap();
+            (out.status.success(), serde_json::from_slice::<Value>(&out.stdout).unwrap_or_default(), String::from_utf8(out.stderr).unwrap())
+        };
+        let done = |line: &str| {
+            let (ok, answer, said) = typed(line);
+            assert!(ok, "{way}: {line}: {said}");
+            (answer, said)
+        };
+        let quoted = litebucket_vfs::in_quotes(db.to_str().unwrap());
+        done(&format!("litebucket init {quoted}"));
+        let work = done(&format!("litebucket branch {quoted} --to work")).0["path"].as_str().unwrap().to_string();
+        Connection::open(work).unwrap().execute_batch("UPDATE items SET stock = 5").unwrap();
+        let pr = done(&format!("litebucket pr create {quoted} --from work --title 'less stock'")).0;
+        let id = pr["changeset_id"].as_str().unwrap();
+        let mut command = match way {
+            "apply" => format!("litebucket changeset apply {quoted} --id {id}"),
+            "pr merge" => format!("litebucket pr merge {quoted} --id {}", pr["id"].as_str().unwrap()),
+            _ => format!("litebucket merge {quoted} --from work"),
+        };
+        if way == "revert" {
+            let change = done(&format!("litebucket changeset inspect {quoted} --id {id}")).0;
+            let live = done(&command).1;
+            assert!(live.contains("It's live in 'main'"), "{live}");
+            command = format!("litebucket revert {quoted} --from-rev {} --to-rev {}", change["base_rev_id"].as_str().unwrap(), change["source_rev_id"].as_str().unwrap());
+        }
+        let counted = || {
+            let (plan, said) = done(&format!("{command} --dry-run"));
+            assert!(!said.contains("It's live in"), "{way}: {said}");
+            ["rows_inserted", "rows_updated", "rows_deleted"].map(|rows| plan[rows].as_u64().unwrap())
+        };
+        assert_eq!(counted(), [0, 1, 0], "{way}");
+
+        let full = "CREATE TRIGGER full BEFORE INSERT ON revisions BEGIN SELECT RAISE(ABORT, 'no room'); END";
+        Connection::open(dir.join(".litebucket/app.sqlite3/catalog.sqlite3")).unwrap().execute_batch(full).unwrap();
+        let (ok, _, said) = typed(&format!("{command}{}", if copies { "" } else { " --no-copy" }));
+        assert_eq!((ok, said.contains("no room")), (!copies, copies), "{way}: {said}");
+        let line = said.lines().find(|line| line.contains("It's live in 'main'")).unwrap_or_else(|| panic!("{way}: {said}"));
+        assert_eq!(line.contains("Only the copy of the database after it is still being written"), copies, "{way}: {line}");
+        let stock: i64 = Connection::open(&db).unwrap().query_row("SELECT stock FROM items", [], |r| r.get(0)).unwrap();
+        assert_eq!(stock, if way == "revert" { 10 } else { 5 }, "{way}");
+        match line.split_once("Ask at any time: ") {
+            Some((_, ask)) => assert_eq!(done(ask).0["status"], "applied", "{ask}"),
+            None => assert_eq!(counted(), [0, 0, 0], "{way}: {line}"),
+        }
+        assert_eq!(line.contains("Ask at any time: "), way == "apply" || way == "pr merge", "{line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// `restore` overwrites everything, and `recover --include-modified` what was edited since. Both say how many rows that are, and `restore` how to go back.
 #[test]
 fn restore_and_recover_say_what_they_overwrite() {

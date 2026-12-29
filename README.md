@@ -207,7 +207,9 @@ repo.merge_pr(pr["id"], granularity="column", validate_sql=["SELECT COUNT(*) FRO
 
 ### If `changeset apply` is stopped
 
-The change goes live near the beginning, in one transaction. After that, `apply` writes a copy of the database, and at 1 GB that takes most of its time. If it's killed there, or if the copy fails on a full disk, **the change is live although `apply` never said so.** Ask before you say "nothing was changed", discard it, or propose it again, because then it can be done twice:
+The change goes live near the beginning, in one transaction. After that, `apply` writes a copy of the database, and at 1 GB that takes most of its time. **As soon as stderr says `It's live`, it is, whatever comes after that:** also if `apply` is killed then, or if the copy fails on a full disk. `pr merge`, `merge` and `revert` print the same line. The packages for Ruby, Python and Node don't.
+
+Without that line, it isn't sure that nothing has happened: `apply` can be killed right before it. **So a program that ends one of these commands after a time limit has to ask,** once the command has ended, before it says "nothing was changed", discards the change, or proposes it again. Otherwise it can be done twice:
 
 ```bash
 litebucket changeset inspect ./app.sqlite3 --id cs-...
@@ -224,6 +226,8 @@ litebucket changeset inspect ./app.sqlite3 --id cs-...
 It waits up to 2 seconds for an answer. `changeset list` and `pr list` do the same, with exit code 0. With `--status`, they leave out what is `unknown` and name it on stderr. For a pull request, `merged` is what `applied` is here. In Ruby, Python and Node, `get_changeset` raises an error for `unknown`.
 
 **Don't run `apply` again just to find out.** If the change isn't live yet, that makes it live. If that's what you want, run the same `changeset apply` once more, or the same `pr merge`. Neither does a change twice, also if the other one has done it.
+
+**`merge` and `revert` have no id.** Run the same command with `--dry-run`: that writes nothing, and it counts 0 rows if the change is live. If its `mode` is `conflict`, look at the rows yourself.
 
 **If a change isn't meant to go live any more, close it.** Until then, its changeset keeps up to two full copies of the database:
 
@@ -249,6 +253,15 @@ Nobody can apply it after that, and a pull request for it is closed, too. `recla
 ```bash
 litebucket revert ./app.sqlite3 --from-rev <base_rev_id> --to-rev <source_rev_id>
 ```
+
+### Going back to a revision
+
+```bash
+litebucket log ./app.sqlite3
+litebucket restore ./app.sqlite3 --rev <rev_id>
+```
+
+`restore` replaces the whole database. Before that it makes a copy of it, so you can go back. **As soon as stderr says `Restored`, it's done, whatever happens after that.** The same line has the command for the state before. Then `restore` counts which rows it has overwritten, for 10 seconds at most, and prints its JSON. If a program of yours ends it in that time, it has still worked.
 
 ### Merging into a database with triggers
 
