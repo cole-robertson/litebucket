@@ -4608,6 +4608,7 @@ impl DbInner {
                 &db.structural_pages,
                 &live_hot,
                 CHUNKS_AT_ONCE,
+                &Mutex::default(),
             )
         };
         let mut built = build(self);
@@ -7444,6 +7445,39 @@ fn fetch_pages(
     Ok(all)
 }
 
+/// The chunks that a compaction has uploaded. Each has a name that nobody else knows before the manifest is sent. If that never happens, they are
+/// deleted at the end, or they would stay for as long as restore points do. Never look for them in the manifest instead: it can have chunks of
+/// somebody else that are in use.
+struct Unpublished<'a> {
+    s3: &'a dyn BlockingObjectStore,
+    keys: Mutex<Vec<String>>,
+    stay: std::cell::Cell<bool>,
+}
+
+impl Unpublished<'_> {
+    /// From the moment on when the manifest is sent, it can have arrived, whatever the answer is.
+    fn stay(&self) {
+        self.stay.set(true);
+    }
+
+    /// If the bucket gives no answer, asking it to delete something takes minutes, too.
+    fn unless_answered(&self, e: VfsError) -> VfsError {
+        if !matches!(e, VfsError::S3(S3Error::Status { .. })) {
+            self.stay();
+        }
+        e
+    }
+}
+
+impl Drop for Unpublished<'_> {
+    fn drop(&mut self) {
+        let keys = std::mem::take(&mut *self.keys.lock());
+        if !self.stay.get() && !keys.is_empty() {
+            let _ = self.s3.delete_objects(&keys);
+        }
+    }
+}
+
 /// How many changed chunks an app builds and uploads at once.
 const CHUNKS_AT_ONCE: usize = 4;
 
@@ -7470,6 +7504,7 @@ fn build_chunked_manifest_and_upload(
     prev_structural_pages: &BTreeSet<u32>,
     live_hot_pages: &[u32],
     chunks_at_once: usize,
+    uploaded: &Mutex<Vec<String>>,
 ) -> Result<(SnapshotManifest, BTreeSet<u32>), VfsError> {
     let chunk_pages = chunk_pages.max(1);
     let now_ms = Utc::now().timestamp_millis();
@@ -7641,6 +7676,7 @@ fn build_chunked_manifest_and_upload(
             None
         };
         let _ = s3.put_if_none_match(&snap_key, snap_bytes)?;
+        uploaded.lock().push(snap_key.clone());
         // Keep L2 SSD cache 100% WARM under the newly uploaded immutable chunk key so subsequent
         // bulk transactions or post-compaction queries never suffer a cold-cache cliff!
         if let Some(l2) = disk_cache {
@@ -8430,6 +8466,7 @@ fn compact_and_gc_detached(
     prev_structural_pages: &BTreeSet<u32>,
     live_hot_pages: &[u32],
 ) -> Result<CompactGcReport, VfsError> {
+    let ours = Unpublished { s3: s3.as_ref(), keys: Mutex::default(), stay: std::cell::Cell::new(false) };
     let build = |index: &PageIndex, object_tags: &HashMap<Arc<str>, u64>| {
         build_chunked_manifest_and_upload(
             s3.as_ref(),
@@ -8449,6 +8486,7 @@ fn compact_and_gc_detached(
             prev_structural_pages,
             live_hot_pages,
             CHUNKS_AT_ONCE,
+            &ours.keys,
         )
     };
     let mut built = build(index, object_tags);
@@ -8463,7 +8501,7 @@ fn compact_and_gc_detached(
             built = build(&index, &object_tags);
         }
     }
-    let (mut manifest, discovered_structural) = built?;
+    let (mut manifest, discovered_structural) = built.map_err(|e| ours.unless_answered(e))?;
     if let Some(weak) = db_weak
         && let Some(arc) = weak.upgrade()
     {
@@ -8480,11 +8518,14 @@ fn compact_and_gc_detached(
         let there = s3.get_object(&mkey);
         still_ours()?;
         match there {
-            Err(S3Error::NotFound(_)) => match s3.put_if_none_match(&mkey, manifest_bytes.clone()) {
-                Ok(_) => Ok(Some((manifest.clone(), Some(Vec::new())))),
-                Err(S3Error::PreconditionFailed(_)) => Ok(None),
-                Err(e) => Err(VfsError::S3(e)),
-            },
+            Err(S3Error::NotFound(_)) => {
+                ours.stay();
+                match s3.put_if_none_match(&mkey, manifest_bytes.clone()) {
+                    Ok(_) => Ok(Some((manifest.clone(), Some(Vec::new())))),
+                    Err(S3Error::PreconditionFailed(_)) => Ok(None),
+                    Err(e) => Err(VfsError::S3(e)),
+                }
+            }
             Ok(existing) => {
                 if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
                     && cur.snapshot_txid >= txid {
@@ -8502,6 +8543,7 @@ fn compact_and_gc_detached(
                 cas_manifest.keep_from(&prev);
                 let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
                 restore_base::keep(s3.as_ref(), &mkey, &existing)?;
+                ours.stay();
                 match s3.put_if_match(&mkey, cas_bytes, &existing.etag) {
                     Ok(_) => {
                         release_retired_branch_pins(
@@ -8556,7 +8598,7 @@ fn compact_and_gc_detached(
                 Some(pause) if began.elapsed() < Duration::from_secs(10) && matches!(&e, VfsError::S3(e) if e.is_retryable()) => {
                     std::thread::sleep(pause);
                 }
-                _ => return Err(e),
+                _ => return Err(ours.unless_answered(e)),
             },
         }
     };
@@ -11036,6 +11078,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
                 &prev_structural,
                 &live_hot,
                 CHUNKS_AT_ONCE,
+                &Mutex::default(),
             )
         };
         let mut built = build(&index_snap, &object_tags_snap, &mut dirty_buf);
@@ -16091,6 +16134,7 @@ impl S3SqliteDb {
             &g.structural_pages,
             &live_hot,
             2, // four need 800 MB with pages of 16 KB
+            &Mutex::default(),
         )?;
         Ok(manifest)
     }
