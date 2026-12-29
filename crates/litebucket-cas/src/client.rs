@@ -10,6 +10,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::answer;
+use crate::clients::{Uploader, new_blocking_http_client};
 use crate::credentials::{
     AwsCredentials, CredentialProvider, DYNAMIC_IAM_ACCESS_KEY_SENTINEL, DynamicCredentialSource,
     detect_dynamic_source_from_lookup, is_expired_token_error,
@@ -2217,76 +2218,8 @@ fn shared_blocking_http_client(
     Ok(client)
 }
 
-fn new_blocking_http_client(connect_timeout_ms: u64, request_timeout_ms: u64) -> Result<reqwest::blocking::Client, S3Error> {
-    // Note: `reqwest 0.12`'s `blocking::ClientBuilder` does not expose `http2_keep_alive_*`
-    // (added in `reqwest 0.13`), so we configure aggressive TCP keepalive probes alongside
-    // `pool_idle_timeout` to detect dead NAT/CDN connections quickly.
-    let build = move || {
-        reqwest::blocking::Client::builder()
-            .dns_resolver(Arc::new(Names))
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(64)
-            .pool_idle_timeout(Duration::from_secs(20))
-            .tcp_nodelay(true)
-            .tcp_keepalive(Some(Duration::from_secs(15)))
-            .tcp_keepalive_interval(Some(Duration::from_secs(5)))
-            .tcp_keepalive_retries(3)
-            .http2_adaptive_window(true)
-            .connect_timeout(Duration::from_millis(connect_timeout_ms))
-            .timeout(Duration::from_millis(request_timeout_ms))
-            .build()
-    };
-    Ok(if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::Builder::new()
-            .spawn(build)
-            .map_err(|e| S3Error::Config(format!("the system gives no thread for the HTTP client: {e}")))?
-            .join()
-            .map_err(|_| S3Error::Config("blocking HTTP client builder thread panicked".into()))??
-    } else {
-        build()?
-    })
-}
-
 /// What is larger gets an [`Uploader`]. The system takes in a smaller one at once.
 const SMALL_UPLOAD_BYTES: usize = 64 * 1024;
-/// So many wait for the next upload, each with a thread and maybe a connection.
-const IDLE_UPLOADERS: usize = 4;
-
-/// An HTTP client for one upload at a time. When the time of a request is over, the client only stops waiting, and goes on sending the rest of the
-/// file. It stops sending only if the client itself goes. So one whose upload got no good answer is thrown away, or kept for a while in a
-/// [`StillOnTheWay`].
-///
-/// That's no promise that the upload won't arrive: what is on its way already can't be called back, and that can be the rest of it.
-struct Uploader {
-    timeouts: (u64, u64),
-    client: reqwest::blocking::Client,
-}
-
-impl Uploader {
-    fn idle() -> &'static std::sync::Mutex<Vec<Self>> {
-        static IDLE: PerProcess<std::sync::Mutex<Vec<Uploader>>> = PerProcess::new();
-        IDLE.get_or_init(Default::default)
-    }
-
-    fn get(config: &S3Config) -> Result<Self, S3Error> {
-        let timeouts = (config.connect_timeout_ms, config.request_timeout_ms);
-        let mut idle = Self::idle().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = idle.iter().position(|uploader| uploader.timeouts == timeouts) {
-            return Ok(idle.remove(at));
-        }
-        drop(idle);
-        Ok(Self { timeouts, client: new_blocking_http_client(timeouts.0, timeouts.1)? })
-    }
-
-    fn waits_for_the_next(self) {
-        let mut idle = Self::idle().lock().unwrap_or_else(|e| e.into_inner());
-        idle.push(self);
-        // The one that has waited longest goes: its time limits may not be needed any more.
-        let goes = (idle.len() > IDLE_UPLOADERS).then(|| idle.remove(0));
-        drop(idle);
-        drop(goes);
-    }
-}
 
 /// Blocking S3/R2 client for synchronous SQLite VFS callbacks (no Tokio nesting hazard).
 #[derive(Clone)]
@@ -2788,62 +2721,56 @@ impl BlockingS3Client {
         let url = self.config.full_url(&path, &[])?;
         let body_len = body.len() as u64;
         self.metrics.put_requests.fetch_add(1, Ordering::Relaxed);
-        // Without a thread for one of its own, it goes the way of all others, and goes on in the background.
-        let uploader = if body.len() > SMALL_UPLOAD_BYTES { Uploader::get(&self.config).ok() } else { None };
-        let mut req = uploader
-            .as_ref()
-            .map_or(&self.http, |uploader| &uploader.client)
-            .put(url)
-            .header("x-amz-date", signed.amz_date)
-            .header("x-amz-content-sha256", signed.content_sha256)
-            .header(AUTHORIZATION, signed.authorization)
-            .body(body.to_vec());
-        if let Some(ref tok) = creds.session_token {
-            req = req.header("x-amz-security-token", tok);
-        }
-        if let Some(v) = if_none_match {
-            req = req.header(IF_NONE_MATCH, v);
-        }
-        if let Some(v) = if_match {
-            req = req.header(IF_MATCH, v);
-        }
+        let mut headers = vec![
+            ("x-amz-date", signed.amz_date),
+            ("x-amz-content-sha256", signed.content_sha256),
+            ("authorization", signed.authorization),
+        ];
+        headers.extend(creds.session_token.clone().map(|token| ("x-amz-security-token", token)));
+        headers.extend(if_none_match.map(|etag| ("if-none-match", etag.to_string())));
+        headers.extend(if_match.map(|etag| ("if-match", etag.to_string())));
         let timeout = timeout.unwrap_or_else(|| {
             Duration::from_millis(self.config.request_timeout_ms)
                 + Duration::from_secs(body_len / SLOWEST_UPLOAD_BYTES_PER_SEC)
         });
-        let resp = match req.timeout(timeout).send() {
-            Ok(resp) => resp,
-            Err(e) => {
-                if let (true, Some(uploader), Some(on_the_way)) = (e.is_timeout() && !e.is_connect(), uploader, on_the_way) {
-                    on_the_way.keep(uploader, timeout);
-                }
-                return Err(e.into());
+        // Without a thread for one of its own, it goes the way of all others, and goes on in the background.
+        let uploader = if body.len() > SMALL_UPLOAD_BYTES { Uploader::get(&self.config).ok() } else { None };
+        let answer = match &uploader {
+            Some(uploader) => uploader.put(url, &headers, body.to_vec(), timeout),
+            None => {
+                let request = headers.iter().fold(self.http.put(url), |request, (name, value)| request.header(*name, value));
+                let answer = request.body(body.to_vec()).timeout(timeout).send();
+                answer.map(|answer| (answer.status().as_u16(), answer.headers().clone(), answer.bytes().unwrap_or_default())).map_err(S3Error::from)
             }
         };
-        let status = resp.status().as_u16();
+        let (status, headers, answer) = match answer {
+            Ok(answer) => answer,
+            Err(e) => {
+                let gave_up = matches!(&e, S3Error::Http(e) if e.is_timeout() && !e.is_connect());
+                if let (true, Some(uploader), Some(on_the_way)) = (gave_up, uploader, on_the_way) {
+                    on_the_way.keep(uploader, timeout);
+                }
+                return Err(e);
+            }
+        };
         // Not a 409, see `is_retryable`.
         if status == 412 {
-            let _ = resp.bytes();
             self.metrics
                 .precondition_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err(S3Error::PreconditionFailed(key.to_string()));
         }
         if status != 200 && status != 201 {
-            let headers = resp.headers().clone();
-            let err_body = resp.text().unwrap_or_default();
-            return Err(self.config.status_error(&creds, status, key, &headers, &err_body));
+            return Err(self.config.status_error(&creds, status, key, &headers, &String::from_utf8_lossy(&answer)));
         }
         self.metrics
             .bytes_uploaded
             .fetch_add(body_len, Ordering::Relaxed);
-        let etag = resp
-            .headers()
+        let etag = headers
             .get(ETAG)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let _ = resp.bytes();
         if let Some(uploader) = uploader {
             uploader.waits_for_the_next();
         }

@@ -337,6 +337,7 @@ fn shared_imds_blocking_client() -> Result<&'static reqwest::blocking::Client, S
     }
     let build = || {
         reqwest::blocking::Client::builder()
+            .proxy(crate::clients::proxy())
             .dns_resolver(Arc::new(crate::threads::Names))
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(2))
