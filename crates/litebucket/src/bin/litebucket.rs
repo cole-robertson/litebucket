@@ -1678,9 +1678,7 @@ async fn end_all_of_it(app: &mut Child, group: Option<u32>, others: &BTreeSet<i3
         if tokio::time::timeout(grace, all).await.is_ok() {
             return;
         }
-        for pid in our_children().difference(others).chain([&-group]) {
-            unsafe { libc::kill(*pid, libc::SIGKILL) };
-        }
+        kill_all_of_it(group, others);
     }
     let _ = app.kill().await;
 }
@@ -1704,6 +1702,63 @@ fn our_children() -> BTreeSet<i32> {
     let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten();
     let lists = threads.filter_map(|thread| std::fs::read_to_string(thread.path().join("children")).ok());
     lists.flat_map(|pids| pids.split_whitespace().filter_map(|pid| pid.parse().ok()).collect::<Vec<_>>()).collect()
+}
+
+#[cfg(unix)]
+fn kill_all_of_it(group: i32, others: &BTreeSet<i32>) {
+    for pid in our_children().difference(others).chain([&-group]) {
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+}
+
+fn app_runs(group: Option<u32>, others: &BTreeSet<i32>) -> bool {
+    #[cfg(unix)]
+    return group.is_some_and(|group| unsafe { libc::kill(-(group as i32), 0) } == 0 || !our_children().is_subset(others));
+    #[cfg(not(unix))]
+    return group.is_some();
+}
+
+/// A container is killed after 10 s, but whoever sits at a terminal would have to wait until everything is uploaded. So a second Ctrl-C ends it at once, and before it can, stderr
+/// has said what that means.
+///
+/// Whoever has started us may pass a Ctrl-C on that we've heard from the terminal ourselves. So whatever comes within a second is still the first one.
+async fn the_second_ctrl_c(group: Option<u32>, others: &BTreeSet<i32>) {
+    let ctrl_c = || async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending().await
+        }
+    };
+    ctrl_c().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (does, app) = if app_runs(group, others) {
+        ("it waits for the app to end, and uploads what is missing in the bucket", "the app is killed, and ")
+    } else {
+        ("it uploads what is missing in the bucket", "")
+    };
+    let line = format!("Ctrl-C: {does}. Press Ctrl-C again to end it now. Then {app}what is missing in the bucket is only on this disk until the next start uploads it");
+    // Not awaited: nobody may read stderr.
+    tokio::task::spawn_blocking(move || litebucket_vfs::vfs::say_on_stderr(&line, Instant::now() + Duration::from_secs(1)));
+    ctrl_c().await;
+}
+
+/// The app with all that it has started, as far as that goes within a second.
+async fn kill_everything(group: Option<u32>, others: &BTreeSet<i32>) {
+    #[cfg(unix)]
+    if let Some(pid) = group {
+        // Whoever has made a session of its own only becomes our child once its parent has ended.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
+        }
+        for _ in 0..100 {
+            kill_all_of_it(pid as i32, others);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+            if !app_runs(group, others) {
+                break;
+            }
+        }
+    }
 }
 
 async fn cmd_forward(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
@@ -3968,7 +4023,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         }
     });
     let with_backup = || pool.lock().unwrap_or_else(|e| e.into_inner()).snapshot().active_databases;
-    let exit_code: u8 = loop {
+    let runs = async { Ok::<u8, Box<dyn std::error::Error + Send + Sync>>(loop {
         tokio::select! {
             // After a slow upload, the next one is due as well. The stop comes first.
             biased;
@@ -4055,6 +4110,14 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                     }
                 }
             }
+        }
+    }) };
+    let exit_code = tokio::select! {
+        code = runs => code?,
+        // Nothing is uploaded any more then, and nobody says that everything is fine.
+        () = the_second_ctrl_c(group, &others) => {
+            kill_everything(group, &others).await;
+            std::process::exit(130);
         }
     };
     if let Some(task) = metrics_task {
