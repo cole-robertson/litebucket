@@ -313,6 +313,8 @@ fn child() {
         "loses what it has warned about" => loses_what_it_has_warned_about(&bucket),
         "beside a refused one" => beside_a_refused_one(false),
         "beside a silent one" => beside_a_refused_one(true),
+        "closes many in a silence" => closes_many_in_a_silence(),
+        "ends in a silence" => ends_in_a_silence(),
         _ => ends_with_commits_that_wait(&bucket, &what),
     }
 }
@@ -369,6 +371,71 @@ fn beside_a_refused_one(silent: bool) {
     server.fails.store(0, SeqCst);
     std::thread::sleep(Duration::from_secs(1));
     drop((hot, fine));
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// The bucket has been silent for a while, and the process knows it, so nobody waits any more. Then the process ends. From now on, what isn't saved
+/// is lost, so no upload and no close gives up. The drain gives the lease back, and an open transaction has to ask for it again: that waits for as
+/// long as its `busy_timeout` says.
+fn ends_in_a_silence() {
+    let server = silent_server::Server::start();
+    let open = |name| {
+        let db = server.open_ttl(name, 60_000);
+        let c = db.open_pooled_conn().unwrap();
+        c.execute_batch("PRAGMA busy_timeout = 0").unwrap();
+        (db, c)
+    };
+    let [asks, waits, closes, commits] = ["asks/db", "waits/db", "closes/db", "commits/db"].map(open);
+    commits.1.execute_batch("PRAGMA busy_timeout = 20000; BEGIN IMMEDIATE; INSERT INTO t VALUES (2)").unwrap();
+    server.holds.store(true, SeqCst);
+    [&waits, &closes].iter().for_each(|(_, c)| c.execute_batch("INSERT INTO t VALUES (2)").unwrap());
+    let first = Instant::now();
+    for id in 2.. {
+        let began = Instant::now();
+        let said = asks.1.execute_batch(&format!("INSERT INTO t VALUES ({id})"));
+        if said.is_err_and(|no| no.to_string() == "disk I/O error") && began.elapsed() < Duration::from_secs(1) {
+            break;
+        }
+        assert!(first.elapsed() < Duration::from_secs(40), "nobody gives up while the process runs");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let drain = std::thread::spawn(begin_shutdown_drain);
+    while !litebucket_vfs::is_draining() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let commits = std::thread::spawn(move || (commits.1.execute_batch("COMMIT"), commits));
+    let (_closes, connection) = closes;
+    let closes = std::thread::spawn(move || drop(connection));
+    std::thread::sleep(Duration::from_secs(4));
+    let gave_up = [("drain", drain.is_finished()), ("COMMIT", commits.is_finished()), ("close", closes.is_finished())];
+    tell(&format!("gave up: {:?}", gave_up.iter().filter(|(_, is)| *is).map(|(who, _)| who).collect::<Vec<_>>()));
+    server.holds.store(false, SeqCst);
+    let (said, _commits) = commits.join().unwrap();
+    tell(&format!("COMMIT: {said:?}"));
+    closes.join().unwrap();
+    drain.join().unwrap();
+    let rows = ["waits/db", "closes/db", "commits/db"].map(|name| {
+        let db = server.beside().open_strict(name, false);
+        db.conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap()
+    });
+    tell(&format!("rows {rows:?}"));
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// Each of them has a commit that said OK and waits: no more than there are threads that upload. The bucket is silent for a while, and the end is in good order.
+fn closes_many_in_a_silence() {
+    let (server, dbs) = silent_server::uploads_in_a_silence(&["a/db", "b/db", "c/db"], silent_server::TTL);
+    let (dbs, connections): (Vec<_>, Vec<_>) = dbs.into_iter().unzip();
+    let began = Instant::now();
+    drop(connections);
+    tell(&format!("closed in {} s", began.elapsed().as_secs()));
+    std::thread::sleep(Duration::from_secs(10));
+    server.silent.store(false, SeqCst);
+    for db in &dbs {
+        db.flush().unwrap();
+    }
     tell("ends");
     std::process::exit(ITS_OWN_CODE);
 }
@@ -936,6 +1003,21 @@ fn commits_that_were_lost_after_a_warning_are_not_called_saved() {
     assert!(!said.contains("are saved now"), "{said}");
 }
 
+/// Whoever closes a database hears nothing from SQLite. So stderr says what becomes of its commits, once for all of them, and then how many of
+/// each database wait.
+#[test]
+fn a_silence_says_once_what_closed_databases_leave_behind() {
+    let mut process = Process::start("closes many in a silence", Pipe::IsRead);
+    let stdout = process.is_about_to_end();
+    let said = process.said();
+    process.ends();
+    let seconds: u64 = stdout.iter().find_map(|line| line.strip_prefix("closed in ")?.strip_suffix(" s")?.parse().ok()).unwrap();
+    assert!(seconds < 9, "all of them together took {seconds} s");
+    let lines = |what: &str| said.lines().filter(|line| line.contains(what)).count();
+    assert_eq!(lines(": closed while commits that said OK could not be uploaded. This process keeps them and goes on trying. The same goes for"), 1, "{said}");
+    assert_eq!((lines("closed while"), lines("1 commit that said OK isn't saved yet"), lines("its commits are saved now")), (1, 3, 3), "{said}");
+}
+
 /// Not a word about `fine`, and none of its writes fails: the child would end with another code.
 #[test]
 fn a_refused_database_is_no_trouble_for_a_busy_one() {
@@ -946,9 +1028,7 @@ fn a_refused_database_is_no_trouble_for_a_busy_one() {
                 let said = process.said();
                 process.ends();
                 let of = |start: &str| said.lines().filter(|line| line.starts_with(&format!("[litebucket] {start}"))).count();
-                // In a silence, its `COMMIT` waits for the upload before it, so nobody asks for the lease.
-                let says_so = usize::from(what == "beside a refused one");
-                assert!(of("fine") == 0 && of("the bucket") == 0 && of("hot: the bucket hasn't answered for 1") >= says_so, "{what}: {said}");
+                assert!(of("fine") == 0 && of("the bucket") == 0 && of("hot: the bucket hasn't answered for 1") == 1, "{what}: {said}");
             });
         }
     });
@@ -1185,6 +1265,15 @@ fn a_shutdown_does_not_go_on_for_a_refused_commit() {
     assert_eq!(process.rows("app"), [1], "{said}");
     let lines: Vec<_> = said.lines().collect();
     assert!(matches!(lines[..], [no, saved] if no.contains("and 1 commit that said OK isn't saved yet") && saved == "[litebucket] app: its commits are saved now"), "{said}");
+}
+
+#[test]
+fn no_upload_gives_up_while_the_process_ends() {
+    let mut process = Process::start("ends in a silence", Pipe::IsRead);
+    let stdout = process.is_about_to_end();
+    process.ends();
+    let said = |line: &str| stdout.iter().any(|is| is == line);
+    assert!(said("gave up: []") && said("COMMIT: Ok(())") && said("rows [2, 2, 2]"), "{stdout:?}, {}", process.said());
 }
 
 /// It only failed for the app: the upload can still arrive. So the line says so, once, also while nobody reads stderr.

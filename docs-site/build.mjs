@@ -477,7 +477,7 @@ ${h3('writes', 'Writes: Batched or Strict')}
   <div>
     <h4><code>SyncMode::Batched</code> <span class="tag">default</span></h4>
     <div class="big">~50–200<small> µs per commit</small></div>
-    <p><code>COMMIT</code> lands in an in-memory staging buffer and wakes the background flusher immediately via a <code>Condvar</code>. Staged pages ship as one LTX frame. Flushes also happen at 64 staged pages, on <code>flush_db()</code>, on connection close, and when the process ends normally.</p>
+    <p><code>COMMIT</code> lands in an in-memory staging buffer and wakes the background flusher immediately via a <code>Condvar</code>. Staged pages ship as one LTX frame. Flushes also happen at 64 staged pages, on <code>flush_db()</code>, on connection close, and when the process ends normally. Closing can't report an error: if the bucket doesn't answer, the process keeps the commits and tries again.</p>
   </div>
   <div>
     <h4><code>SyncMode::Strict</code></h4>

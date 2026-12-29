@@ -10,6 +10,9 @@
 //! (see [`Heard`]). S3 can also slow down the requests for one database and serve all others. So the first question is for a file that belongs to
 //! none. If that one gets its answer, only the one database stays in the list. A key that may not see it gets a "no", and that decides nothing: then
 //! it's the answers to the databases themselves.
+//!
+//! Too slow for the lease isn't silent yet. Before it has sent anything, a `COMMIT` only gives up if nothing at all comes back. And only if its own
+//! database got no answer: what another one hears, or doesn't, says nothing about it.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::channel;
@@ -18,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use litebucket_cas::fork::PerProcess;
-use litebucket_cas::{BlockingObjectStore, Heard, S3Error, heard};
+use litebucket_cas::{BlockingObjectStore, Heard, ObjectData, S3Error, heard, with_patience};
 
 use crate::sync::Mutex;
 use crate::vfs::{DbInner, say_on_stderr, say_what_waits};
@@ -43,8 +46,8 @@ const LONGEST: Duration = Duration::from_secs(10);
 /// Then stderr says which commits aren't saved yet. Before anybody loses patience: Docker kills after 10 s.
 pub(crate) const SAYS_SO_AFTER: Duration = Duration::from_secs(5);
 
-/// So long an answer can take from a bucket that is only slow.
-const SLOW: Duration = Duration::from_secs(5);
+/// So long an answer can take from a bucket that is only slow. One that says nothing for longer gets one more question, the smallest there is.
+pub(crate) const SLOW: Duration = Duration::from_secs(5);
 
 /// After that, a write fails at once instead of waiting for its `timeout`. By then, batched commits don't say OK from memory any more, either.
 const NOBODY_WAITS_AFTER: Duration = Duration::from_secs(10);
@@ -64,6 +67,9 @@ pub(crate) struct Asker {
 struct Away {
     /// As far as we know, nobody gets a good answer.
     nobody: Option<Nobody>,
+    /// When the smallest question got no answer at all, not even an error, and nobody else had heard anything lately. That's a guess from one
+    /// database, so it's only good enough for a close: that one loses nothing by giving up.
+    seems_silent: Option<Instant>,
     /// These want something. The first one is asked for next. Never empty for long: without anybody, the thread ends.
     waiting: VecDeque<Waits>,
     is_asked_for: bool,
@@ -77,6 +83,8 @@ struct Nobody {
     sure: bool,
     /// Stderr has said that nobody waits any more.
     said: bool,
+    /// Stderr has said what becomes of the commits that a closed database leaves behind.
+    said_what_stays: bool,
 }
 
 struct Waits {
@@ -86,6 +94,8 @@ struct Waits {
     alone: bool,
     /// Somebody has asked for this one, and got no good answer.
     asked: bool,
+    /// Nor any other, not even an error.
+    silent: bool,
     /// Before that, an answer to our own question doesn't free it.
     until: Instant,
     said: bool,
@@ -118,6 +128,7 @@ impl Away {
                 say(format!("the bucket \"{}\" answers again", name(bucket)));
             }
         }
+        self.seems_silent.take_if(|at| heard.any().is_some_and(|any| any > *at));
     }
 
     fn of(&mut self, key: &str) -> Option<&mut Waits> {
@@ -132,16 +143,17 @@ impl Away {
     /// It's the next one to be asked for, unless it waits already.
     fn waits(&mut self, who: &Asker, since: Instant) {
         if self.of(&who.key).is_none() {
-            self.waiting.push_front(Waits { who: who.clone(), since, alone: false, asked: false, until: since, said: false });
+            self.waiting.push_front(Waits { who: who.clone(), since, alone: false, asked: false, silent: false, until: since, said: false });
         }
     }
 
-    /// The answer to our own question for `key`. Whether it was of any use.
-    fn answers(&mut self, bucket: &str, heard: &Heard, key: &str, answer: Answer) -> bool {
+    /// The answer to our own question for `key`. `any`: something came back, even if it was an error, or late. Whether it was of any use.
+    fn answers(&mut self, bucket: &str, heard: &Heard, key: &str, answer: Answer, any: bool) -> bool {
         if answer == Answer::Good {
             heard.good_now();
         }
         self.hears(bucket, heard);
+        self.of(key).into_iter().for_each(|w| w.silent &= !any);
         if answer == Answer::Bad {
             self.of(key).into_iter().for_each(|w| w.asked = true);
             self.nobody.iter_mut().for_each(|nobody| nobody.sure |= key.starts_with(NOBODYS));
@@ -219,6 +231,49 @@ pub(crate) fn nobody_waits(who: &Asker, timeout: Duration) -> Option<Duration> {
     })
 }
 
+/// Whether stderr should say that a closed database has left commits behind. In an outage only once (`Some(true)`, and then `None`): an app can close
+/// hundreds of them, and [`say_what_waits`] names each one with its number of commits.
+pub(crate) fn says_what_stays(s3: &dyn BlockingObjectStore) -> Option<bool> {
+    let said = known(s3, |away| away.nobody.as_mut().map(|nobody| std::mem::replace(&mut nobody.said_what_stays, true)));
+    (said != Some(true)).then(|| said.is_some())
+}
+
+/// Whether this database needs to ask nobody, because its last question got no answer at all. The thread that asks on finds out when that's over.
+pub(crate) fn is_silent(who: &Asker) -> bool {
+    known(who.s3.as_ref(), |away| away.of(&who.key).filter(|w| w.silent).map(|_| ())).is_some()
+}
+
+/// The same for a close, also if only another database has asked. An app can close hundreds of them.
+pub(crate) fn seems_silent(who: &Asker) -> bool {
+    is_silent(who) || known(who.s3.as_ref(), |away| away.seems_silent.map(|at| away.waits(who, at))).is_some()
+}
+
+/// Somebody has waited in vain, `since` then. Is the bucket silent, or only slow? One small question decides.
+pub(crate) fn falls_silent(who: &Asker, since: Instant) -> bool {
+    asks_a_silent_one(who, since).is_err_and(|e| took_too_long(&e))
+}
+
+/// The smallest question there is. If nothing comes back for [`SLOW`], the bucket is silent for this database, `since` then.
+pub(crate) fn asks_a_silent_one(who: &Asker, since: Instant) -> Result<ObjectData, S3Error> {
+    let answer = with_patience(SLOW, || who.s3.get_object(&who.key));
+    if answer.as_ref().is_err_and(took_too_long) {
+        begins(who, since, since, 0);
+        falls_silent_now(who);
+    }
+    answer
+}
+
+fn falls_silent_now(who: &Asker) {
+    let bucket = who.s3.bucket_scope().unwrap_or_default();
+    let others_hear = heard(&bucket).any().is_some_and(|any| any.elapsed() < LATELY);
+    if let Some(away) = buckets().lock().get_mut(&bucket) {
+        away.of(&who.key).into_iter().for_each(|w| w.silent = true);
+        if !others_hear {
+            away.seems_silent = Some(Instant::now());
+        }
+    }
+}
+
 /// For whoever doesn't even ask.
 pub(crate) fn silence() -> S3Error {
     S3Error::TooSlow("the bucket hasn't answered at all for a while".into())
@@ -242,7 +297,7 @@ pub(crate) fn begins(who: &Asker, began: Instant, since: Instant, times: u32) ->
         let away = buckets.entry(bucket.clone()).or_default();
         away.hears(&bucket, &heard);
         if !alone && away.nobody.is_none() {
-            away.nobody = Some(Nobody { since, at: now, sure: false, said: false });
+            away.nobody = Some(Nobody { since, at: now, sure: false, said: false, said_what_stays: false });
             // One that began just before the outage has seen the last good answers of the others. It must not wait for its own turn after it.
             away.waiting.iter_mut().for_each(|w| w.alone = false);
         }
@@ -260,7 +315,7 @@ pub(crate) fn begins(who: &Asker, began: Instant, since: Instant, times: u32) ->
 /// Asks for one database after the other, and as long as nobody seems to get an answer, for nobody's file in between. An error comes back soon,
 /// and then it's the turn of the next one.
 fn asks_on(bucket: &str) {
-    let ((tell, hears), heard) = (channel::<(String, Answer)>(), heard(bucket));
+    let ((tell, hears), heard) = (channel::<(String, Answer, bool)>(), heard(bucket));
     let (mut in_vain, mut in_between) = (0, false);
     loop {
         in_between = !in_between;
@@ -295,7 +350,7 @@ fn asks_on(bucket: &str) {
                     Ok(_) | Err(S3Error::NotFound(_)) => Answer::Good,
                     Err(_) => Answer::No,
                 };
-                let _ = tell.send((who.key, answer));
+                let _ = tell.send((who.key, answer, asked.elapsed() < SLOW));
             }
         };
         if std::thread::Builder::new().name("litebucket-asks".into()).spawn(ask).is_err() {
@@ -303,8 +358,8 @@ fn asks_on(bucket: &str) {
         }
         let first = hears.recv_timeout(ASKS_EVERY);
         let is_silent = first.is_err();
-        for (key, answer) in first.into_iter().chain(hears.try_iter()) {
-            let helps = buckets().lock().get_mut(bucket).is_some_and(|away| away.answers(bucket, &heard, &key, answer));
+        for (key, answer, any) in first.into_iter().chain(hears.try_iter()) {
+            let helps = buckets().lock().get_mut(bucket).is_some_and(|away| away.answers(bucket, &heard, &key, answer, any));
             in_vain = if helps { 0 } else { in_vain + 1 };
         }
         if is_silent || in_vain >= waiting {
@@ -326,6 +381,13 @@ pub(crate) fn no_answer(e: &S3Error) -> bool {
 /// For a PUT with a condition, which is only tried once. A single error (5xx) says nothing yet: everything else has had four tries.
 pub(crate) fn took_too_long(e: &S3Error) -> bool {
     matches!(e, S3Error::Http(e) if e.is_timeout())
+}
+
+/// For tests with a bucket in memory: its questions have no limit. It stays silent until one of them gets an answer, or an error.
+#[cfg(test)]
+pub(crate) fn silent_from_now(who: &Asker) {
+    begins(who, Instant::now(), Instant::now(), 0);
+    falls_silent_now(who);
 }
 
 #[cfg(all(test, unix))]

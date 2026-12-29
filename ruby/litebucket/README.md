@@ -207,7 +207,9 @@ Both modes read and write the **exact same S3 LTX1 bucket format**, so you can r
 
 If `with_durable_commit` raises an error during an outage of the bucket, the row is still there and gets uploaded later. Don't simply write it again: look first whether it's there, or use a unique key. `LiteBucket::LostCommitError` means that another process took over and the commit is gone; look there too, because in rare cases it isn't. Look and write in one transaction that starts with `BEGIN IMMEDIATE`, and if it fails, start again with the look: very rarely, the lost commit only arrives after you have looked, and the row would then be there twice.
 
-**`SQLite3::IOException: disk I/O error` after a `COMMIT`** is about the bucket, not your disk: it didn't answer, or it said no. The transaction may have been saved all the same, so look here, too, before you write again. `LiteBucket.last_error` says more.
+**`SQLite3::IOException: disk I/O error` after a `COMMIT`** is about the bucket, not your disk: it didn't answer, or it said no. The transaction may have been saved all the same, so look here, too, before you write again. `LiteBucket.last_error` says why, and whether that can be. (Up to v0.8.3, it only says why.)
+
+**Closing a connection waits for about 6 s if the bucket doesn't answer,** for all databases together, and Rails closes it after such an error. If the close has just sent an upload itself, it's 30 to 40 s. What isn't uploaded by then goes up later, unless the process is killed before that. A line on stderr says so.
 
 **`SQLite3::LockedException: database table is locked`** is about the bucket as well, and nobody else has a lock: the bucket hasn't answered for ten seconds, or only with errors. Until it does, writes fail at once. If each of them waited for its `timeout`, all of Puma's threads would soon wait, and nobody would get a page. Nothing of the transaction is saved: its first write fails already, so nothing after it runs.
 

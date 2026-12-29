@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use litebucket_cas::{BlockingS3Client, S3Config};
 use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode};
+use rusqlite::Connection;
 
 pub const TTL: i64 = 4_000;
 
@@ -23,6 +24,8 @@ pub struct Server {
     pub delay_ms: AtomicU64,
     /// Requests are read, and nobody ever hears of them again.
     pub silent: AtomicBool,
+    /// It's silent, too, but then every answer comes after all, as if a line had been cut and mended.
+    pub holds: AtomicBool,
     /// Each request gets this status. 0: it works.
     pub fails: AtomicU64,
     /// Both only for keys with this in them.
@@ -35,7 +38,37 @@ pub struct Server {
     pub loses_a_claim: AtomicBool,
     /// The next claim gets a 503.
     pub refuses_a_claim: AtomicBool,
+    /// How often somebody has sent a commit.
+    pub uploads: AtomicU64,
     began: OnceLock<Instant>,
+}
+
+/// Each database has a commit that said OK, and its upload gets no answer. After that, nothing does. If the machine is so crowded that a `COMMIT`
+/// has to upload itself, it all begins again.
+pub fn uploads_in_a_silence(names: &[&str], ttl: i64) -> (Arc<Server>, Vec<(S3SqliteDb, Connection)>) {
+    for _ in 0..3 {
+        let server = Server::start();
+        let open = |name: &&str| {
+            let db = server.open_ttl(name, ttl);
+            let c = db.open_pooled_conn().unwrap();
+            c.execute_batch("PRAGMA busy_timeout = 0").unwrap();
+            (db, c)
+        };
+        let dbs: Vec<_> = names.iter().map(open).collect();
+        let (before, began) = (server.uploads.load(SeqCst), Instant::now());
+        *server.only.lock().unwrap() = "/ltx/".into();
+        server.silent.store(true, SeqCst);
+        if dbs.iter().all(|(_, c)| c.execute_batch("INSERT INTO t VALUES (2)").is_ok()) {
+            while server.uploads.load(SeqCst) < before + names.len() as u64 {
+                assert!(began.elapsed() < Duration::from_secs(20), "nobody uploads");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            server.only.lock().unwrap().clear();
+            return (server, dbs);
+        }
+        server.silent.store(false, SeqCst);
+    }
+    panic!("each time, a COMMIT has uploaded itself");
 }
 
 impl Server {
@@ -82,6 +115,7 @@ impl Server {
             }
             let mut body = vec![0; headers.get("content-length").map_or(0, |n| n.parse().unwrap())];
             from.read_exact(&mut body).ok()?;
+            self.uploads.fetch_add(u64::from(method == "PUT" && target.contains("/ltx/")), SeqCst);
             std::thread::sleep(Duration::from_millis(self.delay_ms.load(SeqCst)));
             let is_nobodys = target.contains("litebucket-asks");
             let is_known = self.not_there.lock().unwrap().as_ref().is_some_and(|cache| cache.contains(&target));
@@ -93,6 +127,9 @@ impl Server {
             // Every outage ends some time, or a red test would wait for its databases to close.
             let away = self.began.get_or_init(Instant::now).elapsed() < Duration::from_secs(60);
             let away = away && target.contains(self.only.lock().unwrap().as_str());
+            while away && self.holds.load(SeqCst) && self.began.get().unwrap().elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             if away && self.silent.load(SeqCst) {
                 let _ = from.read(&mut [0]); // until the other side gives up
                 return None;
@@ -165,8 +202,15 @@ impl Server {
     }
     /// It asks the bucket for nothing by itself.
     pub fn open_quiet(&self, name: &str) -> S3SqliteDb {
+        self.open_quiet_ttl(name, TTL)
+    }
+    /// With 0, it has no write lease, so nothing in it ever looks at the bucket.
+    pub fn open_quiet_ttl(&self, name: &str, ttl: i64) -> S3SqliteDb {
         let mut o = S3VfsOptions::new(name);
-        (o.sync_mode, o.write_lease, o.write_lease_ttl_ms, o.flush_interval_ms) = (SyncMode::Batched, true, TTL, 0);
+        (o.sync_mode, o.write_lease, o.flush_interval_ms) = (SyncMode::Batched, ttl > 0, 0);
+        if ttl > 0 {
+            o.write_lease_ttl_ms = ttl;
+        }
         self.open_with(o)
     }
     fn open_with(&self, options: S3VfsOptions) -> S3SqliteDb {

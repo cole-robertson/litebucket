@@ -47,26 +47,37 @@ pub(crate) fn goes_on(began: Instant) -> bool {
 /// An answer that took longer is of no use for a write lease of the usual 4 s.
 const IN_TIME: Duration = Duration::from_secs(3);
 
-/// When a bucket has last given this process a good answer, whoever asked and whatever for. So nobody has to guess from one file how the bucket is.
+/// When a bucket has answered this process last, whoever asked and whatever for. So nobody has to guess from one file how the bucket is.
 #[derive(Debug, Default)]
 pub struct Heard {
     /// Microseconds since the first time anybody asked for this. 0: never.
+    any: AtomicU64,
     good: AtomicU64,
 }
 
 impl Heard {
+    /// Anything at all, also an error, but no "no".
+    pub fn any(&self) -> Option<Instant> {
+        at(self.any.load(Relaxed))
+    }
+
     /// In time, and not an error of the bucket itself (5xx). Nor a "no" (403): that can come from the door, also while nothing behind it works.
     pub fn good(&self) -> Option<Instant> {
         at(self.good.load(Relaxed))
     }
 
     pub fn good_now(&self) {
-        self.good.store(now(), Relaxed);
+        let now = now();
+        self.any.store(now, Relaxed);
+        self.good.store(now, Relaxed);
     }
 
     pub(crate) fn note(&self, status: u16, took: Duration) {
-        if took < IN_TIME && !matches!(status, 400 | 401 | 403 | 408 | 429 | 500..) {
-            self.good_now();
+        match status {
+            400 | 401 | 403 => {}
+            408 | 429 | 500.. => self.any.store(now(), Relaxed),
+            _ if took < IN_TIME => self.good_now(),
+            _ => self.any.store(now(), Relaxed),
         }
     }
 }

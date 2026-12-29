@@ -60,7 +60,7 @@ If your app should wait for longer than ten seconds, run `db.exec('PRAGMA busy_t
 
 ## `disk I/O error` after a `COMMIT`
 
-This is about the bucket, not your disk: it didn't answer, or it said no. SQLite has no text of its own for that. `lastError()` says more.
+This is about the bucket, not your disk: it didn't answer, or it said no. SQLite has no text of its own for that. `lastError()` says why, and whether the transaction may have been saved all the same. (Up to v0.8.3, it only says why.)
 
 **The transaction may have been saved all the same.** Its upload can have arrived without an answer, or still arrive. So look whether the rows are there before you write them again, both in one transaction. For that, they need a key that you choose before the first try:
 

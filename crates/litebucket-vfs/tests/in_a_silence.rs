@@ -1,5 +1,5 @@
 //! What an app hears while its bucket is silent, or refuses one database and serves the others. One question finds out, and until the bucket
-//! answers again, nobody waits for minutes any more.
+//! answers again, nobody waits for minutes any more. A `COMMIT` that has sent nothing yet gives up. Then it's clear that nothing of it is saved.
 
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -33,6 +33,140 @@ fn until(most: Duration, what: &str, mut is_so: impl FnMut() -> bool) {
         assert!(began.elapsed() < most, "{what}: not after {most:?}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The Ruby gem's way: a commit says OK from memory, and a moment later it's uploaded. That upload gets no answer, and the next `COMMIT` stands in
+/// line behind it. It has sent nothing yet, so it says no. What said OK before is saved once the bucket is back, and nothing holds up the next one.
+/// With a lease of 60 s it's the same, although that one lasts longer than the silence.
+#[test]
+fn a_commit_that_has_sent_nothing_gives_up() {
+    std::thread::scope(|threads| {
+        for ttl in [TTL, 60_000] {
+            threads.spawn(move || gives_up_with_a_lease_of(ttl));
+        }
+    });
+}
+
+fn gives_up_with_a_lease_of(ttl: i64) {
+    // Otherwise, the next `COMMIT` could be the first to send something.
+    // With a lease that lasts, there's also one that only waits for its upload.
+    let names = if ttl > TTL { &["app/db", "quiet/db"][..] } else { &["app/db"] };
+    let (server, mut dbs) = uploads_in_a_silence(names, ttl);
+    let (db, mut c) = dbs.remove(0);
+    let insert = |c: &Connection, id: i64| took(|| c.execute_batch(&format!("INSERT INTO t VALUES ({id})")));
+    let (began, mut there) = (Instant::now(), vec![1, 2]);
+    let (waited, no) = loop {
+        let id = there.len() as i64 + 1;
+        let (waited, said) = insert(&c, id);
+        assert!(waited < Duration::from_millis(12_500), "{ttl}: {waited:?}, {said:?}");
+        match said {
+            Ok(()) => there.push(id),
+            Err(no) => break (waited, no),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(no.sqlite_error_code(), Some(ErrorCode::SystemIoFailure), "{ttl}: {no}");
+    assert!(last_vfs_error().is_some_and(|error| !error.contains("may have arrived")), "{ttl}: nothing of it was sent, and it says {:?}", last_vfs_error());
+    // SQLite has ended the transaction by itself. So Rails can't roll back, and closes the connection.
+    let (closed, _) = took(|| drop(std::mem::replace(&mut c, db.open_pooled_conn().unwrap())));
+    assert!(closed < Duration::from_secs(1), "{ttl}: closing took {closed:?}");
+    let (read, rows) = took(|| c.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap());
+    assert!(read < AT_ONCE && rows == there.len() as i64, "{ttl}: {rows} rows after {read:?}");
+    c.execute_batch("PRAGMA busy_timeout = 0").unwrap();
+    // Until the uploads that went out into the silence have given up. After that, the background sends nothing any more, although a lease of 60 s
+    // still lasts.
+    std::thread::sleep(Duration::from_secs(36).saturating_sub(began.elapsed()));
+    let (still, said) = insert(&c, 999);
+    assert!(still < Duration::from_secs(1) && said.is_err(), "{ttl}: {still:?}, {said:?}");
+    server.silent.store(false, SeqCst);
+    let mut longest = Duration::ZERO;
+    until(Duration::from_secs(10), "the next commit", || {
+        let (waited, is) = insert(&c, 1_000);
+        longest = longest.max(waited);
+        is.is_ok()
+    });
+    println!("TOOK {ttl}: {waited:?} in the silence, {longest:?} after it, {} said OK", there.len());
+    assert!(longest < Duration::from_secs(7), "{ttl}: after the silence, one still waited for {longest:?}");
+    for (quiet, _) in &dbs {
+        let (saved, _) = took(|| quiet.flush().unwrap());
+        assert!(saved < Duration::from_secs(7), "{ttl}: the one that has only waited took {saved:?}");
+    }
+    db.flush().unwrap();
+    there.push(1_000);
+    let other = server.beside().open_strict("app/db", false);
+    let ids: Vec<i64> = other.conn().prepare("SELECT id FROM t ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(ids, there, "{ttl}");
+}
+
+/// S3 can slow down the requests for one database and serve all others. That one gives up, once after a few seconds and then at once. The healthy one
+/// writes so rarely that nobody has heard anything for a while, and each of its commits uploads itself. None of them may fail because of the other one.
+/// (With two seconds in between, somebody would always just have heard something.) A key that only sees its own folder gets a "no" for everything else,
+/// and without the write lease, a database looks at nothing by itself. So there, nobody else can say that the bucket is well.
+#[test]
+fn a_database_that_hangs_fails_no_commit_of_a_healthy_one() {
+    std::thread::scope(|threads| {
+        for sees_only_its_own in [false, true] {
+            threads.spawn(move || hangs_beside_a_healthy_one(sees_only_its_own));
+        }
+    });
+}
+
+fn hangs_beside_a_healthy_one(sees_only_its_own: bool) {
+    let (server, mut dbs) = uploads_in_a_silence(&["hangs/db"], 60_000);
+    let (_hangs, hangs) = dbs.remove(0);
+    *server.only.lock().unwrap() = "hangs/".into();
+    server.sees_only_its_own.store(sees_only_its_own, SeqCst);
+    let fine = server.open_quiet_ttl("fine/db", if sees_only_its_own { 0 } else { 60_000 });
+    fine.conn().execute_batch("CREATE TABLE t(id)").unwrap();
+    fine.flush().unwrap();
+    for i in 0..5 {
+        // Its pages stand in line behind that upload.
+        let (waited, said) = took(|| hangs.execute_batch(&format!("CREATE TABLE more{i}(id)")));
+        let most = Duration::from_secs(if i == 0 { 12 } else { 4 }); // it would be 6 s each time
+        assert!(said.is_err() && waited < most, "{sees_only_its_own}, {i}: {waited:?}, {said:?}");
+        // So many pages that it uploads them itself.
+        let uploads = server.uploads.load(SeqCst);
+        let (waited, said) = took(|| fine.conn().execute_batch("INSERT INTO t VALUES (randomblob(400000))"));
+        assert!(said.is_ok() && waited < Duration::from_secs(4), "{sees_only_its_own}, {i}: {waited:?}, {said:?}, {:?}", last_vfs_error());
+        assert!(server.uploads.load(SeqCst) > uploads, "it waits in memory, so this shows nothing");
+        std::thread::sleep(Duration::from_millis(2_500));
+    }
+    server.silent.store(false, SeqCst);
+    until(Duration::from_secs(15), "the other one is served again", || hangs.execute_batch("CREATE TABLE more(id)").is_ok());
+}
+
+/// Then nobody would try again after it. So this close waits, as before.
+#[test]
+fn closing_without_a_background_uploader_waits_until_everything_is_saved() {
+    let server = Server::start();
+    let db = server.open_quiet("app/db");
+    let c = db.open_pooled_conn().unwrap();
+    c.execute_batch("CREATE TABLE t(id); INSERT INTO t VALUES (1)").unwrap();
+    std::thread::sleep(Duration::from_millis(4_100)); // now it asks for the lease first, and that is tried four times
+    server.silent.store(true, SeqCst);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            std::thread::sleep(Duration::from_secs(8)); // whoever gives up does so after 6
+            server.silent.store(false, SeqCst);
+        });
+        drop(c);
+    });
+    let other = server.beside().open_strict("app/db", false);
+    assert_eq!(other.conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+/// Whoever closes a database gives its lease back. After 3 s without an answer, it's over anyway.
+#[test]
+fn giving_the_lease_back_does_not_wait_for_a_silent_bucket() {
+    let server = Server::start();
+    let [first, second, asks] = ["first/db", "second/db", "asks/db"].map(|name| server.open(name));
+    asks.release_write_lease();
+    server.silent.store(true, SeqCst);
+    let (waited, ()) = took(|| first.release_write_lease());
+    assert!(waited < Duration::from_millis(3_700), "{waited:?}");
+    begin(asks.conn()).unwrap_err(); // and now it's known
+    let (waited, ()) = took(|| second.release_write_lease());
+    assert!(waited < AT_ONCE, "{waited:?}");
 }
 
 fn begin(c: &Connection) -> rusqlite::Result<()> {
@@ -358,4 +492,74 @@ fn loading_what_another_server_has_written_does_not_wait_for_a_silent_bucket() {
     db.flush().unwrap();
     let ids: Vec<i64> = server.beside().open_strict("app/db", false).conn().prepare("SELECT id FROM t ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
     assert_eq!(ids, [1, 2, 3, 103]);
+}
+
+/// The upload has landed, and then the bucket falls silent. Whether it counts is still a question, and `COMMIT` waits for the answer. It gets it soon
+/// after the bucket is back. If that takes too long, it says no although its rows are saved, and the last error says so. After that, the process goes on
+/// from what is in the bucket: nobody uploads it once more, and nobody takes it back.
+#[test]
+fn a_commit_that_has_landed_does_not_wait_for_minutes() {
+    std::thread::scope(|threads| {
+        for is_short in [true, false] {
+            for uploads_later in [true, false] {
+                threads.spawn(move || lands_before_a_silence(is_short, uploads_later));
+            }
+        }
+    });
+}
+
+/// `uploads_later`: as with the Ruby gem, there's a thread that uploads in the background.
+fn lands_before_a_silence(is_short: bool, uploads_later: bool) {
+    let what = format!("short {is_short}, in the background {uploads_later}");
+    let server = Server::start();
+    let db = if uploads_later { server.open("app/db") } else { server.open_quiet("app/db") };
+    db.conn().execute_batch("CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY); INSERT OR IGNORE INTO t VALUES (1)").unwrap();
+    db.flush().unwrap();
+    *server.only.lock().unwrap() = "manifest.json".into();
+    server.silent.store(true, SeqCst);
+    if is_short {
+        let back = std::sync::Arc::clone(&server);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            back.silent.store(false, SeqCst);
+        });
+    }
+    let before = server.uploads.load(SeqCst);
+    // It changes the schema, so it uploads itself.
+    let (waited, said) = took(|| db.conn().execute_batch("BEGIN IMMEDIATE; CREATE TABLE more(id); INSERT INTO more VALUES (1); INSERT INTO t VALUES (2); COMMIT"));
+    if is_short {
+        assert!(waited > Duration::from_secs(7) && waited < Duration::from_secs(14) && said.is_ok(), "{what}: {waited:?}, {said:?}");
+    } else {
+        let no = said.unwrap_err();
+        assert!(waited > Duration::from_secs(35) && waited < Duration::from_secs(46), "{what}: {waited:?}, {no}");
+        assert_eq!(no.sqlite_error_code(), Some(ErrorCode::SystemIoFailure), "{what}");
+        assert!(last_vfs_error().is_some_and(|error| error.contains("its upload may have arrived")), "{what}: {:?}", last_vfs_error());
+        server.silent.store(false, SeqCst);
+    }
+    until(Duration::from_secs(10), "the next write", || db.conn().execute_batch("INSERT INTO t VALUES (3)").is_ok());
+    db.flush().unwrap();
+    assert_eq!(server.uploads.load(SeqCst), before + 2, "{what}: something was sent twice");
+    let seen = |c: &Connection| c.query_row("SELECT (SELECT group_concat(id) FROM t), (SELECT count(*) FROM more), integrity_check FROM pragma_integrity_check", [], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+    });
+    let new = server.beside().open_strict("app/db", false);
+    for (who, c) in [("the same process", db.conn()), ("a new one", new.conn())] {
+        assert_eq!(seen(c).unwrap(), ("1,2,3".into(), 1, "ok".into()), "{what}: {who}");
+    }
+}
+
+/// SQLite has only "disk I/O error" for all of these. The last error tells them apart.
+#[test]
+fn the_last_error_says_whether_a_commit_can_be_there_all_the_same() {
+    let server = Server::start();
+    let db = server.open_strict("app/db", false);
+    db.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
+    *server.only.lock().unwrap() = "/ltx/".into();
+    for (status, may_be_there) in [(503, true), (403, false)] {
+        server.fails.store(status, SeqCst);
+        let no = db.conn().execute_batch(&format!("INSERT INTO t VALUES ({status})")).unwrap_err();
+        let error = last_vfs_error().unwrap();
+        assert_eq!((no.sqlite_error_code(), error.contains("its upload may have arrived")), (Some(ErrorCode::SystemIoFailure), may_be_there), "{status}: {error}");
+        server.fails.store(0, SeqCst);
+    }
 }

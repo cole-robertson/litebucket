@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
+use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot, patience};
 use litebucket_vfs::ltx::{decode_ltx_pages_with_key, encode_ltx};
 use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, begin_shutdown_drain, flush_all_open_dbs, flush_prefix, set_draining};
 
@@ -60,6 +61,8 @@ struct Node {
     silent: AtomicBool,
     /// Everything that was sent as a commit.
     sent: Mutex<Vec<(String, Vec<u8>)>>,
+    /// Every request: who asked, for what, and how long the answer may take.
+    asked: Mutex<Vec<(ThreadId, String, Option<Duration>)>>,
     /// Uploads say that they are there, and wait.
     held: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
@@ -70,6 +73,7 @@ fn no_answer(key: &str) -> S3Error {
 
 impl Node {
     fn ask(&self, key: &str) -> Result<(), S3Error> {
+        self.asked.lock().unwrap().push((std::thread::current().id(), key.into(), patience()));
         if self.down.load(SeqCst) { Err(no_answer(key)) } else { Ok(()) }
     }
 }
@@ -679,4 +683,40 @@ fn an_earlier_commit_does_not_wait_for_a_refused_one() {
     let (_, new) = open(&bucket, "app", SyncMode::Strict, |_| ());
     let there: (String, i64) = new.conn().query_row("SELECT v, (SELECT count(*) FROM sqlite_schema WHERE name = 'new') FROM t", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!(there, ("said OK".into(), 0));
+}
+
+/// It uploads itself, and the one before it takes longer than the lease lasts. So it asks who has the lease, and whether they have written. The bucket can
+/// fall silent before any of these answers, and so far, nothing of it has been sent. So none of them may take minutes. Only its upload has all the time.
+#[test]
+fn whatever_a_commit_asks_before_its_upload_has_a_limit() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let bucket = Arc::new(Bucket::default());
+    let (node, db) = open(&bucket, "app", SyncMode::Batched, |_| ());
+    db.conn().execute_batch("CREATE TABLE t (v)").unwrap();
+    db.flush().unwrap();
+    db.conn().execute_batch("INSERT INTO t VALUES ('waits')").unwrap();
+    let ((there, is_there), (go_on, may_go_on)) = (channel(), channel());
+    *node.held.lock().unwrap() = Some((there, may_go_on));
+    node.asked.lock().unwrap().clear();
+    let lease = Arc::clone(&bucket);
+    let somebody_else = std::thread::spawn(move || {
+        is_there.recv().unwrap();
+        let (body, _) = lease.objects.lock().unwrap().get("app/write_lock.json").cloned().unwrap();
+        let mut record: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        record["owner"] = "somebody else".into();
+        lease.put("app/write_lock.json", serde_json::to_vec(&record).unwrap(), |_| true).unwrap();
+        std::thread::sleep(Duration::from_millis(TTL_MS as u64 + 200)); // until our renewal has seen it
+        go_on.send(()).unwrap();
+    });
+    db.conn().execute_batch("CREATE TABLE more (v)").unwrap();
+    somebody_else.join().unwrap();
+    let (me, asked) = (std::thread::current().id(), node.asked.lock().unwrap());
+    let ours: Vec<_> = asked.iter().filter(|(who, ..)| *who == me).map(|(_, key, limit)| (key.as_str(), *limit)).collect();
+    let uploads: Vec<_> = node.sent.lock().unwrap().iter().rev().take(2).map(|(key, _)| key.clone()).collect();
+    let [own, before] = [0, 1].map(|i| ours.iter().position(|(key, limit)| *key == uploads[i] && limit.is_none()).expect("an upload has a limit"));
+    let between = &ours[before + 1..own];
+    let asks_for = |name: &str| between.iter().rposition(|(key, _)| key.ends_with(name)).unwrap_or_else(|| panic!("nobody asks for {name}: {ours:?}"));
+    assert!(asks_for("write_lock.json") < asks_for("manifest.json"), "{ours:?}");
+    let without: Vec<_> = between.iter().filter(|(_, limit)| limit.is_none_or(|limit| limit > Duration::from_secs(10))).collect();
+    assert!(without.is_empty(), "these can take minutes: {without:?}");
 }
