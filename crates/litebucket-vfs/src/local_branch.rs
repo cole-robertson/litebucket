@@ -4527,15 +4527,36 @@ impl LocalBranchRepo {
         // 2. Open `dst_conn` and pin an unbroken OS-level SQLite EXCLUSIVE lock! This one may create
         //    the file: restoring is how a deleted database comes back.
         let mut dst_conn = Connection::open(&dst_path)?;
+        let try_for = |secs| {
+            dst_conn.busy_timeout(Duration::from_secs(secs))?;
+            let cur_user_ver: i64 = dst_conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+            dst_conn.execute_batch(&format!(
+                "PRAGMA locking_mode = EXCLUSIVE;
+                 BEGIN EXCLUSIVE;
+                 PRAGMA user_version = {cur_user_ver};
+                 COMMIT;"
+            ))
+        };
+        let is_open = |e: &rusqlite::Error| matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked));
+        let who = "Stop the app, also if it's idle, and Litestream or `litebucket replicate`";
+        let file = in_quotes(&dst_path.display().to_string());
+        // In WAL mode, one connection that does nothing is enough to keep us out. After a second it's more than a write that takes its time.
+        let mut locked = try_for(1);
+        if locked.as_ref().is_err_and(is_open) {
+            let _ = dst_conn.execute_batch("ROLLBACK;");
+            crate::vfs::say_on_stderr(&format!("somebody has {file} open, and `restore` needs it for itself. It waits for 9 more seconds. {who}"), Instant::now());
+            locked = try_for(9);
+        }
+        locked.map_err(|e| if is_open(&e) {
+            VfsError::S3(S3Error::Config(format!(
+                "somebody still has {file} open, so it was not restored, and nothing has changed. {who}, then run this again. \
+                 To take back a single change while everything runs: litebucket revert {} --from-rev <base_rev_id> --to-rev <source_rev_id>",
+                in_quotes(&self.main_path.display().to_string())
+            )))
+        } else {
+            e.into()
+        })?;
         dst_conn.busy_timeout(Duration::from_secs(10))?;
-        let cur_user_ver: i64 =
-            dst_conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        dst_conn.execute_batch(&format!(
-            "PRAGMA locking_mode = EXCLUSIVE;
-             BEGIN EXCLUSIVE;
-             PRAGMA user_version = {cur_user_ver};
-             COMMIT;"
-        ))?;
 
         // 3. Optional optimistic head CAS fence (verified while holding exclusive lock!).
         if let Some(ref expected_head) = opts.expected_head_rev_id {

@@ -267,6 +267,8 @@ litebucket restore ./app.sqlite3 --rev <rev_id>
 
 `restore` replaces the whole database. Before that it makes a copy of it, so you can go back. **As soon as stderr says `Restored`, it's done, whatever happens after that.** The same line has the command for the state before. Then `restore` counts which rows it has overwritten, for 10 seconds at most, and prints its JSON. If a program of yours ends it in that time, it has still worked.
 
+**`restore` needs the database for itself. First stop everything that has it open:** your app, also if it's idle, and Litestream or `litebucket replicate`. Otherwise it waits for 10 seconds and ends with an error, and nothing has changed. If the database isn't in WAL mode, it works all the same, but with 1 GB the app gets `database is locked` for about half a minute. Start them again afterwards. A restore into a branch (`--to <branch>`) works while they run, and so does `revert`, which takes back a single change.
+
 ### Merging into a database with triggers
 
 `merge`, `changeset apply`, `revert` and `recover` write exactly the rows that the branch changed. **Triggers on the target can refuse a row, but they write nothing**, and `ON DELETE CASCADE` deletes nothing: what they did on the branch is already in its rows.

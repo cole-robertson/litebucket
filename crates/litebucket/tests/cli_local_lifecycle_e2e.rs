@@ -905,6 +905,56 @@ fn restore_and_recover_say_what_they_overwrite() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `restore` needs the database for itself, and in WAL mode one idle connection is enough to keep it out. Then it says who has to go. What it says about
+/// `revert` is true: that works beside the app, typed in a new shell.
+#[test]
+fn restore_says_that_somebody_still_has_the_database_open() {
+    let dir = std::env::temp_dir().join(format!("it's open {}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("app.sqlite3");
+    let app = Connection::open(&db).unwrap();
+    app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE items (id INTEGER PRIMARY KEY, stock INTEGER); INSERT INTO items VALUES (1, 10);").unwrap();
+    let typed = |line: &str| {
+        let programs = std::path::Path::new(env!("CARGO_BIN_EXE_litebucket")).parent().unwrap();
+        let out = Command::new("sh").args(["-c", line]).current_dir("/").env_clear().env("PATH", format!("{}:/usr/bin:/bin", programs.display())).output().unwrap();
+        (out.status.success(), serde_json::from_slice::<Value>(&out.stdout).unwrap_or_default(), String::from_utf8(out.stderr).unwrap())
+    };
+    let stock = || Connection::open(&db).unwrap().query_row("SELECT stock FROM items", [], |r| r.get::<_, i64>(0)).unwrap();
+    let quoted = litebucket_vfs::in_quotes(db.to_str().unwrap());
+    typed(&format!("litebucket init {quoted}"));
+    let work = typed(&format!("litebucket branch {quoted} --to work")).1["path"].as_str().unwrap().to_string();
+    Connection::open(work).unwrap().execute_batch("UPDATE items SET stock = 5").unwrap();
+    let change = typed(&format!("litebucket changeset create {quoted} --from work")).1;
+    let of = |field: &str| change[field].as_str().unwrap().to_string();
+    assert!(typed(&format!("litebucket changeset apply {quoted} --id {}", of("id"))).0);
+
+    let restore = format!("litebucket restore {quoted} --rev {}", of("base_rev_id"));
+    let (ok, _, said) = typed(&restore);
+    let sentence = format!("error: s3 error: config error: somebody still has {quoted} open, so it was not restored, and nothing has changed. Stop the app");
+    assert!(!ok && said.contains(&sentence) && !said.contains("database is locked"), "{said}");
+    assert_eq!((stock(), said.find("It waits for 9 more seconds. Stop the app") < said.find(&sentence)), (5, true), "{said}");
+    let revert = said.lines().last().unwrap().split_once("while everything runs: ").unwrap().1.replace("<base_rev_id>", &of("base_rev_id")).replace("<source_rev_id>", &of("source_rev_id"));
+    let (ok, _, said) = typed(&revert);
+    assert!(ok, "{revert}: {said}");
+    assert_eq!(stock(), 10);
+
+    // Into a branch, it works beside the app. And once the app is gone, here as well.
+    let (ok, _, said) = typed(&format!("{restore} --to work"));
+    assert!(ok, "{said}");
+    // It hears the line, and closes the database in time.
+    app.execute_batch("UPDATE items SET stock = 3").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_litebucket")).args(["restore", db.to_str().unwrap(), "--rev", &of("base_rev_id")]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let mut lines = std::io::BufRead::lines(std::io::BufReader::new(child.stderr.take().unwrap()));
+    assert!(lines.any(|line| line.unwrap().contains("It waits for 9 more seconds")));
+    drop(app);
+    let rest: Vec<_> = lines.map(Result::unwrap).collect();
+    assert!(child.wait().unwrap().success(), "{rest:?}");
+    assert_eq!(stock(), 10);
+    let (ok, _, said) = typed(&restore);
+    assert!(ok && !said.contains("somebody"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Somebody closes a change that had been begun. A LiteBucket before 0.9.0 can still be at it, which takes no lock, and only a person can know that.
 /// The command in the sentence has to tell the truth, typed in a new shell and in another folder.
 #[test]
