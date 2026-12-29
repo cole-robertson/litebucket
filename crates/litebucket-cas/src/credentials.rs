@@ -329,13 +329,16 @@ fn shared_imds_blocking_client() -> Result<&'static reqwest::blocking::Client, S
     }
     let build = || {
         reqwest::blocking::Client::builder()
+            .dns_resolver(Arc::new(crate::threads::Names))
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(5))
             .build()
     };
     let built = if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::spawn(build)
+        std::thread::Builder::new()
+            .spawn(build)
+            .map_err(|e| S3Error::Config(format!("the system gives no thread for the IMDS HTTP client: {e}")))?
             .join()
             .map_err(|_| S3Error::Config("IMDS HTTP client builder thread panicked".into()))??
     } else {

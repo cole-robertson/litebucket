@@ -29,6 +29,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use litebucket_cas::threads::beside;
 use litebucket_cas::{BlockingObjectStore, S3Config, S3Error};
 use serde::{Deserialize, Serialize};
 
@@ -1196,6 +1197,8 @@ pub struct WalReplicator {
     txids_since_compact: u64,
     /// So many more were there before this start, and from when on they count, see [`OLD_COMMITS_COUNT_AFTER`].
     from_before: u64,
+    /// So many cleanups in a row have got no thread.
+    refused_cleanups: u32,
     from_before_count_from: Instant,
     /// How many cleanups are running only because of those. All databases of a pool share this.
     cleanups_of_old_ones: Arc<AtomicUsize>,
@@ -1347,6 +1350,7 @@ impl WalReplicator {
             unanswered_puts: Vec::new(),
             txids_since_compact: 0,
             from_before: 0,
+            refused_cleanups: 0,
             from_before_count_from: Instant::now() + OLD_COMMITS_COUNT_AFTER,
             cleanups_of_old_ones: Arc::default(),
             compacting_in_flight: Arc::new(AtomicBool::new(false)),
@@ -2167,6 +2171,8 @@ impl WalReplicator {
 
     fn maybe_compact(&mut self) -> bool {
         const BG_COMPACT_RETRY_BACKOFF_SECS: u64 = 30;
+        const REFUSED_CLEANUPS: u32 = 20;
+        static SAID: AtomicBool = AtomicBool::new(false);
         let bg_completed = self.reap_bg_compaction();
         let every = self.config.compact_every_txids;
         let is_due = self.txids_since_compact >= every;
@@ -2259,8 +2265,20 @@ impl WalReplicator {
                     error = %e,
                     "failed to spawn background compaction thread; will retry"
                 );
+                self.refused_cleanups += 1;
+            } else {
+                self.refused_cleanups = 0;
             }
-            return bg_completed;
+            // Mostly others need the threads just now, and the next upload tries again. But if there is never one left, the backup would only grow. Then this pass takes longer.
+            if self.refused_cleanups < REFUSED_CLEANUPS {
+                return bg_completed;
+            }
+            self.refused_cleanups = 0;
+            if !SAID.swap(true, Ordering::Relaxed) {
+                let line = "the system gives litebucket no more threads. So it cleans up its backups while the next uploads wait, and those can take a minute longer. More threads help: \
+                            TasksMax= in systemd, pids_limit in Docker Compose, ulimit -u";
+                say_on_stderr(line, Instant::now() + std::time::Duration::from_secs(1));
+            }
         }
 
         let mut opts = S3VfsOptions::new(&self.prefix);
@@ -3106,7 +3124,7 @@ impl WalReplicator {
             return commits.iter().map(read).collect();
         }
         std::thread::scope(|scope| {
-            let reads: Vec<_> = commits.iter().map(|commit| scope.spawn(move || read(commit))).collect();
+            let reads: Vec<_> = commits.iter().map(|commit| beside(scope, move || read(commit))).collect();
             reads.into_iter().map(|read| read.join().unwrap_or_else(|_| Err(S3Error::Config("a download has crashed".into())))).collect()
         })
     }
@@ -3603,7 +3621,7 @@ impl WalReplicator {
                         let results = &results;
                         let upload_repl_chunk = &upload_repl_chunk;
                         // Without all its chunks a pass is useless: after an error no new upload starts.
-                        scope.spawn(move || while first_failed.get().is_none() {
+                        beside(scope, move || while first_failed.get().is_none() {
                             let c = next_c.fetch_add(1, Ordering::Relaxed) as u32;
                             if c >= total_chunks {
                                 break;
@@ -4309,6 +4327,8 @@ pub struct WalReplicatorPool {
     connections: usize,
     /// It has been said that there are too few files for all.
     said_too_few: bool,
+    /// That a worker has crashed.
+    said_crashed: Option<Instant>,
     /// How many files in `tenants_dir` have no backup because they have no place in the bucket, or folders because they can't be
     /// read, and those that were named.
     left_out: usize,
@@ -4351,7 +4371,8 @@ impl WalReplicatorPool {
         }
         if store.supports_parallel_io() && config.auto_restore {
             let (store, config) = (Arc::clone(&store), config.clone());
-            std::thread::spawn(move || name_tenants_left_in_bucket(store.as_ref(), &config, &mut std::io::stderr()));
+            // Without a thread, nobody names them this time. That's no reason to have no backup.
+            let _ = std::thread::Builder::new().spawn(move || name_tenants_left_in_bucket(store.as_ref(), &config, &mut std::io::stderr()));
         }
         Ok(Self {
             store,
@@ -4373,6 +4394,7 @@ impl WalReplicatorPool {
             cleanups_of_old_ones: Arc::default(),
             connections: crate::open_files::connections(),
             said_too_few: false,
+            said_crashed: None,
             left_out: 0,
             said_left_out: HashSet::new(),
             said_closed: HashSet::new(),
@@ -4769,10 +4791,12 @@ impl WalReplicatorPool {
         }
         let open = &AtomicUsize::new(active.iter().filter(|(_, rep)| rep.read_mark_conn.is_some()).count());
 
+        let mut crashed = (0, None);
         std::thread::scope(|s| {
             let mut handles = Vec::new();
             for chunk in active.chunks_mut(chunk_size) {
-                handles.push(s.spawn(move || {
+                let theirs: Vec<String> = chunk.iter().map(|(prefix, _)| prefix.clone()).collect();
+                handles.push((theirs, beside(s, move || {
                     let mut local_out = Vec::with_capacity(chunk.len());
                     for (pfx, rep) in chunk.iter_mut() {
                         let new = usize::from(rep.read_mark_conn.is_none());
@@ -4793,17 +4817,34 @@ impl WalReplicatorPool {
                         }
                     }
                     local_out
-                }));
+                })));
             }
-            for h in handles {
-                if let Ok(mut part) = h.join() {
-                    results.append(&mut part);
+            for (theirs, worker) in handles {
+                match worker.join() {
+                    Ok(mut part) => results.append(&mut part),
+                    // Nobody knows how far it got. If none of them counted, the last pass before a stop could end well with rows that aren't uploaded.
+                    Err(why) => {
+                        crashed.0 += theirs.len();
+                        crashed.1 = why.downcast_ref::<String>().cloned().or_else(|| why.downcast_ref::<&str>().map(|why| why.to_string()));
+                        results.extend(theirs.into_iter().map(|prefix| Err((prefix, VfsError::S3(S3Error::Config("the pass over this database has crashed".into()))))));
+                    }
                 }
             }
         });
 
         for (pfx, rep) in active {
             self.replicators.insert(pfx, rep);
+        }
+        // In the packages, nobody would see it otherwise.
+        if crashed.0 > 0 && self.said_crashed.is_none_or(|at| at.elapsed() >= Broken::AGAIN) {
+            self.said_crashed = Some(Instant::now());
+            let line = format!(
+                "litebucket has crashed at {} of its databases, so their newest rows may not be uploaded: {}. The next pass tries again. If this line comes back after five \
+                 minutes, those rows are only on this server. Please report it: https://github.com/cole-robertson/litebucket/issues",
+                crashed.0,
+                crashed.1.as_deref().unwrap_or("no reason given")
+            );
+            say_on_stderr(&line, Instant::now() + std::time::Duration::from_secs(1));
         }
         // Whoever has nothing to upload doesn't ask the bucket, so that says nothing about it. If one fails, only a real upload shows that the bucket
         // works. And a database that is named may never fail, just as it may not be gone.
@@ -10709,6 +10750,39 @@ mod tests {
             drop(holds);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// One worker of the pool crashes. Its databases count as failed, or a stop would say that everything is uploaded. The others go on, and so do these in the next pass.
+    #[test]
+    fn a_worker_that_crashes_counts_as_failed_for_each_of_its_databases() {
+        let dir = std::env::temp_dir().join(format!("lb-crash-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let apps: Vec<_> = (0..4).map(|i| rows(&dir.join(format!("t{i}.sqlite3")), 3)).collect();
+        let cfg = ReplicatePoolConfig { tenants_dir: Some(dir.clone()), max_workers: 2, ..Default::default() };
+        let mut pool = WalReplicatorPool::try_new(Arc::new(MemStore::default()), None, cfg).unwrap();
+        assert!(pool.sync_pass().iter().all(Result::is_ok));
+        let something_new = |pool: &mut WalReplicatorPool| {
+            for app in &apps {
+                app.execute("INSERT INTO t VALUES (1)", []).unwrap();
+            }
+            pool.replicators.values_mut().for_each(|rep| rep.read_mark_conn = None);
+        };
+        something_new(&mut pool);
+        pool.replicators.get_mut("tenants/t2").unwrap().mutants.after_opening = Some(|_| panic!("only this worker"));
+        let said = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let hears = std::rc::Rc::clone(&said);
+        crate::vfs::WHILE_SAYING.set(Some(Box::new(move |line| hears.borrow_mut().push(line.to_string()))));
+        let results = pool.sync_pass();
+        let failed: Vec<_> = results.iter().filter_map(|result| result.as_ref().err()).map(|(prefix, why)| (prefix.as_str(), why.to_string().contains("has crashed"))).collect();
+        assert!(results.len() == 4 && failed.contains(&("tenants/t2", true)) && failed.len() == 2, "{failed:?} of {}", results.len());
+        // The line comes at once, and not again with every pass.
+        something_new(&mut pool);
+        assert!(pool.sync_pass().iter().any(Result::is_err));
+        crate::vfs::WHILE_SAYING.set(None);
+        assert!(said.borrow().len() == 1 && said.borrow()[0].contains("crashed at 2 of its databases") && said.borrow()[0].contains("only this worker"), "{:?}", said.borrow());
+        pool.replicators.get_mut("tenants/t2").unwrap().mutants.after_opening = None;
+        assert!(pool.sync_pass().iter().all(Result::is_ok));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Such a copy gets its name later, and what lies beside it doesn't come along.

@@ -4,6 +4,8 @@ pub mod fork;
 pub mod lease;
 pub mod sigv4;
 pub mod store;
+#[doc(hidden)]
+pub mod threads;
 
 pub use client::{
     BlockingS3Client, DoctorReport, ListedObject, ObjectData, S3Client, S3Config, S3Error,

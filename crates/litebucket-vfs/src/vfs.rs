@@ -13,6 +13,7 @@ use chrono::Utc;
 use rusqlite::ffi;
 use rusqlite::{Connection, OpenFlags};
 use litebucket_cas::fork::{MadeIn, PerProcess, call_once};
+use litebucket_cas::threads::beside;
 use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error, S3MetricsSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -1523,8 +1524,8 @@ pub fn s3_prefix_exists_and_prefetch(
 
     let (manifest_res, list_res) = if store.supports_parallel_io() {
         std::thread::scope(|s| {
-            let h_manifest = s.spawn(|| store.get_object(&manifest_key));
-            let h_list = s.spawn(|| store.list_prefix(&ltx_prefix));
+            let h_manifest = beside(s, || store.get_object(&manifest_key));
+            let h_list = beside(s, || store.list_prefix(&ltx_prefix));
             (
                 h_manifest.join().expect("prefetch manifest thread panicked"),
                 h_list.join().expect("prefetch list thread panicked"),
@@ -2791,9 +2792,9 @@ impl DbInner {
                     let s3_c = Arc::clone(&self.s3);
                     let lk = lock_key.clone();
                     let (m, l, w) = std::thread::scope(|s| {
-                        let h_manifest = s.spawn(move || s3_a.get_object(&mk));
-                        let h_list = s.spawn(move || s3_b.list_prefix(&lp));
-                        let h_lock = s.spawn(move || s3_c.get_object(&lk));
+                        let h_manifest = beside(s, move || s3_a.get_object(&mk));
+                        let h_list = beside(s, move || s3_b.list_prefix(&lp));
+                        let h_lock = beside(s, move || s3_c.get_object(&lk));
                         (
                             h_manifest.join().expect("manifest thread panicked"),
                             h_list.join().expect("list thread panicked"),
@@ -2807,8 +2808,8 @@ impl DbInner {
                     (m, l)
                 } else {
                     std::thread::scope(|s| {
-                        let h_manifest = s.spawn(move || s3_a.get_object(&mk));
-                        let h_list = s.spawn(move || s3_b.list_prefix(&lp));
+                        let h_manifest = beside(s, move || s3_a.get_object(&mk));
+                        let h_list = beside(s, move || s3_b.list_prefix(&lp));
                         (
                             h_manifest.join().expect("manifest thread panicked"),
                             h_list.join().expect("list thread panicked"),
@@ -3083,10 +3084,10 @@ impl DbInner {
                 let (s3_d, look) = (Arc::clone(&self.s3), &look);
                 let (f_res, bp_res, w_res, m_res) = std::thread::scope(|s| {
                     let h_items = (!items_ref.is_empty())
-                        .then(|| s.spawn(move || fetch_ltx_entries_batch(&s3_a, items_ref)));
-                    let h_bp = bp_key_opt.map(|bk| s.spawn(move || s3_c.get_object(&bk)));
-                    let h_lock = need_lock_w2.then(|| s.spawn(move || s3_b.get_object(&lk)));
-                    let h_look = looks.then(|| s.spawn(move || look(s3_d.as_ref())));
+                        .then(|| beside(s, move || fetch_ltx_entries_batch(&s3_a, items_ref)));
+                    let h_bp = bp_key_opt.map(|bk| beside(s, move || s3_c.get_object(&bk)));
+                    let h_lock = need_lock_w2.then(|| beside(s, move || s3_b.get_object(&lk)));
+                    let h_look = looks.then(|| beside(s, move || look(s3_d.as_ref())));
                     (
                         h_items.map(|h| h.join().expect("wave2 items thread panicked")),
                         h_bp.map(|h| h.join().expect("wave2 boot_pack thread panicked")),
@@ -5283,7 +5284,7 @@ fn fetch_full_objects_batch(
             let s3 = Arc::clone(s3);
             let next_idx = &next_idx;
             let slots = &slots;
-            scope.spawn(move || loop {
+            beside(scope, move || loop {
                 let i = next_idx.fetch_add(1, Ordering::Relaxed);
                 if i >= keys.len() {
                     break;
@@ -5397,7 +5398,7 @@ fn prefetch_rollup_headers(
             let next_idx = &next_idx;
             let slots = &slots;
             let plan = &plan;
-            scope.spawn(move || loop {
+            beside(scope, move || loop {
                 let i = next_idx.fetch_add(1, Ordering::Relaxed);
                 if i >= plan.len() {
                     break;
@@ -6045,7 +6046,7 @@ fn fetch_headers_for_keys(
             let next_idx = &next_idx;
             let slots = &slots;
             let missing = &missing;
-            scope.spawn(move || loop {
+            beside(scope, move || loop {
                 let i = next_idx.fetch_add(1, Ordering::Relaxed);
                 if i >= missing.len() {
                     break;
@@ -6919,7 +6920,7 @@ fn gc_and_rollup_ltx_history_with_config(
                         let next_idx = &next_idx;
                         let all_pairs = &all_pairs;
                         let keep_flags = &keep_flags;
-                        scope.spawn(move || loop {
+                        beside(scope, move || loop {
                             let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                             if idx >= all_pairs.len() {
                                 break;
@@ -7175,7 +7176,7 @@ fn fetch_ltx_entries_batch(
             let s3 = Arc::clone(s3);
             let next_idx = &next_idx;
             let slots = &slots;
-            s.spawn(move || loop {
+            beside(s, move || loop {
                 let i = next_idx.fetch_add(1, Ordering::Relaxed);
                 if i >= items.len() {
                     break;
@@ -7227,7 +7228,7 @@ fn fetch_ltx_headers_batch(
             let s3 = Arc::clone(s3);
             let next_idx = &next_idx;
             let slots = &slots;
-            s.spawn(move || loop {
+            beside(s, move || loop {
                 let i = next_idx.fetch_add(1, Ordering::Relaxed);
                 if i >= keys.len() {
                     break;
@@ -7444,7 +7445,7 @@ fn fetch_pages(
     };
     std::thread::scope(|span_scope| {
         for _ in 1..workers {
-            span_scope.spawn(|| fetch_from(next_span.fetch_add(1, Ordering::Relaxed)));
+            beside(span_scope, || fetch_from(next_span.fetch_add(1, Ordering::Relaxed)));
         }
         fetch_from(0);
     });
@@ -7768,7 +7769,7 @@ fn build_chunked_manifest_and_upload(
                 let dirty_lock = &dirty_lock;
                 let upload_one_chunk = &upload_one_chunk;
                 // Without all its chunks a snapshot is useless: after an error no new upload starts.
-                scope.spawn(move || while first_failed.get().is_none() {
+                beside(scope, move || while first_failed.get().is_none() {
                     let pos = next_pos.fetch_add(1, Ordering::Relaxed);
                     if pos >= dirty_list.len() {
                         break;
@@ -8367,7 +8368,7 @@ fn run_bg_warmup_job(job: BgWarmupJob) {
                     let next_idx = &next_idx;
                     let aborted = &aborted;
                     let process_run = &process_run;
-                    scope.spawn(move || loop {
+                    beside(scope, move || loop {
                         if aborted.load(Ordering::Relaxed) {
                             break;
                         }
@@ -9298,7 +9299,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
                     let results = &results;
                     let upload_push_chunk = &upload_push_chunk;
                     // Without all its chunks a push is useless: after an error no new upload starts.
-                    scope.spawn(move || while first_failed.get().is_none() {
+                    beside(scope, move || while first_failed.get().is_none() {
                         let c = next_c.fetch_add(1, Ordering::Relaxed) as u32;
                         if c >= total_chunks {
                             break;
@@ -10067,7 +10068,7 @@ fn pull_file(
                 let spans = &spans;
                 let process_span = &process_span;
                 let _ = wid;
-                scope.spawn(move || {
+                beside(scope, move || {
                     let mut local_cs = 0u64;
                     loop {
                         if first_err.lock().is_some() {
@@ -12568,7 +12569,7 @@ fn fetch_the_real_ones(
 ) -> Result<Option<Vec<FetchedLtxEntry>>, VfsError> {
     let (fetched, looked) = if s3.supports_parallel_io() {
         std::thread::scope(|scope| {
-            let look = scope.spawn(|| SeenSnapshot::look(seen, s3.as_ref(), manifest_key));
+            let look = beside(scope, || SeenSnapshot::look(seen, s3.as_ref(), manifest_key));
             (fetch_ltx_entries_batch(s3, items), look.join().expect("the look at the manifest panicked"))
         })
     } else {
@@ -12820,8 +12821,8 @@ fn fetch_full_index_off_lock(
         let mk = manifest_key.to_string();
         let lp = ltx_prefix.to_string();
         std::thread::scope(|s| {
-            let h_manifest = s.spawn(move || s3_a.get_object(&mk));
-            let h_list = s.spawn(move || list_own_files(s3_b.as_ref(), &lp));
+            let h_manifest = beside(s, move || s3_a.get_object(&mk));
+            let h_list = beside(s, move || list_own_files(s3_b.as_ref(), &lp));
             (
                 h_manifest.join().expect("bg reload manifest thread panicked"),
                 h_list.join().expect("bg reload list thread panicked"),
@@ -15325,7 +15326,7 @@ fn flush_all_open_dbs_inner(flush: FlushDb) -> (usize, Vec<(String, VfsError)>) 
     let again: Mutex<VecDeque<(usize, VfsError)>> = Mutex::default();
     std::thread::scope(|s| {
         for _ in 0..workers {
-            s.spawn(|| quietly_at_the_end(|| loop {
+            beside(s, || quietly_at_the_end(|| loop {
                 let next = next_idx.fetch_add(1, Ordering::Relaxed);
                 let is_first = next < arcs.len();
                 let (i, before) = if is_first {
@@ -16546,7 +16547,7 @@ impl S3SqliteDb {
                     let to_verify = &to_verify;
                     let next_idx = &next_idx;
                     let first_err = &first_err;
-                    s.spawn(move || loop {
+                    beside(s, move || loop {
                         if first_err.lock().is_some() {
                             break;
                         }
