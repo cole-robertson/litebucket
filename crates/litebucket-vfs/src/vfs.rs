@@ -8520,15 +8520,19 @@ fn compact_and_gc_detached(
         }
     };
     // All pieces are up. If the bucket is out for a moment just now, only this step is repeated, not the whole upload. Each time, it looks
-    // first: ours can have landed without an answer, or somebody else's has.
+    // first: ours can have landed without an answer, or somebody else's has. But a bucket that gives no answer has kept this thread for two
+    // minutes by then, because the client asks four times by itself. So not after that.
     let (mut conflicts, mut pauses) = (0, [250, 1_000, 2_000].map(Duration::from_millis).into_iter());
+    let began = Instant::now();
     let (applied_manifest, replaced) = loop {
         match swap() {
             Ok(Some(done)) => break done,
             Ok(None) if conflicts < 3 => conflicts += 1,
             Ok(None) => return Err(VfsError::Fenced),
             Err(e) => match pauses.next() {
-                Some(pause) if matches!(&e, VfsError::S3(e) if e.is_retryable()) => std::thread::sleep(pause),
+                Some(pause) if began.elapsed() < Duration::from_secs(10) && matches!(&e, VfsError::S3(e) if e.is_retryable()) => {
+                    std::thread::sleep(pause);
+                }
                 _ => return Err(e),
             },
         }
