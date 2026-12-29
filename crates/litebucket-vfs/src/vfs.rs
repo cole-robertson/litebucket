@@ -11570,12 +11570,22 @@ fn put_commit_ltx_resolving_ambiguity(
     key: &str,
     ltx_bytes: Vec<u8>,
 ) -> Result<ETag, S3Error> {
+    let timeout = commit_put_timeout(ltx_bytes.len());
+    resolving_ambiguity(s3, prefix, key, ltx_bytes, |body| s3.put_if_none_match_with_timeout(key, body, timeout))
+}
+
+fn resolving_ambiguity(
+    s3: &dyn BlockingObjectStore,
+    prefix: &str,
+    key: &str,
+    ltx_bytes: Vec<u8>,
+    put: impl Fn(Vec<u8>) -> Result<String, S3Error>,
+) -> Result<ETag, S3Error> {
     let mut may_have_landed = false;
     let mut attempt: u32 = 0;
-    let timeout = commit_put_timeout(ltx_bytes.len());
     loop {
         attempt += 1;
-        let err = match s3.put_if_none_match_with_timeout(key, ltx_bytes.clone(), timeout) {
+        let err = match put(ltx_bytes.clone()) {
             Ok(etag) => {
                 if attempt > 1 {
                     info!(%prefix, %key, attempt, "commit PUT succeeded after transient S3 error");
@@ -11633,7 +11643,8 @@ pub(crate) fn commit_version(
     // Others had the whole upload to write on. Before our commit, it is certain that nothing has changed.
     let put = match DbInner::snapshot_contains(s3, &mkey, txid)? {
         true => Err(S3Error::PreconditionFailed(key.clone())),
-        false => put_commit_ltx_resolving_ambiguity(s3, prefix, &key, ltx),
+        // No app waits for this one, so it has as long as every other upload of its size. Over a slow line, a large one needs that.
+        false => resolving_ambiguity(s3, prefix, &key, ltx, |body| s3.put_if_none_match(&key, body)),
     };
     if let Err(S3Error::PreconditionFailed(_)) = put {
         for key in uploaded {
@@ -13694,13 +13705,13 @@ fn give_lease_back(s3: &dyn BlockingObjectStore, lock_key: &str, node_id: &str, 
 }
 
 /// Runs `write` with the write lease of `ps`, for a command that has no database open there. Apps with the lease wait for it as for any
-/// other writer. It lasts `ttl_ms` and isn't renewed. `Fenced`: somebody else has it.
+/// other writer. It lasts `ttl_ms` and isn't renewed. `None`: somebody else has it, and nothing was written.
 pub(crate) fn with_write_lease<T>(
     s3: &Arc<dyn BlockingObjectStore>,
     ps: &str,
     ttl_ms: i64,
     write: impl FnOnce() -> Result<T, VfsError>,
-) -> Result<T, VfsError> {
+) -> Result<Option<T>, VfsError> {
     let (lock_key, node_id) = (format!("{ps}write_lock.json"), format!("command-{}", uuid::Uuid::new_v4().simple()));
     // A claim would ask the owner to hand it over, and we don't wait for that.
     let taken = match s3.get_object(&lock_key) {
@@ -13711,16 +13722,16 @@ pub(crate) fn with_write_lease<T>(
     };
     let claimant = Claimant { node_id: &node_id, advertise_addr: None, ttl_ms, last_epoch: 0, insist: false, stuck: false };
     if taken {
-        return Err(VfsError::Fenced);
+        return Ok(None);
     }
     let epoch = match try_claim_or_request_yield(s3, &lock_key, claimant, |_| {}) {
         LeaseClaim::Claimed { epoch, .. } => epoch,
-        LeaseClaim::Busy { .. } => return Err(VfsError::Fenced),
+        LeaseClaim::Busy { .. } => return Ok(None),
         LeaseClaim::Error => return Err(VfsError::S3(S3Error::Config(format!("no answer about {lock_key}. Try again")))),
     };
     let done = write();
     give_lease_back(s3.as_ref(), &lock_key, &node_id, epoch, done.is_err());
-    done
+    done.map(Some)
 }
 
 /// Acquire (or verify in-RAM ownership of) the distributed `{prefix}/write_lock.json` inside

@@ -754,7 +754,7 @@ pub fn clone_sqlite_prefix_with_store(
 /// Copies a database to a name where nothing is, inside the bucket. The pieces go first, under names that nobody else has, and count for
 /// nobody. Commit 1 has them, as of the source's last snapshot. S3 creates it only once: if an app creates a database there meanwhile, one
 /// of them finds out. Commit 2 follows at once, with everything that has changed since. If that is too much for one commit, the pieces with
-/// changes are written anew, and commit 1 has it all.
+/// changes are written anew, and commit 1 has it all. `one_commit`: in any case.
 fn clone_in_bucket(
     store: &Arc<dyn BlockingObjectStore>,
     (from_prefix, src_ps): (&str, &str),
@@ -762,16 +762,18 @@ fn clone_in_bucket(
     snapshot: &SnapshotManifest,
     (key, wrapped_dek): (Option<EncryptionKey>, Option<crate::crypto::WrappedDek>),
     mut empty: Option<String>,
+    one_commit: bool,
 ) -> Result<CloneReport, VfsError> {
     let mut opts = S3VfsOptions::new(from_prefix);
     opts.sync_mode = crate::vfs::SyncMode::Strict;
-    opts.encryption_key = key;
+    opts.encryption_key = key.clone();
     opts.disk_cache_bytes = 0;
     opts.warmup_mode = crate::vfs::WarmupMode::Off;
     opts.snapshot_chunk_pages = snapshot.chunk_pages;
     let src = S3SqliteDb::open_with_store(Arc::clone(store), opts)?;
     let (source_txid, commit_pages, data_key) = (src.current_txid(), src.commit_pages_count(), src.data_key());
-    let (mut manifest, changes) = match src.changes_since(snapshot)? {
+    let changes = if one_commit { None } else { src.changes_since(snapshot)? };
+    let (mut manifest, changes) = match changes {
         Some(changes) => (snapshot.clone(), changes),
         None => (src.stream_snapshot_to(dst_ps, 1)?, BTreeMap::new()),
     };
@@ -787,7 +789,7 @@ fn clone_in_bucket(
     // Without any, the source has been deleted meanwhile, and that is noticed below.
     manifest.snapshot_key = manifest.chunks.first().map(|c| c.key.clone()).unwrap_or_default();
     manifest.boot_pack_key.take_if(|key| database_of(key) != Some(dst_ps)); // the source's only opens with its txid
-    manifest.wrapped_dek = wrapped_dek;
+    manifest.wrapped_dek = wrapped_dek.clone();
     manifest.parent_prefixes.clear();
     // A clone lives on when the branch it was made from expires. It keeps the fork fields:
     // without them it could not be merged into the branch's parent.
@@ -811,7 +813,6 @@ fn clone_in_bucket(
             (None, dek) if data_key.is_some() => {
                 empty = Some(put_empty_manifest(store.as_ref(), dst_ps, manifest.page_size, manifest.chunk_pages, dek.clone())?);
             }
-            (Some(_), Some(_)) => return Err(VfsError::Fenced), // somebody has settled on another key
             _ => {}
         }
         commit_version(store.as_ref(), dst_ps, 1, first, Some(&manifest), &pieces, "")
@@ -830,10 +831,19 @@ fn clone_in_bucket(
         })
     };
     // Between the two commits, an app in batched mode could say OK for a row that then finds no place any more. It needs the lease for that.
+    // So we take it, for as long as the second upload may need. If an app has it already, it may only be waiting for this copy, and never
+    // give it back. One commit doesn't need it: an app that has the lease only says OK to its first one once that is in the bucket.
     let done = if changes.is_empty() {
         begin()
     } else {
-        with_write_lease(store, dst_ps, 4_000 + second.len() as i64 / 1_000, || begin().and_then(|_| go_on(second)))
+        match with_write_lease(store, dst_ps, 4_000 + second.len() as i64 / 128, || begin().and_then(|_| go_on(second))) {
+            Ok(None) => {
+                drop(changes);
+                let _ = store.delete_objects(&pieces);
+                return clone_in_bucket(store, (from_prefix, src_ps), (to_prefix, dst_ps), snapshot, (key, wrapped_dek), empty, true);
+            }
+            done => done.map(|_| ()),
+        }
     };
     done.map_err(|e| match e {
         VfsError::Fenced | VfsError::S3(S3Error::PreconditionFailed(_)) => {
@@ -917,14 +927,16 @@ pub fn clone_sqlite_prefix_with_store_keys(
         && validate_snapshot_manifest(&src_manifest, &src_ps, src_encryption_key.is_some()).is_ok()
     {
         let encrypted = src_encryption_key.is_some();
+        // A manifest without commits says that the main key counts there. The pages of a source with a key of its own don't fit then.
         if let Some(empty) = empty
+            && (empty.is_none() || src_manifest.wrapped_dek.is_none())
             && !src_manifest.chunks.is_empty()
             && src_manifest.chunks.iter().all(|c| c.encrypted == encrypted)
         {
             // A wrong key says so here, before anything is copied.
             let dek = rewrap_dek(&src_manifest, from_prefix, to_prefix, &src_encryption_key, &dst_encryption_key)?;
             let keys = (src_encryption_key.clone(), dek);
-            match clone_in_bucket(&store, (from_prefix, &src_ps), (to_prefix, &dst_ps), &src_manifest, keys, empty) {
+            match clone_in_bucket(&store, (from_prefix, &src_ps), (to_prefix, &dst_ps), &src_manifest, keys, empty, false) {
                 // A cleanup of the source was faster. The streaming clone reads it anew.
                 Err(VfsError::S3(S3Error::NotFound(_))) => {}
                 done => return done,
