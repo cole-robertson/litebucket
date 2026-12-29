@@ -25,7 +25,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use aes_gcm::aead::OsRng;
@@ -1274,6 +1274,8 @@ pub struct WalReplicator {
     compaction_count: u64,
     resumed_from_position_count: u64,
     checkpoint_tail_flushes: u64,
+    /// How long the last turn took.
+    took: Duration,
     /// Per-page 128-bit content digests matching the exact normalized pages committed at
     /// `current_txid`. With them, a database whose WAL is gone needs no whole upload. Only in memory, except in `passive_shadow` mode,
     /// and only until we have a place in a WAL again.
@@ -1477,6 +1479,7 @@ impl WalReplicator {
             compaction_count: 0,
             resumed_from_position_count: 0,
             checkpoint_tail_flushes: 0,
+            took: Duration::ZERO,
             synced_page_hashes: None,
             warned_non_wal: false,
             mutants: WalReplicatorMutantHooks::default(),
@@ -1660,6 +1663,19 @@ impl WalReplicator {
     /// `BEGIN IMMEDIATE` prior to `PRAGMA wal_checkpoint(PASSIVE)`.
     pub fn checkpoint_tail_flushes(&self) -> u64 {
         self.checkpoint_tail_flushes
+    }
+
+    /// About how many bytes the next pass has to look at: what is in the WAL, and all of a new database, or of one that has changed and has no WAL any more.
+    fn has_to_read(&self) -> u64 {
+        let mut wal = self.db_path.clone().into_os_string();
+        wal.push("-wal");
+        let wal = std::fs::metadata(wal).map_or(0, |wal| wal.len());
+        // With hundreds of databases, each look counts.
+        if wal > 0 && self.current_txid > 0 {
+            return wal;
+        }
+        let file = file_stamp(&self.db_path).filter(|file| self.current_txid == 0 || Some(*file) != self.last_main_mtime_and_len);
+        wal + file.map_or(0, |(_, len)| len)
     }
 
     fn position_file_path(&self) -> PathBuf {
@@ -4576,6 +4592,84 @@ fn look_for_tenants(tenants_dir: &Path, wants_beside: bool) -> Tenants {
     Tenants { found, left_out, beside, closed }
 }
 
+/// Whoever takes longer than this isn't waited for, if the others can go on.
+const LONG: Duration = Duration::from_secs(1);
+
+type Through = (String, WalReplicator, Result<WalSyncReport, VfsError>, Instant);
+
+/// The databases that wait for their turn, and the threads that take one after the other.
+#[derive(Default)]
+struct Turns {
+    waiting: VecDeque<(String, WalReplicator)>,
+    threads: usize,
+    /// If there are too few files for all: how many may keep their connection.
+    room: Option<usize>,
+}
+
+/// A database that has its turn or waits for it, and what was known about it before.
+struct Busy {
+    path: PathBuf,
+    /// Since when nothing of it is in the bucket that is newer, in seconds as `last_success_unix_secs`.
+    since: u64,
+    began: Instant,
+    reached: Reached,
+}
+
+/// Everybody who is busy, and the way back.
+struct Line {
+    busy: BTreeMap<String, Busy>,
+    turns: Arc<Mutex<Turns>>,
+    through: (Sender<Through>, Receiver<Through>),
+    /// How many databases have a connection, or may get one in their turn.
+    connected: Arc<AtomicUsize>,
+    /// Why somebody's turn has ended in a crash.
+    crashed: Arc<Mutex<Vec<String>>>,
+    /// How long the longest turn has taken that has come back since the last pass began, with the wait for it.
+    longest: Duration,
+    /// Of whoever has come back before the next pass.
+    early: Vec<Result<WalSyncReport, (String, VfsError)>>,
+    uploaded: Uploaded,
+}
+
+/// What each database had by then is uploaded, or `None` if it has never been. It also changes while the pool is busy with a pass.
+pub type Uploaded = Arc<Mutex<BTreeMap<String, Option<Instant>>>>;
+
+/// As long as somebody is busy, nobody else may upload to the same place.
+impl Drop for Line {
+    fn drop(&mut self) {
+        self.turns.lock().waiting.clear();
+        // From now on, only the threads have the other end. So this is over once the last of them is.
+        self.through.0 = channel().0;
+        self.through.1.iter().for_each(drop);
+    }
+}
+
+/// What the metrics say about one database.
+#[derive(Clone, Copy)]
+struct Reached {
+    txid: u64,
+    full_syncs: u64,
+    takeovers: u64,
+    resumed: u64,
+    tail_flushes: u64,
+    standstills: u64,
+    is_broken: bool,
+}
+
+impl From<&WalReplicator> for Reached {
+    fn from(rep: &WalReplicator) -> Self {
+        Self {
+            txid: rep.current_txid(),
+            full_syncs: rep.full_sync_count(),
+            takeovers: rep.takeovers(),
+            resumed: rep.resumed_from_position_count(),
+            tail_flushes: rep.checkpoint_tail_flushes(),
+            standstills: rep.standstill.whole_uploads,
+            is_broken: rep.is_broken(),
+        }
+    }
+}
+
 /// Multi-target parallel Gear 1 WAL replicator pool managing explicit DB targets (such as a shared
 /// `primary` database) AND dynamically discovered per-tenant SQLite databases in one process.
 pub struct WalReplicatorPool {
@@ -4583,7 +4677,9 @@ pub struct WalReplicatorPool {
     base_key: Option<EncryptionKey>,
     config: ReplicatePoolConfig,
     explicit_prefixes: HashSet<String>,
+    /// All but those that are busy.
     replicators: BTreeMap<String, WalReplicator>,
+    line: Line,
     fenced_prefixes: HashSet<String>,
     restored_attempted: HashSet<String>,
     total_syncs: u64,
@@ -4594,8 +4690,8 @@ pub struct WalReplicatorPool {
     last_success_unix_secs: u64,
     /// When a pass last uploaded something, or found nothing to upload.
     last_good_pass: Option<Instant>,
-    /// The databases whose last sync failed.
-    failing: HashSet<String>,
+    /// The databases whose last sync failed, and since when nothing of them has been uploaded.
+    failing: BTreeMap<String, u64>,
     /// One of them is looking whether its backup can still be restored.
     looking: Arc<AtomicBool>,
     cleanups: Arc<Cleanups>,
@@ -4662,6 +4758,7 @@ impl WalReplicatorPool {
             config,
             explicit_prefixes,
             replicators: BTreeMap::new(),
+            line: Line { busy: BTreeMap::new(), turns: Arc::default(), through: channel(), connected: Arc::default(), crashed: Arc::default(), longest: Duration::ZERO, early: Vec::new(), uploaded: Arc::default() },
             fenced_prefixes: HashSet::new(),
             restored_attempted: HashSet::new(),
             total_syncs: 0,
@@ -4671,7 +4768,7 @@ impl WalReplicatorPool {
             total_bytes_uploaded: 0,
             last_success_unix_secs: 0,
             last_good_pass: None,
-            failing: HashSet::new(),
+            failing: BTreeMap::new(),
             looking: Arc::default(),
             cleanups: Arc::default(),
             connections: crate::open_files::connections(),
@@ -4811,6 +4908,11 @@ impl WalReplicatorPool {
         }
     }
 
+    /// Which file is backed up there now, also if it's busy.
+    fn file_of(&self, prefix: &str) -> Option<&PathBuf> {
+        self.replicators.get(prefix).map(|rep| &rep.given_path).or_else(|| self.line.busy.get(prefix).map(|busy| &busy.path))
+    }
+
     fn has_lost(&self, path: &Path, prefix: &str) -> bool {
         // raw open: our own file.
         self.lost.get(path).is_some_and(|lost| lost == prefix) || std::fs::read_to_string(self.note_of(path)).is_ok_and(|lost| lost == prefix)
@@ -4834,8 +4936,8 @@ impl WalReplicatorPool {
     /// says, or else the one an older release would take, or else the one with exactly that name. Never one that has lost it before.
     /// `None` if there is no other.
     fn who_keeps(&self, prefix: &str, files: &[(String, PathBuf)], explicit: &HashSet<&Path>) -> Option<PathBuf> {
-        if let Some(rep) = self.replicators.get(prefix) && files.iter().any(|(_, path)| rep.given_path == *path) {
-            return Some(rep.given_path.clone());
+        if let Some(given) = self.file_of(prefix) && files.iter().any(|(_, path)| given == path) {
+            return Some(given.clone());
         }
         let claim = |path: &Path| {
             let rep = WalReplicator::with_config(Arc::clone(&self.store), path, prefix, None, self.config.replicator.clone());
@@ -4954,16 +5056,46 @@ impl WalReplicatorPool {
     }
 
     /// Discover new explicit/tenant DBs, prune deleted dynamic tenant DBs, and execute one parallel
-    /// replication pass (up to `config.max_workers` concurrent HTTP/2 workers).
+    /// replication pass (up to `config.max_workers` concurrent HTTP/2 workers). It ends once every database has had its turn.
     pub fn sync_pass(&mut self) -> Vec<Result<WalSyncReport, (String, VfsError)>> {
+        let some_began_before = !self.line.busy.is_empty();
+        let mut results = self.pass(true);
+        if some_began_before {
+            // What the app has written to those since may be missing. The others didn't have to wait for them.
+            results.append(&mut self.pass(true));
+        }
+        results
+    }
+
+    /// As [`Self::sync_pass`], but it doesn't wait for a database that takes long once all others are through: one that is very large, or whose folder in the
+    /// bucket doesn't answer. The next passes leave that one out until it's through, and its result comes with the pass after that.
+    pub fn sync_whoever_is_free(&mut self) -> Vec<Result<WalSyncReport, (String, VfsError)>> {
+        self.pass(false)
+    }
+
+    /// Of all that the last pass has found. Whoever has lost its place isn't among them any more, and has said so.
+    pub fn uploaded(&self) -> Uploaded {
+        Arc::clone(&self.line.uploaded)
+    }
+
+    /// How long the longest turn since the last pass began has taken, or takes already. Whoever is at it for more than `at_most` doesn't count: nobody can wait for that one.
+    pub fn longest_turn(&mut self, at_most: Duration) -> Duration {
+        self.takes_back_whoever_is_through();
+        self.line.busy.values().map(|busy| busy.began.elapsed()).filter(|took| *took <= at_most).fold(self.line.longest, Duration::max)
+    }
+
+    fn pass(&mut self, for_everybody: bool) -> Vec<Result<WalSyncReport, (String, VfsError)>> {
         let errors_before = self.total_errors;
+        self.takes_back_whoever_is_through();
+        let mut results = std::mem::take(&mut self.line.early);
+        self.line.longest = Duration::ZERO;
         // 1. Register explicit DB targets once their local files exist
         for target in &self.config.dbs {
             if !target.path.exists() {
                 continue;
             }
             let prefix = target.prefix.trim_matches('/').to_string();
-            if !self.replicators.contains_key(&prefix) {
+            if self.file_of(&prefix).is_none() {
                 let key = match (&self.base_key, target.tenant_key_id.as_deref()) {
                     (Some(k), Some(tid)) => match k.derive_for_tenant(tid) {
                         Ok(dk) => Some(dk),
@@ -4990,6 +5122,8 @@ impl WalReplicatorPool {
             }
         }
 
+        // Whoever is gone gives its place back before step 2, so a file that has moved there gets it in this pass. This one can be the last.
+        self.forgets_who_is_gone();
         // What was named and can't be backed up: a database whose file is gone, or the whole folder of the tenants.
         let mut gone = false;
         // 2. Dynamically discover new per-tenant DBs under `tenants_dir` (zero restart!)
@@ -5005,7 +5139,7 @@ impl WalReplicatorPool {
                 let tid = same_place[0].0.clone();
                 let prefix = self.place_of(&tid);
                 // A database that was named has this place, and its backup was still being fetched. This one's rows would replace that backup.
-                if self.fetch_was_given_up && self.explicit_prefixes.contains(&prefix) && !self.replicators.contains_key(&prefix) {
+                if self.fetch_was_given_up && self.explicit_prefixes.contains(&prefix) && self.file_of(&prefix).is_none() {
                     continue;
                 }
                 places.insert(prefix.clone());
@@ -5029,7 +5163,7 @@ impl WalReplicatorPool {
                     left_out.push((path, why));
                 }
                 let Some(db_path) = keeps else { continue };
-                if !self.replicators.contains_key(&prefix) {
+                if self.file_of(&prefix).is_none() {
                     let key = match (&self.base_key, self.config.per_tenant_key) {
                         (Some(k), true) => match k.derive_for_tenant(&tid) {
                             Ok(dk) => Some(dk),
@@ -5059,9 +5193,10 @@ impl WalReplicatorPool {
         }
 
         // 3. Prune deleted dynamic tenant DBs cleanly (prevents leaks & log spam after offboarding)
-        let explicit = &self.explicit_prefixes;
-        self.replicators
-            .retain(|pfx, rep| explicit.contains(pfx) || rep.given_path.exists());
+        self.forgets_who_is_gone();
+        // If one of them comes back later, it's a new one.
+        let (replicators, busy) = (&self.replicators, &self.line.busy);
+        self.failing.retain(|prefix, _| replicators.contains_key(prefix) || busy.contains_key(prefix));
 
         // 4. Collect unfenced, existing replicators for parallel execution
         let mut active: Vec<(String, WalReplicator)> = Vec::new();
@@ -5074,7 +5209,7 @@ impl WalReplicatorPool {
                 && !rep.given_path.exists()
             {
                 // An explicit one, and it was there: step 3 has forgotten the tenants that are gone.
-                self.failing.insert(k);
+                self.failing.entry(k).or_insert_with(now_secs);
                 gone = true;
                 continue;
             }
@@ -5082,7 +5217,7 @@ impl WalReplicatorPool {
                 active.push((k, rep));
             }
         }
-        if active.is_empty() {
+        if active.is_empty() && self.line.busy.is_empty() && results.is_empty() {
             // Good only as long as no database has ever been uploaded. Later, all of them are gone or can't be found. One
             // that failed before and is gone is a deleted tenant, unless it is an explicit one.
             if self.last_success_unix_secs == 0 && self.total_errors == errors_before && !gone {
@@ -5091,85 +5226,57 @@ impl WalReplicatorPool {
             return Vec::new();
         }
 
-        let max_w = self.config.max_workers.clamp(1, 16);
-        let workers = active.len().min(max_w);
-        let chunk_size = active.len().div_ceil(workers);
-        let mut results: Vec<Result<WalSyncReport, (String, VfsError)>> = Vec::new();
         // If there are too few files for all, only a database with a WAL keeps its connection, and only while there is room. Nothing is
         // lost without one: at worst, the next upload is the whole database, as after a restart.
-        let (room, too_few) = (self.connections, active.len() > self.connections);
+        let databases = active.len() + self.line.busy.len();
+        let too_few = databases > self.connections;
         // In passive mode, it keeps none anyway.
         if too_few && !self.said_too_few && !self.config.replicator.passive_shadow && self.store.supports_parallel_io() {
             self.said_too_few = true;
-            say_soon(&crate::open_files::too_few_for(active.len()));
+            say_soon(&crate::open_files::too_few_for(databases));
         }
-        let open = &AtomicUsize::new(active.iter().filter(|(_, rep)| rep.read_mark_conn.is_some()).count());
+        self.line.turns.lock().room = too_few.then_some(self.connections);
+        let connected = active.iter().filter(|(_, rep)| rep.read_mark_conn.is_some()).count();
+        // Whoever is busy counts as one, whatever it does meanwhile. So until the next pass, this can be a few too high, but never too low.
+        self.line.connected.store(connected + self.line.busy.len(), Ordering::Release);
 
-        let mut crashed = (0, None);
-        std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            for chunk in active.chunks_mut(chunk_size) {
-                let theirs: Vec<String> = chunk.iter().map(|(prefix, _)| prefix.clone()).collect();
-                handles.push((theirs, beside(s, move || {
-                    let mut local_out = Vec::with_capacity(chunk.len());
-                    for (pfx, rep) in chunk.iter_mut() {
-                        let new = usize::from(rep.read_mark_conn.is_none());
-                        let result = rep.sync_once();
-                        if too_few && rep.read_mark_conn.is_some() {
-                            let now = open.fetch_add(new, Ordering::AcqRel) + new;
-                            // If an upload is refused, nothing changes for the app: then the connection from before stays.
-                            let stays = new == 0 && result.as_ref().is_err_and(|e| Standstill::refusal(e).is_some());
-                            if !stays && (rep.last_wal_header.is_none() || now > room) {
-                                rep.release_read_mark();
-                                rep.read_mark_conn = None;
-                                open.fetch_sub(1, Ordering::AcqRel);
-                            }
-                        }
-                        match result {
-                            Ok(r) => local_out.push(Ok(r)),
-                            Err(e) => local_out.push(Err((pfx.clone(), e))),
-                        }
-                    }
-                    local_out
-                })));
+        let mut new: HashSet<String> = active.iter().map(|(prefix, _)| prefix.clone()).collect();
+        self.gives_turns(active);
+        let busy = &self.line.busy;
+        self.line.uploaded.lock().retain(|prefix, _| busy.contains_key(prefix));
+        let mut last = Instant::now();
+        while !new.is_empty() || (for_everybody && !self.line.busy.is_empty()) {
+            if let Ok(through) = self.line.through.1.recv_timeout(LONG.saturating_sub(last.elapsed()).max(Duration::from_millis(50))) {
+                last = Instant::now();
+                new.remove(&through.0);
+                results.push(self.takes_back(through));
+            } else if !for_everybody && last.elapsed() >= LONG && self.line.turns.lock().waiting.is_empty() {
+                break;
             }
-            for (theirs, worker) in handles {
-                match worker.join() {
-                    Ok(mut part) => results.append(&mut part),
-                    // Nobody knows how far it got. If none of them counted, the last pass before a stop could end well with rows that aren't uploaded.
-                    Err(why) => {
-                        crashed.0 += theirs.len();
-                        crashed.1 = why.downcast_ref::<String>().cloned().or_else(|| why.downcast_ref::<&str>().map(|why| why.to_string()));
-                        results.extend(theirs.into_iter().map(|prefix| Err((prefix, VfsError::S3(S3Error::Config("the pass over this database has crashed".into()))))));
-                    }
-                }
-            }
-        });
-
-        for (pfx, rep) in active {
-            self.replicators.insert(pfx, rep);
         }
+        results.sort_by(|a, b| prefix_of(a).cmp(prefix_of(b)));
+
+        let crashed = std::mem::take(&mut *self.line.crashed.lock());
         // In the packages, nobody would see it otherwise.
-        if crashed.0 > 0 && self.said_crashed.is_none_or(|at| at.elapsed() >= Broken::AGAIN) {
+        if let Some(why) = crashed.last() && self.said_crashed.is_none_or(|at| at.elapsed() >= Broken::AGAIN) {
             self.said_crashed = Some(Instant::now());
             let line = format!(
-                "litebucket has crashed at {} of its databases, so their newest rows may not be uploaded: {}. The next pass tries again. If this line comes back after five \
+                "litebucket has crashed at {} of its databases, so their newest rows may not be uploaded: {why}. The next pass tries again. If this line comes back after five \
                  minutes, those rows are only on this server. Please report it: https://github.com/cole-robertson/litebucket/issues",
-                crashed.0,
-                crashed.1.as_deref().unwrap_or("no reason given")
+                crashed.len()
             );
             say_soon(&line);
         }
         // Whoever has nothing to upload doesn't ask the bucket, so that says nothing about it. If one fails, only a real upload shows that the bucket
         // works. And a database that is named may never fail, just as it may not be gone.
-        let one_fails = results.iter().any(Result::is_err);
+        // Whoever is still busy may wait for a bucket that doesn't answer, so that's the same.
+        let is_through = |prefix: &str| results.iter().any(|res| res.is_ok() && prefix_of(res) == prefix);
+        let one_fails = results.iter().any(Result::is_err) || !self.line.busy.is_empty();
         let is_named = |prefix: &String| self.explicit_prefixes.contains(prefix);
-        let is_good = !gone && !results.iter().any(|res| res.as_ref().is_err_and(|(prefix, _)| is_named(prefix)));
+        let is_good = !gone
+            && !results.iter().any(|res| res.as_ref().is_err_and(|(prefix, _)| is_named(prefix)))
+            && !self.line.busy.keys().any(|prefix| is_named(prefix) && !is_through(prefix));
         for res in &results {
-            match res {
-                Ok(r) => self.failing.remove(&r.prefix),
-                Err((prefix, _)) => self.failing.insert(prefix.clone()),
-            };
             match res {
                 Ok(r) => {
                     if r.mode != "noop" {
@@ -5183,14 +5290,10 @@ impl WalReplicatorPool {
                     }
                     self.total_bytes_uploaded =
                         self.total_bytes_uploaded.saturating_add(r.bytes_uploaded as u64);
-                    self.last_success_unix_secs = Utc::now().timestamp().max(0) as u64;
+                    self.last_success_unix_secs = now_secs();
                     if is_good && (!one_fails || r.mode != "noop") {
                         self.last_good_pass = Some(Instant::now());
                     }
-                }
-                Err((pfx, VfsError::Fenced)) => {
-                    self.fenced_prefixes.insert(pfx.clone());
-                    self.total_errors += 1;
                 }
                 Err(_) => {
                     self.total_errors += 1;
@@ -5198,6 +5301,67 @@ impl WalReplicatorPool {
             }
         }
         results
+    }
+
+    fn forgets_who_is_gone(&mut self) {
+        let explicit = &self.explicit_prefixes;
+        self.replicators.retain(|prefix, rep| explicit.contains(prefix) || rep.given_path.exists());
+    }
+
+    /// Puts them in line, and starts threads for them if there may be more. Whoever waits since an earlier pass has its turn before all of these.
+    fn gives_turns(&mut self, mut whom: Vec<(String, WalReplicator)>) {
+        // Whoever has little to upload goes first, and whoever has failed or taken long the last time goes last. Otherwise, a few of those could have all threads.
+        // In MB, so that small ones stay in the same order: whoever is first in one pass and last in the next has an older backup.
+        whom.sort_by_cached_key(|(prefix, rep)| (self.failing.contains_key(prefix) || rep.took >= LONG, rep.has_to_read() >> 20));
+        let mut turns = self.line.turns.lock();
+        for (prefix, rep) in whom {
+            let since = self.failing.get(&prefix).copied().unwrap_or_else(now_secs);
+            self.line.uploaded.lock().entry(prefix.clone()).or_default();
+            self.line.busy.insert(prefix.clone(), Busy { path: rep.given_path.clone(), since, began: Instant::now(), reached: Reached::from(&rep) });
+            turns.waiting.push_back((prefix, rep));
+        }
+        // Whoever has been busy since an earlier pass has a thread, and that one goes on with these.
+        let more = turns.waiting.len().min(self.config.max_workers.clamp(1, 16).saturating_sub(turns.threads));
+        let mut new = 0;
+        for _ in 0..more {
+            let (its_turns, through, connected, crashed) = (Arc::clone(&self.line.turns), self.line.through.0.clone(), Arc::clone(&self.line.connected), Arc::clone(&self.line.crashed));
+            let uploaded = Arc::clone(&self.line.uploaded);
+            let works = move || take_turns(&its_turns, &through, &connected, &crashed, &uploaded);
+            new += usize::from(std::thread::Builder::new().spawn(works).is_ok());
+        }
+        turns.threads += new;
+        // The system gives us no new thread. Then everybody has their turn right here, one after the other. That takes longer, and nothing else happens. One that is still busy
+        // since an earlier pass can wait for a bucket that doesn't answer, so nobody waits for its thread.
+        if new == 0 && more > 0 {
+            turns.threads += 1;
+            drop(turns);
+            take_turns(&self.line.turns, &self.line.through.0, &self.line.connected, &self.line.crashed, &self.line.uploaded);
+        }
+    }
+
+    fn takes_back_whoever_is_through(&mut self) {
+        while let Ok(through) = self.line.through.1.try_recv() {
+            let result = self.takes_back(through);
+            self.line.early.push(result);
+        }
+    }
+
+    /// One that has had its turn.
+    fn takes_back(&mut self, (prefix, rep, result, ended): Through) -> Result<WalSyncReport, (String, VfsError)> {
+        let busy = self.line.busy.remove(&prefix);
+        self.line.longest = self.line.longest.max(busy.as_ref().map_or(Duration::ZERO, |busy| ended.duration_since(busy.began)));
+        let since = busy.map_or_else(now_secs, |busy| busy.since);
+        self.replicators.insert(prefix.clone(), rep);
+        let result = result.map_err(|e| (prefix.clone(), e));
+        // At once, not at the end of the pass: this one can be about to give it another turn, and that would upload on top of the other server's backup.
+        if let Err((_, VfsError::Fenced)) = &result {
+            self.fenced_prefixes.insert(prefix.clone());
+        }
+        match &result {
+            Ok(_) => self.failing.remove(&prefix),
+            Err(_) => self.failing.insert(prefix, since),
+        };
+        result
     }
 
     pub fn fenced_prefixes(&self) -> &HashSet<String> {
@@ -5208,33 +5372,41 @@ impl WalReplicatorPool {
         let mut fenced: Vec<String> = self.fenced_prefixes.iter().cloned().collect();
         fenced.sort();
         ReplicatePoolSnapshot {
-            active_databases: self.replicators.len(),
+            active_databases: self.replicators.len() + self.line.busy.len(),
             databases_left_out: self.left_out,
             fenced_prefixes: fenced,
             total_syncs: self.total_syncs,
             total_checkpoints: self.total_checkpoints,
             total_compactions: self.total_compactions,
             total_errors: self.total_errors,
-            total_full_syncs: self.replicators.values().map(WalReplicator::full_sync_count).sum(),
+            total_full_syncs: self.reached().map(|(_, reached)| reached.full_syncs).sum(),
         }
+    }
+
+    /// Of whoever is busy, what it had reached before.
+    fn reached(&self) -> impl Iterator<Item = (&String, Reached)> {
+        self.replicators.iter().map(|(prefix, rep)| (prefix, rep.into())).chain(self.line.busy.iter().map(|(prefix, busy)| (prefix, busy.reached)))
     }
 
     /// What the pool has reached so far, to be asked while it is busy with the next pass.
     pub fn status(&self) -> ReplicatePoolStatus {
-        let sum = |count: fn(&WalReplicator) -> u64| self.replicators.values().map(count).sum();
+        let sum = |count: fn(&Reached) -> u64| self.reached().map(|(_, reached)| count(&reached)).sum();
+        let txids: BTreeMap<_, _> = self.reached().map(|(prefix, reached)| (prefix.clone(), reached.txid)).collect();
+        let broken: HashSet<String> = self.reached().filter(|(_, reached)| reached.is_broken).map(|(prefix, _)| prefix.clone()).collect();
         ReplicatePoolStatus {
             pool: self.snapshot(),
             total_bytes_uploaded: self.total_bytes_uploaded,
-            total_takeovers: sum(WalReplicator::takeovers),
-            total_resumed: sum(WalReplicator::resumed_from_position_count),
-            total_tail_flushes: sum(WalReplicator::checkpoint_tail_flushes),
-            total_standstills: sum(|rep| rep.standstill.whole_uploads),
+            total_takeovers: sum(|reached| reached.takeovers),
+            total_resumed: sum(|reached| reached.resumed),
+            total_tail_flushes: sum(|reached| reached.tail_flushes),
+            total_standstills: sum(|reached| reached.standstills),
             last_success_unix_secs: self.last_success_unix_secs,
+            busy_since: self.line.busy.values().map(|busy| busy.since).min(),
             last_good_pass: self.last_good_pass,
-            txids: self.replicators.iter().map(|(prefix, rep)| (prefix.clone(), rep.current_txid())).collect(),
-            failing: self.failing.clone(),
-            broken: self.replicators.iter().filter(|(_, rep)| rep.is_broken()).map(|(prefix, _)| prefix.clone()).collect(),
-            a_named_one_is_broken: self.replicators.iter().any(|(prefix, rep)| rep.is_broken() && self.explicit_prefixes.contains(prefix)),
+            txids: txids.into_iter().collect(),
+            failing: self.failing.keys().cloned().collect(),
+            a_named_one_is_broken: broken.iter().any(|prefix| self.explicit_prefixes.contains(prefix)),
+            broken,
         }
     }
 
@@ -5254,6 +5426,54 @@ impl WalReplicatorPool {
     }
 }
 
+fn now_secs() -> u64 {
+    Utc::now().timestamp().max(0) as u64
+}
+
+fn prefix_of(result: &Result<WalSyncReport, (String, VfsError)>) -> &str {
+    match result {
+        Ok(report) => &report.prefix,
+        Err((prefix, _)) => prefix,
+    }
+}
+
+/// One thread of a [`WalReplicatorPool`]: one database after the other, until nobody waits any more.
+fn take_turns(turns: &Mutex<Turns>, through: &Sender<Through>, connected: &AtomicUsize, crashed: &Mutex<Vec<String>>, uploaded: &Uploaded) {
+    loop {
+        let (next, room) = {
+            let mut turns = turns.lock();
+            let next = turns.waiting.pop_front();
+            turns.threads -= usize::from(next.is_none());
+            (next, turns.room)
+        };
+        let Some((prefix, mut rep)) = next else { return };
+        let (new, began) = (usize::from(rep.read_mark_conn.is_none()), Instant::now());
+        // Nobody knows how far it got. The others go on, and this one gets another turn.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rep.sync_once())).unwrap_or_else(|why| {
+            let why = why.downcast_ref::<String>().cloned().or_else(|| why.downcast_ref::<&str>().map(|why| why.to_string()));
+            crashed.lock().push(why.unwrap_or_else(|| "no reason given".into()));
+            Err(VfsError::S3(S3Error::Config("the pass over this database has crashed".into())))
+        });
+        rep.took = began.elapsed();
+        if result.is_ok() {
+            uploaded.lock().insert(prefix.clone(), Some(began));
+        }
+        if let Some(room) = room && rep.read_mark_conn.is_some() {
+            let now = connected.fetch_add(new, Ordering::AcqRel) + new;
+            // If an upload is refused, nothing changes for the app: then the connection from before stays.
+            let stays = new == 0 && result.as_ref().is_err_and(|e| Standstill::refusal(e).is_some());
+            if !stays && (rep.last_wal_header.is_none() || now > room) {
+                rep.release_read_mark();
+                rep.read_mark_conn = None;
+                connected.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        if through.send((prefix, rep, result, Instant::now())).is_err() {
+            return;
+        }
+    }
+}
+
 /// What a [`WalReplicatorPool`] had reached after its last pass. The pool itself is busy for as long as its uploads
 /// take, and this can be asked at any time. The lag is worked out when it is asked, so it grows while a pass stands still.
 #[derive(Debug, Clone)]
@@ -5265,6 +5485,8 @@ pub struct ReplicatePoolStatus {
     total_tail_flushes: u64,
     total_standstills: u64,
     last_success_unix_secs: u64,
+    /// Since when nothing newer is uploaded of the one that has been busy for the longest time.
+    busy_since: Option<u64>,
     last_good_pass: Option<Instant>,
     txids: Vec<(String, u64)>,
     failing: HashSet<String>,
@@ -5273,13 +5495,12 @@ pub struct ReplicatePoolStatus {
 }
 
 impl ReplicatePoolStatus {
-    /// Seconds since the last successful replication pass (`0` if no pass has run yet).
+    /// Seconds since the last successful replication pass (`0` if no pass has run yet). As long as a database is busy, it goes on growing, whatever the others do.
     pub fn lag_seconds(&self) -> u64 {
         if self.last_success_unix_secs == 0 {
             return 0;
         }
-        let now = Utc::now().timestamp().max(0) as u64;
-        now.saturating_sub(self.last_success_unix_secs)
+        now_secs().saturating_sub(self.busy_since.map_or(self.last_success_unix_secs, |since| since.min(self.last_success_unix_secs)))
     }
 
     /// True when zero databases are fenced, and the last pass that uploaded something or found nothing to upload was
@@ -5376,7 +5597,7 @@ impl ReplicatePoolStatus {
         out.push_str("# HELP litebucket_wal_standstills_total Times that a backup stood still although each pass found nothing new, so the whole database was uploaded\n");
         out.push_str("# TYPE litebucket_wal_standstills_total counter\n");
         out.push_str(&format!("litebucket_wal_standstills_total {total_standstills}\n"));
-        out.push_str("# HELP litebucket_wal_lag_seconds Seconds since last successful sync pass\n");
+        out.push_str("# HELP litebucket_wal_lag_seconds Seconds since last successful sync pass, or since when a database is busy with the same upload\n");
         out.push_str("# TYPE litebucket_wal_lag_seconds gauge\n");
         out.push_str(&format!("litebucket_wal_lag_seconds {lag}\n"));
         out.push_str("# HELP litebucket_wal_last_sync_unix_seconds Unix timestamp of last successful sync\n");
@@ -7630,7 +7851,19 @@ mod tests {
             apps[(round + 1) % 7] = write((round + 1) % 7);
             apps.iter().for_each(|app| app.execute_batch("INSERT INTO t VALUES (4)").unwrap());
         }
-        drop(apps);
+        // One of them is in the middle of a long upload. It counts as one of the three.
+        let (go, may_go) = channel::<()>();
+        *store.during_an_upload.lock().unwrap() = Some(Box::new(move || {
+            let went_on = may_go.recv_timeout(Duration::from_secs(60));
+            assert_eq!(went_on, Err(std::sync::mpsc::RecvTimeoutError::Disconnected), "the passes wait for this upload");
+        }));
+        for round in 0..6 {
+            apps.iter().for_each(|app| app.execute_batch("INSERT INTO t VALUES (5)").unwrap());
+            pool.sync_whoever_is_free();
+            let open = pool.replicators.values().filter(|r| r.read_mark_conn.is_some()).count();
+            assert!(pool.line.busy.len() == 1 && (round == 0 || open <= 2), "{open} in round {round}");
+        }
+        drop((go, apps));
         assert!(pass(&mut pool).1 <= 3);
         for n in 0..7 {
             let back = dir.join(format!("back{n}"));
@@ -11285,9 +11518,10 @@ mod tests {
         }
     }
 
-    /// One worker of the pool crashes. Its databases count as failed, or a stop would say that everything is uploaded. The others go on, and so do these in the next pass.
+    /// The pass over one database crashes. It counts as failed, or a stop would say that everything is uploaded. The others go on, also those that wait for the same thread, and so does
+    /// this one in the next pass.
     #[test]
-    fn a_worker_that_crashes_counts_as_failed_for_each_of_its_databases() {
+    fn a_database_whose_pass_crashes_counts_as_failed() {
         let dir = std::env::temp_dir().join(format!("lb-crash-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let apps: Vec<_> = (0..4).map(|i| rows(&dir.join(format!("t{i}.sqlite3")), 3)).collect();
@@ -11301,18 +11535,18 @@ mod tests {
             pool.replicators.values_mut().for_each(|rep| rep.read_mark_conn = None);
         };
         something_new(&mut pool);
-        pool.replicators.get_mut("tenants/t2").unwrap().mutants.after_opening = Some(|_| panic!("only this worker"));
+        pool.replicators.get_mut("tenants/t2").unwrap().mutants.after_opening = Some(|_| panic!("only this one"));
         let said = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let hears = std::rc::Rc::clone(&said);
         crate::vfs::WHILE_SAYING.set(Some(Box::new(move |line| hears.borrow_mut().push(line.to_string()))));
         let results = pool.sync_pass();
         let failed: Vec<_> = results.iter().filter_map(|result| result.as_ref().err()).map(|(prefix, why)| (prefix.as_str(), why.to_string().contains("has crashed"))).collect();
-        assert!(results.len() == 4 && failed.contains(&("tenants/t2", true)) && failed.len() == 2, "{failed:?} of {}", results.len());
+        assert!(results.len() == 4 && failed == [("tenants/t2", true)], "{failed:?} of {}", results.len());
         // The line comes at once, and not again with every pass.
         something_new(&mut pool);
         assert!(pool.sync_pass().iter().any(Result::is_err));
         crate::vfs::WHILE_SAYING.set(None);
-        assert!(said.borrow().len() == 1 && said.borrow()[0].contains("crashed at 2 of its databases") && said.borrow()[0].contains("only this worker"), "{:?}", said.borrow());
+        assert!(said.borrow().len() == 1 && said.borrow()[0].contains("crashed at 1 of its databases") && said.borrow()[0].contains("only this one"), "{:?}", said.borrow());
         pool.replicators.get_mut("tenants/t2").unwrap().mutants.after_opening = None;
         assert!(pool.sync_pass().iter().all(Result::is_ok));
         let _ = std::fs::remove_dir_all(&dir);

@@ -310,7 +310,7 @@ fn if_the_uploads_do_not_get_through_stderr_says_so_before_the_kill() {
             // An upload hangs already when the stop comes.
             ("exec $APP", 500, vec![], 2, Some((SILENT, 1_500)), ago),
             // The app only begins after the first pass, and the next one would be an hour later.
-            ("sleep 1; exec $APP", 500, vec!["--interval-ms", "3600000"], 0, Some((SILENT, 0)), ago),
+            ("sleep 1; exec $APP", 500, vec!["--interval-ms", "3600000"], 0, Some((SILENT, 0)), never),
             // One that takes 6 s is through a second before the line, but it only has what was there when it began.
             ("exec $APP", 20_000, vec![], 2, Some((takes(6), 0)), ago),
             // The other database gets through, all the time.
@@ -367,11 +367,12 @@ fn the_app_hears_of_the_stop_right_after_the_upload_that_is_under_way() {
 /// The signal comes when an upload begins, and that takes 4 s. Then the app hears it, needs 1.5 s, and the last upload takes 4 s: 9.5 s in all.
 /// With one more upload in between, it's 13, and Docker kills everything after 10.
 ///
-/// With 2 s, there's time for one in between, at the fifth second. If that counted from when the app hears it, it would be the seventh.
+/// With 2 s, there's time for one in between, at the fifth second. If that counted from when the app hears it, it would be the seventh. And if the app only ends after
+/// the seventh, no other one may begin before that.
 #[test]
 fn with_a_slow_bucket_everything_is_through_before_docker_kills_it() {
     std::thread::scope(|all| {
-        for (seconds, more_ms, at_most_ms) in [(4, 1_500, 11_500), (2, 5_200, 10_300)] {
+        for (seconds, more_ms, at_most_ms) in [(4, 1_500, 11_500), (2, 5_200, 10_300), (2, 6_700, 10_300)] {
             all.spawn(move || {
                 let mut lab = Lab::new("exec $APP", more_ms);
                 lab.wait_for_uploads(2);
@@ -394,7 +395,7 @@ const AGAIN: &str = "Press Ctrl-C again to end it now";
 /// Somebody at a terminal, and the bucket doesn't answer. Nobody kills `replicate` there after 10 s.
 #[test]
 fn a_second_ctrl_c_ends_everything_at_once_and_the_next_start_uploads_the_rest() {
-    // If an upload hangs already, the app hasn't heard of the first one yet.
+    // The app hears of the first one all the same.
     const HANGS: &str = "an upload hangs already";
     let mut cases = vec![("exec $APP", 60_000, "silent"), ("$APP; true", 60_000, HANGS), ("exec $APP", 0, "silent"), ("exec $APP", 60_000, "quick")];
     if cfg!(target_os = "linux") {
@@ -427,16 +428,14 @@ fn a_second_ctrl_c_ends_everything_at_once_and_the_next_start_uploads_the_rest()
                     }
                     std::thread::sleep(Duration::from_secs(2));
                     assert!(lab.replicate.try_wait().unwrap().is_none(), "{case}: one was enough: {}", lab.said());
-                    // On a busy machine, an upload can begin right before the signal, or too late, or an app that needs no time still runs after a second. Then this was another case.
-                    let was_heard = lab.said().contains("received termination signal");
-                    let was_another = lab.something_hangs() && was_heard == (bucket == HANGS) || more_ms == 0 && lab.said().contains("the app is killed");
+                    // On a busy machine, an app that needs no time can still run after a second. Then this was another case.
                     tries += 1;
-                    if !was_another || tries == 5 {
+                    if more_ms > 0 || !lab.said().contains("the app is killed") || tries == 5 {
                         break lab;
                     }
                 };
                 assert_eq!(lab.said().contains("the app is killed"), more_ms > 0, "{case}: {}", lab.said());
-                assert_eq!(lab.said().contains("received termination signal"), bucket != HANGS, "{case}: {}", lab.said());
+                assert!(lab.said().contains("received termination signal"), "{case}: {}", lab.said());
                 let second = Instant::now();
                 lab.gets(libc::SIGINT);
                 while lab.replicate.try_wait().unwrap().is_none() {
