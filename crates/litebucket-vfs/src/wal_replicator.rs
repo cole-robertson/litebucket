@@ -44,12 +44,12 @@ use crate::ltx::{
 use crate::ops::{RemoteHead, discover_remote_head_with_store, in_quotes, list_own_files_after, nobody_can_read};
 use crate::own_commit::{Found, OwnCommit};
 use crate::page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
-use crate::side_files::SideFiles;
+use crate::side_files::{SideFiles, has_another_shm};
 use crate::sync::Mutex;
 use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, GrowingBucket, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, encode_hot_page_ranges, hotlist_enabled_from_env,
-    is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite_ro,
+    is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite_ro, open_own_sqlite,
     is_truthy_flag, parse_txid_from_key_pub, push_sqlite_file_with_store_opts, restore_sqlite_file, say_on_stderr,
     say_that_it_is_in_clear_text,
 };
@@ -829,7 +829,7 @@ pub(crate) fn prepare_unnamed_db(
     commit_pages: u32,
 ) -> Result<(), VfsError> {
     {
-        let conn = open_existing_local_sqlite(file)?;
+        let conn = open_own_sqlite(file)?;
         let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
         let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |r| r.get(0))?;
     }
@@ -2048,7 +2048,9 @@ impl WalReplicator {
 
         // Programs that were started since use another `-shm`. They don't see our lock, and we don't see their newer pages: we would write
         // old ones over them.
-        if self.side_files_were_exchanged() {
+        // Also what SQLite really has open counts, not only what we have noted: with too few files, we have no note. With the write lock, a connection of ours has both files
+        // open for certain.
+        if self.side_files_were_exchanged() || has_another_shm(&self.db_path) == Some(true) {
             if !self.said_exchanged {
                 let line = format!(
                     "{}: somebody has deleted or replaced the -shm or -wal file of {} while it was in use. The backup can stand still from now \
@@ -5170,6 +5172,8 @@ mod tests {
         before_a_commit: RwLock<Option<Objects>>,
         /// What arrives instead of this object: a status, or other bytes. It gets how often somebody has asked before.
         instead: RwLock<Option<Instead>>,
+        /// What the app does while the next commit is on its way.
+        during_an_upload: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl MemStore {
@@ -5222,6 +5226,8 @@ mod tests {
             if self.no_credentials.load(Ordering::Relaxed) {
                 return Err(S3Error::Config("credential fetch failed".into()));
             }
+            let during = self.during_an_upload.lock().unwrap().take_if(|_| key.contains("/ltx/"));
+            during.into_iter().for_each(|app| app());
             if key.contains("/ltx/") && self.no_answer.swap(false, Ordering::Relaxed) {
                 self.on_its_way.write().insert(key.into(), (body, "\"late\"".into()));
                 return Err(S3Error::Config("no answer".into()));
@@ -10492,6 +10498,126 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// When the last connection that can write closes, SQLite copies what it has in its WAL into the database, and deletes the `-wal` and `-shm` by name. If somebody has
+    /// deleted them meanwhile, a new app has files of its own there, and newer pages. The first upload has such a connection until it's through, also while it checks the
+    /// database before that, and with too few files for a reading one, the one with the write lock is alone.
+    #[cfg(unix)]
+    #[test]
+    fn our_last_connection_leaves_the_files_of_a_new_app_alone() {
+        let moments = ["our checkpoint", "the first upload", "the check before it"];
+        for (during, gone) in moments.into_iter().flat_map(|during| [&["-shm"][..], &["-shm", "-wal"], &["-wal"]].map(|gone| (during, gone))) {
+            let case = format!("during {during}, deleted: {gone:?}");
+            let dir = std::env::temp_dir().join(format!("lb-last-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (db, store) = (dir.join("app.db"), Arc::new(MemStore::default()));
+            let app = rows(&db, 5);
+            app.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            let cfg = WalReplicatorConfig { checkpoint_threshold_pages: 10, ..Default::default() };
+            let mut rep = WalReplicator::with_config(store.clone(), &db, "t", None, cfg);
+            let then = Arc::new(std::sync::Mutex::new(None));
+            // The app ends, somebody deletes the files, and a new app makes others.
+            let (seen, path) = (Arc::clone(&then), db.clone());
+            let ends = move |app: Connection| {
+                drop(app);
+                for name in gone {
+                    let file = beside_real_file(&path, name);
+                    std::fs::rename(&file, path.with_extension(format!("old{name}"))).unwrap();
+                    std::fs::write(&file, "of the new app").unwrap();
+                }
+                *seen.lock().unwrap() = Some((std::fs::read(&path).unwrap(), SideFiles::of(&path)));
+            };
+            let a_row = "INSERT INTO t VALUES ('only in the WAL')";
+            if during != "our checkpoint" {
+                let writes_and_ends = move || {
+                    app.execute_batch(a_row).unwrap();
+                    ends(app);
+                };
+                match during {
+                    "the first upload" => *store.during_an_upload.lock().unwrap() = Some(Box::new(writes_and_ends)),
+                    _ => crate::vfs::DURING_THE_CHECK.set(Some(Box::new(writes_and_ends))),
+                }
+            } else {
+                rep.sync_once().unwrap();
+                (0..20).for_each(|_| app.execute_batch(a_row).unwrap());
+                rep.release_read_mark();
+                rep.read_mark_conn = None;
+                // One more row while the others are uploaded. That one goes up under the write lock, and meanwhile the app ends.
+                let bucket = Arc::clone(&store);
+                *store.during_an_upload.lock().unwrap() = Some(Box::new(move || {
+                    app.execute_batch(a_row).unwrap();
+                    *bucket.during_an_upload.lock().unwrap() = Some(Box::new(move || ends(app)));
+                }));
+            }
+            // Whether the backup goes on after that isn't the question here.
+            let _ = rep.sync_once();
+            let (file, files) = then.lock().unwrap().take().expect("nobody has exchanged them");
+            assert!(std::fs::read(&db).unwrap() == file, "{case}: old rows were written into the database");
+            assert!(SideFiles::of(&db) == files, "{case}: the files of the new app are gone");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Nobody else has the database open, and nobody has touched its files. Only if nobody can tell, they stay.
+    #[test]
+    fn an_upload_of_a_database_that_nobody_uses_leaves_nothing_beside_it() {
+        for can_tell in [true, false] {
+            if !can_tell && cfg!(not(unix)) {
+                continue;
+            }
+            let dir = std::env::temp_dir().join(format!("lb-tidy-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("app.db");
+            drop(rows(&db, 5));
+            #[cfg(unix)]
+            crate::side_files::WHILE_LOOKING.set((!can_tell).then(|| Box::new(|| false) as Box<dyn FnMut() -> bool>));
+            push_sqlite_file_with_store_opts(Arc::new(MemStore::default()), "t", &db, false, None).unwrap();
+            #[cfg(unix)]
+            crate::side_files::WHILE_LOOKING.set(None);
+            assert_eq!(["-wal", "-shm"].map(|name| beside_real_file(&db, name).exists()), [!can_tell; 2], "somebody can tell: {can_tell}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The app is in this process and still has the old `-shm`, and so has our connection. After an app that was killed, nobody has one open, and the one that lies there is fine.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_makes_no_checkpoint_with_an_old_shm() {
+        for (is_replaced, was_killed) in [(false, false), (true, false), (false, true)] {
+            let dir = std::env::temp_dir().join(format!("lb-old-shm-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut db = dir.join("app.db");
+            let app = rows(&db, 5);
+            if is_replaced {
+                std::fs::copy(beside_real_file(&db, "-shm"), dir.join("new")).unwrap();
+                std::fs::rename(dir.join("new"), beside_real_file(&db, "-shm")).unwrap();
+            }
+            if was_killed {
+                let left = dir.join("left.db");
+                for name in ["", "-wal", "-shm"] {
+                    std::fs::copy(beside_real_file(&db, name), beside_real_file(&left, name)).unwrap();
+                }
+                db = left;
+            }
+            let file = std::fs::read(&db).unwrap();
+            push_sqlite_file_with_store_opts(Arc::new(MemStore::default()), "t", &db, false, None).unwrap();
+            assert_eq!(std::fs::read(&db).unwrap() == file, is_replaced, "somebody has replaced it: {is_replaced}, the app was killed: {was_killed}");
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Such a copy gets its name later, and what lies beside it doesn't come along.
+    #[test]
+    fn a_copy_that_nobody_else_knows_is_whole_by_itself() {
+        let dir = std::env::temp_dir().join(format!("lb-whole-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("copy.db");
+        drop(rows(&copy, 5));
+        crate::ops::redact(&copy, "DELETE FROM t WHERE rowid > 1").unwrap();
+        assert!(!beside_real_file(&copy, "-wal").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Whoever opens the database after that uses a new one, and may have written newer pages into the file.
     #[cfg(unix)]
     #[test]
@@ -10499,8 +10625,8 @@ mod tests {
         fn delete(db: &Path) {
             std::fs::remove_file(beside_real_file(db, "-shm")).unwrap();
         }
-        // In good order, before the checkpoint, and at the last moment, when we have the lock already.
-        for (before, in_window) in [(false, false), (true, false), (false, true)] {
+        // In good order, before the checkpoint, and at the last moment, when we have the lock already. If nobody can tell what is open, what we have noted counts.
+        for (before, in_window, can_tell) in [(false, false, true), (true, false, true), (false, true, true), (false, false, false), (true, false, false)] {
             let dir = std::env::temp_dir().join(format!("lb-shm-ckpt-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             let db = dir.join("app.db");
@@ -10519,9 +10645,11 @@ mod tests {
                 delete(&db);
             }
             rep.mutants.in_checkpoint_window = in_window.then_some(delete);
+            crate::side_files::WHILE_LOOKING.set((!can_tell).then(|| Box::new(|| false) as Box<dyn FnMut() -> bool>));
             let checkpointed = rep.sync_once().unwrap().checkpointed;
+            crate::side_files::WHILE_LOOKING.set(None);
             let exchanged = before || in_window;
-            assert_eq!((checkpointed, rep.said_exchanged), (!exchanged, exchanged));
+            assert_eq!((checkpointed, rep.said_exchanged), (!exchanged, exchanged), "somebody can tell: {can_tell}");
             assert_eq!(std::fs::read(&db).unwrap() == file, exchanged, "nothing was written into the file");
             let _ = std::fs::remove_dir_all(&dir);
         }

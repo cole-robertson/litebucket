@@ -57,10 +57,65 @@ fn file_id(path: &Path) -> Option<FileId> {
     std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
+/// Whether SQLite has another `-shm` open here than the one that lies there now, or that one is gone. Only for a database that is open in WAL mode.
+///
+/// Within a process, SQLite has one `-shm` for all connections to a database. So a new connection gets the old one, and what lies beside the database when it begins says
+/// nothing about that. This looks at what is really open, whatever anybody has noted.
+///
+/// `None`: nobody can tell. The list of open files can't be read (that needs a free number as well), or the database isn't in it, or somebody exchanges the `-shm` again and
+/// again while we look. Whoever only wants to be helpful leaves it alone then. For everybody else, what we have noted has to do.
+#[cfg(unix)]
+pub(crate) fn has_another_shm(db_path: &Path) -> Option<bool> {
+    let (db, shm) = (real_path(db_path), beside_real_file(db_path, "-shm"));
+    (0..2).find_map(|_| {
+        let (now, open) = (file_id(&shm), open_files()?);
+        let can_tell = open.contains(&file_id(&db)?) && now == file_id(&shm);
+        can_tell.then(|| !now.is_some_and(|now| open.contains(&now)))
+    })
+}
+
+/// What a test does at each look, and whether the list can be read then. Only for its own thread.
+#[cfg(test)]
+type WhileLooking = Box<dyn FnMut() -> bool>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WHILE_LOOKING: std::cell::RefCell<Option<WhileLooking>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Every file that this process has open. Linux and macOS both have `/dev/fd`.
+///
+/// NEVER OPEN ONE OF THEM, not even through `/dev/fd/5`. Closing it again would drop every lock that this process has on that file, also those of SQLite, and others would
+/// write into the database at the same time. So this only asks for the number and the inode of what is open already.
+#[cfg(unix)]
+fn open_files() -> Option<std::collections::HashSet<FileId>> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(test)]
+    if WHILE_LOOKING.with_borrow_mut(|act| act.as_mut().is_some_and(|act| !act())) {
+        return None;
+    }
+    let all = std::fs::read_dir("/dev/fd").ok()?;
+    let numbers = all.flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok());
+    let files = numbers
+        .filter_map(|number| {
+            // SAFETY: it's never closed, and only asked which file it is. If somebody closes it just now, the answer is an error, or that of another file.
+            let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(number) });
+            file.metadata().ok().map(|m| (m.dev(), m.ino()))
+        })
+        .collect();
+    Some(files)
+}
+
 /// Windows doesn't let anybody delete a file that is open.
 #[cfg(not(unix))]
 fn file_id(_: &Path) -> Option<FileId> {
     None
+}
+
+/// Windows doesn't let anybody delete a file that is open, so here it is always the right one.
+#[cfg(not(unix))]
+pub(crate) fn has_another_shm(_: &Path) -> Option<bool> {
+    Some(false)
 }
 
 #[cfg(all(test, unix))]
@@ -94,6 +149,39 @@ mod tests {
             std::fs::rename(&aside, &file).unwrap();
             assert!(!files.were_exchanged(&db), "{name} is back");
         }
+
+        // What is really open says the same about the `-shm`, also to somebody who has only just come.
+        let shm = dir.join("app.db-shm");
+        assert_eq!(has_another_shm(&db), Some(false));
+        std::fs::rename(&shm, dir.join("aside")).unwrap();
+        assert_eq!(has_another_shm(&db), Some(true), "it is gone");
+        std::fs::copy(dir.join("aside"), &shm).unwrap();
+        let new = Connection::open(&db).unwrap();
+        new.execute_batch("SELECT * FROM t").unwrap();
+        assert!(!SideFiles::of(&db).were_exchanged(&db));
+        assert_eq!(has_another_shm(&db), Some(true), "a new connection gets the old one, and finds the new one beside the database");
+        // Somebody exchanges it while we look: once, and then again and again.
+        for (times, tells) in [(1, Some(true)), (9, None)] {
+            let (shm, aside, mut left) = (shm.clone(), dir.join("aside"), times);
+            WHILE_LOOKING.set(Some(Box::new(move || {
+                if left > 0 {
+                    left -= 1;
+                    let next = aside.with_extension("next");
+                    std::fs::copy(&aside, &next).unwrap();
+                    std::fs::rename(next, &shm).unwrap();
+                }
+                true
+            })));
+            assert_eq!(has_another_shm(&db), tells, "exchanged {times} times");
+        }
+        WHILE_LOOKING.set(Some(Box::new(|| false)));
+        assert_eq!(has_another_shm(&db), None, "nobody can read which files are open");
+        WHILE_LOOKING.set(None);
+        drop((app, new));
+        assert_eq!(has_another_shm(&db), None, "nobody has the database open here");
+        let app = Connection::open(&db).unwrap();
+        app.execute_batch("INSERT INTO t VALUES (4)").unwrap();
+        assert_eq!(has_another_shm(&db), Some(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
