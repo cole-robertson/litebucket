@@ -49,7 +49,7 @@ thread_local! {
     /// Thread-local test fault-injection toggle to deterministically simulate `EIO` on durable
     /// `sync_all` without racing sibling parallel test threads.
     static FAIL_DURABLE_SYNC_FOR_TEST: Cell<bool> = const { Cell::new(false) };
-    /// Is told when a command has its revision, and the row that needs it doesn't exist yet. Tests stop the command there.
+    /// Is told when a command has made a copy, or has its revision, and the row that needs it doesn't exist yet. Tests stop the command there.
     static AT_PLACE_FOR_TEST: Cell<fn(&str)> = const { Cell::new(|_| ()) };
 }
 
@@ -728,9 +728,10 @@ impl LocalBranchRepo {
         let db_id = uuid::Uuid::new_v4().to_string();
         let rev_id = new_rev_id();
         let snap_path = repo.revision_file(&rev_id);
-        let (strategy, bytes_copied) = capture_consistent_snapshot(&main_path, &snap_path)?;
-        check_new_snapshot(&snap_path)?;
-        let sha256 = stream_sha256_file(&snap_path)?;
+        let copy = wip_copy_in(&repo.revisions_dir())?;
+        let (strategy, bytes_copied) = capture_consistent_snapshot(&main_path, copy.path())?;
+        check_new_snapshot(copy.path())?;
+        let sha256 = stream_sha256_file(copy.path())?;
         let now_ms = Utc::now().timestamp_millis();
 
         cat.execute("BEGIN IMMEDIATE", [])?;
@@ -762,7 +763,7 @@ impl LocalBranchRepo {
                     now_ms
                 ],
             )?;
-            Ok(())
+            put_in_place(&copy, &snap_path)
         })();
         if let Err(e) = res {
             let _ = cat.execute("ROLLBACK", []);
@@ -860,9 +861,11 @@ impl LocalBranchRepo {
 
         let rev_id = new_rev_id();
         let snap_path = self.revision_file(&rev_id);
+        let copy = wip_copy_in(&self.revisions_dir())?;
         let (strategy, bytes_copied) =
-            self.capture_branch_snapshot(&self.branch_file(branch_name), &snap_path, true)?;
-        let sha256 = stream_sha256_file(&snap_path)?;
+            self.capture_branch_snapshot(&self.branch_file(branch_name), copy.path(), true)?;
+        let sha256 = stream_sha256_file(copy.path())?;
+        AT_PLACE_FOR_TEST.get()("revision hashed");
         let now_ms = Utc::now().timestamp_millis();
 
         cat.execute("BEGIN IMMEDIATE", [])?;
@@ -887,7 +890,7 @@ impl LocalBranchRepo {
                 "UPDATE branches SET head_rev_id = ?1 WHERE name = ?2",
                 params![rev_id, branch_name],
             )?;
-            Ok(())
+            put_in_place(&copy, &snap_path)
         })();
         if let Err(e) = res {
             let _ = cat.execute("ROLLBACK", []);
@@ -945,8 +948,9 @@ impl LocalBranchRepo {
             })?;
         let rev_id = new_rev_id();
         let snap_path = self.revision_file(&rev_id);
+        let copy = wip_copy_in(&self.revisions_dir())?;
         let (strategy, bytes_copied) =
-            self.capture_branch_snapshot(&self.branch_file(branch_name), &snap_path, true)?;
+            self.capture_branch_snapshot(&self.branch_file(branch_name), copy.path(), true)?;
 
         // raw open: not a database.
         let parent_merkle_path = self.revisions_dir().join(format!("{prev_head}.merkle.json"));
@@ -955,9 +959,9 @@ impl LocalBranchRepo {
             && let Ok(parent_idx) = serde_json::from_slice::<PageMerkleIndex>(&raw)
             && parent_snap_path.exists()
         {
-            PageMerkleIndex::compute_incremental(&parent_snap_path, &snap_path, &parent_idx)?
+            PageMerkleIndex::compute_incremental(&parent_snap_path, copy.path(), &parent_idx)?
         } else {
-            PageMerkleIndex::compute_full(&snap_path)?
+            PageMerkleIndex::compute_full(copy.path())?
         };
         let merkle_path = self.revisions_dir().join(format!("{rev_id}.merkle.json"));
         if let Ok(bytes) = serde_json::to_vec(&merkle) {
@@ -988,7 +992,7 @@ impl LocalBranchRepo {
                 "UPDATE branches SET head_rev_id = ?1 WHERE name = ?2",
                 params![rev_id, branch_name],
             )?;
-            Ok(())
+            put_in_place(&copy, &snap_path)
         })();
         if let Err(e) = res {
             let _ = cat.execute("ROLLBACK", []);
@@ -1047,9 +1051,10 @@ impl LocalBranchRepo {
             })?;
         let rev_id = new_rev_id();
         let snap_path = self.revision_file(&rev_id);
+        let copy = wip_copy_in(&self.revisions_dir())?;
         let (strategy, bytes_copied) =
-            capture_consistent_snapshot_with_conn(br_path, conn, &snap_path, true, false)?;
-        let sha256 = stream_sha256_file(&snap_path)?;
+            capture_consistent_snapshot_with_conn(br_path, conn, copy.path(), true, false)?;
+        let sha256 = stream_sha256_file(copy.path())?;
         let now_ms = Utc::now().timestamp_millis();
 
         cat.execute("BEGIN IMMEDIATE", [])?;
@@ -1073,7 +1078,7 @@ impl LocalBranchRepo {
                 "UPDATE branches SET head_rev_id = ?1 WHERE name = ?2",
                 params![rev_id, branch_name],
             )?;
-            Ok(())
+            put_in_place(&copy, &snap_path)
         })();
         if let Err(e) = res {
             let _ = cat.execute("ROLLBACK", []);
@@ -1420,17 +1425,6 @@ impl LocalBranchRepo {
         // Fast zero-copy path: if WAL files are empty on disk (or checkpoint cleanly to 0 bytes),
         // diff directly on the SQLite files without copying 20+ MB on non-reflink filesystems!
         // Fall back to WAL-consistent ephemeral snapshots whenever a WAL file is non-empty.
-        let tmp_dir = self.catalog_dir.join(format!("tmp-diff-{}", uuid::Uuid::new_v4().simple()));
-        let mut _cleanup: Option<TempDirGuard> = None;
-        let mut ensure_tmp = || -> Result<(), VfsError> {
-            if _cleanup.is_none() {
-                fs::create_dir_all(&tmp_dir)
-                    .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-                _cleanup = Some(TempDirGuard(tmp_dir.clone()));
-            }
-            Ok(())
-        };
-
         let is_wal_empty = |p: &Path, allow_truncate: bool| -> bool {
             let wp = wal_path_for(p);
             if fs::metadata(&wp).map(|m| m.len() == 0).unwrap_or(true) {
@@ -1449,25 +1443,18 @@ impl LocalBranchRepo {
             false
         };
 
-        let snap_base = if is_wal_empty(&base_path, self.is_private_branch_path(&base_path)) {
-            base_path.clone()
-        } else {
-            ensure_tmp()?;
-            let dst = tmp_dir.join("base.sqlite3");
-            self.capture_branch_snapshot(&base_path, &dst, false)?;
-            dst
+        let copy_if_needed = |path: &Path| -> Result<Option<WipCopy>, VfsError> {
+            if is_wal_empty(path, self.is_private_branch_path(path)) {
+                return Ok(None);
+            }
+            let copy = wip_copy_in(&self.revisions_dir())?;
+            self.capture_branch_snapshot(path, copy.path(), false)?;
+            Ok(Some(copy))
         };
-        let snap_branch = if is_wal_empty(&branch_path, self.is_private_branch_path(&branch_path)) {
-            branch_path.clone()
-        } else {
-            ensure_tmp()?;
-            let dst = tmp_dir.join("branch.sqlite3");
-            self.capture_branch_snapshot(&branch_path, &dst, false)?;
-            dst
-        };
+        let (base_copy, branch_copy) = (copy_if_needed(&base_path)?, copy_if_needed(&branch_path)?);
 
-        let c_base = open_existing(&snap_base)?;
-        let c_branch = open_existing(&snap_branch)?;
+        let c_base = open_existing(base_copy.as_ref().map_or(&base_path, |copy| copy.path()))?;
+        let c_branch = open_existing(branch_copy.as_ref().map_or(&branch_path, |copy| copy.path()))?;
 
         let dirty_scope: Option<DirtyScopeHint> =
             compute_changed_pages_scope(&c_base, &c_branch);
@@ -1588,24 +1575,18 @@ impl LocalBranchRepo {
             }
         };
 
-        let mut _cleanup: Option<TempDirGuard> = None;
+        let branch_copy;
         let snap_branch = if br_wal_empty {
-            br_path
+            br_path.as_path()
         } else {
-            let tmp_dir = self
-                .catalog_dir
-                .join(format!("tmp-merge-{}", uuid::Uuid::new_v4().simple()));
-            fs::create_dir_all(&tmp_dir)
-                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-            _cleanup = Some(TempDirGuard(tmp_dir.clone()));
-            let dst = tmp_dir.join("branch.sqlite3");
-            self.capture_branch_snapshot(&br_path, &dst, false)?;
-            dst
+            branch_copy = wip_copy_in(&self.revisions_dir())?;
+            self.capture_branch_snapshot(&br_path, branch_copy.path(), false)?;
+            branch_copy.path()
         };
 
         self.merge_from_snapshot_inner(
             branch_name,
-            &snap_branch,
+            snap_branch,
             target_branch,
             &base_rev_id,
             opts,
@@ -1669,12 +1650,6 @@ impl LocalBranchRepo {
                 base_snap_path.display()
             ))));
         }
-
-        let tmp_dir = self
-            .catalog_dir
-            .join(format!("tmp-mexec-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(&tmp_dir).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-        let _cleanup = TempDirGuard(tmp_dir.clone());
 
         let c_base = Connection::open_with_flags(&base_snap_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let c_branch =
@@ -1793,14 +1768,14 @@ impl LocalBranchRepo {
         let pre_lock_target_sha: Option<String> = if let Some(expected_tgt_sha) =
             exact_target_sha256
         {
-            let snap_target = tmp_dir.join("target-pre.sqlite3");
+            let snap_target = wip_copy_in(&self.revisions_dir())?;
             capture_consistent_snapshot_ephemeral_with_conn(
                 &target_path,
                 &target_conn,
-                &snap_target,
+                snap_target.path(),
                 self.is_private_branch_path(&target_path),
             )?;
-            let actual_tgt_sha = stream_sha256_file(&snap_target)?;
+            let actual_tgt_sha = stream_sha256_file(snap_target.path())?;
             if actual_tgt_sha != expected_tgt_sha {
                 return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
                     "target branch '{target_branch}' advanced since exact changeset review (expected target sha {expected_tgt_sha}, got {actual_tgt_sha}, fence_intact=false); renewed approval required"
@@ -1808,7 +1783,7 @@ impl LocalBranchRepo {
             }
             if plan_opts.dirty_tables_hint.is_none() && branch_file_is_current {
                 let c_tpre =
-                    Connection::open_with_flags(&snap_target, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                    Connection::open_with_flags(snap_target.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
                 if let Some(scope) =
                     compute_local_three_way_dirty_scope(&c_base, &c_tpre, &c_branch)
                 {
@@ -2193,6 +2168,8 @@ impl LocalBranchRepo {
                 let _ = fs::remove_file(self.revision_file(rid));
             }
             self.sweep_orphan_tmp_files();
+            let known: BTreeSet<String> = self.open_catalog()?.prepare("SELECT rev_id FROM revisions")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            crate::wip_copy::say_what_is_left_beside(&self.catalog_dir, &self.revisions_dir(), |rev_id| known.contains(rev_id));
         }
 
         reaped_branches.sort();
@@ -3025,18 +3002,13 @@ impl LocalBranchRepo {
             });
         }
 
-        let tmp_dir = self
-            .catalog_dir
-            .join(format!("tmp-val-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(&tmp_dir).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-        let _cleanup = TempDirGuard(tmp_dir.clone());
-        let sim_target = tmp_dir.join("sim-target.sqlite3");
-        self.capture_branch_snapshot(&target_path, &sim_target, false)?;
+        let sim_target = wip_copy_in(&self.revisions_dir())?;
+        self.capture_branch_snapshot(&target_path, sim_target.path(), false)?;
 
         if let Some(ref binding) = rec.changeset.binding
             && binding.apply_mode == ChangesetApplyMode::Exact
         {
-            let actual_tgt_sha = stream_sha256_file(&sim_target)?;
+            let actual_tgt_sha = stream_sha256_file(sim_target.path())?;
             if actual_tgt_sha != binding.target_head_sha256 {
                 let err_msg = format!(
                     "target branch '{}' advanced since exact changeset review (expected target sha {}, got {}); renewed approval required",
@@ -3058,7 +3030,7 @@ impl LocalBranchRepo {
         let base_snap_path = PathBuf::from(&base_rev.snapshot_path);
         let c_base = Connection::open_with_flags(&base_snap_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let c_src = Connection::open_with_flags(&source_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let c_sim = Connection::open(&sim_target)?;
+        let c_sim = open_existing(sim_target.path())?;
         let mut val_opts = opts.clone();
         if val_opts.dirty_tables_hint.is_none()
             && let Some(scope) = compute_local_two_way_dirty_scope(&c_base, &c_src)
@@ -3684,15 +3656,10 @@ impl LocalBranchRepo {
 
     fn branch_state_fingerprint(&self, branch_name: &str) -> Result<String, VfsError> {
         let p = self.branch_path(branch_name)?;
-        let tmp_dir = self
-            .catalog_dir
-            .join(format!("tmp-fp-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(&tmp_dir).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-        let _cleanup = TempDirGuard(tmp_dir.clone());
-        let snap = tmp_dir.join("fp.sqlite3");
-        self.capture_branch_snapshot(&p, &snap, false)?;
+        let snap = wip_copy_in(&self.revisions_dir())?;
+        self.capture_branch_snapshot(&p, snap.path(), false)?;
         AT_PLACE_FOR_TEST.get()("target copied");
-        stream_sha256_file(&snap)
+        stream_sha256_file(snap.path())
     }
 
     // -----------------------------------------------------------------------
@@ -3730,32 +3697,23 @@ impl LocalBranchRepo {
 
         // Snapshot live branches ephemerally so we never hold locks or miss WAL frames; read
         // immutable revisions directly read-only!
-        let tmp_dir = self
-            .catalog_dir
-            .join(format!("tmp-verify-{}", uuid::Uuid::new_v4().simple()));
-        let _cleanup = if rev_created_ms.is_none() {
-            fs::create_dir_all(&tmp_dir)
-                .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
-            Some(TempDirGuard(tmp_dir.clone()))
-        } else {
-            None
-        };
+        let copy;
         let inspect_path = if rev_created_ms.is_none() {
-            let snap = tmp_dir.join("verify.sqlite3");
-            self.capture_branch_snapshot(&path, &snap, false)?;
-            snap
+            copy = wip_copy_in(&self.revisions_dir())?;
+            self.capture_branch_snapshot(&path, copy.path(), false)?;
+            copy.path()
         } else {
-            path.clone()
+            path.as_path()
         };
 
-        let size_bytes = fs::metadata(&inspect_path).map(|m| m.len()).unwrap_or(0);
+        let size_bytes = fs::metadata(inspect_path).map(|m| m.len()).unwrap_or(0);
         let merkle_sidecar = self
             .revisions_dir()
             .join(format!("{target_or_rev}.merkle.json"));
         let sha256 = if merkle_sidecar.exists() {
-            PageMerkleIndex::compute_full(&inspect_path)?.0.root_sha256
+            PageMerkleIndex::compute_full(inspect_path)?.0.root_sha256
         } else {
-            stream_sha256_file(&inspect_path)?
+            stream_sha256_file(inspect_path)?
         };
         let digest_matches = expected_sha
             .as_deref()
@@ -3763,7 +3721,7 @@ impl LocalBranchRepo {
             .unwrap_or(true);
 
         let mut conn =
-            Connection::open_with_flags(&inspect_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            Connection::open_with_flags(inspect_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         install_sqlite_authorizer(&mut conn, SqliteSandboxMode::ReadOnly)?;
         let integrity: String = conn
             .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
@@ -4775,13 +4733,6 @@ fn new_rev_id() -> String {
     format!("rev-{ts:013x}-{rand}")
 }
 
-struct TempDirGuard(PathBuf);
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Which file is at `path` now, if any.
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
@@ -5371,9 +5322,7 @@ fn capture_consistent_snapshot_with_conn(
     })?;
     fs::create_dir_all(parent).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
     // Keeps other processes from sweeping `tmp`, and removes it if we return early.
-    let wip = WipCopy::new_in(parent).map_err(|e| {
-        VfsError::S3(S3Error::Config(format!("cannot write in '{}': {e}", parent.display())))
-    })?;
+    let wip = wip_copy_in(parent)?;
     let tmp = wip.path().to_path_buf();
 
     // Fast zero-copy OS reflink (`FICLONE` / `clonefile`) path:
@@ -5494,7 +5443,19 @@ fn capture_consistent_snapshot_with_conn(
     if durable {
         sync_parent_dir(dst)?;
     }
+    AT_PLACE_FOR_TEST.get()("copied");
     Ok((strategy, bytes_copied))
+}
+
+/// A name for a copy that nobody else needs. The copy goes with this value, and if the process is killed, with the next command.
+fn wip_copy_in(dir: &Path) -> Result<WipCopy, VfsError> {
+    WipCopy::new_in(dir).map_err(|e| VfsError::S3(S3Error::Config(format!("cannot write in '{}': {e}", dir.display()))))
+}
+
+/// The last step before the catalog's COMMIT that makes a copy a revision. Until then, it's cleared away if the process is killed.
+fn put_in_place(copy: &WipCopy, snap_path: &Path) -> Result<(), VfsError> {
+    fs::rename(copy.path(), snap_path).map_err(|e| VfsError::S3(S3Error::Config(format!("atomic snapshot rename failed: {e}"))))?;
+    sync_parent_dir(snap_path)
 }
 
 /// A snapshot that is kept has to be a whole database, whatever may have gone wrong. This takes about
@@ -5524,9 +5485,7 @@ fn clone_immutable_snapshot_to_writable(
 ) -> Result<(WipCopy, SnapshotStrategy, u64), VfsError> {
     fs::create_dir_all(parent).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
     // Keeps other processes from sweeping `tmp`, and removes it if we return early.
-    let wip = WipCopy::new_in(parent).map_err(|e| {
-        VfsError::S3(S3Error::Config(format!("cannot write in '{}': {e}", parent.display())))
-    })?;
+    let wip = wip_copy_in(parent)?;
     let tmp = wip.path().to_path_buf();
 
     let (strategy, bytes_copied) = if try_fs_reflink(src_snap, &tmp, None).unwrap_or(false) {

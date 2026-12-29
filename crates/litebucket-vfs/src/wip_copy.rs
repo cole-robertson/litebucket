@@ -16,6 +16,8 @@
 //! - Restores of releases up to 0.8.3 write `<db without extension>.sqlite3.tmp.<id>` and take no
 //!   lock. If such a copy goes while its writer is only stopped, the writer goes on with an empty
 //!   database and puts that in place. So we never remove them, and only say that they are there.
+//! - Commands of releases up to 0.8.3 write copies that only they need into folders `tmp-*` beside the
+//!   catalog, and take no lock either. The same goes for them: `gc-branches` says that they are there.
 //! - Releases up to 0.8.0 use `.tmp-snap-*` and `.tmp-br-*`, and delete all files with those names
 //!   whenever they open a repo. They leave `.wip-*` alone.
 
@@ -32,6 +34,7 @@ const LOCK_EXT: &str = ".lock";
 /// Short, so that no name of a database is too long for us that older releases could restore.
 const ID_LEN: usize = 16;
 const OLD_PREFIXES: [&str; 2] = [".tmp-snap-", ".tmp-br-"];
+const OLD_FOLDERS: [&str; 6] = ["tmp-diff-", "tmp-fp-", "tmp-merge-", "tmp-mexec-", "tmp-val-", "tmp-verify-"];
 
 /// The right to write one unfinished copy. Dropping it removes the copy, unless it was renamed.
 pub(crate) struct WipCopy {
@@ -120,7 +123,26 @@ pub(crate) fn sweep(dir: &Path) {
 pub(crate) fn sweep_beside(db: &Path, just_made: &File) {
     let now = just_made.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
     let of_older_releases = sweep_dead(db, now, only_this_machine_writes(folder_and_name(db).0));
-    if let Some(line) = what_is_left(&of_older_releases) {
+    say_what_is_left("restores by v0.8.3 or older were stopped and have left", &of_older_releases);
+}
+
+/// Name what killed commands have left in a catalog, and nobody clears away: the folders of older releases, and revisions that the catalog
+/// doesn't know.
+pub(crate) fn say_what_is_left_beside(catalog: &Path, revisions: &Path, is_known: impl Fn(&str) -> bool) {
+    say_what_is_left("commands were killed and have left", &left_beside(catalog, revisions, SystemTime::now(), is_known));
+}
+
+fn left_beside(catalog: &Path, revisions: &Path, now: SystemTime, is_known: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    let in_dir = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())));
+    let folders = in_dir(catalog).filter(|(name, _)| OLD_FOLDERS.iter().any(|p| name.strip_prefix(p).is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())));
+    let copies = in_dir(revisions).filter(|(name, _)| name.strip_suffix(EXT).is_some_and(|id| id.starts_with("rev-") && !is_known(id)));
+    let mut left: Vec<_> = folders.chain(copies).map(|(_, path)| path).filter(|path| is_old(path, now)).collect();
+    left.sort();
+    left
+}
+
+fn say_what_is_left(who: &str, copies: &[PathBuf]) {
+    if let Some(line) = what_is_left(who, copies) {
         crate::vfs::say_on_stderr(&line, Instant::now() + Duration::from_secs(1));
     }
 }
@@ -152,17 +174,19 @@ fn sweep_dead(db: &Path, now: SystemTime, locks_count: bool) -> Vec<PathBuf> {
     of_older_releases
 }
 
-/// A line for whoever knows whether an older release is still restoring.
-fn what_is_left(copies: &[PathBuf]) -> Option<String> {
+/// A line for whoever knows whether an older release is still at it.
+fn what_is_left(who: &str, copies: &[PathBuf]) -> Option<String> {
     let (named, more) = copies.split_at(copies.len().min(3));
     if named.is_empty() {
         return None;
     }
-    let bytes: u64 = copies.iter().filter_map(|copy| copy.metadata().ok()).map(|m| m.len()).sum();
+    let size = |path: &Path| path.metadata().map_or(0, |m| if m.is_file() { m.len() } else { 0 });
+    let within = |path: &Path| fs::read_dir(path).into_iter().flatten().flatten().map(|e| size(&e.path())).sum::<u64>();
+    let bytes: u64 = copies.iter().map(|copy| size(copy) + within(copy)).sum();
     let named: Vec<_> = named.iter().map(|copy| crate::ops::in_quotes(&copy.display().to_string())).collect();
     let more = if more.is_empty() { String::new() } else { format!(" and {} more with such a name", more.len()) };
     Some(format!(
-        "restores by v0.8.3 or older were stopped and have left {} MB here: {}{more}. If none of them is still running, delete these files",
+        "{who} {} MB here: {}{more}. If none of them is still running, delete these",
         bytes.div_ceil(1 << 20),
         named.join(", ")
     ))
@@ -428,11 +452,38 @@ mod tests {
         fs::write(dir.0.join(&left[0]), vec![0; (2 << 20) + 1]).unwrap();
         let all: Vec<_> = left.iter().map(|name| dir.0.join(name)).collect();
         let named = |n: usize| format!("'{}'", all[n].display());
-        assert_eq!(what_is_left(&[]), None);
-        let line = what_is_left(&all[..1]).unwrap();
+        assert_eq!(what_is_left("they have left", &[]), None);
+        let line = what_is_left("they have left", &all[..1]).unwrap();
         assert!(line.contains(&format!("left 3 MB here: {}. If", named(0))), "{line}");
-        let line = what_is_left(&all).unwrap();
+        let line = what_is_left("they have left", &all).unwrap();
         assert!(line.contains(&format!("3 MB here: {}, {}, {} and 2 more", named(0), named(1), named(2))), "{line}");
+    }
+
+    /// They took no lock, so the command may still run. Nobody deletes them, but `gc-branches` says how much there is.
+    #[test]
+    fn what_killed_commands_of_older_releases_have_left_is_named() {
+        let dir = Dir::new();
+        let revisions = dir.0.join("revisions");
+        fs::create_dir(&revisions).unwrap();
+        let now = SystemTime::now() + 2 * A_DAY;
+        let folder = |name: String| {
+            let path = dir.0.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("a.sqlite3"), vec![0; 1 << 20]).unwrap();
+            path
+        };
+        let mut left: Vec<_> = OLD_FOLDERS.iter().map(|p| folder(format!("{p}{}", uuid::Uuid::new_v4().simple()))).collect();
+        folder("tmp-fp-of-the-user".into());
+        for name in ["rev-1.sqlite3", "rev-2.sqlite3", "rev-1.merkle.json", ".wip-1.sqlite3", "notes.sqlite3"] {
+            fs::write(revisions.join(name), vec![0; 1 << 20]).unwrap();
+        }
+        left.insert(0, revisions.join("rev-2.sqlite3"));
+        let found = left_beside(&dir.0, &revisions, now, |id| id == "rev-1");
+        assert_eq!(found, left);
+        let line = what_is_left("they have left", &found).unwrap();
+        assert!(line.contains("left 7 MB here: ") && line.contains(" and 4 more"), "{line}");
+        // Written a moment ago: such a command may be running right now.
+        assert!(left_beside(&dir.0, &revisions, SystemTime::now(), |_| false).is_empty());
     }
 
     #[test]
