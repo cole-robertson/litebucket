@@ -2205,6 +2205,18 @@ fn shared_blocking_http_client(
     if let Some(existing) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(existing.clone());
     }
+    let client = new_blocking_http_client(connect_timeout_ms, request_timeout_ms)?;
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&key) {
+        return Ok(existing.clone());
+    }
+    if guard.len() < 32 {
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
+}
+
+fn new_blocking_http_client(connect_timeout_ms: u64, request_timeout_ms: u64) -> Result<reqwest::blocking::Client, S3Error> {
     // Note: `reqwest 0.12`'s `blocking::ClientBuilder` does not expose `http2_keep_alive_*`
     // (added in `reqwest 0.13`), so we configure aggressive TCP keepalive probes alongside
     // `pool_idle_timeout` to detect dead NAT/CDN connections quickly.
@@ -2223,7 +2235,7 @@ fn shared_blocking_http_client(
             .timeout(Duration::from_millis(request_timeout_ms))
             .build()
     };
-    let client = if tokio::runtime::Handle::try_current().is_ok() {
+    Ok(if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::Builder::new()
             .spawn(build)
             .map_err(|e| S3Error::Config(format!("the system gives no thread for the HTTP client: {e}")))?
@@ -2231,15 +2243,45 @@ fn shared_blocking_http_client(
             .map_err(|_| S3Error::Config("blocking HTTP client builder thread panicked".into()))??
     } else {
         build()?
-    };
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = guard.get(&key) {
-        return Ok(existing.clone());
+    })
+}
+
+/// What is larger gets an [`Uploader`]. The system takes in a smaller one at once.
+const SMALL_UPLOAD_BYTES: usize = 64 * 1024;
+/// So many wait for the next upload, each with a thread and maybe a connection.
+const IDLE_UPLOADERS: usize = 4;
+
+/// An HTTP client for one upload at a time. When the time of a request is over, the client only stops waiting, and goes on sending the rest of the
+/// file. It stops sending only if the client itself goes. So one whose upload got no good answer is thrown away.
+///
+/// That's no promise that the upload won't arrive: what is on its way already can't be called back, and that can be the rest of it.
+struct Uploader {
+    timeouts: (u64, u64),
+    client: reqwest::blocking::Client,
+}
+
+impl Uploader {
+    fn idle() -> &'static std::sync::Mutex<Vec<Self>> {
+        static IDLE: PerProcess<std::sync::Mutex<Vec<Uploader>>> = PerProcess::new();
+        IDLE.get_or_init(Default::default)
     }
-    if guard.len() < 32 {
-        guard.insert(key, client.clone());
+
+    fn get(config: &S3Config) -> Result<Self, S3Error> {
+        let timeouts = (config.connect_timeout_ms, config.request_timeout_ms);
+        let mut idle = Self::idle().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = idle.iter().position(|uploader| uploader.timeouts == timeouts) {
+            return Ok(idle.swap_remove(at));
+        }
+        drop(idle);
+        Ok(Self { timeouts, client: new_blocking_http_client(timeouts.0, timeouts.1)? })
     }
-    Ok(client)
+
+    fn waits_for_the_next(self) {
+        let mut idle = Self::idle().lock().unwrap_or_else(|e| e.into_inner());
+        if idle.len() < IDLE_UPLOADERS {
+            idle.push(self);
+        }
+    }
 }
 
 /// Blocking S3/R2 client for synchronous SQLite VFS callbacks (no Tokio nesting hazard).
@@ -2741,8 +2783,11 @@ impl BlockingS3Client {
         let url = self.config.full_url(&path, &[])?;
         let body_len = body.len() as u64;
         self.metrics.put_requests.fetch_add(1, Ordering::Relaxed);
-        let mut req = self
-            .http
+        // Without a thread for one of its own, it goes the way of all others.
+        let uploader = if body.len() > SMALL_UPLOAD_BYTES { Uploader::get(&self.config).ok() } else { None };
+        let mut req = uploader
+            .as_ref()
+            .map_or(&self.http, |uploader| &uploader.client)
             .put(url)
             .header("x-amz-date", signed.amz_date)
             .header("x-amz-content-sha256", signed.content_sha256)
@@ -2786,6 +2831,9 @@ impl BlockingS3Client {
             .unwrap_or("")
             .to_string();
         let _ = resp.bytes();
+        if let Some(uploader) = uploader {
+            uploader.waits_for_the_next();
+        }
         Ok(etag)
     }
 
@@ -4794,6 +4842,77 @@ mod tests {
         let body = vec![7; MB / 2];
         assert_eq!(client.put_object("chunk", body.clone()).unwrap(), "\"v1\"");
         assert_eq!(client.put_if_none_match("chunk", body).unwrap(), "\"v1\"");
+    }
+
+    /// Its time is over, or the answer is a no. Then we stop sending. What is on its way already goes on, so only a large file is cut off.
+    #[test]
+    fn we_stop_sending_an_upload_that_was_given_up() {
+        let whole = Arc::new(AtomicU64::new(0));
+        for status in [None, Some(503)] {
+            let (ended, waits) = std::sync::mpsc::channel();
+            let (whole, ended) = (whole.clone(), std::sync::Mutex::new(ended));
+            let (client, _) = client_of(30_000, move |_, _, sock, len| {
+                if let Some(status) = status {
+                    let _ = std::io::Write::write_all(sock.get_mut(), format!("HTTP/1.1 {status} X\r\ncontent-length: 0\r\n\r\n").as_bytes());
+                }
+                // 32 MB in 2.5 s
+                whole.fetch_add(u64::from(take(sock, len, 64 * 1024, 5)), Ordering::SeqCst);
+                let _ = ended.lock().unwrap().send(());
+            });
+            let e = client.put_if_none_match_with_timeout("k", vec![7; 32 * MB], Duration::from_millis(300)).unwrap_err();
+            assert!(e.is_retryable(), "{e}");
+            waits.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        assert_eq!(whole.load(Ordering::SeqCst), 0, "32 MB arrived although they were given up at the beginning");
+    }
+
+    #[test]
+    fn a_no_before_the_end_of_an_upload_is_heard_at_once() {
+        for (status, reads_on) in [(412, true), (412, false), (403, true), (403, false)] {
+            let (client, _) = client_of(30_000, move |_, _, sock, len| {
+                let _ = std::io::Write::write_all(sock.get_mut(), format!("HTTP/1.1 {status} X\r\nconnection: close\r\ncontent-length: 0\r\n\r\n").as_bytes());
+                if reads_on {
+                    take(sock, len, 64 * 1024, 20);
+                } else {
+                    std::thread::sleep(Duration::from_secs(20));
+                }
+            });
+            let began = Instant::now();
+            let e = client.put_if_none_match("k", vec![7; 16 * MB]).unwrap_err();
+            let is_right = if status == 412 { matches!(e, S3Error::PreconditionFailed(_)) } else { matches!(e, S3Error::Status { status: 403, .. }) };
+            assert!(is_right && began.elapsed() < Duration::from_secs(3), "{status}, reads on: {reads_on}: {e} after {:?}", began.elapsed());
+        }
+    }
+
+    /// A new connection for each would cost several round trips.
+    #[test]
+    fn the_next_upload_takes_the_same_connection() {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = cfg(&format!("http://{}", listener.local_addr().unwrap()), true);
+        config.request_timeout_ms = 29_000; // nobody else has these
+        let connections = Arc::new(AtomicU64::new(0));
+        let counts = connections.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                counts.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut sock = std::io::BufReader::new(sock.unwrap());
+                    loop {
+                        let mut head = String::new();
+                        while sock.read_line(&mut head).unwrap_or(0) > 2 {}
+                        let Ok(len) = field(&head.to_lowercase(), "content-length").parse() else { return };
+                        let _ = sock.read_exact(&mut vec![0; len]);
+                        let _ = sock.get_mut().write_all(b"HTTP/1.1 200 OK\r\netag: \"v1\"\r\ncontent-length: 0\r\n\r\n");
+                    }
+                });
+            }
+        });
+        let client = BlockingS3Client::new(config).unwrap();
+        for _ in 0..5 {
+            assert_eq!(client.put_if_none_match("k", vec![7; MB]).unwrap(), "\"v1\"");
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
 
     #[test]
