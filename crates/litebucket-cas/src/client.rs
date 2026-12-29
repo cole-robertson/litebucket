@@ -625,7 +625,16 @@ impl S3Config {
     }
 
     pub fn validate(&self) -> Result<(), S3Error> {
-        let _ = self.parse_endpoint()?;
+        let (_, _, path) = self.parse_endpoint()?;
+        // `https://…/mine` and `mine`: some web pages show the address like that. Then a request for the bucket is one for an object in it, and
+        // `doctor` created that. But the address of Supabase itself ends with `/s3`, and a bucket there can have that name.
+        if path.rsplit_once('/').is_some_and(|(_, last)| last == self.bucket) && self.bucket != "s3" {
+            return Err(S3Error::Config(format!(
+                "the endpoint ends with '/{0}', and that's the name of the bucket. Leave it out there, for example in AWS_ENDPOINT_URL or \
+                 LITEBUCKET_ENDPOINT: the name only belongs into LITEBUCKET_BUCKET",
+                self.bucket
+            )));
+        }
         if self.bucket.is_empty()
             || self.bucket.contains('/')
             || self.bucket.contains('\\')
@@ -943,12 +952,24 @@ impl S3Config {
     /// Whoever has mistyped the name would only see that nothing is there. And whoever looks after them, too, because now the bucket is.
     fn says_that_it_is_new(&self) -> bool {
         let line = format!(
-            "there was no bucket '{0}', so LiteBucket has made one, and nothing is in it. If the name is wrong, correct it, for example in \
-             LITEBUCKET_BUCKET, and delete the bucket '{0}'",
+            "there was no bucket '{}', so LiteBucket has made one, and nothing is in it. If the name is wrong, correct it, for example in \
+             LITEBUCKET_BUCKET",
             self.bucket
         );
         crate::stderr::say(&line, Instant::now() + Duration::from_secs(1));
         true
+    }
+
+    /// What we have just created can't be listed. With a path in the endpoint, it can be an object in another bucket.
+    fn is_no_bucket(&self, error: S3Error) -> S3Error {
+        match error {
+            S3Error::Status { status: 502, body, .. } if body.starts_with("invalid or truncated ListObjectsV2") => {
+                let path = self.endpoint_base_path();
+                let hint = if path.is_empty() { String::new() } else { format!(". Does '{path}' belong into the endpoint?") };
+                S3Error::Config(format!("there was no bucket '{}', and what the server has made of it is no bucket: it can't be listed{hint}", self.bucket))
+            }
+            error => error,
+        }
     }
 
     fn cannot_create_bucket(&self, error: S3Error) -> S3Error {
@@ -1384,8 +1405,12 @@ impl S3Client {
         let resp = req.send().await?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
-        if status == 200 || status == 409 {
-            Ok(status == 200 && self.config.says_that_it_is_new())
+        if status == 200 {
+            // Another server can have made it at the same moment, and written to it.
+            let (objects, _) = self.list_prefix_page("", None, None).await.map_err(|error| self.config.is_no_bucket(error))?;
+            Ok(objects.is_empty() && self.config.says_that_it_is_new())
+        } else if status == 409 {
+            Ok(false)
         } else {
             let body = resp.text().await.unwrap_or_default();
             Err(self.config.cannot_create_bucket(self.config.status_error(&creds, status, &self.config.bucket, &headers, &body)))
@@ -2473,8 +2498,12 @@ impl BlockingS3Client {
         let resp = req.send()?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
-        if status == 200 || status == 409 {
-            Ok(status == 200 && self.config.says_that_it_is_new())
+        if status == 200 {
+            // Another server can have made it at the same moment, and written to it.
+            let (objects, _) = self.list_prefix_page("", None, None).map_err(|error| self.config.is_no_bucket(error))?;
+            Ok(objects.is_empty() && self.config.says_that_it_is_new())
+        } else if status == 409 {
+            Ok(false)
         } else {
             let body = resp.text().unwrap_or_default();
             Err(self.config.cannot_create_bucket(self.config.status_error(&creds, status, &self.config.bucket, &headers, &body)))
@@ -5152,6 +5181,24 @@ mod tests {
             }
         });
         assert_eq!(client.credential_provider().refresh_count(), 2);
+    }
+
+    #[test]
+    fn the_buckets_name_does_not_belong_into_the_endpoint() {
+        let is_wrong = |endpoint: &str, bucket: &str| {
+            let mut config = cfg(endpoint, true);
+            config.bucket = bucket.into();
+            let error = BlockingS3Client::new(config.clone()).err().map(|error| error.to_string());
+            assert_eq!(S3Client::new(config).err().map(|error| error.to_string()), error);
+            error.inspect(|error| assert!(error.contains(&format!("the endpoint ends with '/{bucket}', and that's the name of the bucket")), "{error}")).is_some()
+        };
+        for wrong in ["https://a.r2.example/mine", "https://a.r2.example/mine/", "http://127.0.0.1:9000//mine", "https://p.supabase.example/storage/v1/s3/mine"] {
+            assert!(is_wrong(wrong, "mine"), "{wrong}");
+        }
+        for right in ["https://a.r2.example", "https://a.r2.example/", "https://mine.s3.example", "https://a.example/mine/s3", "https://a.example/not-mine"] {
+            assert!(!is_wrong(right, "mine"), "{right}");
+        }
+        assert!(!is_wrong("https://p.supabase.example/storage/v1/s3", "s3"));
     }
 
     #[test]
