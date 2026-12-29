@@ -475,6 +475,7 @@ print(",".join(row[0] for row in conn.execute("SELECT v FROM t ORDER BY v")))
                 pconn.close()
                 if payload["text"] == "too slow":
                     time.sleep(2.5)
+                    return  # Nobody waits for the answer any more. Sending it fails, and says so in the middle of a later test.
                 if payload["text"] == "dies while it answers":
                     self.send_response(201)
                     self.send_header("Content-Length", "100")
