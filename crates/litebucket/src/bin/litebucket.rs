@@ -3847,7 +3847,12 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
     // Initial pass before spawning child app (or exit immediately in --once mode).
     if once {
         let pass = run_pool_pass.clone();
-        let all_ok = tokio::task::spawn_blocking(move || pass(single_explicit_mode)).await??;
+        let all_ok = tokio::task::spawn_blocking(move || {
+            let all_ok = pass(single_explicit_mode);
+            litebucket_vfs::wait_for_comparisons(Duration::from_secs(5));
+            all_ok
+        })
+        .await??;
         // Each of those was named on stderr.
         let left_out = pool.lock().unwrap_or_else(|e| e.into_inner()).snapshot().databases_left_out;
         return Ok(if all_ok && left_out == 0 { 0 } else { 1 });

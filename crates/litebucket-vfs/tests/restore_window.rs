@@ -233,8 +233,8 @@ fn whenever_a_takeover_is_said_the_old_state_can_be_fetched() {
             old.app.execute_batch(SMALLER).unwrap();
             old
         }),
-        // Nothing shows that it is another one.
-        ("a larger one", 0, false, |old| Server::start(&old.s, None, |path| new_database(path, 400))),
+        // Nothing shows that it's another one: both are small. The old state stays all the same.
+        ("a larger one", 0, true, |old| Server::start(&old.s, None, |path| new_database(path, 400))),
     ];
     for (what, said, stays, then) in cases {
         let s = Bucket::new();
@@ -252,6 +252,60 @@ fn whenever_a_takeover_is_said_the_old_state_can_be_fetched() {
             }
         }
         assert_eq!(new.r.takeovers(), said, "{what}, later");
+    }
+}
+
+/// The lines about a backup that is replaced name a moment, and until then, the old state has to be there: also with another retention, and if nobody has cleaned up for long.
+#[test]
+fn what_is_replaced_stays_for_as_long_as_the_retention_says() {
+    for (days, retain_txids) in [(1, 1), (30, 32)] {
+        let s = Bucket::new();
+        let mut old = old_server(&s, None);
+        old.commit();
+        let (last, rows) = (old.r.current_txid(), digest(&old.app));
+        drop(old);
+        s.age(100 * DAY);
+        let mut new = Server::start(&s, None, |path| new_database(path, 400));
+        let cfg = WalReplicatorConfig { async_compact: false, retain_duration_secs: days * 24 * 3_600, retain_txids, ..WalReplicatorConfig::production() };
+        new.r = WalReplicator::with_config(s.clone(), &new.path, "app", None, cfg);
+        // Each time, 64 commits are enough for a cleanup.
+        new.hours(days * 24 - 1);
+        (0..65).for_each(|_| new.commit());
+        assert!(still_there(&new, last, rows), "{days} days");
+        new.hours(2 + 2 * 64);
+        assert!(!still_there(&new, last, rows), "{days} days: it stays for good");
+    }
+}
+
+/// Whether a file looks like another database isn't needed for its upload. So nobody waits for the answer, whether the bucket is silent or refuses.
+#[test]
+fn an_upload_does_not_wait_for_the_question_whether_it_is_another_database() {
+    for is_silent in [true, false] {
+        let s = Bucket::new();
+        drop(old_server(&s, None));
+        let (asked, answered) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (asks, answers) = (asked.clone(), answered.clone());
+        s.on_request(move |_, key| {
+            if std::thread::current().name() != Some("litebucket-compares") {
+                return Ok(());
+            }
+            asks.store(true, Relaxed);
+            if is_silent {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+            }
+            answers.store(true, Relaxed);
+            Err(common::unavailable(key))
+        });
+        let mut new = Server::start(&s, None, |path| new_database(path, 400));
+        new.commit();
+        new.commit();
+        // The comparisons of other tests come first.
+        let begin = std::time::Instant::now();
+        while !asked.load(Relaxed) && begin.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        new.commit();
+        assert!(asked.load(Relaxed) && !(is_silent && answered.load(Relaxed)), "silent: {is_silent}");
     }
 }
 
