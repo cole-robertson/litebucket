@@ -915,7 +915,8 @@ impl CheckpointFixture {
 
     fn hold(&self, command: &str, rev: &str, at: Hold) -> (std::process::Child, String) {
         let changesets = "SELECT COUNT(*) FROM changesets";
-        // `None`: locked. A process that is stopped while it closes the catalog keeps its lock on it.
+        // `None`: "database is locked" or "locking protocol". A process that is stopped while it closes or opens the catalog keeps
+        // its lock on it. So it was the wrong moment: it goes on, and the next attempt may be better.
         let made = || {
             let catalog = self.catalog();
             catalog.busy_timeout(std::time::Duration::ZERO).unwrap();

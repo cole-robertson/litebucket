@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use litebucket_cas::S3Error;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use rusqlite::config::DbConfig;
 use rusqlite::ffi;
 use rusqlite::hooks::{Action, AuthAction, AuthContext, Authorization};
@@ -2023,6 +2023,14 @@ pub(crate) enum MergeRowOp {
     },
 }
 
+impl MergeRowOp {
+    fn table(&self) -> &str {
+        match self {
+            Self::Insert { table, .. } | Self::Update { table, .. } | Self::Delete { table, .. } => table,
+        }
+    }
+}
+
 /// Pure, inspectable logical 3-way merge plan computed from `(base, target, branch)` connections.
 #[derive(Default)]
 pub struct LogicalMergePlan {
@@ -3305,6 +3313,7 @@ fn ask_triggers(conn: &Connection, table: &str, write: impl Fn() -> Result<(), V
     // SAFETY: as above.
     unsafe { ffi::sqlite3_set_authorizer(conn.handle(), None, std::ptr::null_mut()) };
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
+    let taken_back = conn.execute_batch("ROLLBACK TO litebucket_ask; RELEASE litebucket_ask");
     answer.map_err(|e| match e {
         VfsError::Sqlite(rusqlite::Error::SqliteFailure(code, Some(why)))
             if code.extended_code == ffi::SQLITE_CONSTRAINT_TRIGGER =>
@@ -3313,8 +3322,176 @@ fn ask_triggers(conn: &Connection, table: &str, write: impl Fn() -> Result<(), V
         }
         e => e,
     })?;
-    conn.execute_batch("ROLLBACK TO litebucket_ask; RELEASE litebucket_ask")?;
-    Ok(())
+    Ok(taken_back?)
+}
+
+/// Another row has the value of this one, in a key or a unique index.
+fn is_taken(error: &VfsError) -> bool {
+    use ffi::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_UNIQUE};
+    matches!(error, VfsError::Sqlite(rusqlite::Error::SqliteFailure(code, _))
+        if [SQLITE_CONSTRAINT_UNIQUE, SQLITE_CONSTRAINT_PRIMARYKEY].contains(&code.extended_code))
+}
+
+/// How long rows may wait for each other in one merge. Nobody else can write meanwhile, and SQLite's programs often wait 5 s for that.
+const WAIT_FOR_ROWS: Duration = Duration::from_secs(2);
+
+/// Writes the rows of one table with `write`, one by one. SQLite checks a unique value at every row, and not at the end. So a row can want
+/// one that a later row still has: it waits until that one is written. In a circle, two rows exchange their values for example, all of
+/// them wait. Then they are taken out, and put back with their new values. If a value is still taken then, it's a real conflict.
+/// A new row can wait for one of them, too. It comes last, or it could get the rowid of a row that is out.
+///
+/// In a list that somebody has sorted by hand, a round may find only one or two rows. `waited` is the time for that, for all tables.
+fn write_rows(
+    conn: &Connection,
+    ops: &[MergeRowOp],
+    write: impl Fn(&MergeRowOp) -> Result<(), VfsError>,
+    may_take_out: bool,
+    waited: &mut Duration,
+) -> Result<(), VfsError> {
+    let can_be_out = |op: &MergeRowOp| match op {
+        MergeRowOp::Update { columns, .. } => may_take_out && !columns.iter().any(|c| c.eq_ignore_ascii_case("_rowid_")),
+        MergeRowOp::Insert { .. } | MergeRowOp::Delete { .. } => true,
+    };
+    let mut waiting: Vec<&MergeRowOp> = ops.iter().collect();
+    let mut last = None;
+    // Rows that have all moved on by one need two rounds, in one direction or the other. A few more for a mix of both.
+    for round in 0.. {
+        let (began, before, mut why, mut still) = (Instant::now(), waiting.len(), None, Vec::new());
+        for op in waiting {
+            if let Some(why) = last.as_ref()
+                && *waited + began.elapsed() > WAIT_FOR_ROWS
+            {
+                return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+                    "{why}. Too many rows of '{}' take over a value from each other, and nobody else can write while the merge looks for an order. Nothing was changed",
+                    op.table()
+                ))));
+            }
+            match write(op) {
+                Err(e) if is_taken(&e) => {
+                    still.push(op);
+                    why.get_or_insert(e);
+                }
+                done => done?,
+            }
+        }
+        *waited += if round > 0 { began.elapsed() } else { Duration::ZERO };
+        let Some(why) = why else { return Ok(()) };
+        waiting = still;
+        waiting.reverse();
+        let stuck = waiting.len() == before;
+        if (stuck || round >= 5) && waiting.iter().all(|op| can_be_out(op)) {
+            break;
+        }
+        if stuck {
+            return Err(why);
+        }
+        last = Some(why);
+    }
+    let (updated, new): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|op| matches!(op, MergeRowOp::Update { .. }));
+    let taken_out = updated.into_iter().map(|op| take_out(conn, op)).collect::<Result<Vec<_>, _>>()?;
+    taken_out.iter().chain(new).try_for_each(write)
+}
+
+/// The columns of the target's `table` that the branch doesn't know.
+fn own_columns(conn: &Connection, table: &str, known: &[String]) -> Result<Vec<String>, VfsError> {
+    let there: Vec<String> = conn.prepare("SELECT name FROM pragma_table_info(?1)")?.query_map([table], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(there.into_iter().filter(|c| !known.iter().any(|known| known.eq_ignore_ascii_case(c))).collect())
+}
+
+/// The condition that finds a row by its key.
+fn by_key(pk_columns: &[String], uses_rowid: bool) -> String {
+    if uses_rowid {
+        return "_rowid_ = ?".into();
+    }
+    pk_columns.iter().map(|c| format!("{} = ?", quote_sql_ident(c))).collect::<Vec<_>>().join(" AND ")
+}
+
+/// Deletes the row that `op` updates, and gives what inserts it with the new values, under the same rowid.
+fn take_out(conn: &Connection, op: &MergeRowOp) -> Result<MergeRowOp, VfsError> {
+    let MergeRowOp::Update { table, columns, pk_columns, uses_rowid, pk_values, values } = op else {
+        unreachable!("only updated rows are taken out")
+    };
+    let (name, key) = (quote_sql_ident(table), by_key(pk_columns, *uses_rowid));
+    let params = || rusqlite::params_from_iter(pk_values.iter().map(SqlVal::to_rusqlite));
+    let without_rowid: bool = conn.query_row("SELECT wr FROM pragma_table_list(?1) WHERE schema = 'main'", [table], |r| r.get(0))?;
+    let own = own_columns(conn, table, columns)?;
+    let mut kept: Vec<String> = own.iter().map(|c| quote_sql_ident(c)).collect();
+    kept.push(if without_rowid { "NULL".into() } else { "_rowid_".into() });
+    let mut kept: Vec<SqlVal> = conn.query_row(&format!("SELECT {} FROM {name} WHERE {key}", kept.join(", ")), params(), |r| {
+        (0..kept.len()).map(|i| Ok(SqlVal::from_rusqlite(r.get(i)?))).collect()
+    })?;
+    let rowid = kept.pop().filter(|_| !without_rowid);
+    conn.execute(&format!("DELETE FROM {name} WHERE {key}"), params())?;
+    let values = values.iter().cloned().chain(kept).collect();
+    Ok(MergeRowOp::Insert { table: table.clone(), columns: [columns.as_slice(), &own].concat(), uses_rowid: !without_rowid, rowid, values })
+}
+
+/// A row that has got another key is one that goes and a new one. What the target has in a column that the branch doesn't know would be
+/// gone then, without a word. The two belong together if the new one takes over a unique value, and so that's refused.
+/// A row that was there before and takes over a value is no changed key: it's still itself, and keeps its own.
+fn keep_own_values(conn: &Connection, ops: &[MergeRowOp]) -> Result<(), VfsError> {
+    let new = || ops.iter().filter(|op| matches!(op, MergeRowOp::Insert { .. }));
+    let gone = || {
+        ops.iter().filter_map(|op| match op {
+            // Without a key, nothing says which row is which.
+            MergeRowOp::Delete { pk_columns, uses_rowid: false, pk_values, .. } => Some((pk_columns, pk_values)),
+            _ => None,
+        })
+    };
+    let (Some(MergeRowOp::Insert { table, columns, .. }), Some((pk_columns, _))) = (new().next(), gone().next()) else { return Ok(()) };
+    let own = own_columns(conn, table, columns)?;
+    if own.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = own.iter().map(|c| quote_sql_ident(c)).collect();
+    let mut row = conn.prepare(&format!("SELECT {} FROM {} WHERE {}", list.join(", "), quote_sql_ident(table), by_key(pk_columns, false)))?;
+    let mut own_values = |key: &[SqlVal]| -> rusqlite::Result<Option<Vec<SqlVal>>> {
+        let found = row.query_row(rusqlite::params_from_iter(key.iter().map(SqlVal::to_rusqlite)), |r| (0..own.len()).map(|i| Ok(SqlVal::from_rusqlite(r.get(i)?))).collect());
+        found.optional()
+    };
+    let before = gone().map(|(_, pk)| own_values(pk)).collect::<rusqlite::Result<Vec<_>>>()?;
+
+    // Which rows do the new ones push out? SQLite says it: `OR REPLACE` deletes them, and all of that is taken back.
+    conn.execute_batch("SAVEPOINT litebucket_own")?;
+    let mut look = || -> rusqlite::Result<Option<(&Vec<SqlVal>, &String)>> {
+        let mut defaults = None;
+        for op in new() {
+            let MergeRowOp::Insert { rowid, values, .. } = op else { continue };
+            let (sql, params) = insert_row("REPLACE", table, columns, rowid.as_ref(), values);
+            // One that can't be written at all is refused when it's its turn.
+            if conn.prepare_cached(&sql)?.execute(rusqlite::params_from_iter(params)).is_ok() && defaults.is_none() {
+                let key: Vec<SqlVal> = pk_columns.iter().filter_map(|pk| Some(values[columns.iter().position(|c| c == pk)?].clone())).collect();
+                defaults = own_values(&key)?;
+            }
+        }
+        let Some(defaults) = defaults else { return Ok(None) };
+        for ((_, pk), before) in gone().zip(&before) {
+            if let Some(before) = before
+                && let Some(i) = (0..own.len()).find(|i| before[*i] != defaults[*i])
+                // The key can belong to the new row now, if capitals make no difference.
+                && own_values(pk)?.is_none_or(|now| now == defaults)
+            {
+                return Ok(Some((pk, &own[i])));
+            }
+        }
+        Ok(None)
+    };
+    let lost = look();
+    conn.execute_batch("ROLLBACK TO litebucket_own; RELEASE litebucket_own")?;
+    let Some((pk, column)) = lost? else { return Ok(()) };
+    let row: serde_json::Map<_, _> = pk_columns.iter().cloned().zip(pk.iter().map(SqlVal::to_json)).collect();
+    Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+        "{table}:{} is deleted, and a new row takes over a unique value of it, as with a new key. The target has a value of its own there, in the column '{column}' that the branch doesn't know, \
+         and it would be gone. Nothing was changed",
+        serde_json::Value::Object(row)
+    ))))
+}
+
+/// `INSERT` with the values of a row, as statement and parameters.
+fn insert_row(or: &str, table: &str, columns: &[String], rowid: Option<&SqlVal>, values: &[SqlVal]) -> (String, Vec<rusqlite::types::Value>) {
+    let names = rowid.map(|_| "_rowid_".to_string()).into_iter().chain(columns.iter().map(|c| quote_sql_ident(c))).collect::<Vec<_>>();
+    let params: Vec<_> = rowid.into_iter().chain(values).map(SqlVal::to_rusqlite).collect();
+    (format!("INSERT OR {or} INTO {} ({}) VALUES ({})", quote_sql_ident(table), names.join(", "), vec!["?"; params.len()].join(", ")), params)
 }
 
 /// Runs one statement of a [`SchemaPart`]. In a name with double quotes, SQLite sees a text if there's no such column, and then an
@@ -3352,36 +3529,10 @@ pub fn apply_merge_plan_body_and_validate(
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?
     };
-    for op in &plan.ops {
+    let write_row = |op: &MergeRowOp| {
         let (table, sql, params) = match op {
-            MergeRowOp::Insert {
-                table,
-                columns,
-                uses_rowid,
-                rowid,
-                values,
-            } => {
-                let qtable = quote_sql_ident(table);
-                let mut col_list = Vec::with_capacity(columns.len() + usize::from(*uses_rowid));
-                let mut params: Vec<rusqlite::types::Value> =
-                    Vec::with_capacity(values.len() + usize::from(*uses_rowid));
-                if *uses_rowid
-                    && let Some(rid) = rowid
-                {
-                    col_list.push("_rowid_".to_string());
-                    params.push(rid.to_rusqlite());
-                }
-                for c in columns {
-                    col_list.push(quote_sql_ident(c));
-                }
-                for v in values {
-                    params.push(v.to_rusqlite());
-                }
-                let placeholders = vec!["?"; params.len()].join(", ");
-                let sql = format!(
-                    "INSERT OR ABORT INTO {qtable} ({}) VALUES ({placeholders})",
-                    col_list.join(", ")
-                );
+            MergeRowOp::Insert { table, columns, uses_rowid, rowid, values } => {
+                let (sql, params) = insert_row("ABORT", table, columns, rowid.as_ref().filter(|_| *uses_rowid), values);
                 (table, sql, params)
             }
             MergeRowOp::Update {
@@ -3403,7 +3554,7 @@ pub fn apply_merge_plan_body_and_validate(
                     params.push(val.to_rusqlite());
                 }
                 if set_clauses.is_empty() {
-                    continue;
+                    return Ok(());
                 }
                 let where_clause = if *uses_rowid {
                     params.push(pk_values[0].to_rusqlite());
@@ -3464,7 +3615,15 @@ pub fn apply_merge_plan_body_and_validate(
         if has_triggers.contains(&table.to_ascii_lowercase()) {
             ask_triggers(conn, table, write)?;
         }
-        write()?;
+        write()
+    };
+    // A trigger would see the table without a row that is out for a moment. In an overlay all of them run, and `ON DELETE CASCADE`, too.
+    let overlay = conn.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER)?;
+    // One table after the other: a trigger on a later one looks at this one as it will be.
+    let mut waited = Duration::ZERO;
+    for ops in plan.ops.chunk_by(|a, b| a.table() == b.table()) {
+        keep_own_values(conn, ops)?;
+        write_rows(conn, ops, write_row, !overlay && !has_triggers.contains(&ops[0].table().to_ascii_lowercase()), &mut waited)?;
     }
     for tbl in &plan.tables_to_drop {
         let qtable = quote_sql_ident(tbl);

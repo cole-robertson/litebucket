@@ -216,6 +216,9 @@ repo.merge_pr(pr["id"], granularity="column", validate_sql=["SELECT COUNT(*) FRO
 | `merge rejected by a trigger on entries: the period is closed` | A trigger with `RAISE` checks the target as it is now, not as it was when the branch was made | Nothing was changed. Fix what the trigger asks for, or drop the change |
 | `no such function: app_user` | A trigger on that table calls a function that only your app defines. LiteBucket can't ask it, so it refuses | Let the trigger read a table instead |
 | `merge rejected by foreign key violation` | The target has rows that need one the branch deleted | Remove or move those rows first |
+| `UNIQUE constraint failed: tasks.position` | Another row of the target has that value and keeps it. Or the table has a trigger, and rows of the branch have exchanged their values | Change the row of the target. If it's the trigger, merge without the exchange, and exchange the values on the target |
+| `Too many rows of 'tasks' take over a value from each other` | A long list that somebody has sorted by hand was moved, and the table has a trigger. After 2 seconds the merge gives up, because nobody else can write meanwhile | Merge without the move, and move the list on the target |
+| `a new row takes over a unique value of it, as with a new key` | The branch gave a row another key. In a column that only the target has, that row has a value of its own, and it would be gone | Change the key on the target, or copy that value over there after deleting the old row |
 
 Two limits:
 
@@ -263,7 +266,7 @@ Run the migration on both sides, then merge. The easiest way is to merge first a
 
 After such a migration, make a new branch before you change anything.
 
-**Only on the target:** if a row was changed there just in the new column, and the branch deleted that row, it's deleted without a conflict.
+**Only on the target:** if a row was changed there just in the new column, and the branch deleted that row, it's deleted without a conflict. The same goes for a row that got another key on the branch, if the table has no other unique column: nothing says then that the new row is the old one.
 
 ## Standalone CLI (`litebucket`)
 

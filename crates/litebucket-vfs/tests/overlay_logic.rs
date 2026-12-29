@@ -332,6 +332,50 @@ fn foreign_key_cascade_cannot_erase_unreviewed_live_rows() {
     assert_eq!(n, 1);
 }
 
+/// A trigger guards that a list never gets shorter than two. In an overlay it's asked, and a row that is out for a moment would mislead it.
+#[test]
+fn rows_that_exchange_a_unique_value_are_refused_if_a_trigger_looks() {
+    let f = Fixture::new();
+    f.live
+        .execute_batch(
+            "CREATE TABLE lists (id INTEGER PRIMARY KEY, position INTEGER UNIQUE); INSERT INTO lists VALUES (1, 1), (2, 2);
+             CREATE TRIGGER looks AFTER INSERT ON lists BEGIN SELECT 1; END;",
+        )
+        .unwrap();
+    let session = f.branch();
+    session.conn().execute_batch("UPDATE lists SET position = -position; UPDATE lists SET position = 3 + position").unwrap();
+    let error = apply_overlay_changeset(&f.path, &freeze_overlay(&session, &[]).unwrap()).unwrap_err().to_string();
+    assert!(error.contains("UNIQUE constraint failed: lists.position"), "{error}");
+    f.verify_rollback();
+}
+
+/// In an overlay, `ON DELETE CASCADE` runs. A row that is taken out for a moment would take its children along, so that's refused.
+#[test]
+fn rows_that_exchange_a_unique_value_never_cost_their_children() {
+    let f = Fixture::new();
+    f.live
+        .execute_batch(
+            "CREATE TABLE lists (id INTEGER PRIMARY KEY, position INTEGER UNIQUE); INSERT INTO lists VALUES (1, 1), (2, 2), (3, 3);
+             CREATE TABLE tasks (id INTEGER PRIMARY KEY, list INTEGER REFERENCES lists(id) ON DELETE CASCADE); INSERT INTO tasks VALUES (1, 1), (2, 2), (3, 3);",
+        )
+        .unwrap();
+    for (moved, applied) in [("4 - position", false), ("position + 1", true)] {
+        let session = f.branch();
+        session.conn().execute_batch(&format!("UPDATE lists SET position = -position; UPDATE lists SET position = (SELECT {moved} FROM (SELECT -lists.position AS position))")).unwrap();
+        let review = freeze_overlay(&session, &[]).unwrap();
+        let done = apply_overlay_changeset(&f.path, &review);
+        assert_eq!(done.is_ok(), applied, "{moved}: {:?}", done.err());
+        let there: (String, i64) = f.live.query_row("SELECT (SELECT group_concat(position) FROM (SELECT position FROM lists ORDER BY id)), (SELECT count(*) FROM tasks)", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(there, (if applied { "2,3,4" } else { "1,2,3" }.to_string(), 3), "{moved}");
+        drop(session);
+        for file in fs::read_dir(&f.dir).unwrap().map(|e| e.unwrap().path()) {
+            if file.file_name().unwrap().to_str().unwrap().starts_with("test.lbo") {
+                fs::remove_file(file).unwrap();
+            }
+        }
+    }
+}
+
 #[test]
 fn before_trigger_cannot_replace_a_reviewed_write_with_an_unreviewed_one() {
     let f = Fixture::new();
