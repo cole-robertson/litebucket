@@ -506,7 +506,7 @@ fn a_compaction_reads_from_a_name_that_was_used_again() {
 fn a_refresh_that_fetches_a_commit_late() {
     for etags in ALL {
         for background in [false, true] {
-            let (mut scene, (node, r)) = scene(etags, 0, |bucket| {
+            let (mut scene, (node, r, fetch)) = scene(etags, 0, |bucket| {
                 let mut o = options();
                 o.refresh_interval_ms = if background { 20 } else { 0 };
                 let node = Node::new(bucket);
@@ -515,9 +515,10 @@ fn a_refresh_that_fetches_a_commit_late() {
                 for table in ["t", "o", "p", "s"] {
                     rows(&r, table).unwrap();
                 }
-                (node, r)
+                // Before the commit is there: a refresh in the background that these queries have begun can start late, and would fetch it unseen.
+                let fetch = node.hold("range", commit(r.current_txid() + 1), false);
+                (node, r, fetch)
             });
-            let fetch = node.hold("range", commit(scene.n), false);
             // In the background, it only begins once enough time has passed. The query that waited for it must be right, too: the next one
             // sees the newer snapshot.
             let looks = std::thread::spawn({
