@@ -769,7 +769,7 @@ async fn replicate_opens_as_many_files_as_it_may_and_its_command_gets_the_given_
     // SAFETY: it only writes to the struct that it gets.
     assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut own) }, 0);
     for command in [["--", "sh", "-c"].as_slice(), &["--exec"]] {
-        // 20 databases can need 320. And never more than 65,536, also where the system allows it.
+        // 20 databases need 320 to keep their connections, and 640 with all uploads that go on. And never more than 65,536, also where the system allows it.
         for hard in [own.rlim_max, 512, 319] {
             let ours = hard.min(65_536);
             let mut replicate = cli_cmd(&format!("http://{addr}"));
@@ -788,7 +788,7 @@ async fn replicate_opens_as_many_files_as_it_may_and_its_command_gets_the_given_
             let (said, warned) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             assert!(out.status.success(), "{said}{warned}");
             assert!(said.contains(&format!("its own: 128 {hard}, ours: Max open files {ours} {hard} files")), "{said}{warned}");
-            let line = "[litebucket] TOO FEW OPEN FILES ARE ALLOWED HERE for 20 databases: enough for 19, and all of them need 320 files.";
+            let line = "[litebucket] TOO FEW OPEN FILES ARE ALLOWED HERE for 20 databases: enough for 19, and all of them need 640 files.";
             assert_eq!(warned.matches(line).count(), usize::from(hard < 320), "{warned}");
             assert_eq!(warned.matches("OPEN FILES").count(), usize::from(hard < 320), "{warned}");
         }
