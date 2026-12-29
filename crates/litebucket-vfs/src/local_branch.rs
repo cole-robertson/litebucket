@@ -758,8 +758,7 @@ impl LocalBranchRepo {
         let snap_path = repo.revision_file(&rev_id);
         let copy = wip_copy_in(&repo.revisions_dir())?;
         let (strategy, bytes_copied) = capture_consistent_snapshot(&main_path, copy.path())?;
-        check_new_snapshot(copy.path())?;
-        let sha256 = stream_sha256_file(copy.path())?;
+        let sha256 = checksum_and_check(copy.path())?;
         let now_ms = Utc::now().timestamp_millis();
 
         cat.execute("BEGIN IMMEDIATE", [])?;
@@ -905,8 +904,7 @@ impl LocalBranchRepo {
         let copy = wip_copy_in(&self.revisions_dir())?;
         let (strategy, bytes_copied) =
             self.capture_branch_snapshot(&self.branch_file(branch_name), copy.path(), true)?;
-        let sha256 = stream_sha256_file(copy.path())?;
-        AT_PLACE_FOR_TEST.get()("revision hashed");
+        let sha256 = checksum_and_check(copy.path())?;
         let now_ms = Utc::now().timestamp_millis();
 
         cat.execute("BEGIN IMMEDIATE", [])?;
@@ -1004,6 +1002,7 @@ impl LocalBranchRepo {
         } else {
             PageMerkleIndex::compute_full(copy.path())?
         };
+        check_new_snapshot(copy.path())?;
         let merkle_path = self.revisions_dir().join(format!("{rev_id}.merkle.json"));
         if let Ok(bytes) = serde_json::to_vec(&merkle) {
             // raw open: not a database.
@@ -3747,12 +3746,7 @@ impl LocalBranchRepo {
         durable: bool,
     ) -> Result<(SnapshotStrategy, u64), VfsError> {
         self.check_branch_file(src)?;
-        let made =
-            capture_consistent_snapshot_inner(src, dst, durable, self.is_private_branch_path(src))?;
-        if durable {
-            check_new_snapshot(dst)?;
-        }
-        Ok(made)
+        capture_consistent_snapshot_inner(src, dst, durable, self.is_private_branch_path(src))
     }
 
     /// Fail if a branch has lost its file, or if the file has zero bytes although the branch was
@@ -5805,6 +5799,16 @@ fn copy_beside_writers(
     }
 }
 
+/// The checksum of a new copy, and then whether it's a whole database. In this order: the check follows the tables through the file, 4 KB at a time. If the
+/// copy isn't in memory any more, that's 270,000 reads per GB, and many a cloud disk allows 3,000 in a second. The checksum reads it from the beginning
+/// to the end, in large pieces, and then it's in memory for the check.
+fn checksum_and_check(copy: &Path) -> Result<String, VfsError> {
+    let sha256 = stream_sha256_file(copy)?;
+    AT_PLACE_FOR_TEST.get()("revision hashed");
+    check_new_snapshot(copy)?;
+    Ok(sha256)
+}
+
 /// A snapshot that is kept has to be a whole database, whatever may have gone wrong. This takes about
 /// a second per GB, and does not notice rows that are wrong but well-formed. `verify` also compares
 /// the indexes, which takes ten times as long.
@@ -6080,7 +6084,54 @@ pub use crate::logical::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    /// The check is the last one that looks at a new copy, see [`checksum_and_check`]. Nothing of a damaged one stays, and its checksum isn't written down.
+    #[test]
+    fn a_copy_is_checked_after_its_checksum() {
+        thread_local! {
+            static COPIES: RefCell<(PathBuf, &'static str)> = const { RefCell::new((PathBuf::new(), "")) };
+        }
+        let dir = std::env::temp_dir().join(format!("checksum-first-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let open = |name: &str| {
+            let db = dir.join(name);
+            Connection::open(&db).unwrap().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) INSERT INTO t SELECT i, zeroblob(500) FROM n").unwrap();
+            db
+        };
+        let (new, old) = (open("new.sqlite3"), open("old.sqlite3"));
+        let (repo, _) = LocalBranchRepo::init(&old).unwrap();
+        for (way, db, damaged_when) in [("init", &new, "revision hashed"), ("checkpoint", &old, "revision hashed"), ("merkle", &old, "copied")] {
+            let copies = dir.join(".litebucket").join(db.file_name().unwrap()).join("revisions");
+            let files = || fs::read_dir(&copies).map_or(Vec::new(), |dir| dir.map(|f| f.unwrap().path()).collect::<Vec<_>>());
+            let before = (files().len(), repo.log(None, 100).unwrap().len());
+            COPIES.set((copies.clone(), damaged_when));
+            AT_PLACE_FOR_TEST.set(|place| {
+                COPIES.with_borrow(|(dir, when)| {
+                    if place == *when {
+                        let copy = fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).max_by_key(|f| (f.file_name().unwrap().to_str().unwrap().starts_with(".wip-"), f.metadata().unwrap().len())).unwrap();
+                        let mut bytes = fs::read(&copy).unwrap();
+                        bytes[3 * 4096..4 * 4096].fill(0xA5);
+                        fs::write(&copy, bytes).unwrap();
+                    }
+                });
+            });
+            let make = || match way {
+                "init" => LocalBranchRepo::init(db).map(|_| ()),
+                "checkpoint" => repo.checkpoint("main", None).map(|_| ()),
+                _ => repo.checkpoint_with_merkle("main", None).map(|_| ()),
+            };
+            let error = make().expect_err(way).to_string();
+            AT_PLACE_FOR_TEST.set(|_| ());
+            assert!(error.contains("the snapshot is damaged, so it was not stored"), "{way}: {error}");
+            assert_eq!((files().len(), repo.log(None, 100).unwrap().len()), before, "{way} has left something");
+            make().unwrap_or_else(|e| panic!("{way}, without damage: {e}"));
+        }
+        let (repo, first) = LocalBranchRepo::init(&new).unwrap();
+        assert!(repo.verify(&first.initial_rev_id).unwrap().ok);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// On a full disk, SQLite can't open a copy, and the catalog can't be read. Neither says anything about the database or the revision.
     #[test]
