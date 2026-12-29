@@ -673,6 +673,60 @@ fn an_open_read_goes_on_after_another_connections_cleanups() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same if it has fetched its pages only while the cleanup was running. Then that one still knows them by the same names. They are also needed by a read that begins right
+/// after the cleanup, if its connection hasn't looked for a newer version yet.
+#[test]
+fn what_another_connection_has_fetched_during_a_cleanup_stays_on_the_disk() {
+    for begins_after_it in [false, true] {
+        let dir = std::env::temp_dir().join(format!("lb-fetched-meanwhile-{}", uuid::Uuid::new_v4().simple()));
+        let store = Arc::new(Store::default());
+        let open = |write_lease| {
+            let mut o = S3VfsOptions::new("app");
+            (o.sync_mode, o.write_lease, o.write_lease_ttl_ms, o.cache_pages, o.retain_txids) = (SyncMode::Strict, write_lease, 60_000, 4, 1);
+            (o.disk_cache_dir, o.disk_cache_bytes) = (Some(dir.clone()), 8 << 20);
+            S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap()
+        };
+        let writer = open(true);
+        let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO t SELECT zeroblob(3500) FROM n";
+        writer.conn().execute_batch(&format!("CREATE TABLE t(v); {rows}")).unwrap();
+        writer.compact_and_gc().unwrap();
+        let reader = open(false);
+        let cache = reader.state.inner.lock().disk_cache.clone().unwrap();
+        cache.forget_all();
+        // Other databases have filled the cache before.
+        (0..cache.max_slots() as u64).for_each(|n| cache.insert("another", n, &[0; 4096]));
+        let conn = reader.open_pooled_conn().unwrap();
+        conn.execute_batch("PRAGMA cache_size = 1").unwrap();
+        let begin = "BEGIN; SELECT * FROM t LIMIT 1";
+        if !begins_after_it {
+            conn.execute_batch(begin).unwrap();
+        }
+        let read = |conn: &Connection| conn.query_row("SELECT count(*) FROM t WHERE length(v) > 0", [], |r| r.get::<_, i64>(0));
+        let files = || store.objects.lock().keys().filter(|key| key.starts_with("app/snapshots/")).cloned().collect::<Vec<_>>();
+        let before = files();
+        assert!(insert(&writer, 1));
+        let (tells, seen) = std::sync::mpsc::channel();
+        let mut once = Some(conn);
+        *store.hook.lock() = Some(("put app/snapshots/", Box::new(move |_| once.take().into_iter().for_each(|conn| tells.send((read(&conn), conn)).unwrap()))));
+        writer.compact_and_gc().unwrap();
+        let (rows, conn) = seen.try_recv().expect("the cleanup has uploaded nothing");
+        assert_eq!(rows.unwrap(), 300);
+        if begins_after_it {
+            conn.execute_batch(begin).unwrap();
+        }
+        for round in 2..=3 {
+            assert!(insert(&writer, round));
+            writer.compact_and_gc().unwrap();
+        }
+        let now = files();
+        assert!(!before.is_empty() && before.iter().all(|file| !now.contains(file)), "the old files are still there: {before:?}, {now:?}");
+        assert_eq!(read(&conn), Ok(300), "the read begins after the cleanup: {begins_after_it}");
+        conn.execute_batch("COMMIT").unwrap();
+        drop((conn, writer, reader, cache));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Reads go on during a cleanup. What they fetch has its old name, and nobody asks for that any more afterwards. It must not push out pages that are needed.
 #[test]
 fn what_is_fetched_during_a_cleanup_doesnt_stay_on_the_disk() {
