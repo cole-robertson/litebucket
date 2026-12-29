@@ -7339,10 +7339,12 @@ mod tests {
     fn nobody_is_told_to_restore_where_a_database_could_be() {
         let store = MemStore::default();
         store.put_object("app/t/acme/ltx/1.ltx", vec![1]).unwrap();
-        for case in ["Acme GmbH.sqlite3", "acme.data", "acme/data/app.db", "a link", "only half of it"] {
+        for case in ["Acme GmbH.sqlite3", "acme.data", "acme/data/app.db", "a link", "only half of it", "only half of it.db"] {
             let (dir, _) = tenants_with(&[case]);
-            if case == "only half of it" {
+            if case.starts_with("only half of it") {
                 std::fs::write(dir.join(case), [1; 1000]).unwrap();
+            }
+            if case == "only half of it" {
                 std::fs::write(dir.join("only half of it-journal"), "").unwrap();
             }
             if case == "a link" {
