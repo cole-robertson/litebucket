@@ -479,10 +479,15 @@ fn bytes_that_are_not_utf_8_in_a_statement() {
             let dir = Dir::new();
             let db = dir.0.join("app.sqlite3");
             exec(&db, APP);
+            exec(&db, "CREATE TABLE spare (x)");
             with_byte(&db, "ff");
             let (repo, _) = LocalBranchRepo::init(&db).unwrap();
             let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
             exec(&work, "UPDATE users SET n = 9 WHERE id = 1");
+            if way != "changeset" {
+                // What goes with a table is only information.
+                exec(&work, "DROP TABLE spare");
+            }
             with_byte(&work, byte);
             let opts = LogicalMergeOptions::default();
             let merged = match way {
@@ -849,4 +854,52 @@ fn only_exact_mode_pays_for_a_hash_of_the_target() {
         assert!(error.contains("app.sqlite3' is missing"), "{mode:?}: {error}");
         assert!(!db.exists(), "{mode:?}: an empty database was made");
     }
+}
+
+/// `restore` says how many rows it has overwritten. SQLite counts them for that, and `diff` finds the same.
+#[test]
+fn the_count_of_a_restore_is_the_one_of_a_diff() {
+    let dir = std::env::temp_dir().join(format!("count-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("app.sqlite3");
+    let exec = |sql: &str| Connection::open(&db).unwrap().execute_batch(sql).unwrap();
+    let tables = [("a", "id INTEGER PRIMARY KEY, x TEXT)"), ("\"it's b\"", "id TEXT PRIMARY KEY, x TEXT) WITHOUT ROWID"), ("c", "id INT, x TEXT)"), ("d", "id INT, x TEXT, \"the \"\"n\" INT, PRIMARY KEY (id, x))"), ("e", "id TEXT PRIMARY KEY COLLATE NOCASE, x TEXT COLLATE NOCASE)")];
+    for (name, columns) in tables {
+        exec(&format!("CREATE TABLE {name} ({columns}; INSERT INTO {name} (id, x) VALUES (1, 'one'), (2, 'two'), (3, {}), (4, 'four'), (5, 'five');", if name == "d" { "''" } else { "NULL" }));
+    }
+    exec("CREATE TABLE goes (x); INSERT INTO goes VALUES (1), (2); CREATE VIRTUAL TABLE words USING fts5(w); INSERT INTO words VALUES ('one two');");
+    let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+    let before = repo.checkpoint("main", None).unwrap().rev_id;
+    let same = repo.checkpoint("main", None).unwrap().rev_id;
+    let limit = std::time::Duration::from_secs(60);
+    assert_eq!(repo.count_changes(&before, &same, limit).unwrap(), litebucket_vfs::RowsOverwritten::default());
+    for (name, _) in tables {
+        exec(&format!("DELETE FROM {name} WHERE id = 1; UPDATE {name} SET x = 'TWO' WHERE id = 2; UPDATE {name} SET x = 'three' WHERE id = 3; UPDATE {name} SET x = 'FOUR' WHERE id = 4; INSERT INTO {name} (id, x) VALUES (6, 'six'), (7, 'seven');"));
+    }
+    exec("ALTER TABLE a ADD COLUMN later TEXT; DROP TABLE goes; CREATE TABLE comes (x); INSERT INTO comes VALUES (1), (2), (3);");
+    let after = repo.checkpoint("main", None).unwrap().rev_id;
+    let count = repo.count_changes(&before, &after, limit).unwrap();
+    let diff = repo.diff(&before, &after, false, true, 1).unwrap().row_diffs;
+    let sum = |of: fn(&litebucket_vfs::TableRowDiff) -> usize| diff.iter().filter(|t| !t.table.starts_with("words")).map(of).sum::<usize>() as i64;
+    assert_eq!((count.rows_gone, count.rows_back, count.rows_changed), (sum(|t| t.deleted), sum(|t| t.inserted), sum(|t| t.modified)), "{diff:?}");
+    // In `d`, `x` is a part of the key: a row with another one is another row.
+    assert_eq!((count.rows_gone, count.rows_back, count.rows_changed), (4 + 4 + 2, 4 * 2 + 5 + 3, 4 * 3));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// If a migration has made another column the key, each row looks through the whole other table: 20,000 rows took 6 s, and 200,000 would take ten
+/// minutes. The count gives up in time.
+#[test]
+fn a_count_that_would_take_for_ever_ends() {
+    let dir = Dir::new();
+    let db = dir.0.join("app.sqlite3");
+    exec(&db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF; CREATE TABLE t (id INTEGER, uuid TEXT PRIMARY KEY);
+        WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 200000) INSERT INTO t SELECT n, 'u' || n FROM i");
+    let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+    let before = repo.checkpoint("main", None).unwrap().rev_id;
+    exec(&db, "CREATE TABLE a_t (id INTEGER PRIMARY KEY, uuid TEXT); INSERT INTO a_t SELECT * FROM t; DROP TABLE t; ALTER TABLE a_t RENAME TO t");
+    let after = repo.checkpoint("main", None).unwrap().rev_id;
+    let start = std::time::Instant::now();
+    let stopped = repo.count_changes(&before, &after, std::time::Duration::from_secs(1)).unwrap_err().to_string();
+    assert!(stopped.contains("interrupted") && start.elapsed() < std::time::Duration::from_secs(20), "{stopped} after {:?}", start.elapsed());
 }

@@ -381,3 +381,29 @@ fn a_new_column_on_the_branch_is_refused() {
         }
     }
 }
+
+/// SQLite drops an index and a trigger with their table without a word, and a view fails from then on. If the change doesn't know them, the answer names them.
+#[test]
+fn what_goes_with_a_table_is_named() {
+    const NOTES: &str = "CREATE TABLE notes (id INTEGER PRIMARY KEY, x TEXT); CREATE INDEX own ON notes (id, x); CREATE VIEW mine AS SELECT x FROM notes;";
+    const SINCE: &str = "CREATE INDEX since ON notes (x); CREATE TRIGGER told AFTER INSERT ON notes BEGIN SELECT 1; END; CREATE VIEW seen AS SELECT x FROM notes; CREATE VIEW of_t AS SELECT n FROM t; CREATE INDEX by_n ON t (n); CREATE VIEW no_function AS SELECT of_the_app(x) FROM notes;";
+    for way in ["merge", "pr merge", "revert"] {
+        for (since, named) in [("", vec![]), (SINCE, vec!["index 'since' on 'notes'", "trigger 'told' on 'notes'", "view 'seen', which fails now"])] {
+            let app = App::new(way, &format!("{T} {}", if way == "revert" { "" } else { NOTES }), "DROP VIEW mine; DROP TABLE notes", "CREATE TABLE notes (id INTEGER PRIMARY KEY, x TEXT)", LogicalMergeOptions::default());
+            exec(&app.db, since);
+            for dry_run in [true, false] {
+                let options = LogicalMergeOptions { dry_run, ..Default::default() };
+                let report = match way {
+                    "merge" => app.repo.merge("work", "main", None, &options),
+                    "pr merge" => app.repo.merge_pr(&app.id, &options, false),
+                    _ => app.repo.revert_revisions(&app.revs.0, &app.revs.1, "main", &options),
+                }
+                .unwrap();
+                assert_eq!((report.applied, report.gone_with_tables.iter().map(String::as_str).collect::<Vec<_>>()), (!dry_run, named.clone()), "{way}: {report:?}");
+            }
+            // It's true.
+            let conn = Connection::open(&app.db).unwrap();
+            assert_eq!((conn.prepare("SELECT * FROM seen").is_ok(), conn.prepare("SELECT * FROM of_t").is_ok()), (false, !since.is_empty()), "{way}");
+        }
+    }
+}

@@ -179,6 +179,9 @@ pub struct MergeReport {
     /// The statements that the merge runs on the target beside tables and rows: for indexes, views, triggers and `user_version`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema_changes: Vec<String>,
+    /// Indexes, triggers and views that this change doesn't know: they go with a dropped table, or fail without it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone_with_tables: Vec<String>,
     pub rows_inserted: usize,
     pub rows_updated: usize,
     pub rows_deleted: usize,
@@ -4086,6 +4089,7 @@ pub fn merge_branch_with_store_opts(
     if plan.has_schema_conflict || plan.has_unresolved_conflict {
         return Ok(MergeReport {
             schema_changes: plan.schema_changes(),
+            gone_with_tables: plan.goes_along.clone(),
             branch_prefix: branch_prefix.to_string(),
             target_prefix: target_prefix.to_string(),
             base_txid,
@@ -4111,6 +4115,7 @@ pub fn merge_branch_with_store_opts(
     if merge_opts.dry_run {
         return Ok(MergeReport {
             schema_changes: plan.schema_changes(),
+            gone_with_tables: plan.goes_along.clone(),
             branch_prefix: branch_prefix.to_string(),
             target_prefix: target_prefix.to_string(),
             base_txid,
@@ -4136,6 +4141,7 @@ pub fn merge_branch_with_store_opts(
     if plan.is_noop() {
         return Ok(MergeReport {
             schema_changes: Vec::new(),
+            gone_with_tables: Vec::new(),
             branch_prefix: branch_prefix.to_string(),
             target_prefix: target_prefix.to_string(),
             base_txid,
@@ -4208,6 +4214,7 @@ pub fn merge_branch_with_store_opts(
                 }
                 return Ok(MergeReport {
                     schema_changes: plan.schema_changes(),
+                    gone_with_tables: plan.goes_along.clone(),
                     branch_prefix: branch_prefix.to_string(),
                     target_prefix: target_prefix.to_string(),
                     base_txid,
@@ -4250,6 +4257,7 @@ pub fn merge_branch_with_store_opts(
 
     Ok(MergeReport {
         schema_changes: plan.schema_changes(),
+        gone_with_tables: plan.goes_along.clone(),
         branch_prefix: branch_prefix.to_string(),
         target_prefix: target_prefix.to_string(),
         base_txid,

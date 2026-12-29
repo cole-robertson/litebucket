@@ -278,6 +278,7 @@ Two limits:
 - **If a statement can't run on the target,** the merge changes nothing and names it: a unique index over doubles, for example, or an index on a column that the target has renamed. `--dry-run` lists the statements, but doesn't try them.
 - **SQLite takes a view or a trigger that names a missing column,** and so does the merge. It fails when it's used: a trigger stops every write to its table then. If the target has renamed or dropped a column, look at the new views and triggers in `schema_changes`.
 - **`revert` takes back rows and new tables.** What was changed beside them stays. The answer lists it as `schema_not_reverted`, with the statements that undo it.
+- **A dropped table takes its indexes and triggers with it, and a view that reads from it fails from then on.** If somebody has made one of them since, so that the change doesn't know it, the answer names it as `gone_with_tables`.
 - **What `ANALYZE` has measured isn't brought.** Run it on the target after a large merge.
 - **An index is built while the target is locked for writing.** For a large table, create the index on the target first: then the merge finds it there.
 

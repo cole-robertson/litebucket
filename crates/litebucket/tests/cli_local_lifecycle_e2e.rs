@@ -760,6 +760,91 @@ fn a_change_that_went_live_before_a_kill_is_never_done_twice() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A migration ran between the branch and its merge. `revert` can't take that back, and what it says instead works as it is, typed in a new shell.
+#[test]
+fn a_merge_across_a_migration_can_be_taken_back_as_it_says() {
+    for way in ["merge", "changeset", "the branch has run the same migration"] {
+        let dir = std::env::temp_dir().join(format!("it's across {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.sqlite3");
+        let exec = |path: &str, sql: &str| Connection::open(path).unwrap().execute_batch(sql).unwrap();
+        exec(db.to_str().unwrap(), "CREATE TABLE items (id INTEGER PRIMARY KEY, stock INTEGER); INSERT INTO items VALUES (1, 10), (2, 20);");
+        let typed = |line: &str| {
+            let programs = std::path::Path::new(env!("CARGO_BIN_EXE_litebucket")).parent().unwrap();
+            let out = Command::new("sh").args(["-c", line]).current_dir("/").env_clear().env("PATH", format!("{}:/usr/bin:/bin", programs.display())).output().unwrap();
+            (out.status.code().unwrap(), serde_json::from_slice::<Value>(&out.stdout).unwrap_or_default(), String::from_utf8(out.stderr).unwrap())
+        };
+        let quoted = litebucket_vfs::in_quotes(db.to_str().unwrap());
+        assert_eq!(typed(&format!("litebucket init {quoted}")).0, 0);
+        let work = typed(&format!("litebucket branch {quoted} --to work")).1["path"].as_str().unwrap().to_string();
+        let own = way.starts_with("the branch");
+        const MIGRATION: &str = "ALTER TABLE items ADD COLUMN tier TEXT DEFAULT 'gold'";
+        exec(&work, &format!("{}; DELETE FROM items WHERE id = 2", if own { MIGRATION } else { "" }));
+        let run = if way == "changeset" {
+            let made = typed(&format!("litebucket changeset create {quoted} --from work")).1;
+            format!("litebucket changeset apply {quoted} --id {}", made["id"].as_str().unwrap())
+        } else {
+            format!("litebucket merge {quoted} --from work --on-conflict {}", if own { "branch-wins" } else { "fail" })
+        };
+        exec(db.to_str().unwrap(), MIGRATION);
+        let (code, merged, said) = typed(&run);
+        assert!(code == 0 && merged["applied"] == true, "{way}: {merged} {said}");
+
+        let of = |report: &Value, name: &str| report[name].as_str().unwrap().to_string();
+        let (code, _, said) = typed(&format!("litebucket revert {quoted} --from-rev {} --to-rev {}", of(&merged, "base_rev_id"), of(&merged, "new_target_rev_id")));
+        assert_ne!(code, 0, "{way}: {said}");
+        let command = |start: &str| said.lines().rev().find_map(|line| Some(line[line.find(start)?..].to_string()));
+        if own {
+            assert_eq!(command("litebucket revert"), None, "it would end in the same way: {said}");
+        } else {
+            let mut revert = command("litebucket revert").unwrap();
+            if way == "merge" {
+                revert = revert.replace("<rev_id>", &of(&typed(&command("litebucket checkpoint").unwrap()).1, "rev_id"));
+            }
+            let (code, _, said) = typed(&revert);
+            assert_eq!(code, 0, "{way}: {revert}: {said}");
+            let rows: String = Connection::open(&db).unwrap().query_row("SELECT group_concat(id || ' ' || stock || ' ' || tier) FROM items", [], |r| r.get(0)).unwrap();
+            assert_eq!(rows, "1 10 gold,2 20 gold", "{way}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `restore` overwrites everything, and `recover --include-modified` what was edited since. Both say how many rows that are, and `restore` how to go back.
+#[test]
+fn restore_and_recover_say_what_they_overwrite() {
+    let dir = std::env::temp_dir().join(format!("it's back {}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("app.sqlite3");
+    let exec = |sql: &str| Connection::open(&db).unwrap().execute_batch(sql).unwrap();
+    let rows = || Connection::open(&db).unwrap().query_row("SELECT group_concat(id || name) FROM c", [], |r| r.get::<_, String>(0)).unwrap();
+    exec("CREATE TABLE c (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO c VALUES (1, 'a'), (2, 'b'), (3, 'c');");
+    let typed = |line: &str| {
+        let programs = std::path::Path::new(env!("CARGO_BIN_EXE_litebucket")).parent().unwrap();
+        let out = Command::new("sh").args(["-c", line]).current_dir("/").env_clear().env("PATH", format!("{}:/usr/bin:/bin", programs.display())).output().unwrap();
+        assert!(out.status.success(), "{line}: {}", String::from_utf8_lossy(&out.stderr));
+        (serde_json::from_slice::<Value>(&out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let quoted = litebucket_vfs::in_quotes(db.to_str().unwrap());
+    typed(&format!("litebucket init {quoted}"));
+    let old = typed(&format!("litebucket checkpoint {quoted}")).0["rev_id"].as_str().unwrap().to_string();
+    exec("DELETE FROM c WHERE id = 3; UPDATE c SET name = 'since' WHERE id = 1; INSERT INTO c VALUES (4, 'd'), (5, 'e'); CREATE TABLE new (x); INSERT INTO new VALUES (1);");
+
+    for (flag, recovered, overwritten) in [("", 1, 0), (" --include-modified", 2, 1)] {
+        let (report, _) = typed(&format!("litebucket recover {quoted} --from-rev {old} --table c{flag}"));
+        assert_eq!((report["rows_recovered"].as_u64(), report["rows_overwritten"].as_u64()), (Some(recovered), Some(overwritten)), "{report}");
+    }
+
+    let before = rows();
+    let (report, said) = typed(&format!("litebucket restore {quoted} --rev {old}"));
+    assert_eq!(["rows_gone", "rows_back", "rows_changed"].map(|n| report[n].as_u64()), [Some(3), Some(1), Some(1)], "{report}");
+    assert_eq!(rows(), "1a,2b,3c");
+    let (report, _) = typed(said.lines().find_map(|line| Some(&line[line.find("litebucket restore")?..])).unwrap());
+    assert_eq!(["rows_gone", "rows_back", "rows_changed"].map(|n| report[n].as_u64()), [Some(1), Some(3), Some(1)], "{report}");
+    assert_eq!(rows(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Somebody closes a change that had been begun. A LiteBucket before 0.9.0 can still be at it, which takes no lock, and only a person can know that.
 /// The command in the sentence has to tell the truth, typed in a new shell and in another folder.
 #[test]
