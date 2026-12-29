@@ -121,19 +121,19 @@ fn a_new_server_says_that_it_begins_without_a_backup() {
     assert_eq!(shell.rows("app.sqlite3"), 3, "the backup didn't come back");
 }
 
-/// The bucket says that there's no backup, and then falls silent. A similar name is only a hint, so the app doesn't wait long for it, also with several
-/// databases.
+/// The bucket says that there's no backup, and then falls silent. A similar name is only a hint, so the app doesn't wait long for it: 3 s, also with several
+/// databases. Without a limit, it would be 30 s, and with one for each of the six 18 s.
 #[test]
 fn a_silent_bucket_does_not_keep_the_app_from_its_start() {
-    for (silent, databases) in [("all", 1), ("begun", 1), ("folders", 2)] {
+    for (silent, databases) in [("all", 1), ("begun", 1), ("folders", 6)] {
         let shell = Shell::with(&["shop"]);
         shell.objects.lock().unwrap().insert("silent".into(), (silent.into(), String::new()));
         let mut command = Command::new(env!("CARGO_BIN_EXE_litebucket"));
-        command.arg("replicate").args(["--db=app.sqlite3=shopp", "--db=queue.sqlite3=shopp-queue"].iter().take(databases));
+        command.arg("replicate").args((0..databases).map(|n| format!("--db=app{n}.sqlite3=shopp{n}")));
         command.args(["--lock-file", "lock", "--", "sh", "-c", "touch started; exec sleep 5"]).envs(shell.bucket.iter().cloned()).current_dir(&shell.dir);
         let (began, said) = (Instant::now(), shell.dir.join("stderr"));
         let mut replicate = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(File::create(&said).unwrap()).spawn().unwrap();
-        while !shell.dir.join("started").exists() && began.elapsed() < Duration::from_secs(5) {
+        while !shell.dir.join("started").exists() && began.elapsed() < Duration::from_secs(15) {
             std::thread::sleep(Duration::from_millis(10));
         }
         let has_started = shell.dir.join("started").exists();
