@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
-use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, begin_shutdown_drain};
+use litebucket_vfs::{S3SqliteDb, S3VfsOptions, SyncMode, begin_shutdown_drain, flush_prefix};
 
 const WORKS: u8 = 0;
 /// Commits get a 503, and are not stored.
@@ -34,6 +34,8 @@ const NO_OLD_LISTS: u8 = 6;
 const NO_OLD_LISTS_LATER: u8 = 7;
 /// What compactions have replaced can't be deleted. They run in the background.
 const SNAPSHOTS_STAY: u8 = 8;
+/// Whatever is written lands, and gets no answer. Nobody can look for it either.
+const LANDS_UNSEEN: u8 = 9;
 
 struct Folder {
     path: PathBuf,
@@ -77,7 +79,7 @@ impl Folder {
             return Err(S3Error::PreconditionFailed(key.into()));
         }
         std::fs::write(self.file(key), body).unwrap();
-        if state == NO_ANSWER { Err(no_answer(key)) } else { Ok(etag(body)) }
+        if state == NO_ANSWER || state == LANDS_UNSEEN { Err(no_answer(key)) } else { Ok(etag(body)) }
     }
 }
 
@@ -86,7 +88,7 @@ impl BlockingObjectStore for Folder {
         Ok(())
     }
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
-        if self.state.load(SeqCst) == DOWN {
+        if [DOWN, LANDS_UNSEEN].contains(&self.state.load(SeqCst)) {
             return Err(no_answer(key));
         }
         let body = std::fs::read(self.file(key)).map_err(|_| S3Error::NotFound(key.into()))?;
@@ -174,6 +176,8 @@ fn child() {
         "loses commits while it runs" => loses_commits_while_it_runs(&bucket),
         "a commit is still running" => ends_during_a_commit(&bucket),
         "a commit gets no answer" => a_commit_gives_up(&bucket),
+        "beside a flush, a commit gets no answer" => a_commit_gives_up_beside_a_flush(&bucket, UPLOADS_FAIL),
+        "beside a flush, a commit lands without an answer" => a_commit_gives_up_beside_a_flush(&bucket, LANDS_UNSEEN),
         "commits stay" => compacts(&bucket, COMMITS_STAY, Duration::MAX),
         "commits stay for a moment" => compacts(&bucket, COMMITS_STAY, Duration::from_secs(3)),
         "no old lists" => compacts(&bucket, NO_OLD_LISTS, Duration::MAX),
@@ -256,6 +260,32 @@ fn a_commit_gives_up(bucket: &Arc<Folder>) {
     bucket.state.store(UPLOADS_FAIL, SeqCst);
     let failed = db.conn().execute_batch("INSERT INTO t VALUES(1)").is_err();
     bucket.state.store(WORKS, SeqCst);
+    tell(if failed { "failed" } else { "said OK" });
+    db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+    db.conn().execute_batch("INSERT INTO t VALUES(2)").unwrap();
+    tell("ends");
+    std::process::exit(ITS_OWN_CODE);
+}
+
+/// The same while somebody reads: before it says no, it waits for them. Meanwhile, the app flushes twice.
+fn a_commit_gives_up_beside_a_flush(bucket: &Arc<Folder>, upload: u8) {
+    let db = open(bucket, "app", 0);
+    let reads = db.open_pooled_conn().unwrap();
+    begin_shutdown_drain();
+    bucket.uploading.store(false, SeqCst);
+    bucket.state.store(UPLOADS_WAIT, SeqCst);
+    let commit = std::thread::spawn(move || (db.conn().execute_batch("INSERT INTO t VALUES(1)").is_err(), db));
+    while !bucket.uploading.load(SeqCst) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    reads.execute_batch("BEGIN; SELECT * FROM t").unwrap();
+    bucket.state.store(upload, SeqCst);
+    let _ = flush_prefix("app"); // it waits until the `COMMIT` has no answer
+    bucket.state.store(WORKS, SeqCst);
+    let _ = flush_prefix("app");
+    assert!(!commit.is_finished(), "it didn't wait for the query, so this tests nothing");
+    reads.execute_batch("COMMIT").unwrap();
+    let (failed, db) = commit.join().unwrap();
     tell(if failed { "failed" } else { "said OK" });
     db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
     db.conn().execute_batch("INSERT INTO t VALUES(2)").unwrap();
@@ -508,6 +538,21 @@ fn a_process_that_loses_commits_goes_on() {
                         write them again.\n";
             assert_eq!(process.said(), lost);
         }
+    }
+}
+
+/// Somebody else's upload mustn't take the pages of this `COMMIT` along, and mustn't find out for itself that they are there: the app would hear no,
+/// and nobody would tell it to look.
+#[test]
+fn beside_a_flush_a_commit_without_an_answer_is_reported() {
+    for (what, rows) in [("a commit gets no answer", &[2][..]), ("a commit lands without an answer", &[1, 2])] {
+        let mut process = Process::start(&format!("beside a flush, {what}"), Pipe::IsRead);
+        let stdout = process.is_about_to_end();
+        assert!(stdout.iter().any(|line| line == "failed"), "{what}: {stdout:?}");
+        process.ends();
+        let line = "[litebucket] app: a COMMIT has failed (txid 2), but its upload may have arrived, or still arrive. Look \
+                    for its rows before you write them again, both in one transaction.\n";
+        assert_eq!((process.said().as_str(), &process.rows("app")[..]), (line, rows), "{what}");
     }
 }
 
