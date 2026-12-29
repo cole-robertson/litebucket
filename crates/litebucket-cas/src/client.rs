@@ -1032,13 +1032,23 @@ pub enum S3Error {
 }
 
 impl S3Error {
-    /// True for transient network or 5xx/429/408/307 errors safe to retry with backoff.
+    /// For whoever reads the object once more and tries again. Then it doesn't matter whether another one is there (412) or another request is
+    /// under way (409).
+    pub fn is_refused_for_now(&self) -> bool {
+        matches!(self, S3Error::PreconditionFailed(_) | S3Error::Status { status: 409, .. })
+    }
+
+    /// True for transient network or 5xx/429/409/408/307 errors safe to retry with backoff.
     /// NEVER true for `PreconditionFailed (412)`, `NotFound (404)`, `301`, or `403`.
+    ///
+    /// A 409 says that another request for the same object is under way, and that can be an earlier one of ours. It doesn't say that the object
+    /// is there. Whoever writes with a condition has to look then, as after a 503, whether it's there and whether it's ours. We don't look here
+    /// and make a 412 of it: nobody looks after a 412 any more, and ours may just have arrived.
     pub fn is_retryable(&self) -> bool {
         match self {
             S3Error::Http(_) | S3Error::TooSlow(_) => true,
             S3Error::Status { status, .. } => {
-                matches!(status, 307 | 408 | 429 | 500 | 502 | 503 | 504)
+                matches!(status, 307 | 408 | 409 | 429 | 500 | 502 | 503 | 504)
             }
             _ => false,
         }
@@ -1628,8 +1638,8 @@ impl S3Client {
         }
         let resp = req.send().await?;
         let status = resp.status().as_u16();
-        let is_conditional = if_none_match.is_some() || if_match.is_some();
-        if status == 412 || (status == 409 && is_conditional) {
+        // Not a 409, see `is_retryable`.
+        if status == 412 {
             let _ = resp.bytes().await;
             self.metrics
                 .precondition_failures
@@ -2051,7 +2061,7 @@ impl S3Client {
             .put_if_none_match(&probe_key, b"overwrite-attempt".to_vec())
             .await
         {
-            Err(S3Error::PreconditionFailed(_)) => report.if_none_match_412_fence_ok = true,
+            Err(S3Error::PreconditionFailed(_) | S3Error::Status { status: 409, .. }) => report.if_none_match_412_fence_ok = true,
             Ok(_) => {
                 report.error = Some(
                     "CRITICAL: S3 endpoint ignored If-None-Match: * and allowed overwrite!"
@@ -2088,7 +2098,7 @@ impl S3Client {
             .put_if_match(&probe_key, b"stale-write".to_vec(), &etag1)
             .await
         {
-            Err(S3Error::PreconditionFailed(_)) => report.if_match_stale_412_ok = true,
+            Err(S3Error::PreconditionFailed(_) | S3Error::Status { status: 409, .. }) => report.if_match_stale_412_ok = true,
             Ok(_) => {
                 report.error = Some(
                     "CRITICAL: S3 endpoint ignored stale If-Match ETag and allowed overwrite!"
@@ -2747,8 +2757,8 @@ impl BlockingS3Client {
         });
         let resp = req.timeout(timeout).send()?;
         let status = resp.status().as_u16();
-        let is_conditional = if_none_match.is_some() || if_match.is_some();
-        if status == 412 || (status == 409 && is_conditional) {
+        // Not a 409, see `is_retryable`.
+        if status == 412 {
             let _ = resp.bytes();
             self.metrics
                 .precondition_failures
@@ -3296,7 +3306,7 @@ impl BlockingS3Client {
         };
 
         match self.put_if_none_match(&probe_key, b"overwrite-attempt".to_vec()) {
-            Err(S3Error::PreconditionFailed(_)) => report.if_none_match_412_fence_ok = true,
+            Err(S3Error::PreconditionFailed(_) | S3Error::Status { status: 409, .. }) => report.if_none_match_412_fence_ok = true,
             Ok(_) => {
                 report.error = Some(
                     "CRITICAL: S3 endpoint ignored If-None-Match: * and allowed overwrite!"
@@ -3322,7 +3332,7 @@ impl BlockingS3Client {
         }
 
         match self.put_if_match(&probe_key, b"stale-write".to_vec(), &etag1) {
-            Err(S3Error::PreconditionFailed(_)) => report.if_match_stale_412_ok = true,
+            Err(S3Error::PreconditionFailed(_) | S3Error::Status { status: 409, .. }) => report.if_match_stale_412_ok = true,
             Ok(_) => {
                 report.error = Some(
                     "CRITICAL: S3 endpoint ignored stale If-Match ETag and allowed overwrite!"
@@ -4745,6 +4755,23 @@ mod tests {
 
     fn an_object(seed: u32) -> Vec<u8> {
         (0..MB as u32 / 4).flat_map(|i| (i ^ seed).to_le_bytes()).collect()
+    }
+
+    /// Amazon answers with a 409 if another request for the same object is under way. Nobody else needs to have written it.
+    #[test]
+    fn a_conflict_does_not_say_that_the_object_is_there() {
+        for (status, is_there) in [(409, false), (412, true)] {
+            let (client, heads) = client_of(2_000, move |_, _, sock, len| {
+                take(sock, len, len, 0);
+                let _ = std::io::Write::write_all(sock.get_mut(), format!("HTTP/1.1 {status} X\r\nconnection: close\r\ncontent-length: 0\r\n\r\n").as_bytes());
+            });
+            for e in [client.put_if_none_match("k", vec![1]), client.put_if_match("k", vec![1], "\"e\""), client.put_if_none_match_with_timeout("k", vec![1], Duration::from_secs(2))] {
+                let e = e.unwrap_err();
+                assert_eq!((matches!(e, S3Error::PreconditionFailed(_)), e.is_retryable()), (is_there, !is_there), "{status}: {e}");
+            }
+            // Whoever has asked decides what comes next.
+            assert_eq!(heads.lock().unwrap().len(), 3);
+        }
     }
 
     #[test]
