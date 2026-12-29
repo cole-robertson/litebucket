@@ -1647,19 +1647,19 @@ async fn terminate_pgroup_gracefully(child: &mut Child, grace: Duration) {
 
 /// Ends the app, and gives our turn back. Meanwhile `lease.json` says `Draining` and goes on being renewed, so that no other server begins
 /// beside it.
-async fn end_the_app(app: &mut Child, group: Option<u32>, others: &BTreeSet<i32>, turn: Option<Turn>) {
+async fn end_the_app(app: &mut Child, group: Option<u32>, others: &BTreeSet<i32>, turn: Option<Turn>, signal: i32) {
     let asked = Instant::now();
     if let Some(turn) = &turn {
         turn.phase.send_replace(Phase::Drain);
     }
-    end_all_of_it(app, group, others, DRAINS_FOR).await;
+    end_all_of_it(app, group, others, signal, DRAINS_FOR).await;
     Turn::give_back(turn, ENDS_WITHIN.saturating_sub(asked.elapsed())).await;
 }
 
 /// Everything that the app has started. A shell in between ends at once, while the server behind it still uploads, and in a container
 /// nobody outlives us. Whatever still runs after `grace` is killed. `group`: its number, also if the app itself has ended already.
 /// `others`: who was our child before the app.
-async fn end_all_of_it(app: &mut Child, group: Option<u32>, others: &BTreeSet<i32>, grace: Duration) {
+async fn end_all_of_it(app: &mut Child, group: Option<u32>, others: &BTreeSet<i32>, signal: i32, grace: Duration) {
     #[cfg(unix)]
     if let Some(group) = group.map(|pid| pid as i32) {
         // Whoever has made a session of its own (`setsid`, `set -m`) isn't in the group. Now it becomes our child once its parent has ended.
@@ -1667,11 +1667,11 @@ async fn end_all_of_it(app: &mut Child, group: Option<u32>, others: &BTreeSet<i3
         unsafe {
             libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
         }
-        unsafe { libc::kill(-group, libc::SIGTERM) };
+        unsafe { libc::kill(-group, signal) };
         let mut asked = others.clone();
         let all = async {
             let _ = app.wait().await;
-            while somebody_runs(group, others, &mut asked) {
+            while somebody_runs(group, others, &mut asked, signal) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
@@ -1686,14 +1686,14 @@ async fn end_all_of_it(app: &mut Child, group: Option<u32>, others: &BTreeSet<i3
 }
 
 #[cfg(unix)]
-fn somebody_runs(group: i32, others: &BTreeSet<i32>, asked: &mut BTreeSet<i32>) -> bool {
+fn somebody_runs(group: i32, others: &BTreeSet<i32>, asked: &mut BTreeSet<i32>, signal: i32) -> bool {
     // Those without a parent are ours, so we have to take them away once they have ended.
     while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
     let ours = &our_children() - others;
     for pid in &ours {
         // The group has been asked already. For some programs, a second time means "at once".
         if unsafe { libc::getpgid(*pid) } != group && asked.insert(*pid) {
-            unsafe { libc::kill(*pid, libc::SIGTERM) };
+            unsafe { libc::kill(*pid, signal) };
         }
     }
     !ours.is_empty() || unsafe { libc::kill(-group, 0) } == 0
@@ -2207,7 +2207,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             status = migration.wait() => status?,
             _ = &mut stop => {
                 info!(node = %node_id, "asked to end during MIGRATE_CMD; draining cleanly");
-                end_the_app(&mut migration, group, &others, turn).await;
+                end_the_app(&mut migration, group, &others, turn, libc::SIGTERM).await;
                 return Ok(143);
             }
         };
@@ -2231,6 +2231,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     let group = app_child.id();
 
     // 5. The app runs until it ends, somebody ends us, or it's another server's turn
+    let mut signal = libc::SIGTERM;
     let exit_code = tokio::select! {
         status = app_child.wait() => match status {
             Ok(st) => {
@@ -2242,7 +2243,8 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
                 1
             }
         },
-        _ = &mut stop => {
+        asked = &mut stop => {
+            signal = asked.unwrap_or(libc::SIGTERM);
             info!(node = %node_id, "asked to end; draining cleanly");
             0
         }
@@ -2262,7 +2264,7 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         },
     };
 
-    end_the_app(&mut app_child, group, &others, turn).await;
+    end_the_app(&mut app_child, group, &others, turn, signal).await;
     Ok(exit_code)
 }
 
@@ -3456,32 +3458,28 @@ fn spawn_replicate_child(
     Ok(None)
 }
 
-async fn wait_for_termination_signal() {
+/// Returns the signal that the app gets for it. The images of php-fpm and nginx stop with SIGQUIT, and at that one these finish their requests
+/// first. SIGTERM cuts them off.
+async fn wait_for_termination_signal() -> i32 {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let mut sigint = signal(SignalKind::interrupt()).ok();
+        async fn came(kind: SignalKind) {
+            match signal(kind) {
+                Ok(mut signal) => drop(signal.recv().await),
+                Err(_) => std::future::pending().await,
+            }
+        }
         tokio::select! {
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
-            _ = async {
-                if let Some(ref mut s) = sigint {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+            _ = came(SignalKind::terminate()) => libc::SIGTERM,
+            _ = came(SignalKind::interrupt()) => libc::SIGTERM,
+            _ = came(SignalKind::quit()) => libc::SIGQUIT,
         }
     }
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+        libc::SIGTERM
     }
 }
 
@@ -3619,7 +3617,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
              \x20 --once                      Run one replication pass (and auto-restore if absent) then exit. If a --db file isn't there and\n\
              \x20                             has no backup, stderr says so, and it's no error. Without --once, it's one at the end, if\n\
              \x20                             none of them has ever been there\n\
-             \x20 --exec \"<shell cmd>\"        Supervise app process, forward SIGTERM/SIGINT, and drain final WAL before exit\n\
+             \x20 --exec \"<shell cmd>\"        Supervise app process, end it at SIGTERM, SIGINT or SIGQUIT, and drain final WAL before exit\n\
              \x20 -- <cmd...>                 Supervise app argv directly (alternative to --exec)"
         );
         return Ok(0);
@@ -3972,11 +3970,11 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         tokio::select! {
             // After a slow upload, the next one is due as well. The stop comes first.
             biased;
-            _ = &mut shutdown => {
+            signal = &mut shutdown => {
                 draining_flag.store(true, std::sync::atomic::Ordering::Release);
                 info!("litebucket replicate received termination signal; stopping child & running final WAL drain");
                 let code = if let Some(ref mut c) = child {
-                    uploads_until(end_all_of_it(c, group, &others, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked()).await;
+                    uploads_until(end_all_of_it(c, group, &others, signal, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked()).await;
                     c.try_wait().ok().flatten().map(exit_status_to_code).unwrap_or(0)
                 } else {
                     0
@@ -4017,7 +4015,7 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
                 draining_flag.store(true, std::sync::atomic::Ordering::Release);
                 info!(exit_code = code, "supervised process exited; running final WAL drain");
                 if let Some(ref mut c) = child {
-                    uploads_until(end_all_of_it(c, group, &others, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked()).await;
+                    uploads_until(end_all_of_it(c, group, &others, libc::SIGTERM, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked()).await;
                 }
                 for attempt in 0..3 {
                     let final_pass = run_pool_pass.clone();
