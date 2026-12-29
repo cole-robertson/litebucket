@@ -1620,6 +1620,8 @@ struct PreloadedRemoteSnapshot {
     page_index: PageIndex,
     object_tags: HashMap<Arc<str>, u64>,
     warm_pages: Vec<(u32, Vec<u8>)>,
+    /// The database's own key, if it has one.
+    wrapped_dek: Option<WrappedDek>,
     has_manifest: bool,
     /// It counts whatever its number is, see [`DbInner::starts_over`].
     starts_over: bool,
@@ -2277,8 +2279,8 @@ impl DbInner {
 
     /// `rekey --envelope` publishes a database's first wrapped key in the commit it encrypts. Until
     /// `manifest.json` has it as well, this is the only place to find it.
-    fn adopt_wrapped_dek(&mut self, manifest: &SnapshotManifest) -> Result<(), VfsError> {
-        let (None, Some(wd)) = (&self.manifest_wrapped_dek, &manifest.wrapped_dek) else {
+    fn adopt_wrapped_dek(&mut self, wrapped_dek: Option<&WrappedDek>) -> Result<(), VfsError> {
+        let (None, Some(wd)) = (&self.manifest_wrapped_dek, wrapped_dek) else {
             return Ok(());
         };
         let Some(kek) = self.kek_encryption_key.as_ref().or(self.encryption_key.as_ref()) else {
@@ -2297,8 +2299,8 @@ impl DbInner {
 
     /// For a process that was running when the database got its new key. Without it, its next read of a page
     /// fails to decrypt, which is what should happen until it is restarted with the new key.
-    fn adopt_wrapped_dek_or_warn(&mut self, manifest: &SnapshotManifest) {
-        if let Err(e) = self.adopt_wrapped_dek(manifest) {
+    fn adopt_wrapped_dek_or_warn(&mut self, wrapped_dek: Option<&WrappedDek>) {
+        if let Err(e) = self.adopt_wrapped_dek(wrapped_dek) {
             warn!(prefix = %self.prefix, error = %e, "this database has a new encryption key; restart with it");
         }
     }
@@ -2351,7 +2353,7 @@ impl DbInner {
                         && validate_snapshot_manifest(&manifest, &ps, self.require_encrypted())
                             .is_ok()
                     {
-                        self.adopt_wrapped_dek_or_warn(&manifest);
+                        self.adopt_wrapped_dek_or_warn(manifest.wrapped_dek.as_ref());
                         self.apply_chunk_manifest(&manifest, false);
                         applied += 1;
                     }
@@ -2448,6 +2450,7 @@ impl DbInner {
             self.last_refresh = Some(Instant::now());
             return false;
         }
+        self.adopt_wrapped_dek_or_warn(snap.wrapped_dek.as_ref());
         self.page_size = snap.page_size;
         self.page_index = snap.page_index;
         self.dirty_pages.set_page_size(self.page_size);
@@ -3144,7 +3147,7 @@ impl DbInner {
                         VfsError::S3(S3Error::Config(format!("invalid chunk commit manifest: {e}")))
                     })?;
                     validate_snapshot_manifest(&m, &prefix_slash, require_encrypted)?;
-                    self.adopt_wrapped_dek(&m)?;
+                    self.adopt_wrapped_dek(m.wrapped_dek.as_ref())?;
                     self.apply_chunk_manifest(&m, false);
                     damaged = None; // a whole version: nothing before it matters
                 } else {
@@ -3473,7 +3476,7 @@ impl DbInner {
                     })?;
                     let ps = self.prefix_slash();
                     validate_snapshot_manifest(&m, &ps, self.require_encrypted())?;
-                    self.adopt_wrapped_dek_or_warn(&m);
+                    self.adopt_wrapped_dek_or_warn(m.wrapped_dek.as_ref());
                     self.apply_chunk_manifest(&m, false);
                 } else {
                     if inline_body.is_some() {
@@ -12594,6 +12597,7 @@ fn fetch_full_index_off_lock(
     let mut object_tags: HashMap<Arc<str>, u64> = HashMap::new();
     let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
     let mut inline_candidate_pgnos: Vec<u32> = Vec::new();
+    let mut wrapped_dek = usable_manifest.as_ref().and_then(|m| m.wrapped_dek.clone());
 
     let base_txid = usable_manifest.as_ref().map(|m| m.snapshot_txid).unwrap_or(0);
     let mut items_to_fetch: Vec<(String, Option<u64>)> = Vec::new();
@@ -12714,6 +12718,7 @@ fn fetch_full_index_off_lock(
                 commit_pages = m.commit_pages;
                 current_txid = m.snapshot_txid;
                 last_compacted_txid = last_compacted_txid.max(m.snapshot_txid);
+                wrapped_dek = m.wrapped_dek.or(wrapped_dek);
                 let cp = if m.chunk_pages > 0 {
                     m.chunk_pages
                 } else {
@@ -12805,6 +12810,7 @@ fn fetch_full_index_off_lock(
         page_index,
         object_tags,
         warm_pages,
+        wrapped_dek,
         has_manifest: used_manifest.is_some(),
         starts_over: false,
     })
