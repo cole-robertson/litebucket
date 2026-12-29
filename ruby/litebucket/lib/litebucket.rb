@@ -954,7 +954,8 @@ module LiteBucket
       metrics_addr: nil,
       max_lag_secs: nil,
       once: false,
-      replace_larger_backup: false
+      replace_larger_backup: false,
+      dbs_are_a_guess: false # for `litebucket-replicate`: it hands over names that an app may not have
     )
       register!(required: true)
       fn = fiddle_replicate_start_fn
@@ -1000,6 +1001,7 @@ module LiteBucket
         "metrics_addr" => metrics_addr&.to_s,
         "max_lag_secs" => max_lag_secs&.to_i,
         "once" => !!once,
+        "dbs_are_a_guess" => !!dbs_are_a_guess,
         "replace_larger_backup" => replace_larger_backup # not `!!`: only `true` may destroy
       }.compact
 

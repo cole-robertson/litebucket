@@ -495,6 +495,9 @@ struct ReplicateFfiConfig {
     max_lag_secs: Option<serde_json::Value>,
     #[serde(default)]
     once: bool,
+    /// The names in `dbs` are only what an app often has. Whoever starts us hasn't given them.
+    #[serde(default)]
+    dbs_are_a_guess: bool,
     #[serde(skip)]
     replace_larger_backup: bool,
     #[serde(flatten)]
@@ -763,6 +766,7 @@ unsafe fn replicate_start_here(
         }
     }
 
+    let mut given = litebucket_vfs::GivenFiles::new(&cfg.dbs, cfg.dbs_are_a_guess);
     let pool_cfg = litebucket_vfs::ReplicatePoolConfig {
         dbs: cfg.dbs,
         tenants_dir: cfg.tenants_dir,
@@ -1095,12 +1099,14 @@ unsafe fn replicate_start_here(
                     }
                     let outcomes = pool.sync_pass();
                     update_status(&pool, &outcomes);
+                    given.look(pool.snapshot().active_databases);
                 }
 
                 // Guaranteed final WAL drain before releasing `_volume_lock` (RPO = 0)!
                 let final_outcomes = pool.sync_pass();
                 update_status(&pool, &final_outcomes);
             }
+            given.say(pool.snapshot().active_databases, true);
 
             drop(_volume_lock);
             let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());

@@ -2,6 +2,7 @@
 
 import contextlib
 import os
+import re
 import resource
 import shutil
 import signal
@@ -40,6 +41,23 @@ def wait_for(ready):
 
 
 class TestWorker(unittest.TestCase):
+    def test_a_path_with_a_typo_is_named(self) -> None:
+        """Nobody heard of it: the app went on, and there was no backup."""
+        code = HEAD + textwrap.dedent("""
+            typo = litebucket.start_replicator({"dbs": [{"path": "ap.sqlite3", "prefix": prefix + "-typo"}], "interval_ms": 50})
+            time.sleep(12)
+            print(typo.status()["total_errors"])
+            typo.stop()
+            rep.stop()
+        """)
+        app = subprocess.run([sys.executable, "-c", code, str(PKG_ROOT), str(self.db), self.prefix], capture_output=True, text=True, cwd=self.tmp)
+        line = f"NO BACKUP of '{os.path.realpath(self.tmp)}/ap.sqlite3': there's no such file"
+        self.assertEqual((app.returncode, app.stdout), (0, "0\n"), app.stderr)
+        self.assertEqual(
+            re.findall("NO BACKUP of .*?(?:begins by itself|backed up)", app.stderr),
+            [line + " yet. The backup begins by itself", line + ", so nothing of it was backed up"],
+        )
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.mock_s3 = MockS3Process()
