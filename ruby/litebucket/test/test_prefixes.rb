@@ -157,6 +157,21 @@ class PrefixesTest < Minitest::Test
     end
   end
 
+  # In a container without `LANG`, that's how paths and names come from the environment.
+  def test_names_and_paths_without_an_encoding_get_through
+    takes = {
+      "path" => ->(name) { LiteBucket.start_replicator(dbs: [{ path: name, prefix: "ok" }]) },
+      "prefix" => ->(name) { LiteBucket.start_replicator(dbs: [{ path: "a.db", prefix: name }]) },
+      "prefix_root" => ->(name) { LiteBucket.start_replicator(tenants_dir: "t", prefix_root: name) },
+      "tenants_dir" => ->(name) { LiteBucket.start_replicator(tenants_dir: name, prefix_root: "ok") },
+      "a branch" => ->(name) { LiteBucket.local_op(op: "checkpoint", db_path: name, branch: "main") }
+    }
+    takes.to_a.product(%w[BINARY US-ASCII UTF-8]) do |(what, take), encoding|
+      got = outcome(take, (+"müller").force_encoding(encoding))
+      assert_includes got.b, "müller".b, "#{what}, #{encoding}"
+    end
+  end
+
   def test_every_function_takes_a_name_exactly_or_refuses_it
     all = EXACT.merge(IN_AN_ADDRESS)
     goes_on(all, GO_ON + END_LIKE_A_FILE)

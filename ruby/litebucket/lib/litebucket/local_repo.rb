@@ -14,7 +14,7 @@ module LiteBucket
       fn = NativeABI.bind(path, "litebucket_local_op", %i[string out_buf size_t], :ssize_t, blocking: true)
       raise LoadError, "litebucket_local_op symbol not found in #{path}" unless fn
 
-      payload = JSON.generate(request)
+      payload = JSON.generate(as_utf8(request))
       parsed = JSON.parse(run_json_op { |buf, cap| fn.call(payload, buf, cap) })
       raise RuntimeError, parsed["error"] || "LiteBucket local_op failed" if parsed["ok"] == false
 

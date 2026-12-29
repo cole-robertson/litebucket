@@ -1003,7 +1003,7 @@ module LiteBucket
         "replace_larger_backup" => replace_larger_backup # not `!!`: only `true` may destroy
       }.compact
 
-      json = JSON.generate(payload)
+      json = JSON.generate(as_utf8(payload))
       err_buf = NativeABI::OutBuf.new(1024)
       id = fn.call(json, err_buf, err_buf.size)
       if id <= 0
@@ -1674,6 +1674,17 @@ module LiteBucket
 
       s = val.to_s.strip
       s.empty? ? nil : s
+    end
+
+    # Without `LANG`, Ruby doesn't know the encoding of what comes from the environment or the disk, and then JSON refuses an umlaut in it: the gem
+    # `json` from 3.0 on, and older ones in some cases. What isn't UTF-8 at all is still refused.
+    def as_utf8(value)
+      case value
+      when Hash then value.transform_values { |one| as_utf8(one) }
+      when Array then value.map { |one| as_utf8(one) }
+      when String then [Encoding::BINARY, Encoding::US_ASCII].include?(value.encoding) ? value.b.force_encoding("UTF-8") : value
+      else value
+      end
     end
 
     def truthy_value?(val)
