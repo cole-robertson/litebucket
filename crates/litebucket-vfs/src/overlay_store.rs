@@ -1249,9 +1249,11 @@ mod tests {
         store.verify()
     }
 
+    /// A child has a copy of the open file until its program runs. This one also has a copy of every file that
+    /// another test holds just then, for 50 ms. So nothing may run beside it: CI runs it by its name.
     #[cfg(unix)]
-    /// A child has a copy of the open file until its program runs.
     #[test]
+    #[ignore = "forks, so it must run alone"]
     fn a_copy_that_a_child_has_for_a_moment_doesnt_matter() -> io::Result<()> {
         let dir = Dir::new();
         let store = OverlayStore::create(dir.path(), header(), None)?;
