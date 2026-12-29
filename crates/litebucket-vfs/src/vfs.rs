@@ -59,7 +59,8 @@ thread_local! {
 }
 
 /// A thread can end with a connection that is still open. SQLite then calls us when this is gone already, and `with` would panic.
-pub(crate) fn set_last_vfs_error(msg: impl Into<String>) {
+/// What [`last_vfs_error`] says from now on in this thread.
+pub fn set_last_vfs_error(msg: impl Into<String>) {
     let _ = LAST_VFS_ERROR.try_with(|slot| slot.replace(Some(msg.into())));
 }
 

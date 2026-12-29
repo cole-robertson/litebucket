@@ -57,6 +57,16 @@ class TenantsTest < Minitest::Test
     assert_equal "Acme", owner("Acme")
   end
 
+  def test_a_question_without_an_answer_says_why
+    [7, 9].each do |port| # nobody is there
+      ENV["AWS_ENDPOINT_URL"] = "http://127.0.0.1:#{port}"
+      error = assert_raises(RuntimeError) { LiteBucket.tenant_exists?("acme") }
+      assert_includes error.message, "http://127.0.0.1:#{port}/"
+    end
+  ensure
+    ENV["AWS_ENDPOINT_URL"] = ENDPOINT
+  end
+
   # All of them can be opened. `activerecord-tenanted` 0.9 allows the first ones, and older versions almost everything.
   def test_every_name_that_can_be_opened_can_be_deleted_and_no_other_one_is_touched
     names = ["shop.example.com", "a~b", "_x", "-x", "x" * 100, "a..b", "anna@example.com", "a+b", "Müller", "o'neil", "two words", " acme", "acme ", "acme"]

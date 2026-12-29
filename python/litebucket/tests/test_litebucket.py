@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -231,6 +232,12 @@ class TestLiteBucketPython(unittest.TestCase):
             base = sqlite3.connect(source)
             self.assertEqual(base.execute("SELECT * FROM t").fetchall(), [])
             base.close()
+
+    def test_a_question_without_an_answer_says_why(self) -> None:
+        for port in (7, 9):  # nobody is there
+            with mock.patch.dict(os.environ, AWS_ENDPOINT_URL=f"http://127.0.0.1:{port}"):
+                with self.assertRaisesRegex(RuntimeError, f"http://127.0.0.1:{port}/"):
+                    litebucket.prefix_exists("tenants/acme/main")
 
     def test_cloud_vfs_strict_crud_cow_branch_metrics_doctor_shred(self) -> None:
         prefix = f"py-vfs/{uuid.uuid4()}"
