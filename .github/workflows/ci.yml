@@ -80,6 +80,7 @@ jobs:
           --test edge_case_torture
           --test envelope_key
           --test envelope_killed
+          --test exchanged_values
           --test failed_commit
           --test open_write_transaction
           --test failed_reload

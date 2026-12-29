@@ -363,6 +363,26 @@ fn a_part_of_the_schema_that_both_sides_have_changed_is_a_conflict() {
     }
 }
 
+/// Only ranges of rows are read. Each row is changed once here, so also the first and the last one of every page.
+#[test]
+fn a_changeset_misses_no_row_at_the_edge_of_a_page() {
+    for some in 0..16 {
+        let dir = Dir::new();
+        let db = dir.0.join("app.sqlite3");
+        exec(&db, "PRAGMA page_size = 512; CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT);
+                   WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 320) INSERT INTO t SELECT i, printf('%0100d', i) FROM s");
+        let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+        let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
+        exec(&work, &format!("UPDATE t SET a = 'new' || substr(a, 4) WHERE id % 16 = {some}"));
+        let changeset = repo.create_changeset("work", "main", None).unwrap();
+        let mut ids: Vec<i64> = changeset.changeset.table_changes.iter().flat_map(|t| &t.updates).map(|u| u.pk["id"].as_i64().unwrap()).collect();
+        ids.sort();
+        assert_eq!(ids, (1..=320).filter(|id| id % 16 == some).collect::<Vec<_>>());
+        assert!(repo.revert_revisions(&changeset.base_rev_id, &changeset.source_rev_id, "work", &LogicalMergeOptions::default()).unwrap().applied);
+        assert_eq!(rows(&work), rows(&db));
+    }
+}
+
 /// `revert` takes back rows and new tables. It names what stays beside them, and its statements undo that.
 #[test]
 fn revert_names_what_it_leaves() {

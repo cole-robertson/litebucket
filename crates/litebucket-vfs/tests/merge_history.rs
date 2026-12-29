@@ -497,3 +497,19 @@ fn a_merge_in_the_bucket_brings_the_whole_schema() {
         }
     }
 }
+
+/// Main has moved, so the merge goes row by row. The branch has loaded its seeds again in another order, and each row has the text of
+/// another one.
+#[test]
+fn a_merge_in_the_bucket_lets_rows_exchange_a_unique_value() {
+    let w = World::new(8);
+    w.sql(MAIN, "CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT UNIQUE); INSERT INTO posts VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'); CREATE TABLE other (v)");
+    w.branch(MAIN, BRANCH, None);
+    w.sql(BRANCH, "DELETE FROM posts; INSERT INTO posts VALUES (1, 'b'), (2, 'a'), (3, 'd')");
+    w.sql(MAIN, "INSERT INTO other VALUES (1)");
+    let merged = merge_branch_with_store_opts(w.store(), BRANCH, MAIN, None, None, &LogicalMergeOptions::default(), None, None).unwrap();
+    assert!(merged.applied && merged.mode == "three_way", "{merged:?}");
+    let db = w.open(MAIN, 32);
+    let there: String = db.conn().query_row("SELECT group_concat(id || title) FROM (SELECT * FROM posts ORDER BY id)", [], |r| r.get(0)).unwrap();
+    assert_eq!(there, "1b,2a,3d");
+}
