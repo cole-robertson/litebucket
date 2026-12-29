@@ -528,7 +528,7 @@ int getaddrinfo(const char *name, const char *port, const struct addrinfo *how, 
 }"#;
     std::fs::write(&source, names).unwrap();
     assert!(Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(&library).arg(&source).arg("-ldl").status().unwrap().success());
-    let named = Way { url: way.url.replace("127.0.0.1", "bucket.test"), is: Arc::clone(&way.is), sent: Arc::clone(&way.sent), open: Arc::clone(&way.open) };
+    let named = Way { url: way.url.replace("127.0.0.1", "bucket.test"), is: Arc::clone(&way.is), sent: Arc::clone(&way.sent), hang: Arc::clone(&way.hang), open: Arc::clone(&way.open) };
     let more = [("LD_PRELOAD", library.to_str().unwrap()), ("GONE", gone.to_str().unwrap())];
     let mut server = lab.server("a", &named, APP, &more);
     lab.wait_for("a began", 10);
