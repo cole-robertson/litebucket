@@ -108,6 +108,7 @@ module LiteBucket
       )
       LiteBucket.register!(required: need_vfs)
       ActiveSupport.on_load(:active_record_sqlite3adapter) { LiteBucket::CutOffStatements.install!(self) }
+      ActiveSupport.on_load(:active_record_sqlite3adapter) { LiteBucket::FailedCommits.install!(self) }
       at_exit { LiteBucket.begin_shutdown_drain! }
     end
 

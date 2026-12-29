@@ -404,7 +404,7 @@ jobs:
             ruby -Ilib "$test"
           done
           gem build litebucket.gemspec -o /tmp/litebucket-ci.gem
-      # `cut_off_statements.rb` hooks into Rails' own statement pool.
+      # `cut_off_statements.rb` hooks into Rails' own statement pool, and `failed_commits.rb` into its `ROLLBACK`.
       - name: Rails 7.2, 8.0 and 8.1
         working-directory: ruby/litebucket
         env:

@@ -9,3 +9,4 @@ export BUNDLE_GEMFILE="$gems/Gemfile"
 bundle install --quiet
 bundle exec ruby -e 'require "active_record"; puts "Rails #{ActiveRecord.version}"'
 bundle exec ruby -Ilib test/test_cut_off_statements.rb
+bundle exec ruby -Ilib test/test_failed_commits.rb
