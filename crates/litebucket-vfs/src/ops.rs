@@ -1721,11 +1721,17 @@ pub fn format_prometheus_metrics(stats: &[VfsStats]) -> String {
         let p = escape_prom_label(&s.prefix);
         out.push_str(&format!("litebucket_staged_pages{{prefix=\"{p}\"}} {}\n", s.staged_pages));
     }
-    out.push_str("# HELP litebucket_unflushed_age_ms Milliseconds since oldest staged batched commit awaiting S3/R2 flush.\n");
+    out.push_str("# HELP litebucket_unflushed_age_ms For how many milliseconds the oldest commit has waited that said OK and isn't in S3/R2 yet. 0: none waits.\n");
     out.push_str("# TYPE litebucket_unflushed_age_ms gauge\n");
     for s in stats {
         let p = escape_prom_label(&s.prefix);
         out.push_str(&format!("litebucket_unflushed_age_ms{{prefix=\"{p}\"}} {}\n", s.unflushed_age_ms));
+    }
+    out.push_str("# HELP litebucket_unsaved_commits Batched commits that said OK and aren't in S3/R2 yet.\n");
+    out.push_str("# TYPE litebucket_unsaved_commits gauge\n");
+    for s in stats {
+        let p = escape_prom_label(&s.prefix);
+        out.push_str(&format!("litebucket_unsaved_commits{{prefix=\"{p}\"}} {}\n", s.unsaved_commits));
     }
     out.push_str("# HELP litebucket_commits_total Total committed SQLite write transactions.\n");
     out.push_str("# TYPE litebucket_commits_total counter\n");
