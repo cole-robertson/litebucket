@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use litebucket_cas::BlockingObjectStore;
 use litebucket_vfs::rusqlite;
@@ -374,41 +373,36 @@ pub fn run_wal_replicator_world(
             // `PASSIVE` stays lossless (`full_sync_count` must NOT increase!).
             let full_before = rep.full_sync_count();
             let ckpt_before = rep.checkpoint_count();
-            let stop = Arc::new(AtomicBool::new(false));
             let burst_rows: Arc<parking_lot::Mutex<Vec<(i64, String)>>> =
                 Arc::new(parking_lot::Mutex::new(Vec::new()));
             let base_id = next_id;
             next_id += 40;
-            let p_clone = db_path.clone();
-            let stop_c = Arc::clone(&stop);
-            let rows_c = Arc::clone(&burst_rows);
-            let pad_c = pad.clone();
-            let handle = std::thread::spawn(move || {
-                let Ok(wconn) = open_wal_conn(&p_clone) else {
-                    return;
-                };
-                for offset in 0..24i64 {
-                    if stop_c.load(Ordering::Relaxed) {
-                        break;
-                    }
+            let writer = open_wal_conn(&db_path).unwrap();
+            // It shares our thread, so it can't wait for a lock.
+            writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+            let (rows_c, pad_c, mut offset) = (Arc::clone(&burst_rows), pad.clone(), 0);
+            let write = Arc::new(parking_lot::Mutex::new(move || {
+                if offset < 24 {
                     let id = base_id + offset;
+                    offset += 1;
                     let val = format!("burst-s{step}-r{id}-{pad_c}");
-                    if wconn
-                        .execute("INSERT INTO kv VALUES (?1, ?2)", rusqlite::params![id, &val])
-                        .is_ok()
-                    {
+                    if writer.execute("INSERT INTO kv VALUES (?1, ?2)", rusqlite::params![id, &val]).is_ok() {
                         rows_c.lock().push((id, val));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-            });
-
+            }));
+            // The app writes before a pass, and while its requests are on their way.
+            let (mut dice, meanwhile) = (SimRng::new(rng.next_u64()), Arc::clone(&write));
+            s3.meanwhile(Some(Box::new(move || {
+                if dice.chance(1, 2) {
+                    (meanwhile.lock())();
+                }
+            })));
             for _ in 0..14 {
+                (write.lock())();
                 let _ = sync_until_ok(&mut rep, &s3);
-                std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            stop.store(true, Ordering::Relaxed);
-            handle.join().unwrap();
+            s3.meanwhile(None);
             for (id, val) in burst_rows.lock().drain(..) {
                 expected.insert(id, val);
             }

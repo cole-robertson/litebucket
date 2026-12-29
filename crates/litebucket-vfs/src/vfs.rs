@@ -1279,6 +1279,8 @@ pub struct VfsMutantHooks {
     pub disable_branch_pin_protection: bool,
     /// Take the `xSync` at the end of a rollback for a commit.
     pub take_rollback_for_commit: bool,
+    /// No mutant: the simulator has one thread, so a load in the background takes its turn, and no clock says when. Otherwise the same seed gives another run each time.
+    pub loads_in_turn: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2409,7 +2411,7 @@ impl DbInner {
     }
 
     /// What a refresh has fetched along with the list of new pages, for memory and disk.
-    fn keep_pages_of(&mut self, touched_pages: HashSet<u32>, inline_bodies: &HashMap<String, bytes::Bytes>) {
+    fn keep_pages_of(&mut self, touched_pages: BTreeSet<u32>, inline_bodies: &HashMap<String, bytes::Bytes>) {
         if inline_bodies.is_empty() || self.mutant_hooks.skip_cache_invalidation {
             return;
         }
@@ -2451,7 +2453,7 @@ impl DbInner {
     fn apply_fetched_frames(&mut self, frames: Vec<FetchedRemoteFrame>) -> u64 {
         let mut applied = 0u64;
         let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
-        let mut touched_pages: HashSet<u32> = HashSet::new();
+        let mut touched_pages: BTreeSet<u32> = BTreeSet::new();
         for frame in frames {
             match frame {
                 FetchedRemoteFrame::Standard { key, hdr, pgnos, etag, body } => {
@@ -2553,7 +2555,7 @@ impl DbInner {
     /// Every 100 ms at first, and once a second in a long outage: a process can have hundreds of databases.
     fn may_start_over_now(&mut self) -> bool {
         let now = Instant::now();
-        let may = self.starts_over() && now >= self.next_start;
+        let may = self.starts_over() && (now >= self.next_start || self.mutant_hooks.loads_in_turn);
         if may {
             self.next_start = now + Duration::from_millis((100 << self.empty_starts.min(4)).min(1_000));
             self.empty_starts += 1;
@@ -3615,7 +3617,7 @@ impl DbInner {
         let applied = items.len() as u64;
         if !items.is_empty() {
             let mut inline_bodies: HashMap<String, bytes::Bytes> = HashMap::new();
-            let mut touched_pages: HashSet<u32> = HashSet::new();
+            let mut touched_pages: BTreeSet<u32> = BTreeSet::new();
             for ((key, _), (hdr, pgnos, inline_body, etag)) in items.iter().zip(fetched) {
                 let etag = etag.unwrap_or_default();
                 if hdr.is_chunk_commit() {
@@ -12562,8 +12564,15 @@ fn flush_staged_unlocked_impl(
 /// `ListObjectsV2(start-after)` + parallel LTX header fetches WITHOUT holding `inner.lock()`,
 /// keeping warm `GET` reads at sub-millisecond latency even across refresh boundaries!
 fn spawn_background_catch_up(inner: Arc<Mutex<DbInner>>) {
-    let flag = Arc::clone(&inner.lock().refresh_in_flight);
-    enqueue_catch_up(inner, flag);
+    let (flag, in_turn) = {
+        let g = inner.lock();
+        (Arc::clone(&g.refresh_in_flight), g.mutant_hooks.loads_in_turn)
+    };
+    if !in_turn {
+        enqueue_catch_up(inner, flag);
+    } else if inner.lock().begins_a_look() {
+        run_background_catch_up(inner, flag);
+    }
 }
 
 fn enqueue_catch_up(inner: Arc<Mutex<DbInner>>, flag: Arc<AtomicBool>) {

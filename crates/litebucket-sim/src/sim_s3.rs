@@ -71,18 +71,23 @@ struct PutPauseGate {
 /// exact HTTP Range reads, per-node network partitions, transient 503s, ambiguous PUTs,
 /// and deterministic in-flight PUT pausing for concurrent flush overlap testing.
 pub struct SimulatedS3 {
-    #[cfg(test)]
-    scope: uuid::Uuid,
+    /// Each bucket has a name of its own, or a run would find what the one before it has left in this process.
+    scope: String,
     inner: Mutex<Inner>,
     put_gate: Mutex<PutPauseGate>,
     put_gate_cv: Condvar,
+    meanwhile: Mutex<Option<Meanwhile>>,
 }
+
+/// What somebody else does while a request is on its way.
+type Meanwhile = Box<dyn FnMut() + Send>;
+
+static BUCKETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl SimulatedS3 {
     pub fn new(seed: u64, faults: SimFaultConfig) -> Arc<Self> {
         Arc::new(Self {
-            #[cfg(test)]
-            scope: uuid::Uuid::new_v4(),
+            scope: format!("sim-{}", BUCKETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
             inner: Mutex::new(Inner {
                 objects: BTreeMap::new(),
                 late: Vec::new(),
@@ -99,6 +104,7 @@ impl SimulatedS3 {
                 released_epoch: 0,
             }),
             put_gate_cv: Condvar::new(),
+            meanwhile: Mutex::new(None),
         })
     }
 
@@ -152,6 +158,11 @@ impl SimulatedS3 {
         while g.released_epoch < my_epoch {
             self.put_gate_cv.wait(&mut g);
         }
+    }
+
+    /// Runs at each request, in the same thread: so the seed decides when, and not the clock.
+    pub fn meanwhile(&self, does: Option<Meanwhile>) {
+        *self.meanwhile.lock() = does;
     }
 
     pub fn node_view(self: &Arc<Self>, node_id: impl Into<String>, fault_enabled: bool) -> Arc<NodeS3View> {
@@ -285,6 +296,9 @@ impl NodeS3View {
         if !self.fault_enabled {
             return Ok(());
         }
+        if let Some(does) = self.s3.meanwhile.lock().as_mut() {
+            does();
+        }
         if g.partitioned_nodes.contains(&self.node_id) {
             g.stats.injected_partition_blocks += 1;
             return Err(S3Error::Status {
@@ -324,9 +338,8 @@ impl NodeS3View {
 }
 
 impl BlockingObjectStore for NodeS3View {
-    #[cfg(test)]
     fn bucket_scope(&self) -> Option<String> {
-        Some(self.s3.scope.to_string())
+        Some(self.s3.scope.clone())
     }
 
     fn ensure_bucket(&self) -> Result<(), S3Error> {

@@ -100,6 +100,7 @@ pub fn run_chunked_large_world(
     hooks: VfsMutantHooks,
     record_trace: bool,
 ) -> WorldOutcome {
+    let hooks = crate::in_turn(hooks);
     let mut rng = SimRng::new(seed ^ 0xC40C_FEED_1234_5678);
     let mut trace = TraceLog::new(record_trace);
     let mut violations = Vec::new();

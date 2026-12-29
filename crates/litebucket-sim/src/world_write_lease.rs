@@ -306,6 +306,7 @@ pub fn run_write_lease_world(
     hooks: VfsMutantHooks,
     record_trace: bool,
 ) -> WorldOutcome {
+    let hooks = crate::in_turn(hooks);
     let mut rng = SimRng::new(seed ^ 0x1EA5_E001_5EED_0005);
     let mut trace = TraceLog::new(record_trace);
     let mut violations = Vec::new();

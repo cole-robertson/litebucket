@@ -39,6 +39,7 @@ pub fn run_catch_up_world(
     hooks: VfsMutantHooks,
     record_trace: bool,
 ) -> WorldOutcome {
+    let hooks = crate::in_turn(hooks);
     let mut rng = SimRng::new(seed ^ 0xCA7C_4000_0000_000B);
     let mut trace = TraceLog::new(record_trace);
     let mut violations: Vec<String> = Vec::new();

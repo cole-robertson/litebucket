@@ -283,6 +283,7 @@ fn an_upload_does_not_wait_for_the_question_whether_it_is_another_database() {
     for is_silent in [true, false] {
         let s = Bucket::new();
         drop(old_server(&s, None));
+        s.is_parallel.store(true, Relaxed); // or everything takes its turn, as in the simulator
         let (asked, answered) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (asks, answers) = (asked.clone(), answered.clone());
         s.on_request(move |_, key| {

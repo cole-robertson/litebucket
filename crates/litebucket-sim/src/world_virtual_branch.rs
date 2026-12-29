@@ -79,6 +79,7 @@ pub fn run_virtual_branch_world(
     vfs_mutants: VfsMutantHooks,
     keep_trace: bool,
 ) -> WorldOutcome {
+    let vfs_mutants = crate::in_turn(vfs_mutants);
     let mut rng = SimRng::new(seed);
     let mut trace = TraceLog::new(keep_trace);
     let mut violations = Vec::new();

@@ -50,6 +50,7 @@ fn usage() -> ! {
 Usage:
   litebucket-sim run --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|catch_up|forced_push|all> [--seeds START..END] [--steps N] [--fault-503 PM] [--ambiguous-put PM] [--late-put PM]
   litebucket-sim replay --world <vfs|lease|multitenant|batched|write_lease|chunked_large|pooled_chaos|virtual_branch|wal_replicator|catch_up|forced_push> --seed N [--steps N] [--trace]
+  litebucket-sim twice [--world <...|all>] [--seeds START..END] [--steps N]
   litebucket-sim regressions
   litebucket-sim mutate [--seeds N]"
     );
@@ -87,6 +88,11 @@ pub(crate) fn now_running(what: String) {
     }
 }
 
+/// For all databases of a world, see `loads_in_turn`.
+pub(crate) fn in_turn(hooks: VfsMutantHooks) -> VfsMutantHooks {
+    VfsMutantHooks { loads_in_turn: true, ..hooks }
+}
+
 fn run_one(world: &str, seed: u64, steps: usize, faults: SimFaultConfig, trace: bool) -> WorldOutcome {
     now_running(format!("--world {world} --seed {seed} --steps {steps}. Try: litebucket-sim replay --world {world} --seed {seed} --steps {steps} --trace"));
     match world {
@@ -108,6 +114,24 @@ fn run_one(world: &str, seed: u64, steps: usize, faults: SimFaultConfig, trace: 
             std::process::exit(2);
         }
     }
+}
+
+const WORLDS: [&str; 11] =
+    ["vfs", "lease", "multitenant", "batched", "write_lease", "chunked_large", "pooled_chaos", "virtual_branch", "wal_replicator", "catch_up", "forced_push"];
+
+/// Where two runs with the same seed part, with the steps before that. If they do, something else than the seed decides: a thread of ours, the clock, or what an
+/// earlier run has left in this process. Then nobody can replay a failure.
+fn where_they_part(a: &WorldOutcome, b: &WorldOutcome) -> Option<String> {
+    let same = a.trace.iter().zip(&b.trace).take_while(|(a, b)| a == b).count();
+    if same < a.trace.len().max(b.trace.len()) {
+        let line = |of: &WorldOutcome| of.trace.get(same).map_or("(it has ended)".to_string(), Clone::clone);
+        let before: String = a.trace[same.saturating_sub(3)..same].iter().map(|line| format!("      {line}\n")).collect();
+        return Some(format!("after {same} equal lines:\n{before}    first run:  {}\n    second run: {}", line(a), line(b)));
+    }
+    if a.violations != b.violations {
+        return Some(format!("all steps are equal, but not what is wrong: {:?} and {:?}", a.violations, b.violations));
+    }
+    (a.stats != b.stats).then(|| format!("all steps are equal, but not the numbers:\n    first run:  {}\n    second run: {}", a.stats, b.stats))
 }
 
 fn main() {
@@ -173,19 +197,7 @@ fn main() {
             };
 
             let worlds: Vec<&str> = if world == "all" {
-                vec![
-                    "vfs",
-                    "lease",
-                    "multitenant",
-                    "batched",
-                    "write_lease",
-                    "chunked_large",
-                    "pooled_chaos",
-                    "virtual_branch",
-                    "wal_replicator",
-                    "catch_up",
-                    "forced_push",
-                ]
+                WORLDS.to_vec()
             } else {
                 vec![world.as_str()]
             };
@@ -256,6 +268,34 @@ fn main() {
                 }
             }
             if any_failed {
+                std::process::exit(1);
+            }
+        }
+
+        "twice" => {
+            let (mut world, mut seeds, mut steps) = ("all".to_string(), (1, 3), 80usize);
+            for option in args[2..].chunks(2) {
+                match (option[0].as_str(), option.get(1)) {
+                    ("--world", Some(name)) => world = name.clone(),
+                    ("--seeds", Some(range)) => seeds = parse_seed_range(range),
+                    ("--steps", Some(n)) => steps = n.parse().unwrap_or(80),
+                    _ => usage(),
+                }
+            }
+            let mut failed = 0;
+            for w in WORLDS.into_iter().filter(|w| world == "all" || world == *w) {
+                let mut parted = 0;
+                for seed in seeds.0..=seeds.1 {
+                    let [a, b] = [(); 2].map(|()| run_one(w, seed, steps, DEFAULT_FAULTS, true));
+                    if let Some(how) = where_they_part(&a, &b) {
+                        println!("FAILED {w} seed={seed} steps={steps}: two runs part {how}");
+                        parted += 1;
+                    }
+                }
+                println!("{} {w}: {parted} of {} seeds give another run the second time", if parted == 0 { "ok    " } else { "FAILED" }, seeds.1 + 1 - seeds.0);
+                failed += parted;
+            }
+            if failed > 0 {
                 std::process::exit(1);
             }
         }
@@ -357,5 +397,30 @@ fn main() {
         }
 
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_says_after_which_step_two_runs_part() {
+        let run = |steps: &[&str], wrong: &[&str], flushes: u64| WorldOutcome {
+            world: "batched".into(),
+            seed: 1,
+            steps: 80,
+            violations: wrong.iter().map(|wrong| wrong.to_string()).collect(),
+            trace_digest: String::new(),
+            trace: steps.iter().map(|step| step.to_string()).collect(),
+            stats: serde_json::json!({ "flushes": flushes }),
+        };
+        let one = run(&["a", "b", "c", "d", "e"], &[], 7);
+        assert_eq!(where_they_part(&one, &run(&["a", "b", "c", "d", "e"], &[], 7)), None);
+        let how = where_they_part(&one, &run(&["a", "b", "c", "d", "x"], &[], 7)).unwrap();
+        assert_eq!(how, "after 4 equal lines:\n      b\n      c\n      d\n    first run:  e\n    second run: x");
+        assert!(where_they_part(&one, &run(&["a"], &[], 7)).unwrap().ends_with("first run:  b\n    second run: (it has ended)"));
+        assert!(where_they_part(&one, &run(&["a", "b", "c", "d", "e"], &["lost"], 7)).unwrap().contains("not what is wrong"));
+        assert!(where_they_part(&one, &run(&["a", "b", "c", "d", "e"], &[], 8)).unwrap().contains("not the numbers"));
     }
 }
