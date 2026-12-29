@@ -2105,6 +2105,7 @@ struct DbInner {
     /// publish while any reader that entered during a slow S3 `PUT` finishes cleanly first.
     publishing_commit: bool,
     readers_drained: Arc<Condvar>,
+    waiting_line: Arc<WaitingLine>,
     /// Distributed cross-container write lease (`{prefix}/write_lock.json`).
     write_lease_enabled: bool,
     /// Opened without the lease by a URI, or although the variable asks for it, and nothing written yet: see
@@ -2628,6 +2629,25 @@ impl DbInner {
             for &reader in &self.shared_readers {
                 self.gone_pages.entry(reader).or_default().extend(self.staged_pages.keys().chain(self.flushing_pages.keys()));
             }
+        }
+    }
+
+    /// The upload got no clear answer, and whoever waits for it hears an error. So none of it stays here, and we look into the bucket.
+    fn take_back_what_waits(&mut self) {
+        self.settle_lost_commits(0);
+        self.staged_pages.clear();
+        self.staged_commit_pages = None;
+        self.staged_commits = 0;
+        self.staged_since = None;
+        self.disown_ambiguous_flush();
+        self.fenced = true;
+        self.fenced_events += 1;
+        self.pager_reset_gen = self.pager_reset_gen.wrapping_add(1);
+        self.last_committed_change_counter = None;
+        self.lease_held_until = None;
+        self.lease_etag = None;
+        if self.write_lease_enabled {
+            (self.no_answer, self.look_failed, self.looked_at) = (true, false, None);
         }
     }
 
@@ -4361,6 +4381,11 @@ impl DbInner {
         base.max(max_staged).max(max_dirty)
     }
 
+    /// The fate of the commit whose thread waits for it outside of SQLite. There is only one: nobody can begin to write meanwhile.
+    fn waits_outside(&self) -> Option<CommitFate> {
+        self.unsettled_commits.last().map(|(_, _, fate, _)| fate).filter(|fate| fate.load(Ordering::Acquire) == COMMIT_WAITS_OUTSIDE).map(Arc::clone)
+    }
+
     /// Record the batched commit just counted in `commits` and `staged_commits`.
     fn track_staged_commit(&mut self) -> CommitFate {
         // `staged_commits` restarts at every upload, so 1 means this commit opens a new batch.
@@ -4415,13 +4440,17 @@ impl DbInner {
     fn settle_lost_commits(&mut self, kept: u64) {
         let forget = self.mutant_hooks.forget_lost_commits;
         let before = self.unsettled_commits.len();
-        // Those that said OK. One that uploads itself tells the app.
-        let (mut lost, mut since) = (0, None);
+        // Those that said OK. The others tell the app.
+        let (mut lost, mut since, mut to_report) = (0, None, false);
         self.unsettled_commits.retain(|(last, commits, fate, waits_since)| {
             let keep = *last <= kept;
             if !keep {
-                let was = fate.swap(if forget { COMMIT_DURABLE } else { COMMIT_LOST }, Ordering::AcqRel);
-                if was != COMMIT_UPLOADS_ITSELF {
+                let was = fate.load(Ordering::Acquire);
+                if was != COMMIT_FAILED {
+                    fate.store(if forget { COMMIT_DURABLE } else { COMMIT_LOST }, Ordering::Release);
+                }
+                to_report |= !matches!(was, COMMIT_WAITS_OUTSIDE | COMMIT_FAILED); // its thread waits for that very answer
+                if !matches!(was, COMMIT_UPLOADS_ITSELF | COMMIT_WAITS_OUTSIDE | COMMIT_FAILED) {
                     lost += *commits;
                     since = since.or(Some(*waits_since)); // the oldest comes first
                 }
@@ -4446,7 +4475,7 @@ impl DbInner {
             self.shift_schema();
             self.own_commit_failed();
         }
-        if self.unsettled_commits.len() < before && !forget {
+        if to_report && !forget {
             self.loss_unreported = true;
             let mut losses = losses_by_prefix().lock();
             let (times, commits) = losses.entry(self.prefix.trim_matches('/').to_string()).or_default();
@@ -4478,8 +4507,7 @@ impl DbInner {
 
     /// The commits that said OK and aren't known to be in the bucket, oldest first: how many were uploaded together, and since when the first waits.
     fn said_ok_and_wait(&self) -> impl Iterator<Item = (u64, Instant)> {
-        let said_ok = |fate: &CommitFate| fate.load(Ordering::Acquire) != COMMIT_UPLOADS_ITSELF;
-        self.unsettled_commits.iter().filter(move |(_, _, fate, _)| said_ok(fate)).map(|(_, commits, _, since)| (*commits, *since))
+        self.unsettled_commits.iter().filter(|(_, _, fate, _)| has_said_ok(fate)).map(|(_, commits, _, since)| (*commits, *since))
     }
 
     fn commits_that_wait(&self) -> u64 {
@@ -10834,6 +10862,171 @@ const COMMIT_LOST: u8 = 2;
 /// Waits like `COMMIT_PENDING`, but hasn't said OK: `COMMIT` itself does the upload, and tells the app. It has sent
 /// off everything that waited before it, so it never shares its fate with commits that had said OK.
 const COMMIT_UPLOADS_ITSELF: u8 = 3;
+/// The same, but `COMMIT` is over: its thread waits for the upload afterwards, see [`wait_for_commit`]. Until then, nobody else sees it.
+const COMMIT_WAITS_OUTSIDE: u8 = 4;
+/// The upload of such a commit got no clear answer.
+const COMMIT_FAILED: u8 = 5;
+
+fn has_said_ok(fate: &CommitFate) -> bool {
+    matches!(fate.load(Ordering::Acquire), COMMIT_PENDING | COMMIT_DURABLE)
+}
+
+thread_local! {
+    static PROMISE: std::cell::Cell<Promise> = const { std::cell::Cell::new(Promise::None) };
+    /// The commit of this thread that has to be waited for.
+    static OWN_COMMIT: std::cell::RefCell<Option<(Weak<Mutex<DbInner>>, CommitFate)>> = const { std::cell::RefCell::new(None) };
+    static TURNED_AWAY: std::cell::RefCell<Option<TurnedAway>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What the thread has promised for the statement that is running, see [`statement_begins`].
+#[derive(Clone, Copy, PartialEq)]
+enum Promise {
+    None,
+    Reads,
+    Writes,
+}
+
+fn promise() -> Promise {
+    PROMISE.try_with(std::cell::Cell::get).unwrap_or(Promise::None)
+}
+
+/// Who waits until the commit outside is in the bucket. Those who read go first, all at once, and then those who write, one after the other as they
+/// came. If they only tried again and again, some would never be in time with many who write.
+#[derive(Default)]
+struct WaitingLine(Mutex<(u64, BTreeMap<u64, Promise>)>);
+
+impl WaitingLine {
+    fn join(&self, promise: Promise) -> u64 {
+        let mut line = self.0.lock();
+        line.0 += 1;
+        let place = line.0;
+        line.1.insert(place, promise);
+        place
+    }
+
+    fn writes_next(&self, place: Option<u64>) -> bool {
+        self.0.lock().1.iter().all(|(&other, &promise)| Some(other) == place || promise == Promise::Writes && place.is_some_and(|place| place < other))
+    }
+}
+
+/// The statement of this thread hasn't begun, because a commit waits outside of SQLite, or others stand before it in the line.
+struct TurnedAway {
+    commit: Option<(Weak<Mutex<DbInner>>, CommitFate)>,
+    line: Arc<WaitingLine>,
+    place: u64,
+    since: Option<Instant>,
+    its_turn: bool,
+}
+
+impl Drop for TurnedAway {
+    fn drop(&mut self) {
+        self.line.0.lock().1.remove(&self.place);
+    }
+}
+
+/// So long somebody waits for those before it in the line, without a commit that all of them wait for. One of them can be stuck. In Ruby, it may only
+/// not get its turn while somebody else waits inside SQLite, and that shouldn't cost it its place.
+const WAITS_IN_LINE: Duration = Duration::from_secs(1);
+
+/// Whether the statement of this thread has to begin again later. Only for those who have promised to call [`wait_for_the_one_before`] then.
+fn turns_away(inner: &Arc<Mutex<DbInner>>, g: &DbInner, commit: &Option<CommitFate>) -> bool {
+    let promise = promise();
+    if promise == Promise::None {
+        return false;
+    }
+    let before = TURNED_AWAY.try_with(std::cell::RefCell::take).ok().flatten().filter(|it| Arc::ptr_eq(&it.line, &g.waiting_line));
+    if commit.is_none() {
+        if promise == Promise::Reads {
+            return false;
+        }
+        if before.as_ref().is_some_and(|it| it.its_turn) || g.waiting_line.writes_next(before.as_ref().map(|it| it.place)) {
+            TURNED_AWAY.set(before); // it keeps its place until it has the write lock
+            return false;
+        }
+    }
+    let commit = commit.as_ref().map(|fate| (Arc::downgrade(inner), Arc::clone(fate)));
+    let mut it = before.unwrap_or_else(|| {
+        let line = Arc::clone(&g.waiting_line);
+        TurnedAway { commit: None, place: line.join(promise), line, since: None, its_turn: false }
+    });
+    (it.commit, it.since, it.its_turn) = (commit, None, false);
+    TURNED_AWAY.set(Some(it));
+    true
+}
+
+fn still_waits((db, fate): &(Weak<Mutex<DbInner>>, CommitFate)) -> bool {
+    fate.load(Ordering::Acquire) == COMMIT_WAITS_OUTSIDE && db.strong_count() > 0
+}
+
+/// The calling thread begins a statement, and promises two things. If [`statement_ends`] says so, it calls [`wait_for_commit`]. And if the statement
+/// fails with `SQLITE_LOCKED`, it calls [`wait_for_the_one_before`], and runs it again if that says so.
+pub fn statement_begins(writes: bool) {
+    let _ = PROMISE.try_with(|promise| promise.set(if writes { Promise::Writes } else { Promise::Reads }));
+}
+
+/// Whether the thread has to wait for a commit of its own.
+pub fn statement_ends() -> bool {
+    let _ = PROMISE.try_with(|promise| promise.set(Promise::None));
+    let _ = TURNED_AWAY.try_with(std::cell::RefCell::take);
+    OWN_COMMIT.try_with(|own| own.borrow().is_some()).unwrap_or(false)
+}
+
+/// Until the commit of the calling thread is in the bucket, without any lock of SQLite: others go on. [`VfsError::Fenced`]: another process was
+/// faster. Any other error: nobody can tell.
+pub fn wait_for_commit() -> Result<(), VfsError> {
+    let Some(own) = OWN_COMMIT.try_with(std::cell::RefCell::take).ok().flatten() else { return Ok(()) };
+    while still_waits(&own) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    match own.1.load(Ordering::Acquire) {
+        COMMIT_DURABLE => Ok(()),
+        COMMIT_LOST => Err(VfsError::Fenced),
+        _ => Err(VfsError::S3(S3Error::Config("the upload of this commit got no clear answer, so it may have arrived".into()))),
+    }
+}
+
+/// `Some(true)`: whatever kept the statement from beginning is over, so it can begin again. `Some(false)`: not yet, after `at_most`. `None`: nothing
+/// has kept it. Whether that commit was saved or refused doesn't matter: the statement hasn't seen any of it.
+pub fn wait_for_the_one_before(at_most: Duration) -> Option<bool> {
+    let until = Instant::now() + at_most;
+    TURNED_AWAY
+        .try_with(|turned_away| {
+            let mut turned_away = turned_away.borrow_mut();
+            let it = turned_away.as_mut().filter(|it| !it.its_turn)?;
+            let reads = promise() == Promise::Reads;
+            loop {
+                if !it.commit.as_ref().is_some_and(still_waits) {
+                    let since = *it.since.get_or_insert_with(Instant::now);
+                    if reads || it.line.writes_next(Some(it.place)) || since.elapsed() > WAITS_IN_LINE {
+                        it.its_turn = true;
+                        return Some(true);
+                    }
+                }
+                if Instant::now() > until {
+                    return Some(false);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+/// Uploads what the calling thread has committed to the database at `prefix`, without any lock of SQLite. For a flush that keeps its commits if
+/// it fails: they have said OK, and go up later. It says nothing about a loss. That stays for the flush after it, which then has nothing to do.
+pub fn upload_own_commits(prefix: &str) -> Result<(), VfsError> {
+    let own = |(db, own): &(Weak<Mutex<DbInner>>, OwnCommits)| db.upgrade().filter(|_| own.fate.load(Ordering::Acquire) == COMMIT_PENDING);
+    let dbs: Vec<_> = THREAD_COMMITS.try_with(|commits| commits.borrow().iter().filter_map(own).collect()).unwrap_or_default();
+    for db in dbs {
+        if db.lock().prefix.trim_matches('/') == prefix.trim_matches('/')
+            && let Err(e) = flush_staged_unlocked(&db)
+            && !matches!(e, VfsError::Fenced)
+        {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
 
 fn is_lost(fate: &CommitFate) -> bool {
     fate.load(Ordering::Acquire) == COMMIT_LOST
@@ -10861,6 +11054,8 @@ pub struct HostSqlite {
     pub db_filename: unsafe extern "C" fn(*mut ffi::sqlite3, *const c_char) -> *const c_char,
     /// `sqlite3_txn_state`, or -2 before SQLite 3.34, which doesn't have it.
     pub txn_state: unsafe extern "C" fn(*mut ffi::sqlite3, *const c_char) -> c_int,
+    /// Whether nothing is attached: 1. Before SQLite 3.39, it can't be asked, and the answer is 0.
+    pub has_only_main: unsafe extern "C" fn(*mut ffi::sqlite3) -> c_int,
 }
 
 /// The SQLite that loaded this library as an extension: the VFS it was given, and its functions. No lock: a child that is forked
@@ -10884,8 +11079,13 @@ unsafe extern "C" fn own_txn_state(db: *mut ffi::sqlite3, name: *const c_char) -
     unsafe { ffi::sqlite3_txn_state(db, name) }
 }
 
+/// 0 is the main database, and 1 the temporary one.
+unsafe extern "C" fn own_has_only_main(db: *mut ffi::sqlite3) -> c_int {
+    c_int::from(unsafe { ffi::sqlite3_db_name(db, 2) }.is_null())
+}
+
 fn sqlite_for(vfs: *mut ffi::sqlite3_vfs) -> HostSqlite {
-    let own = HostSqlite { text: own_sqlite_text, db_filename: own_db_filename, txn_state: own_txn_state };
+    let own = HostSqlite { text: own_sqlite_text, db_filename: own_db_filename, txn_state: own_txn_state, has_only_main: own_has_only_main };
     // Somebody can register a copy of our VFS under another name. Only what is registered in our own SQLite belongs to it.
     let is_own = || [c"litebucket", c"litebucket-router"].iter().any(|name| unsafe { ffi::sqlite3_vfs_find(name.as_ptr()) } == vfs);
     let host = unsafe { HOST.load(Ordering::Acquire).as_ref() };
@@ -10983,8 +11183,8 @@ fn flush_and_confirm(
 ) -> Result<bool, VfsError> {
     let (newest, idle) = {
         let g = inner.lock();
-        // One that uploads itself hasn't said OK. What becomes of it is its own answer.
-        let newest = g.unsettled_commits.last().filter(|_| !g.waits_for_an_open_commit()).map(|(_, _, fate, _)| Arc::clone(fate));
+        // One that uploads itself, or waits outside, hasn't said OK. What becomes of it is its own answer.
+        let newest = g.unsettled_commits.last().filter(|_| !g.waits_for_an_open_commit() && g.waits_outside().is_none()).map(|(_, _, fate, _)| Arc::clone(fate));
         (newest, !g.has_staged() && g.flushing_pages.is_empty())
     };
     // Once is enough for what waits now. Until nothing waits any more may be never: others go on writing.
@@ -11065,7 +11265,8 @@ fn page1_validated_db_size(page1: &[u8]) -> Option<u32> {
 /// Lock-free `xSync` commit: holds `inner.lock()` only for sub-millisecond in-memory encoding
 /// and index updates, releasing the mutex across the blocking S3 `PUT If-None-Match: *` so
 /// concurrent readers in the same process continue reading L1/L2 pages at sub-millisecond speed!
-fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<(), VfsError> {
+/// `can_wait_outside`: the thread waits for the upload after `COMMIT`, if there is a reason to wait.
+fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool, can_wait_outside: bool) -> Result<(), VfsError> {
     let mut g = inner.lock();
     if g.pin_txid.is_some() {
         return Err(VfsError::Fenced);
@@ -11504,6 +11705,16 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
             return Err(VfsError::Backpressure);
         }
         let projected_staged = g.staged_pages.len().saturating_add(g.dirty_pages.len());
+        // They get the lease as soon as they ask for it, and if this upload failed then, it would have no place any more.
+        let uploads_first = g.lease_is_shared()
+            || g.slow_lease
+            // Or the bucket has only just become slow: the check that would renew the lease hasn't come back for too long.
+            || (g.lease_poll_in_flight.load(Ordering::SeqCst)
+                && g.last_lease_poll.is_some_and(|at| is_too_slow(g.write_lease_ttl_ms, at, SLOW_RENEWAL)))
+            // Whatever the lease says: the app must not go on hearing OK while nothing gets out of here.
+            || g.is_stuck();
+        let waits_outside =
+            uploads_first && can_wait_outside && g.flush_interval_ms > 0 && g.commits_that_wait() == 0 && g.pending_ambiguous_flush.is_none();
         let should_flush = schema_changed
             || new_commit_pages < g.commit_pages
             || is_draining()
@@ -11512,14 +11723,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
             || g.unclean_takeover
             // It was there when the transaction got its lock, which SQLite asks for only once.
             || (g.write_lease_enabled && g.lease_held_until.is_none_or(|t| t <= Instant::now()))
-            // They get the lease as soon as they ask for it, and if this upload failed then, it would have no place any more.
-            || g.lease_is_shared()
-            || g.slow_lease
-            // Or the bucket has only just become slow: the check that would renew the lease hasn't come back for too long.
-            || (g.lease_poll_in_flight.load(Ordering::SeqCst)
-                && g.last_lease_poll.is_some_and(|at| is_too_slow(g.write_lease_ttl_ms, at, SLOW_RENEWAL)))
-            // Whatever the lease says: the app must not go on hearing OK while nothing gets out of here.
-            || g.is_stuck()
+            || uploads_first && !waits_outside
             || (g.flush_max_pages > 0 && projected_staged >= g.flush_max_pages)
             // Acknowledged from RAM, a commit is lost if a peer takes the lease over before it is
             // uploaded. So only one database may wait for a thread, and then commits upload themselves.
@@ -11591,10 +11795,13 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
         let fate = g.track_staged_commit();
         if should_flush {
             fate.store(COMMIT_UPLOADS_ITSELF, Ordering::Release);
+        } else if waits_outside {
+            fate.store(COMMIT_WAITS_OUTSIDE, Ordering::Release);
+            OWN_COMMIT.set(Some((Arc::downgrade(inner), Arc::clone(&fate))));
         }
         let loss_unreported = g.loss_unreported;
         // What becomes of a commit that flushes itself is SQLite's answer to `COMMIT`.
-        if !should_flush && let Some(file_id) = g.writer_owner {
+        if !should_flush && !waits_outside && let Some(file_id) = g.writer_owner {
             let hide = g.mutant_hooks.later_commit_hides_lost_one;
             let own = g.connection_commits.remove(&file_id).filter(|_| !hide);
             g.connection_commits.insert(file_id, OwnCommits::add(own, &fate));
@@ -11627,21 +11834,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
                         // PUT may have landed in S3 before the transient error: NEVER leave
                         // `pending_ambiguous_flush` or restore `prev_staged` while SQLite rolls
                         // back this transaction — fence so the next op catches up cleanly from S3!
-                        g.settle_lost_commits(0);
-                        g.staged_pages.clear();
-                        g.staged_commit_pages = None;
-                        g.staged_commits = 0;
-                        g.staged_since = None;
-                        g.disown_ambiguous_flush();
-                        g.fenced = true;
-                        g.fenced_events += 1;
-                        g.pager_reset_gen = g.pager_reset_gen.wrapping_add(1);
-                        g.last_committed_change_counter = None;
-                        g.lease_held_until = None;
-                        g.lease_etag = None;
-                        if g.write_lease_enabled {
-                            (g.no_answer, g.look_failed, g.looked_at) = (true, false, None);
-                        }
+                        g.take_back_what_waits();
                     } else if !g.fenced
                         && let Some((
                             prev_staged,
@@ -12115,6 +12308,25 @@ fn flush_staged_once(inner: &Arc<Mutex<DbInner>>, lease_already_verified: bool, 
     res
 }
 
+/// The upload got no clear answer, and the thread that waits for it outside of SQLite hears an error. So its commit is taken back, as `COMMIT` does
+/// it itself. Nobody has to end first: `COMMIT` has waited for all who read, and since then, nobody could begin.
+fn take_back_the_one_outside(inner: &Arc<Mutex<DbInner>>) {
+    let mut g = inner.lock();
+    let Some(fate) = g.waits_outside() else { return };
+    debug_assert!(g.shared_readers.iter().all(|&id| Some(id) == g.writer_owner), "somebody reads a version that is about to go");
+    if let Some(txid) = g.pending_ambiguous_flush.as_ref().map(|flush| flush.txid) {
+        let line = format!(
+            "{}: a COMMIT has failed (txid {txid}), but its upload may have arrived, or still arrive. Look for its rows before you write them \
+             again, both in one transaction.",
+            g.prefix.trim_matches('/')
+        );
+        say_on_stderr(&line, Instant::now());
+    }
+    fate.store(COMMIT_FAILED, Ordering::Release);
+    g.take_back_what_waits();
+    g.sync_fast_read();
+}
+
 fn flush_staged_unlocked_impl(
     inner: &Arc<Mutex<DbInner>>,
     lease_already_verified: bool,
@@ -12122,7 +12334,19 @@ fn flush_staged_unlocked_impl(
 ) -> Result<bool, VfsError> {
     let flush_gate = Arc::clone(&inner.lock().flush_gate);
     let _guard = flush_gate.lock();
+    let res = flush_with_the_turn(inner, lease_already_verified, own_commit);
+    // Before the turn goes on: whoever has it next must not upload what somebody has heard no for.
+    if res.is_err() {
+        take_back_the_one_outside(inner);
+    }
+    res
+}
 
+fn flush_with_the_turn(
+    inner: &Arc<Mutex<DbInner>>,
+    lease_already_verified: bool,
+    own_commit: bool,
+) -> Result<bool, VfsError> {
     // While we have the lease, there is nothing to check. If our time is over, somebody else can have it. That alone doesn't
     // cost us the commits that wait here: they may not be able to upload either. Only once a commit of theirs has our number,
     // ours have no place any more. Two uploads can't get the same number, and whoever takes the lease over from a process that
@@ -12171,8 +12395,7 @@ fn flush_staged_unlocked_impl(
                         g.publishing_commit = false;
                         g.sync_fast_read();
                         drop(g);
-                        drop(_guard);
-                        return flush_staged_unlocked_impl(inner, lease_already_verified, own_commit);
+                        return flush_with_the_turn(inner, lease_already_verified, own_commit);
                     }
                     let lost = !landed || g.staged_commits > 0;
                     if lost {
@@ -12265,8 +12488,7 @@ fn flush_staged_unlocked_impl(
                                 g.publishing_commit = false;
                                 g.sync_fast_read();
                                 drop(g);
-                                drop(_guard);
-                                return flush_staged_unlocked_impl(inner, lease_already_verified, own_commit);
+                                return flush_with_the_turn(inner, lease_already_verified, own_commit);
                             }
                             g.pending_ambiguous_flush = None;
                             if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
@@ -12294,8 +12516,7 @@ fn flush_staged_unlocked_impl(
                     let mut g = inner.lock();
                     if g.has_given_up(&flush_p) {
                         drop(g);
-                        drop(_guard);
-                        return flush_staged_unlocked_impl(inner, lease_already_verified, own_commit);
+                        return flush_with_the_turn(inner, lease_already_verified, own_commit);
                     }
                     g.pending_ambiguous_flush = None;
                     let tag = hdr_p.payload_crc64 ^ (hdr_p.timestamp_ms as u64);
@@ -12348,8 +12569,7 @@ fn flush_staged_unlocked_impl(
                         g.publishing_commit = false;
                         g.sync_fast_read();
                         drop(g);
-                        drop(_guard);
-                        return flush_staged_unlocked_impl(inner, lease_already_verified, own_commit);
+                        return flush_with_the_turn(inner, lease_already_verified, own_commit);
                     }
                     g.pending_ambiguous_flush = None;
                     if !g.mutant_hooks.skip_staged_clear_on_batched_fence {
@@ -12424,7 +12644,7 @@ fn flush_staged_unlocked_impl(
             g.prefix.clone(),
             g.seen_snapshot.clone(),
             g.unclean_takeover,
-            g.unsettled_commits.iter().any(|(_, _, fate, _)| fate.load(Ordering::Acquire) == COMMIT_UPLOADS_ITSELF),
+            g.unsettled_commits.iter().any(|(_, _, fate, _)| !has_said_ok(fate)),
         )
     };
 
@@ -16011,6 +16231,7 @@ impl DbInner {
             failed_commits: 0,
             publishing_commit: false,
             readers_drained: Arc::new(Condvar::new()),
+            waiting_line: Arc::default(),
             write_lease_enabled: opts.write_lease,
             look_for_lease: !opts.write_lease && lease_is_asked_for(),
             write_lease_ttl_ms: opts.write_lease_ttl_ms.max(1_000),
@@ -17148,6 +17369,12 @@ impl S3MainFile {
         if self.user.is_null() { 0 } else { unsafe { *self.user as usize } }
     }
 
+    /// Whether the connection has no other database. As above, only while SQLite is at work.
+    unsafe fn is_the_only_database(&self) -> bool {
+        let connection = unsafe { self.connection() };
+        connection != 0 && unsafe { (self.sqlite.has_only_main)(connection as *mut ffi::sqlite3) } == 1
+    }
+
     /// Others have overtaken this transaction, here or in another one of its databases. As above, only while SQLite is at work.
     unsafe fn may_save_nothing(&self) -> bool {
         overtaken_connections().lock().contains(&unsafe { self.connection() })
@@ -17337,7 +17564,13 @@ unsafe extern "C" fn main_close(file: *mut ffi::sqlite3_file) -> c_int {
             let flush_res = {
                 let is_the_last = Arc::strong_count(&state.inner) <= 2;
                 let _says = SaysWhatWaits::of(std::slice::from_ref(&state.inner));
-                if is_the_last { drain_all_staged_unlocked(&state.inner, false) } else { flush_staged_unlocked(&state.inner) }
+                if is_the_last {
+                    drain_all_staged_unlocked(&state.inner, false)
+                } else if state.inner.lock().waits_outside().is_some() {
+                    Ok(false) // that's all there is, and somebody waits for its upload already. In Ruby, all threads would stand still here.
+                } else {
+                    flush_staged_unlocked(&state.inner)
+                }
             };
             if let Err(e) = flush_res {
                 let prefix = state.inner.lock().prefix.clone();
@@ -17928,7 +18161,10 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
         if let Some((s3, lock_key)) = look {
             warn_if_others_use_the_lease(s3.as_ref(), &lock_key);
         }
-        let res = sync_commit_unlocked(&state.inner, overtaken);
+        // With more than one database, SQLite takes back all of them if one can't be saved, but only during `COMMIT`. And with exclusive locking, it
+        // reads its own cache afterwards, without asking for a lock.
+        let can_wait_outside = promise() != Promise::None && !f.exclusive && unsafe { f.is_the_only_database() };
+        let res = sync_commit_unlocked(&state.inner, overtaken, can_wait_outside);
         f.waits_for_phase_two = res.is_ok() && !f.synced_after_failure;
         if res.is_err() {
             let mut g = state.inner.lock();
@@ -18083,11 +18319,25 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
         if prev == ffi::SQLITE_LOCK_NONE && e_lock >= ffi::SQLITE_LOCK_SHARED {
             let (bg_refresh_arc, snap_commits, snap_reset_gen, is_empty_db) = {
                 let mut g = wait_for_a_look(&state.inner, state.inner.lock());
-                // Not with `SQLITE_BUSY`: a connection without a `busy_timeout` would fail. And not in its busy handler, or whoever meets a real lock
-                // after this would have less of its time left, or none.
-                while !is_ruby() && g.makes_way_for_refresh() {
-                    let drained = Arc::clone(&g.readers_drained);
-                    g = drained.wait_for(g, Duration::from_millis(10));
+                loop {
+                    // Not with `SQLITE_BUSY`: a connection without a `busy_timeout` would fail. And not in its busy handler, or whoever meets a real lock
+                    // after this would have less of its time left, or none.
+                    while !is_ruby() && g.makes_way_for_refresh() {
+                        let drained = Arc::clone(&g.readers_drained);
+                        g = drained.wait_for(g, Duration::from_millis(10));
+                    }
+                    // Its rows aren't in the bucket yet, and its app hasn't heard OK. If that upload is refused, they are gone, and with them the reason
+                    // for whatever somebody has done because of them. So nobody gets to see them.
+                    let commit = g.waits_outside();
+                    if turns_away(&state.inner, &g, &commit) {
+                        return ffi::SQLITE_LOCKED; // not "busy": that would call the busy handler
+                    }
+                    if commit.is_none() {
+                        break;
+                    }
+                    drop(g);
+                    std::thread::sleep(Duration::from_millis(1));
+                    g = state.inner.lock();
                 }
                 // Reject new SHARED locks while another connection holds PENDING (draining
                 // existing readers before EXCLUSIVE) or is in its brief commit-publish window;
@@ -19880,6 +20130,7 @@ fn open_dynamic_uri_state(
         failed_commits: 0,
         publishing_commit: false,
         readers_drained: Arc::new(Condvar::new()),
+        waiting_line: Arc::default(),
         write_lease_enabled,
         look_for_lease: !write_lease_enabled,
         write_lease_ttl_ms,
@@ -26388,7 +26639,7 @@ mod tests {
             g.dirty_pages.insert(1, p1.clone()).unwrap();
         }
         store.reset_metrics();
-        let res = sync_commit_unlocked(&db.state.inner, false);
+        let res = sync_commit_unlocked(&db.state.inner, false, false);
         assert!(
             matches!(res, Err(VfsError::Fenced)),
             "stale Page 1 change_counter must be hard-fenced before S3 PUT, got {res:?}"

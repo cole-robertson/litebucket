@@ -28,3 +28,7 @@ const char *litebucket_c_host_db_filename(sqlite3 *db, const char *name) {
 int litebucket_c_host_txn_state(sqlite3 *db, const char *name) {
     return host->libversion_number() >= 3034000 ? host->txn_state(db, name) : -2;
 }
+
+int litebucket_c_host_has_only_main(sqlite3 *db) {
+    return host->libversion_number() >= 3039000 && !host->db_name(db, 2);
+}
