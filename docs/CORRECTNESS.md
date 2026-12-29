@@ -64,7 +64,7 @@ It is deliberately conservative: guarantees listed here are backed by determinis
 
 ## 2. Explicit Assumptions & Operator Requirements
 
-1. **Filesystem & Durability:** Durable checkpoints rely on the host filesystem honoring `fsync(2)` on files and parent directories. `FICLONE` / `clonefile` zero-copy reflinks require Btrfs, XFS (with `reflink=1`), or APFS; on ext4/tmpfs/overlayfs, LiteBucket automatically falls back to SQLite's online backup API. `litebucket replicate` recognises an unchanged database by the modification time and length of its main file, and only relies on a time that the next write is sure to change. On a filesystem that stores whole seconds (FAT, ext4 with 128-byte inodes) it uploads the whole database when in doubt.
+1. **Filesystem & Durability:** Durable checkpoints rely on the host filesystem honoring `fsync(2)` on files and parent directories. `FICLONE` / `clonefile` zero-copy reflinks require Btrfs, XFS (with `reflink=1`), or APFS; on ext4/tmpfs, LiteBucket automatically falls back to SQLite's online backup API. On btrfs with Linux 6.13 to 7.3.7 it doesn't clone: see [below](#btrfs-with-linux-613-to-737). `litebucket replicate` recognises an unchanged database by the modification time and length of its main file, and only relies on a time that the next write is sure to change. On a filesystem that stores whole seconds (FAT, ext4 with 128-byte inodes) it uploads the whole database when in doubt.
 2. **Production Restore (`restore_revision`):** `restore_revision` acquires `.litebucket/restore.lock` and pins an unbroken SQLite `PRAGMA locking_mode = EXCLUSIVE` lock across pre-restore checkpoint → atomic backup → WAL truncate → post-restore checkpoint, eliminating any lost-write window. In WAL mode, SQLite requires no open sibling handles to enter `EXCLUSIVE` locking mode (otherwise it fails closed with `SQLITE_BUSY` rather than racing live pooled connections). Operators should drain/pause tenant connection pools (or ensure `busy_timeout >= 5000 ms` after draining) and trigger a post-restore replication snapshot if shipping WALs to object storage.
 3. **Outbox Side Effects:** LiteBucket does **not** claim exactly-once external delivery. External sinks (Stripe, QuickBooks, webhooks, email, EDI) MUST enforce receiver-side idempotency keyed by `OutboxEffect::idempotency_key` (or use a two-phase protocol).
 4. **Replication & Cloud VFS Benchmarks:** In-memory `MemoryS3Store` benchmarks measure engine CPU, manifest, and LTX planning overhead only — real S3/R2 adds network RTT (~15–60 ms per manifest/pin PUT).
@@ -72,6 +72,23 @@ It is deliberately conservative: guarantees listed here are backed by determinis
 6. **One write lease for all writers (Cloud VFS):** see the next section.
 7. **Forked processes (Cloud VFS):** Puma with several workers, `gunicorn --preload`, `multiprocessing` and Solid Queue fork after the app has been loaded. The child starts with nothing open, no write lease and nothing waiting. Commits that waited at the fork are uploaded by the parent, once. In the child, a connection from before the fork returns an error. That holds whatever LiteBucket's own threads are doing at that moment (`test_fork.py`, `tests/fork.rs`, the tests in `sync.rs`). **Not covered:** a thread of the parent that is inside SQLite at the fork, which includes waiting for a locked database. SQLite's own locks then stay locked in the child, and it can wait for them forever. That's the same without LiteBucket.
 8. **A delete with a condition protects nothing on MinIO:** it ignores `If-Match` on `DeleteObject` and `DeleteObjects`, says "done" (204, `Deleted`), and deletes the file also if it is another one by now (tested with RELEASE.2025-10-15T17-29-55Z). RustFS 1.1.0 and SeaweedFS 4.59 refuse it. LiteBucket never sends such a delete, and nothing here may rely on one.
+
+### btrfs with Linux 6.13 to 7.3.7
+
+On these kernels, a clone of a file that was written a moment ago can lack pages: it then has old ones, or zeros, between the new ones (CVE-2026-143728, cured in Linux 7.3.8). It needs compression, `compress=zstd` for example. The file itself is right. `fsync` before the clone doesn't help. `cp` clones as well, and so do other programs that copy files.
+
+- **Up to v0.8.3, LiteBucket cloned there.** A revision or a new branch could lack rows of the last commit, and `changeset create` with `changeset apply` could leave out changes and say OK. If an index didn't fit its table any more, the command refused. If only rows were old, `quick_check`, `integrity_check` and `litebucket verify` all said ok.
+- **Nobody can tell afterwards** whether a revision or a branch from such a machine is a mix. After an update of LiteBucket or Linux, make new ones.
+- **Later versions read and write instead,** or use SQLite's backup. That takes time and space, as on ext4, and one line on stderr says so. The same goes for a kernel whose number can't be read, and for every overlayfs on these kernels: in a container, nobody can tell whether there is btrfs behind it.
+- **The same fault can stop btrfs itself:** it reports "Filesystem corrupted" and can only be read from then on. Any program that clones can cause that, so update Linux.
+
+If you can't update yet, switch the compression off for the folder of the database, which has `.litebucket` in it:
+
+```bash
+chattr -R +m /path/to/storage
+```
+
+That goes for all files in it, and for new ones. What is compressed already stays so until it's written again, and that does no harm.
 
 ## 3. All Writers of a Database Must Use the Write Lease
 

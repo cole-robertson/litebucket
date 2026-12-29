@@ -16,7 +16,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ use crate::logical::{
     diff_connections_scoped, diff_open_sqlite_files, install_query_budget,
     install_sqlite_authorizer, install_sqlite_authorizer_with_policy, invert_logical_changeset,
     merge_dirty_scopes, only_write_the_plan, plan_changeset_against_target, plan_three_way_merge,
-    plan_three_way_merge_inner, quote_sql_ident, read_sqlite_file_page, read_sqlite_header,
+    plan_three_way_merge_inner, quote_sql_ident, read_full_or_eof, read_sqlite_file_page, read_sqlite_header,
     widen_non_rowid_pk_scopes,
 };
 use crate::local_snapshot::{borrow_main_file, committed_wal_frames};
@@ -5233,7 +5233,14 @@ fn try_fs_reflink(src: &Path, dst: &Path, live: Option<&Connection>) -> std::io:
             opened.as_raw_fd()
         };
         // raw open: a private copy.
-        let dst_f = File::create(dst)?;
+        let dst_f = File::options().read(true).write(true).create(true).truncate(true).open(dst)?;
+        if crate::wip_copy::clones_can_lack_pages(&dst_f) {
+            // SAFETY: as below. It's still empty, so cloning it onto itself only says whether this file system can clone.
+            if unsafe { libc::ioctl(dst_f.as_raw_fd(), FICLONE as _, dst_f.as_raw_fd()) } == 0 {
+                crate::wip_copy::say_that_it_copies();
+            }
+            return Ok(false);
+        }
         // SAFETY: Valid file descriptors; FICLONE is a standard Linux ioctl taking src_fd by value.
         let rc = unsafe { libc::ioctl(dst_f.as_raw_fd(), FICLONE as _, src_fd) };
         if rc == 0 {
@@ -5479,6 +5486,22 @@ fn check_new_snapshot(snap: &Path) -> Result<(), VfsError> {
     ))))
 }
 
+/// Copy a revision. Not with `fs::copy` or `io::copy`: they clone where they can, see `clones_can_lack_pages`.
+fn copy_by_reading(src: &Path, dst: &Path) -> std::io::Result<u64> {
+    // raw open: a revision, and a private copy.
+    let (mut src, mut dst) = (File::open(src)?, File::create(dst)?);
+    dst.set_permissions(src.metadata()?.permissions())?;
+    let (mut buf, mut copied) = (vec![0; 1024 * 1024], 0);
+    loop {
+        let n = read_full_or_eof(&mut src, &mut buf)?;
+        if n == 0 {
+            return Ok(copied);
+        }
+        dst.write_all(&buf[..n])?;
+        copied += n as u64;
+    }
+}
+
 fn clone_immutable_snapshot_to_writable(
     src_snap: &Path,
     parent: &Path,
@@ -5495,8 +5518,7 @@ fn clone_immutable_snapshot_to_writable(
         }
         (SnapshotStrategy::Reflink, 0u64)
     } else {
-        // raw open: a revision.
-        let copied = fs::copy(src_snap, &tmp).map_err(|e| {
+        let copied = copy_by_reading(src_snap, &tmp).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             VfsError::S3(S3Error::Config(format!("branch copy failed: {e}")))
         })?;

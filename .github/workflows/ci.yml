@@ -165,6 +165,18 @@ jobs:
           done
           exit ${failed:-0}
 
+      - name: No fs::copy and no io::copy
+        # On btrfs they clone, and a clone can lack pages that were just written (`clones_can_lack_pages`). Read and write,
+        # or say in a `// may clone: ` comment right above why that can't happen there.
+        run: |
+          git ls-files 'crates/*/src/*.rs' | grep -v '_tests\.rs$' | xargs perl -ne '
+            $said = -9, $tests = 0 if $. == 1;
+            $tests = 1 if /^(pub(\(crate\))? )?mod \w*tests \{/;
+            $said = $. if m{// may clone: };
+            if (/\b(fs|io)::copy\(/ && !$tests && !m{^\s*//} && $. > $said + 3) { print "$ARGV:$.: $_"; $bad = 1; }
+            close ARGV if eof;
+            END { exit $bad }'
+
   test-program:
     name: The Program, All Other Packages & Slow Tests
     runs-on: ubuntu-latest
