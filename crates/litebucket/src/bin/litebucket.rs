@@ -161,6 +161,7 @@ ENVIRONMENT (ONLY required for S3/R2 cloud commands — local branching needs ZE
 }
 
 fn main() -> ExitCode {
+    litebucket_vfs::let_checks_map_files();
     let mut threads = tokio::runtime::Builder::new_multi_thread();
     if std::env::args_os().nth(1).is_some_and(|command| command == "replicate") {
         litebucket_vfs::malloc::keep_little();

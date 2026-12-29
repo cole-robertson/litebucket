@@ -665,6 +665,23 @@ class TestWorker(unittest.TestCase):
         litebucket.LocalBranchRepo.init(self.db)
         app.close()
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux counts what a process reads")
+    def test_a_check_reads_large_pieces(self) -> None:
+        app = sqlite3.connect(self.db)
+        app.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, x BLOB)")
+        app.executemany("INSERT INTO t (x) VALUES (?)", [(bytes(1000),)] * 8000)
+        app.commit()
+        app.close()
+        repo, _ = litebucket.LocalBranchRepo.init(self.db)
+        rev = repo.checkpoint()["rev_id"]
+
+        def reads() -> int:  # by this process and its children that have ended
+            return int(re.search(r"syscr: (\d+)", Path("/proc/self/io").read_text())[1])
+
+        before = reads()
+        self.assertTrue(repo.verify(rev)["ok"])
+        self.assertLess(reads() - before, 1000, f"for {self.db.stat().st_size // 4096} pages")
+
     def test_a_restored_database_is_backed_up_while_the_app_writes_without_a_pause(self) -> None:
         app = self.app("""
             wait_for(lambda s: s["total_syncs"] >= 1)

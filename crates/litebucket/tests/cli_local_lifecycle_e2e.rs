@@ -1029,6 +1029,33 @@ fn revert_knows_that_it_was_done() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Neither the check of a new copy nor `verify` asks the system for each page by itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_check_reads_large_pieces() {
+    let dir = std::env::temp_dir().join(format!("large-pieces-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("app.sqlite3");
+    let db_s = db.to_str().unwrap();
+    Connection::open(&db).unwrap().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, x BLOB); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 8000) INSERT INTO t SELECT i, zeroblob(1000) FROM n").unwrap();
+    // The answer, and how often the command has asked for something to be read: a shell counts what its children did.
+    let reads = |args: &[&str]| {
+        let line = r#""$0" "$@" && grep syscr: /proc/$$/io >&2"#;
+        let out = Command::new("sh").args(["-c", line, env!("CARGO_BIN_EXE_litebucket")]).args(args).output().unwrap();
+        let said = String::from_utf8(out.stderr).unwrap();
+        let count = said.lines().find_map(|l| l.strip_prefix("syscr: ")?.parse::<u64>().ok()).unwrap_or_else(|| panic!("{said}"));
+        (serde_json::from_slice::<Value>(&out.stdout).unwrap(), count)
+    };
+    reads(&["init", db_s]);
+    let pages = std::fs::metadata(&db).unwrap().len() / 4096;
+    let (copy, copied) = reads(&["checkpoint", db_s]);
+    let (_, verified) = reads(&["verify", db_s, "--target", copy["rev_id"].as_str().unwrap()]);
+    // SQLite copies page by page. A clone asks for none.
+    let to_copy = if copy["strategy"] == "backup" { pages } else { 0 };
+    assert!(pages > 2000 && copied < to_copy + 500 && verified < 500, "{copied} and {verified} reads for {pages} pages, {}", copy["strategy"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `restore` overwrites everything, and `recover --include-modified` what was edited since. Both say how many rows that are, and `restore` how to go back.
 #[test]
 fn restore_and_recover_say_what_they_overwrite() {

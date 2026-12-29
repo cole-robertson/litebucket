@@ -321,6 +321,7 @@ pub unsafe extern "C" fn litebucket_worker_main() -> c_int {
     let c_string = |v: &Value| CString::new(v.to_string()).unwrap_or_default();
 
     if !request["local_op"].is_null() {
+        litebucket_vfs::let_checks_map_files();
         let op = c_string(&request["local_op"]);
         // SAFETY: `op` is a C string, and `answer` passes a buffer of the size it says.
         say(&answer(|buf, cap| unsafe { crate::local_op_here(op.as_ptr(), buf, cap) }));

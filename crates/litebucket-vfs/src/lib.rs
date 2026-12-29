@@ -40,7 +40,7 @@ pub use local_branch::{
     MergeBarrierHooks, OutboxDispatchOptions, OutboxDispatchReport, OutboxEffect,
     ReadOnlyQueryResult, RecoverSelectiveReport, RecoverSelectiveRequest, RestoreBarrierHooks,
     RestoreOptions, SnapshotStrategy, capture_consistent_snapshot, record_deferred_side_effect,
-    record_deferred_side_effect_with_key, say_when_live, set_at_place_for_test, set_fail_durable_sync_for_test, stream_sha256_file,
+    let_checks_map_files, record_deferred_side_effect_with_key, say_when_live, set_at_place_for_test, set_fail_durable_sync_for_test, stream_sha256_file,
     validate_local_branch_name,
 };
 pub use logical::{
