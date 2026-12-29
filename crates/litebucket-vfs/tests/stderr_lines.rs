@@ -174,11 +174,11 @@ fn child() {
         "loses commits while it runs" => loses_commits_while_it_runs(&bucket),
         "a commit is still running" => ends_during_a_commit(&bucket),
         "a commit gets no answer" => a_commit_gives_up(&bucket),
-        "commits stay" => compacts(&bucket, COMMITS_STAY, 60),
-        "commits stay for a moment" => compacts(&bucket, COMMITS_STAY, 20),
-        "no old lists" => compacts(&bucket, NO_OLD_LISTS, 60),
-        "no old lists, in the background" => compacts(&bucket, NO_OLD_LISTS_LATER, 60),
-        "snapshots stay" => compacts(&bucket, SNAPSHOTS_STAY, 60),
+        "commits stay" => compacts(&bucket, COMMITS_STAY, Duration::MAX),
+        "commits stay for a moment" => compacts(&bucket, COMMITS_STAY, Duration::from_secs(3)),
+        "no old lists" => compacts(&bucket, NO_OLD_LISTS, Duration::MAX),
+        "no old lists, in the background" => compacts(&bucket, NO_OLD_LISTS_LATER, Duration::MAX),
+        "snapshots stay" => compacts(&bucket, SNAPSHOTS_STAY, Duration::MAX),
         "asks for a WAL" => asks_for_a_wal(&bucket),
         _ => ends_with_commits_that_wait(&bucket, &what),
     }
@@ -263,14 +263,17 @@ fn a_commit_gives_up(bucket: &Arc<Folder>) {
     std::process::exit(ITS_OWN_CODE);
 }
 
-/// Compacts after each commit, for ten seconds. The first few work, and the next `trouble` don't.
-fn compacts(bucket: &Arc<Folder>, state: u8, trouble: usize) {
+/// Compacts after each commit, for ten seconds. The first and the last few work, the others fail while the `trouble` lasts. That's a time,
+/// not a number of compactions: on a crowded machine, 20 of them can take longer than the five seconds after which the line is right.
+fn compacts(bucket: &Arc<Folder>, state: u8, trouble: Duration) {
     let mut opts = S3VfsOptions::new("app");
     (opts.compact_every_txids, opts.retain_txids, opts.async_compact) = (1, 1, state >= NO_OLD_LISTS_LATER);
     let db = S3SqliteDb::open_with_store(Arc::clone(bucket) as _, opts).unwrap();
     db.conn().execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
+    let mut since = None;
     for i in 0..70 {
-        bucket.state.store(if (5..5 + trouble).contains(&i) { state } else { WORKS }, SeqCst);
+        let fails = (5..65).contains(&i) && since.get_or_insert_with(Instant::now).elapsed() < trouble;
+        bucket.state.store(if fails { state } else { WORKS }, SeqCst);
         db.conn().execute_batch("INSERT INTO t VALUES(NULL)").unwrap();
         std::thread::sleep(Duration::from_millis(150));
     }
@@ -340,12 +343,12 @@ impl Process {
         if stderr == Pipe::HasNoReader {
             drop(child.stderr.take());
         }
-        // One that hangs must not hold the test.
+        // One that hangs must not hold the test. The longest takes ten seconds, and several times that on a crowded machine.
         let gone: Arc<AtomicBool> = Arc::default();
         std::thread::spawn({
             let (gone, pid) = (Arc::clone(&gone), child.id() as libc::pid_t);
             move || {
-                std::thread::sleep(Duration::from_secs(30));
+                std::thread::sleep(Duration::from_secs(120));
                 if !gone.load(SeqCst) {
                     unsafe { libc::kill(pid, libc::SIGKILL) };
                 }
