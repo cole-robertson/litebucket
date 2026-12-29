@@ -5,7 +5,8 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
+use litebucket_vfs::last_vfs_error;
+use rusqlite::{Connection, ErrorCode};
 use silent_server::*;
 
 #[allow(dead_code)]
@@ -37,6 +38,34 @@ fn until(most: Duration, what: &str, mut is_so: impl FnMut() -> bool) {
 fn begin(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch("BEGIN IMMEDIATE")?;
     c.execute_batch("ROLLBACK")
+}
+
+/// S3 refuses one database and serves all others. This process has never written to one of those before, so it has to ask for the lease there. Its
+/// key may see the whole bucket, or only the folders of its own databases.
+#[test]
+fn a_first_write_beside_a_refused_database_works() {
+    std::thread::scope(|threads| {
+        for (silent, sees_only_its_own) in [(false, false), (false, true), (true, false), (true, true)] {
+            threads.spawn(move || {
+                let server = Server::start();
+                server.sees_only_its_own.store(sees_only_its_own, SeqCst);
+                drop(server.open("first/db"));
+                // Nothing about this one or any other tells the process that the bucket answers.
+                let (hot, first) = (server.open("hot/db"), server.open_quiet("first/db"));
+                *server.only.lock().unwrap() = "hot".into();
+                server.silent.store(silent, SeqCst);
+                server.fails.store(if silent { 0 } else { 503 }, SeqCst);
+                let began = Instant::now();
+                while began.elapsed() < Duration::from_secs(16) {
+                    let _ = begin(hot.conn());
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                assert_eq!(begin(hot.conn()).unwrap_err().sqlite_error_code(), Some(ErrorCode::DatabaseLocked));
+                first.conn().execute_batch("PRAGMA busy_timeout = 5000").unwrap();
+                begin(first.conn()).unwrap();
+            });
+        }
+    });
 }
 
 /// Each has asked for itself and got a 503. Then all of them are served again, or only one.
@@ -146,6 +175,54 @@ fn a_claim_that_gets_no_listing_does_not_wait_again_and_again() {
     });
 }
 
+/// It has its transaction, so waiting helps: `COMMIT` can be tried again, and nothing of it is lost. And the last error says from the beginning
+/// that it's about the bucket.
+#[test]
+fn a_transaction_that_is_open_is_kept_for_as_long_as_it_takes() {
+    let server = Server::start();
+    let db = server.open("app/db");
+    db.conn().execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (2)").unwrap();
+    server.silent.store(true, SeqCst);
+    std::thread::sleep(Duration::from_millis(3_500));
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(14) {
+        let no = db.conn().execute_batch("COMMIT").unwrap_err();
+        assert_eq!(no.sqlite_error_code(), Some(ErrorCode::DatabaseBusy), "after {:?}: {no}", began.elapsed());
+        assert!(last_vfs_error().is_some_and(|error| error.contains("the bucket doesn't answer")), "{:?}", last_vfs_error());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    server.silent.store(false, SeqCst);
+    until(Duration::from_secs(10), "COMMIT", || db.conn().execute_batch("COMMIT").is_ok());
+    db.flush().unwrap();
+    assert_eq!(server.beside().open_strict("app/db", false).conn().query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+}
+
+/// Nothing at all comes back, so it's certain for every database, not only for those that somebody has asked for. A question goes out each second,
+/// and it would take half a minute until all of these have had theirs.
+#[test]
+fn after_ten_seconds_of_silence_no_write_waits_in_any_database() {
+    let _one = one_at_a_time();
+    let server = Server::start();
+    let dbs: Vec<_> = (0..30).map(|i| server.open(&format!("a{i}/db"))).collect();
+    dbs.iter().for_each(|db| db.release_write_lease());
+    server.silent.store(true, SeqCst);
+    let _ = begin(dbs[0].conn());
+    std::thread::sleep(Duration::from_secs(11));
+    for db in &dbs {
+        db.conn().execute_batch("PRAGMA busy_timeout = 5000").unwrap();
+        let (waited, no) = took(|| begin(db.conn()).unwrap_err());
+        assert!(waited < AT_ONCE && no.sqlite_error_code() == Some(ErrorCode::DatabaseLocked), "{waited:?}, {no}");
+    }
+    // It's over, and somebody has written. If it begins again, the ten seconds do, too.
+    server.silent.store(false, SeqCst);
+    let db = &dbs[0];
+    until(Duration::from_secs(10), "after it", || begin(db.conn()).is_ok());
+    db.release_write_lease();
+    server.silent.store(true, SeqCst);
+    db.conn().execute_batch("PRAGMA busy_timeout = 0").unwrap();
+    assert_eq!(begin(db.conn()).unwrap_err().sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+}
+
 /// 3.5 s for each answer are too long for the lease of any of them. So one of them waits for that, and not each one, again and again.
 #[test]
 fn a_bucket_that_is_too_slow_for_the_lease_holds_up_one_write() {
@@ -225,6 +302,27 @@ fn after_several_outages_nobody_waits_any_longer() {
         std::thread::sleep(Duration::from_millis(longer_than_the_pause));
     }
     until(Duration::from_secs(4), "the first write after it", || begin(db.conn()).is_ok());
+}
+
+/// "Somebody else has the lease" is a good answer, too. So the ten seconds begin again after it.
+#[test]
+fn an_answer_that_somebody_else_has_the_lease_counts() {
+    let server = Server::start();
+    let db = server.open("app/db");
+    db.release_write_lease();
+    let other = server.beside().open_quiet("app/db");
+    let refused = || {
+        server.fails.store(503, SeqCst);
+        let code = begin(db.conn()).unwrap_err().sqlite_error_code();
+        server.fails.store(0, SeqCst);
+        code
+    };
+    assert_eq!(refused(), Some(ErrorCode::DatabaseBusy));
+    until(Duration::from_secs(10), "the other one's lease", || other.conn().execute_batch("BEGIN IMMEDIATE").is_ok());
+    std::thread::sleep(Duration::from_secs(11));
+    other.conn().execute_batch("ROLLBACK; BEGIN IMMEDIATE").unwrap(); // it's over after 4 s
+    assert_eq!(begin(db.conn()).unwrap_err().sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+    assert_eq!(refused(), Some(ErrorCode::DatabaseBusy));
 }
 
 /// Another server has written, and ours has noticed it. Before it writes again, it has to load that, and the app waits. If no answer comes, it hears

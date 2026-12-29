@@ -4,6 +4,8 @@
 //! one `BEGIN IMMEDIATE` stopped a whole web server for four minutes. Now the first one waits for 3 seconds, and then this list knows. As long as
 //! a bucket is in it, writes say `database is locked` at once. The app's own `timeout` does the waiting, and there the others get their turn.
 //!
+//! After ten seconds, nobody waits any more. Three orders that wait are all the threads that Puma has by default, and then nobody gets a page.
+//!
 //! "Nobody gets an answer" is a guess from one database, and any good answer ends it: to an upload, a query or a question, for whichever database
 //! (see [`Heard`]). S3 can also slow down the requests for one database and serve all others. So the first question is for a file that belongs to
 //! none. If that one gets its answer, only the one database stays in the list. A key that may not see it gets a "no", and that decides nothing: then
@@ -19,7 +21,7 @@ use litebucket_cas::fork::PerProcess;
 use litebucket_cas::{BlockingObjectStore, Heard, S3Error, heard};
 
 use crate::sync::Mutex;
-use crate::vfs::{DbInner, say_what_waits};
+use crate::vfs::{DbInner, say_on_stderr, say_what_waits};
 
 /// Files that belong to no database. They aren't there, and that's a good answer. Each question has a new name, because a cache between us and the
 /// bucket can keep a "not there", and answers also while the bucket is away.
@@ -43,6 +45,9 @@ pub(crate) const SAYS_SO_AFTER: Duration = Duration::from_secs(5);
 
 /// So long an answer can take from a bucket that is only slow.
 const SLOW: Duration = Duration::from_secs(5);
+
+/// After that, a write fails at once instead of waiting for its `timeout`. By then, batched commits don't say OK from memory any more, either.
+const NOBODY_WAITS_AFTER: Duration = Duration::from_secs(10);
 
 /// A database that wants something of its bucket.
 #[derive(Clone)]
@@ -70,6 +75,8 @@ struct Nobody {
     at: Instant,
     /// The question for one of [`NOBODYS`] files has got no good answer either. Until then, it's only a guess.
     sure: bool,
+    /// Stderr has said that nobody waits any more.
+    said: bool,
 }
 
 struct Waits {
@@ -81,6 +88,11 @@ struct Waits {
     asked: bool,
     /// Before that, an answer to our own question doesn't free it.
     until: Instant,
+    said: bool,
+}
+
+fn say(line: String) -> bool {
+    say_on_stderr(&line, Instant::now()) // it doesn't wait for a full stderr
 }
 
 #[derive(PartialEq)]
@@ -94,7 +106,7 @@ enum Answer {
 
 impl Away {
     /// Takes in what the process has heard from this bucket.
-    fn hears(&mut self, heard: &Heard) {
+    fn hears(&mut self, bucket: &str, heard: &Heard) {
         if let Some(over) = self.nobody.take_if(|nobody| heard.good().is_some_and(|good| good > nobody.at)) {
             // All of them ask for themselves again, and nobody waits for their turn. But if it was a wrong guess, those that made us believe it are the
             // only ones without answers.
@@ -102,6 +114,9 @@ impl Away {
                 w.alone |= !over.sure && w.asked;
                 w.alone
             });
+            if over.said {
+                say(format!("the bucket \"{}\" answers again", name(bucket)));
+            }
         }
     }
 
@@ -117,16 +132,16 @@ impl Away {
     /// It's the next one to be asked for, unless it waits already.
     fn waits(&mut self, who: &Asker, since: Instant) {
         if self.of(&who.key).is_none() {
-            self.waiting.push_front(Waits { who: who.clone(), since, alone: false, asked: false, until: since });
+            self.waiting.push_front(Waits { who: who.clone(), since, alone: false, asked: false, until: since, said: false });
         }
     }
 
     /// The answer to our own question for `key`. Whether it was of any use.
-    fn answers(&mut self, heard: &Heard, key: &str, answer: Answer) -> bool {
+    fn answers(&mut self, bucket: &str, heard: &Heard, key: &str, answer: Answer) -> bool {
         if answer == Answer::Good {
             heard.good_now();
         }
-        self.hears(heard);
+        self.hears(bucket, heard);
         if answer == Answer::Bad {
             self.of(key).into_iter().for_each(|w| w.asked = true);
             self.nobody.iter_mut().for_each(|nobody| nobody.sure |= key.starts_with(NOBODYS));
@@ -136,9 +151,36 @@ impl Away {
         if self.waiting[at].until > Instant::now() {
             return false;
         }
-        self.waiting.remove(at);
+        if self.waiting.remove(at).is_some_and(|w| w.said) {
+            say(format!("{}: the bucket answers again", database(key)));
+        }
         true
     }
+
+    fn says_that_writes_fail(&mut self, bucket: &str) {
+        let fails = "Until it does, writes fail with \"database table is locked\"";
+        // Without the lease, a write only fails with its upload.
+        if let Some(nobody) = &mut self.nobody
+            && !nobody.said
+            && nobody.since.elapsed() >= NOBODY_WAITS_AFTER
+            && self.waiting.iter().any(|w| w.who.lease.is_some())
+        {
+            let (bucket, seconds) = (name(bucket), nobody.since.elapsed().as_secs());
+            nobody.said = say(format!("the bucket \"{bucket}\" hasn't answered for {seconds} s, or only with errors. {fails}"));
+        }
+        for w in self.waiting.iter_mut().filter(|w| w.alone && !w.said && w.who.lease.is_some() && w.since.elapsed() >= NOBODY_WAITS_AFTER) {
+            let (db, seconds) = (database(&w.who.key), w.since.elapsed().as_secs());
+            w.said = say(format!("{db}: the bucket hasn't answered for {seconds} s, or only with errors, but others get answers. {fails}"));
+        }
+    }
+}
+
+fn name(bucket: &str) -> &str {
+    bucket.rsplit('|').next().unwrap_or(bucket)
+}
+
+fn database(key: &str) -> &str {
+    key.trim_end_matches("/write_lock.json")
 }
 
 fn buckets() -> &'static Mutex<HashMap<String, Away>> {
@@ -154,7 +196,7 @@ fn known<T>(s3: &dyn BlockingObjectStore, look: impl FnOnce(&mut Away) -> Option
     }
     let bucket = s3.bucket_scope()?;
     let away = buckets.get_mut(&bucket)?;
-    away.hears(&heard(&bucket));
+    away.hears(&bucket, &heard(&bucket));
     look(away)
 }
 
@@ -165,6 +207,16 @@ pub(crate) fn is_away(who: &Asker) -> bool {
 
 pub(crate) fn for_how_long(s3: &dyn BlockingObjectStore, key: &str) -> Option<Duration> {
     known(s3, |away| away.since(key)).map(|since| since.elapsed())
+}
+
+/// For how long, if waiting is of no use any more. `timeout`: what the app wants to wait, if we know it. Whoever wants to wait for longer may.
+pub(crate) fn nobody_waits(who: &Asker, timeout: Duration) -> Option<Duration> {
+    known(who.s3.as_ref(), |away| {
+        let since = away.since(&who.key)?;
+        // Another database can be the only one that gets no answers. This one has its turn in a moment.
+        let is_sure = away.of(&who.key)?.asked || away.nobody.as_ref().is_some_and(|nobody| nobody.sure);
+        (is_sure && since.elapsed() >= NOBODY_WAITS_AFTER.max(timeout)).then(|| since.elapsed())
+    })
 }
 
 /// For whoever doesn't even ask.
@@ -188,9 +240,9 @@ pub(crate) fn begins(who: &Asker, began: Instant, since: Instant, times: u32) ->
     let is_asked_for = {
         let mut buckets = buckets().lock();
         let away = buckets.entry(bucket.clone()).or_default();
-        away.hears(&heard);
+        away.hears(&bucket, &heard);
         if !alone && away.nobody.is_none() {
-            away.nobody = Some(Nobody { since, at: now, sure: false });
+            away.nobody = Some(Nobody { since, at: now, sure: false, said: false });
             // One that began just before the outage has seen the last good answers of the others. It must not wait for its own turn after it.
             away.waiting.iter_mut().for_each(|w| w.alone = false);
         }
@@ -215,7 +267,7 @@ fn asks_on(bucket: &str) {
         let (mut who, waiting) = {
             let mut buckets = buckets().lock();
             let Some(away) = buckets.get_mut(bucket) else { return };
-            away.hears(&heard);
+            away.hears(bucket, &heard);
             in_between &= away.nobody.is_some();
             let Some(next) = away.waiting.pop_front() else {
                 buckets.remove(bucket);
@@ -252,10 +304,11 @@ fn asks_on(bucket: &str) {
         let first = hears.recv_timeout(ASKS_EVERY);
         let is_silent = first.is_err();
         for (key, answer) in first.into_iter().chain(hears.try_iter()) {
-            let helps = buckets().lock().get_mut(bucket).is_some_and(|away| away.answers(&heard, &key, answer));
+            let helps = buckets().lock().get_mut(bucket).is_some_and(|away| away.answers(bucket, &heard, &key, answer));
             in_vain = if helps { 0 } else { in_vain + 1 };
         }
         if is_silent || in_vain >= waiting {
+            buckets().lock().get_mut(bucket).into_iter().for_each(|away| away.says_that_writes_fail(bucket));
             say_what_waits(bucket);
         }
         if in_vain >= waiting {

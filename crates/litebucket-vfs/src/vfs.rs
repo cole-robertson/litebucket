@@ -16872,6 +16872,8 @@ struct S3MainFile {
     tables: Option<Option<u64>>,
     /// `PRAGMA locking_mode = EXCLUSIVE`
     exclusive: bool,
+    /// `PRAGMA busy_timeout` or `litebucket_timeout`, if the app has set it that way. `sqlite3_busy_timeout()` doesn't tell us.
+    timeout: Duration,
     sqlite: HostSqlite,
     /// Until SQLite tells whose file this is. Null if there is nothing to say about its name.
     unclear: *mut UnclearName,
@@ -17820,6 +17822,16 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                         overtaken_connections().lock().push(connection);
                     }
                 }
+                // SQLite waits after "busy", and after nothing else. And nothing is lost: a transaction that is open stays open, the app can roll it back.
+                Err(ffi::SQLITE_BUSY) if prev < ffi::SQLITE_LOCK_RESERVED => {
+                    let who = state.inner.lock().asker(&state.inner);
+                    let Some(away) = silence::nobody_waits(&who, f.timeout) else { return ffi::SQLITE_BUSY };
+                    set_last_vfs_error(format!(
+                        "the bucket hasn't answered for {} s, or only with errors. Until it does, writes fail with \"database table is locked\"",
+                        away.as_secs()
+                    ));
+                    return ffi::SQLITE_LOCKED;
+                }
                 Err(rc) => return rc,
             }
             let (final_level, snap_commits, snap_reset_gen, busy_for_readers) = {
@@ -18145,6 +18157,16 @@ unsafe extern "C" fn main_file_control(
                     // The app has read before, and that failed. SQLite has to read page 1 again: from now on, it gets one without WAL.
                     f.last_seen_reset_gen = state.inner.lock().pager_reset_gen.wrapping_sub(1);
                 }
+            }
+            // The second one is for whoever does the waiting without SQLite, as the `sqlite3` gem does for Rails.
+            let for_us = name.eq_ignore_ascii_case("litebucket_timeout");
+            if (for_us || name.eq_ignore_ascii_case("busy_timeout"))
+                && let Some(ms) = std::str::from_utf8(value).ok().and_then(|ms| ms.trim().parse().ok())
+            {
+                f.timeout = Duration::from_millis(ms);
+            }
+            if for_us {
+                return ffi::SQLITE_OK;
             }
             if name.eq_ignore_ascii_case("journal_mode") && f.exclusive && is_wal(value) {
                 refuse_wal(state);
@@ -20059,6 +20081,7 @@ unsafe extern "C" fn vfs_open(
                 f.schema_given = 0;
                 f.tables = None;
                 f.exclusive = false;
+                f.timeout = Duration::ZERO;
                 f.sqlite = sqlite_for(vfs);
                 f.unclear = ptr::null_mut();
                 f.synced_after_failure = false;
@@ -20136,6 +20159,7 @@ unsafe extern "C" fn vfs_open(
                     f.schema_given = 0;
                     f.tables = None;
                     f.exclusive = false;
+                    f.timeout = Duration::ZERO;
                     f.sqlite = sqlite_for(vfs);
                     f.unclear = unclear.map_or(ptr::null_mut(), |name| Box::into_raw(Box::new(name)));
                     f.synced_after_failure = false;

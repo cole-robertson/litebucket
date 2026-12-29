@@ -139,6 +139,44 @@ fn a_bucket_with_a_fault_is_asked_by_one_thread_only() {
     assert!(until_it_works(db.conn(), Duration::from_secs(1)) < AT_ONCE);
 }
 
+/// An app that waits 5 s for each write would only collect customers who wait. One that wants to wait for longer may. And it's over with the first
+/// good answer.
+#[test]
+fn after_ten_seconds_nobody_waits_any_more() {
+    let _alone = alone();
+    let server = Server::start();
+    let (db, mut patient) = (server.open("a/db"), server.open("b/db"));
+    db.conn().execute_batch("PRAGMA busy_timeout = 5000").unwrap();
+    patient.conn().execute_batch("PRAGMA busy_timeout = 30000").unwrap();
+    server.fails.store(503, SeqCst);
+    std::thread::sleep(Duration::from_millis(3_500));
+    let code = |sql| db.conn().execute_batch(sql).unwrap_err().sqlite_error_code();
+    let began = Instant::now();
+    assert_eq!(code("BEGIN IMMEDIATE"), Some(ErrorCode::DatabaseBusy));
+    assert!(began.elapsed() > Duration::from_secs(4), "it didn't wait: {:?}", began.elapsed());
+    while code("BEGIN IMMEDIATE") == Some(ErrorCode::DatabaseBusy) {}
+    assert!((10..14).contains(&began.elapsed().as_secs()), "after {:?}", began.elapsed());
+
+    let began = Instant::now();
+    db.conn().execute_batch("BEGIN; SELECT count(*) FROM t").unwrap();
+    assert_eq!(code("INSERT INTO t VALUES (2)"), Some(ErrorCode::DatabaseLocked));
+    db.conn().execute_batch("ROLLBACK").unwrap(); // SQLite would have ended it by itself after "disk I/O error"
+    assert!(began.elapsed() < AT_ONCE, "{:?}", began.elapsed());
+    std::thread::scope(|threads| {
+        let patient = &mut patient;
+        let waits = threads.spawn(move || patient.conn().execute_batch("BEGIN IMMEDIATE; ROLLBACK"));
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!waits.is_finished());
+        *server.only.lock().unwrap() = "a/db".into();
+        waits.join().unwrap().unwrap();
+    });
+    // The first one still gets no answer. That others do helps it as little as waiting.
+    db.conn().execute_batch("PRAGMA busy_timeout = 0").unwrap();
+    assert_eq!(code("BEGIN IMMEDIATE"), Some(ErrorCode::DatabaseLocked));
+    server.fails.store(0, SeqCst);
+    until_it_works(db.conn(), Duration::from_secs(2));
+}
+
 /// Everything but the claim itself is tried four times. So one 503 for that is no outage, and the next try gets the lease.
 #[test]
 fn a_single_error_is_no_outage() {
@@ -158,6 +196,7 @@ fn a_single_error_is_no_outage() {
 #[test]
 fn one_database_without_answers_holds_up_no_other() {
     let _alone = alone();
+    let fails = |c: &Connection| c.execute_batch("BEGIN IMMEDIATE").unwrap_err().sqlite_error_code();
     std::thread::scope(|threads| {
         for what in ["503", "403", "silent"] {
             threads.spawn(move || {
@@ -169,7 +208,7 @@ fn one_database_without_answers_holds_up_no_other() {
                 std::thread::sleep(Duration::from_millis(3_500));
                 let (began, mut waited) = (Instant::now(), Vec::new());
                 assert!(!begin(hot.conn()).1, "{what}");
-                while began.elapsed() < Duration::from_secs(12) {
+                while began.elapsed() < Duration::from_secs(14) {
                     fine.release_write_lease(); // so that it has to ask again
                     let before = Instant::now();
                     while fails_or_not(fine.conn()) {
@@ -177,7 +216,11 @@ fn one_database_without_answers_holds_up_no_other() {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     waited.push(before.elapsed());
-                    assert!(!begin(hot.conn()).1, "{what}");
+                    // Its ten seconds begin when another one gets an answer: until then, it could be the whole bucket. In a silence, that takes a while.
+                    let at = began.elapsed().as_secs();
+                    let expected = if what == "503" && at >= 13 { ErrorCode::DatabaseLocked } else { ErrorCode::DatabaseBusy };
+                    let code = fails(hot.conn());
+                    assert!(code == Some(expected) || what != "403" && (6..13).contains(&at) || what == "silent" && at >= 6, "{what}: {code:?} after {at} s");
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 // In a silence, the question that is on its way takes 3 s. After that, only the look after a pause can take a second, now and then.

@@ -568,14 +568,17 @@ fn loses_commits_that_have_waited(bucket: &Arc<Folder>) {
 fn goes_on_in_an_outage(bucket: &Arc<Folder>) {
     let [app, _more] = ["app", "more"].map(|db| open(bucket, db, 0));
     let is_locked = || app.conn().execute_batch("BEGIN IMMEDIATE").is_err();
-    app.conn().busy_timeout(Duration::ZERO).unwrap();
+    app.conn().execute_batch("PRAGMA busy_timeout = 0").unwrap(); // it's 15 s otherwise
     (1..3).for_each(|id| app.conn().execute_batch(&format!("INSERT INTO t VALUES({id})")).unwrap());
     app.release_write_lease();
-    for seconds in [2, 7] {
+    for seconds in [2, 12] {
         bucket.state.store(DOWN, SeqCst);
         assert!(is_locked());
         std::thread::sleep(Duration::from_secs(seconds));
         assert!(is_locked());
+        if seconds > 10 {
+            tell(&litebucket_vfs::last_vfs_error().unwrap());
+        }
         bucket.state.store(WORKS, SeqCst);
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -892,15 +895,30 @@ fn a_process_that_ends_waits_for_the_bucket_and_says_so() {
 #[test]
 fn a_process_says_what_an_outage_puts_at_risk_while_it_goes_on() {
     let mut process = Process::start("goes on in an outage", Pipe::IsRead);
+    let stdout = process.is_about_to_end();
     let said = process.said();
-    let (before, after) = said.split_once(" s, or").unwrap_or_else(|| panic!("{said}"));
-    let seconds = before.strip_prefix("[litebucket] app: the bucket hasn't answered for ").and_then(|s| s.parse::<u64>().ok());
-    assert!(seconds.is_some_and(|s| (5..9).contains(&s)), "{said}");
+    // How many seconds it says, and everything else.
+    let seconds = |line: &str| {
+        let (before, after) = line.split_once("for ").and_then(|(before, after)| Some((before, after.split_once(" s,")?))).unwrap_or_else(|| panic!("{said}"));
+        (after.0.parse::<u64>().unwrap(), format!("{before}for # s,{}", after.1))
+    };
+    let lines: Vec<_> = said.lines().map(|line| line.strip_prefix("[litebucket] ").unwrap()).collect();
+    assert_eq!(lines.len(), 4, "{said}");
+    let (at, line) = seconds(lines[0]);
+    assert!((5..9).contains(&at), "{said}");
     assert_eq!(
-        after,
-        " only with errors, and 2 commits that said OK aren't saved yet. They are uploaded as soon as it answers. If this process ends \
-         before that, they are lost.\n[litebucket] app: its commits are saved now\n"
+        line,
+        "app: the bucket hasn't answered for # s, or only with errors, and 2 commits that said OK aren't saved yet. They are uploaded as \
+         soon as it answers. If this process ends before that, they are lost."
     );
+    let (at, line) = seconds(lines[1]);
+    assert!((10..14).contains(&at), "{said}");
+    let fails = "hasn't answered for # s, or only with errors. Until it does, writes fail with \"database table is locked\"";
+    assert_eq!(line, format!("the bucket \"shop\" {fails}"));
+    assert_eq!(lines[2..], ["the bucket \"shop\" answers again", "app: its commits are saved now"]);
+    // Whoever gets the error and asks for the last one hears the same.
+    let why = stdout.iter().find(|line| line.starts_with("the bucket")).unwrap_or_else(|| panic!("{stdout:?}"));
+    assert_eq!(seconds(why).1, format!("the bucket {fails}"));
     process.ends();
     assert_eq!(process.rows("app"), [1, 2]);
 }
@@ -928,7 +946,9 @@ fn a_refused_database_is_no_trouble_for_a_busy_one() {
                 let said = process.said();
                 process.ends();
                 let of = |start: &str| said.lines().filter(|line| line.starts_with(&format!("[litebucket] {start}"))).count();
-                assert!(of("fine") == 0 && of("the bucket") == 0, "{what}: {said}");
+                // In a silence, its `COMMIT` waits for the upload before it, so nobody asks for the lease.
+                let says_so = usize::from(what == "beside a refused one");
+                assert!(of("fine") == 0 && of("the bucket") == 0 && of("hot: the bucket hasn't answered for 1") >= says_so, "{what}: {said}");
             });
         }
     });
