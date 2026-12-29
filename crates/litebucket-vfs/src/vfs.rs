@@ -2076,7 +2076,8 @@ struct DbInner {
     readers_drained: Arc<Condvar>,
     /// Distributed cross-container write lease (`{prefix}/write_lock.json`).
     write_lease_enabled: bool,
-    /// Opened by a URI without the lease, and nothing written yet: see [`warn_if_others_use_the_lease`].
+    /// Opened without the lease by a URI, or although the variable asks for it, and nothing written yet: see
+    /// [`warn_if_others_use_the_lease`].
     look_for_lease: bool,
     write_lease_ttl_ms: i64,
     node_id: String,
@@ -10494,13 +10495,25 @@ fn report_inherited_handle() {
     }
 }
 
-/// Before the first commit without the write lease: says so if somebody else has one, once per database and
-/// process. Costs one small GET.
+/// `litebucket run` sets it for its app, and relies on it.
+fn lease_is_asked_for() -> bool {
+    env_non_empty("LITEBUCKET_WRITE_LEASE").is_some_and(|v| is_truthy_flag(&v))
+}
+
+/// Before the first commit without the write lease: says so if the variable asks for one, or somebody else has one, once per
+/// database and process. Costs one small GET.
 #[cold]
 fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) {
     static LOOKED: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
     let first = LOOKED.get_or_init(Mutex::default).lock().insert(lock_key.to_string());
-    if first
+    if first && lease_is_asked_for() {
+        let db = lock_key.trim_end_matches("/write_lock.json");
+        let line = format!(
+            "{db}: LITEBUCKET_WRITE_LEASE asks for the write lease, but this process has opened the database without it. If another server \
+             writes at the same time, commits that said OK can be lost. Look for write_lease=0 in the address, or for the option in the code"
+        );
+        say_on_stderr(&line, Instant::now() + STDERR_WAIT);
+    } else if first
         && let Ok(obj) = s3.get_object(lock_key)
         && let Ok(rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body)
         && !rec.owner.is_empty()
@@ -15807,7 +15820,7 @@ impl DbInner {
             publishing_commit: false,
             readers_drained: Arc::new(Condvar::new()),
             write_lease_enabled: opts.write_lease,
-            look_for_lease: false,
+            look_for_lease: !opts.write_lease && lease_is_asked_for(),
             write_lease_ttl_ms: opts.write_lease_ttl_ms.max(1_000),
             node_id: format!("lv-{}", &uuid::Uuid::new_v4().to_string()[..12]),
             lease_held_until: None,

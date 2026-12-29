@@ -339,12 +339,21 @@ litebucket replicate /rails/storage --metrics-addr 127.0.0.1:9100 --max-lag-secs
 # and starts the app only then
 litebucket replicate /data -- ./your-app
 
-# Run an app in Cloud VFS mode with fenced lease handoff (sets DATABASE_URL=litebucket://<prefix>)
+# Run an app in Cloud VFS mode with fenced lease handoff (sets DATABASE_URL=litebucket://<prefix>). In a deploy, the new server
+# waits until the old app has ended, then it runs MIGRATE_CMD if there is one, and then the app. After a crash, it waits until the old
+# app's write lease is over, usually 5 s, or up to 20 s if that app is only slow, or a worker next to it goes on writing. The app gets that lease (LITEBUCKET_WRITE_LEASE=1),
+# so don't turn it off with write_lease=0. After SIGTERM, the app has 9 s to end, and so has everything that it has started. Then the rest is killed.
 # A local file next to it needs file: and ?vfs=unix: ATTACH 'file:/data/import.db?vfs=unix' AS x, VACUUM INTO 'file:/data/copy.db?vfs=unix'.
 # With v0.8.1 and older, never leave them out: ATTACH '/data/import.db' opens your production database there, and a DELETE empties it.
 # More: https://github.com/cole-robertson/litebucket/blob/main/docs/ATTACH.md
-# If the bucket is away for more than about 2.5 seconds, it usually kills your app, also with a single server. Commits that said OK shortly before or
-# during that time are lost then. With LITEBUCKET_SYNC_MODE=strict, a COMMIT only says OK once it's in the bucket, so none is lost
+# If the bucket can't be reached, the app goes on. If another server takes over meanwhile, commits that said OK in the last seconds before are lost.
+# With LITEBUCKET_SYNC_MODE=strict, a COMMIT only says OK once it's in the bucket, so none is lost. Up to v0.8.3, `run` killed the app after 2.5 to 30 s
+# without the bucket, also with a single server, and with it commits that had said OK.
+# Several processes (`gunicorn -w 4`) take turns with the write lease, so each COMMIT is uploaded first: 2 rows a second in our test. Four threads in
+# one process saved 66. Up to v0.8.3, four processes lost a third of what had said OK, also with a healthy bucket.
+# With more than about 0.5 s per request to the bucket, each COMMIT is uploaded first, too: about 70 rows in 30 s instead of 515 in our test.
+# Each database that the app has written to renews its write lease, also while nobody uses it: about 1.2 GET and 0.4 PUT a second. For an app with
+# 100 databases, that's 124 and 43. In our test, it was ready after 22 s instead of 7, and with 0.3 s per request not even after 4 minutes
 litebucket run -- ./your-app
 
 # Zero-disk streaming integrity verification & Litestream v0.5+ migration
