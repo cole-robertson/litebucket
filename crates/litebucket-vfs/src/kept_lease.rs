@@ -29,13 +29,15 @@ pub(crate) struct KeptLease {
     node_id: String,
     epoch: AtomicU64,
     /// Our wish may be in the file of somebody else.
-    asked: AtomicBool,
+    pub(super) asked: AtomicBool,
+    /// A request for it is on its way.
+    asks: AtomicBool,
     /// Somebody else had it right before us.
     had_an_owner: AtomicBool,
     /// By a signal.
     stopped: AtomicBool,
     /// What we have written into its file. Whoever locks this and `until` locks this one first.
-    written: Mutex<Option<(WriteLockRecord, String)>>,
+    pub(super) written: Mutex<Option<(WriteLockRecord, String)>>,
     /// Until when we may use it. `None`: we don't have it.
     until: Mutex<Option<Instant>>,
     changed: Condvar,
@@ -76,6 +78,7 @@ pub(crate) fn with_kept_lease<T>(
         node_id: format!("command-{command}-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
         epoch: AtomicU64::new(0),
         asked: AtomicBool::new(false),
+        asks: AtomicBool::new(false),
         had_an_owner: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
         written: Mutex::new(None),
@@ -120,14 +123,18 @@ impl KeptLease {
             // The clocks of two servers can differ, so ours alone doesn't say that its owner is gone.
             let watch_it = Some(&mut watch);
             let claimant = Claimant { node_id: &self.node_id, advertise_addr: None, ttl_ms: TTL_MS, last_epoch: 0, insist, stuck: false, watch: watch_it };
-            self.asked.store(true, Ordering::SeqCst);
-            let why = match try_claim_or_request_yield(&self.s3, lock_key, claimant, |_| {}) {
+            self.asks.store(true, Ordering::SeqCst);
+            let asked = self.asked.swap(true, Ordering::SeqCst);
+            let claim = try_claim_or_request_yield(&self.s3, lock_key, claimant, |_| {});
+            self.asks.store(false, Ordering::SeqCst);
+            let why = match claim {
                 LeaseClaim::Claimed { written, shared, epoch } => {
                     self.epoch.store(epoch, Ordering::SeqCst);
-                    self.asked.store(false, Ordering::SeqCst);
                     self.had_an_owner.fetch_or(shared, Ordering::SeqCst);
                     *self.written.lock() = written;
                     *self.until.lock() = Some(now + lease_use(TTL_MS));
+                    // Last: whoever stops us before that looks into the file, and finds that it's ours.
+                    self.asked.store(false, Ordering::SeqCst);
                     return self.is_stopped();
                 }
                 LeaseClaim::Busy { owner_id: None, .. } => format!(
@@ -147,8 +154,8 @@ impl KeptLease {
                     )
                 }
                 LeaseClaim::Error(e) => {
-                    // The next request would take as long.
-                    self.asked.store(false, Ordering::SeqCst);
+                    // Without a wish from an earlier round, there's nothing to take back, and asking for that would take as long again.
+                    self.asked.store(asked, Ordering::SeqCst);
                     let why = format!("the write lease of '{db}' can't be had: {e}. Nothing was changed");
                     match e {
                         S3Error::Status { status: 401 | 403, .. } => {
@@ -174,6 +181,11 @@ impl KeptLease {
 
     pub(super) fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        // What is on its way would land after we have looked. The process has 2 s to end.
+        let until = Instant::now() + Duration::from_secs(1);
+        while self.asks.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         self.give_back(true);
     }
 
@@ -186,6 +198,11 @@ impl KeptLease {
 
     fn has_time_left(&self) -> bool {
         self.until.lock().is_some_and(|until| until > self.s3.now())
+    }
+
+    /// The connection of the command itself doesn't use the lease. It needs no warning about that, and the app's own ones get theirs later.
+    pub(crate) fn covers(&self, db: &S3SqliteDb) {
+        db.state.inner.lock().look_for_lease = false;
     }
 
     /// Before each commit. Whoever has the lease now may have written already. `uploaded`: what goes if there is no commit.

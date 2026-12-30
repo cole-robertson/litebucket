@@ -211,6 +211,76 @@ fn who_waits_no_more_takes_its_wish_back() {
     assert_eq!(store.lease().yield_to.as_deref(), Some("app 2"));
 }
 
+/// Ctrl-C comes while the request with its wish is on its way. And a request that fails doesn't make it forget the wish of an earlier one.
+#[test]
+fn a_wish_that_is_on_its_way_is_taken_back_too() {
+    for on_its_way in [true, false] {
+        let store = somebody_has_it();
+        let (sent, wait) = std::sync::mpsc::channel();
+        *store.hook.lock() = Some(("put app/write_lock.json", Box::new(move |_| {
+            let _ = sent.send(());
+            std::thread::sleep(Duration::from_millis(200));
+        })));
+        std::thread::scope(|threads| {
+            let command = threads.spawn(|| with_kept_lease(&bucket(&store), "app/", "test", |_| Ok(())).unwrap_err());
+            wait.recv().unwrap();
+            let mine = kept_lease::of(&bucket(&store));
+            if !on_its_way {
+                while store.lease().yield_to.is_none() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                *store.refuses.lock() = ("get", 503);
+                std::thread::sleep(Duration::from_millis(200));
+                assert!((0..30).all(|_| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    mine.asked.load(Ordering::SeqCst)
+                }));
+                *store.refuses.lock() = ("", 0);
+            }
+            mine.stop();
+            assert_eq!(store.lease().yield_to, None, "on its way: {on_its_way}");
+            command.join().unwrap();
+        });
+        assert_eq!((store.lease().owner.as_str(), store.lease().yield_to), ("app 1", None), "on its way: {on_its_way}");
+    }
+}
+
+/// Ctrl-C comes when its claim has landed, and before it knows that. The process ends right after that, so nobody else would give the lease back.
+#[test]
+fn a_stop_right_after_the_claim_gives_the_lease_back() {
+    let store = Arc::new(Store::default());
+    std::thread::scope(|threads| {
+        let (has_it, wait) = std::sync::mpsc::channel();
+        let claimed = Arc::clone(&store);
+        *store.hook.lock() = Some(("put app/write_lock.json", Box::new(move |_| {
+            // At its claim. From here on, it can't write down what it has got.
+            let (mine, has_it) = (kept_lease::of(&bucket(&claimed)), has_it.clone());
+            let (locked, go_on) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _held = mine.written.lock();
+                locked.send(()).unwrap();
+                let (done, stopped) = std::sync::mpsc::channel::<()>();
+                let _ = has_it.send(done);
+                let _ = stopped.recv();
+            });
+            go_on.recv().unwrap();
+        })));
+        let command = threads.spawn(|| with_kept_lease(&bucket(&store), "app/", "test", |_| Ok(())).unwrap_err().to_string());
+        let is_held = wait.recv().unwrap();
+        *store.hook.lock() = Some(("nothing", Box::new(|_| ())));
+        while store.get_object("app/write_lock.json").is_err() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        kept_lease::of(&bucket(&store)).stop();
+        let lease = store.lease();
+        drop(is_held);
+        assert!(lease.owner.starts_with("command-test-") && lease.expires_at_ms == 0, "{lease:?}");
+        let e = command.join().unwrap();
+        assert!(e.contains("`test` was stopped"), "{e}");
+    });
+}
+
 /// By our clock, its lease has always run out: ours is ahead. As long as it goes on renewing it, nobody takes it away.
 #[test]
 fn a_clock_that_is_wrong_takes_no_lease_away() {
@@ -305,6 +375,39 @@ fn a_command_that_has_lost_the_lease_writes_nothing() {
         assert_eq!(files(), before, "{name}");
         assert_eq!(store.lease().owner, "app 1", "{name}");
         let _ = std::fs::remove_file(&file);
+    }
+}
+
+/// A fast `merge` makes the target into the branch, and then raises the numbers of `AUTOINCREMENT` in a second commit. If the lease is lost in between,
+/// the branch is merged, and the second one doesn't come: the app may have written.
+#[test]
+fn a_merge_that_loses_the_lease_halfway_raises_no_numbers() {
+    for loses_it in [false, true] {
+        let store = Arc::new(Store::default());
+        let app = open(&store, "app", None);
+        app.conn().execute_batch("CREATE TABLE t(v INTEGER PRIMARY KEY AUTOINCREMENT); INSERT INTO t VALUES(5); PRAGMA litebucket_flush").unwrap();
+        let head = app.current_txid();
+        drop(app);
+        crate::clone_sqlite_prefix_with_store(bucket(&store), "app", "branch", None, None, false, None).unwrap();
+        let branch = open(&store, "branch", None);
+        branch.conn().execute_batch("BEGIN; DELETE FROM t; UPDATE sqlite_sequence SET seq = 1; INSERT INTO t VALUES(2); COMMIT; PRAGMA litebucket_flush").unwrap();
+        drop(branch);
+        let commits = |store: &Store| store.list_prefix("app/ltx/").unwrap().len();
+        let (before, is_lost) = (commits(&store), AtomicBool::new(false));
+        *store.hook.lock() = Some(("app/", Box::new(move |store| {
+            if loses_it && commits(store) > before && !is_lost.swap(true, Ordering::SeqCst) {
+                store.later.fetch_add(10_000, Ordering::SeqCst);
+                store.change(|lease| (lease.owner, lease.epoch) = ("app 1".into(), lease.epoch + 1));
+            }
+        })));
+        let done = merge_branch_with_store(bucket(&store), "branch", "app", Some(head), MergeConflictPolicy::Fail, false, None, None).unwrap();
+        *store.hook.lock() = None;
+        assert_eq!((done.mode.as_str(), done.applied), ("fast_forward", true));
+        assert_eq!(store.lease().owner, if loses_it { "app 1" } else { "" });
+        assert_eq!(commits(&store) - before, if loses_it { 1 } else { 2 }, "loses it: {loses_it}");
+        let app = open(&store, "app", None);
+        let number: i64 = app.conn().query_row("SELECT seq FROM sqlite_sequence", [], |r| r.get(0)).unwrap();
+        assert_eq!(number, if loses_it { 2 } else { 5 });
     }
 }
 

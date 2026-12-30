@@ -35,7 +35,7 @@ fn answer(mut stream: TcpStream, objects: &Objects) -> std::io::Result<()> {
     stream.set_nodelay(true)?; // or each answer takes 40 ms
     let mut from = BufReader::new(stream.try_clone()?);
     loop {
-        let (mut line, mut length, mut only_if_new, mut only_if) = (String::new(), 0, false, None);
+        let (mut line, mut length, mut only_if_new, mut only_if, mut copy_of) = (String::new(), 0, false, None, None);
         if from.read_line(&mut line)? == 0 {
             return Ok(());
         }
@@ -49,6 +49,7 @@ fn answer(mut stream: TcpStream, objects: &Objects) -> std::io::Result<()> {
                 "content-length" => length = value.parse().unwrap(),
                 "if-none-match" => only_if_new = value == "*",
                 "if-match" => only_if = Some(value.to_string()),
+                "x-amz-copy-source" => copy_of = Some(value.trim_start_matches('/').replace("%2F", "/").replace("%3A", ":").replace("%27", "'")),
                 _ => {}
             }
         }
@@ -106,14 +107,19 @@ fn answer(mut stream: TcpStream, objects: &Objects) -> std::io::Result<()> {
             {
                 (412, String::new(), Vec::new())
             }
+            "PUT" if copy_of.as_ref().is_some_and(|from| !objects.contains_key(from)) => (404, String::new(), Vec::new()),
             "PUT" => {
+                let (body, said) = match copy_of {
+                    Some(from) => (objects[&from].0.clone(), b"<CopyObjectResult></CopyObjectResult>".to_vec()),
+                    None => (body, Vec::new()),
+                };
                 let etag = format!("\"{}\"", uuid::Uuid::new_v4().simple());
                 // From now on, those of `409 later <bucket>/<key>` count.
                 if let Some(later) = objects.remove(&format!("409 later {key}")) {
                     objects.insert(format!("409 {key}"), later);
                 }
                 objects.insert(key, (body, etag.clone()));
-                (200, etag, Vec::new())
+                (200, etag, said)
             }
             "DELETE" => {
                 objects.remove(&key);

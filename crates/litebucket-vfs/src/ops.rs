@@ -4304,6 +4304,7 @@ fn merge_branch_at(
                         let numbers = LogicalMergePlan { sequences: plan.higher_on_target.clone(), ..Default::default() };
                         let raise = || {
                             let db = S3SqliteDb::open_with_store(Arc::clone(&store), target_opts())?;
+                            lease.covers(&db);
                             apply_merge_plan_if(db.conn(), &numbers, &[], || lease.is_still_ours(&[]))?;
                             Ok::<_, VfsError>(db.stats().current_txid)
                         };
@@ -4359,6 +4360,7 @@ fn merge_branch_at(
             )));
         }
 
+        lease.covers(&target_db);
         apply_merge_plan_if(target_db.conn(), &plan, &merge_opts.validate_sql, || lease.is_still_ours(&[]))?;
         let new_target_txid = target_db.stats().current_txid;
         crate::vfs::invalidate_prefetched_prefix(target_prefix);

@@ -18198,7 +18198,8 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
                 g.pending_truncate_pages = None;
                 return ffi::SQLITE_OK;
             }
-            let look = std::mem::take(&mut g.look_for_lease).then(|| (Arc::clone(&g.s3), g.write_lock_key()));
+            // What is written into a sandbox stays on this disk.
+            let look = (std::mem::take(&mut g.look_for_lease) && g.local.is_none()).then(|| (Arc::clone(&g.s3), g.write_lock_key()));
             (page1, g.dirty_pages.written(), look)
         };
         if let Some((s3, lock_key)) = look {
