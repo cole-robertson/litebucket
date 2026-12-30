@@ -484,7 +484,7 @@ pub fn apply_overlay_changeset(
     if overlay_target_identity(source)? != artifact.target_identity {
         return Err(reject("target replaced during open"));
     }
-    apply_to_connection(&mut conn, artifact, true)
+    apply_to_connection(&mut conn, artifact, Some(&|| Ok(())))
 }
 
 /// Inject the same scoped object store and effective tenant key used at creation.
@@ -510,11 +510,10 @@ pub fn apply_overlay_changeset_with_store(
         return Err(reject("target is missing or older than the reviewed base"));
     }
     // First without writing anything: for a conflict, the app doesn't have to wait.
-    apply_to_connection(db.conn_mut(), artifact, false)?;
+    apply_to_connection(db.conn_mut(), artifact, None)?;
     let ps = format!("{prefix}/");
     let result = crate::vfs::with_kept_lease(&target, &ps, "apply", |lease| {
-        lease.is_still_ours(&[])?;
-        apply_to_connection(db.conn_mut(), artifact, true)
+        apply_to_connection(db.conn_mut(), artifact, Some(&|| lease.is_still_ours(&[])))
     });
     invalidate_prefetched_prefix(prefix);
     result
@@ -589,7 +588,7 @@ fn prepare_schema(conn: &Connection, artifact: &OverlayChangeset) -> Result<(), 
 fn apply_to_connection(
     conn: &mut Connection,
     artifact: &OverlayChangeset,
-    commit: bool,
+    may_commit: Option<&dyn Fn() -> Result<(), VfsError>>,
 ) -> Result<OverlayApplyReport, VfsError> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
@@ -631,9 +630,12 @@ fn apply_to_connection(
     if schema_digest(&schema(&tx)?)? != artifact.result_schema_sha256 {
         return Err(reject("applied schema does not match reviewed DDL"));
     }
-    match commit {
-        true => tx.commit()?,
-        false => tx.rollback()?,
+    match may_commit {
+        Some(may_commit) => {
+            may_commit()?;
+            tx.commit()?;
+        }
+        None => tx.rollback()?,
     }
     Ok(OverlayApplyReport {
         applied: true,

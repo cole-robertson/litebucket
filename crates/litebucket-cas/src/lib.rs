@@ -11,6 +11,7 @@ pub mod stderr;
 pub mod store;
 #[doc(hidden)]
 pub mod threads;
+pub mod watch;
 
 pub use client::{
     BlockingS3Client, DoctorReport, ListedObject, ObjectData, S3Client, S3Config, S3Error,

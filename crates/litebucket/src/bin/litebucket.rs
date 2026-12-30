@@ -235,6 +235,7 @@ async fn with_threads() -> ExitCode {
     }
     if matches!(args[0].as_str(), "merge" | "promote" | "rekey" | "restore" | "speculate") {
         a_stop_gives_the_lease_back();
+        litebucket_vfs::wait_longer_for_leases();
     }
     let res = match args[0].as_str() {
         "overlay" | "worktree" | "speculate" | "repro" | "impact" => {
@@ -3541,11 +3542,15 @@ fn wait_for_termination_signal() -> impl Future<Output = i32> {
 /// A command that has the write lease of a database gives it back before Ctrl-C, SIGTERM or a closed terminal ends it. Otherwise the app would
 /// have to wait until it runs out.
 fn a_stop_gives_the_lease_back() {
+    // The system keeps signals away from the first process of a container, unless it asks for them. So it goes on, and has to keep the lease.
+    if std::process::id() == 1 {
+        return;
+    }
     #[cfg(unix)]
     for which in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         use tokio::signal::unix::{SignalKind, signal};
-        // Whoever has started us with `nohup` wants it ignored.
-        let ignored = which == libc::SIGHUP && unsafe {
+        // Whoever has started us with `nohup`, or in the background of a script, wants it ignored.
+        let ignored = unsafe {
             let before = libc::signal(which, libc::SIG_DFL);
             libc::signal(which, before);
             before == libc::SIG_IGN

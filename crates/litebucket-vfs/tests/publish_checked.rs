@@ -509,6 +509,7 @@ fn a_lost_answer_breaks_nothing() {
 
 /// The answer is lost for good. The command says that it doesn't know, and the same command once more makes it right.
 fn can_run_again(command: Command) {
+    litebucket_vfs::wait_longer_for_leases(); // as the program does
     let (b, old, said) = with_a_lost_answer(command, true);
     let e = said.expect_err("nobody can know");
     assert!(e.contains("not clear whether") && e.contains("before you run it again"), "{command:?} said {e}");

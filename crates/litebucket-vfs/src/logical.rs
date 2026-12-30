@@ -3911,11 +3911,21 @@ pub fn apply_merge_plan_atomic(
     plan: &LogicalMergePlan,
     validate_sql: &[String],
 ) -> Result<(), VfsError> {
+    apply_merge_plan_if(conn, plan, validate_sql, || Ok(()))
+}
+
+/// The same, if `may_commit` says so right before the `COMMIT`.
+pub(crate) fn apply_merge_plan_if(
+    conn: &Connection,
+    plan: &LogicalMergePlan,
+    validate_sql: &[String],
+    may_commit: impl FnOnce() -> Result<(), VfsError>,
+) -> Result<(), VfsError> {
     let fkeys = conn.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY)?;
     let triggers = conn.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER)?;
     only_write_the_plan(conn)?;
     conn.execute_batch("BEGIN IMMEDIATE;")?;
-    let apply_res = apply_merge_plan_body_and_validate(conn, plan, validate_sql);
+    let apply_res = apply_merge_plan_body_and_validate(conn, plan, validate_sql).and_then(|()| may_commit());
     let final_res = match apply_res {
         Ok(()) => conn.execute_batch("COMMIT;").map_err(VfsError::from),
         Err(e) => {

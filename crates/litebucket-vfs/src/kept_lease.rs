@@ -2,19 +2,41 @@
 
 use super::*;
 
-/// How long a command waits for the lease. After a crash, it has to run out first.
-const WAITS_FOR_IT: Duration = Duration::from_millis(if cfg!(test) { 1_500 } else { 10_000 });
-const TTL_MS: i64 = 4_000;
+/// How long a command waits for the lease. In an app, whoever has called it stands still for as long, and in Node everybody.
+pub(super) const WAITS: Duration = Duration::from_millis(if cfg!(test) { 1_500 } else { 2_000 });
+static WAITS_LONGER: AtomicBool = AtomicBool::new(false);
+pub(super) const TTL_MS: i64 = 4_000;
 /// A command that takes longer says so, once.
 const SHORT: Duration = Duration::from_secs(2);
+
+/// For the command line, where nobody else stands still: 10 s. Even after a crash, that's enough.
+pub fn wait_longer_for_leases() {
+    WAITS_LONGER.store(true, Ordering::Relaxed);
+}
+
+/// Leases that we didn't get in time, and since when their owner hasn't renewed them. The next call goes on from there: after a crash, each one
+/// would be too short to see it alone.
+fn seen() -> &'static Mutex<HashMap<String, Watch>> {
+    static SEEN: PerProcess<Mutex<HashMap<String, Watch>>> = PerProcess::new();
+    SEEN.get_or_init(Default::default)
+}
 
 pub(crate) struct KeptLease {
     s3: Arc<dyn BlockingObjectStore>,
     db: String,
     lock_key: String,
+    command: &'static str,
     node_id: String,
-    epoch: u64,
-    /// Until when we may use it. `None`: we have given it up.
+    epoch: AtomicU64,
+    /// Our wish may be in the file of somebody else.
+    asked: AtomicBool,
+    /// Somebody else had it right before us.
+    had_an_owner: AtomicBool,
+    /// By a signal.
+    stopped: AtomicBool,
+    /// What we have written into its file. Whoever locks this and `until` locks this one first.
+    written: Mutex<Option<(WriteLockRecord, String)>>,
+    /// Until when we may use it. `None`: we don't have it.
     until: Mutex<Option<Instant>>,
     changed: Condvar,
 }
@@ -29,7 +51,13 @@ fn kept() -> &'static Mutex<Vec<Weak<KeptLease>>> {
 /// are told that it wasn't given back in good order.
 pub fn give_up_kept_leases() {
     let leases = std::mem::take(&mut *kept().lock());
-    leases.iter().filter_map(Weak::upgrade).for_each(|lease| lease.give_back(true));
+    leases.iter().filter_map(Weak::upgrade).for_each(|lease| lease.stop());
+}
+
+/// The one that is waited for, or used, in this bucket. Tests share the process.
+#[cfg(test)]
+pub(super) fn of(s3: &Arc<dyn BlockingObjectStore>) -> Arc<KeptLease> {
+    kept().lock().iter().filter_map(Weak::upgrade).find(|lease| lease.s3.bucket_scope() == s3.bucket_scope()).unwrap()
 }
 
 /// Runs `write` with the write lease of the database at `ps`. Apps with the lease upload everything first, wait until it is done, and then see
@@ -40,11 +68,24 @@ pub(crate) fn with_kept_lease<T>(
     command: &'static str,
     write: impl FnOnce(&KeptLease) -> Result<T, VfsError>,
 ) -> Result<T, VfsError> {
-    let (lease, written) = KeptLease::take(s3, ps, command)?;
-    let lease = GivesBack(Arc::new(lease));
+    let lease = GivesBack(Arc::new(KeptLease {
+        s3: Arc::clone(s3),
+        db: ps.trim_matches('/').to_string(),
+        lock_key: format!("{ps}write_lock.json"),
+        command,
+        node_id: format!("command-{command}-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+        epoch: AtomicU64::new(0),
+        asked: AtomicBool::new(false),
+        had_an_owner: AtomicBool::new(false),
+        stopped: AtomicBool::new(false),
+        written: Mutex::new(None),
+        until: Mutex::new(None),
+        changed: Condvar::new(),
+    }));
     kept().lock().push(Arc::downgrade(&lease.0));
+    lease.0.take()?;
     let renews = Arc::clone(&lease.0);
-    let thread = std::thread::Builder::new().name("litebucket-lease".into()).spawn(move || renews.renew(written, command));
+    let thread = std::thread::Builder::new().name("litebucket-lease".into()).spawn(move || renews.keep());
     let done = match thread {
         Ok(_) => write(&lease.0),
         Err(e) => Err(VfsError::S3(S3Error::Config(format!("no thread to renew the write lease: {e}. Nothing was changed")))),
@@ -65,57 +106,125 @@ impl Drop for GivesBack {
 }
 
 impl KeptLease {
-    fn take(s3: &Arc<dyn BlockingObjectStore>, ps: &str, command: &str) -> Result<(Self, (WriteLockRecord, String)), VfsError> {
-        let (db, lock_key) = (ps.trim_matches('/').to_string(), format!("{ps}write_lock.json"));
-        let node_id = format!("command-{command}-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    fn take(&self) -> Result<(), VfsError> {
+        let (db, lock_key) = (&self.db, &self.lock_key);
+        let waits = if WAITS_LONGER.load(Ordering::Relaxed) { Duration::from_secs(10) } else { WAITS };
+        let place = format!("{:?} {lock_key}", self.s3.bucket_scope());
+        let mut watch = seen().lock().remove(&place).unwrap_or_default();
         let (began, mut wait) = (Instant::now(), None);
         loop {
-            let now = s3.now();
+            self.is_stopped()?;
+            let now = self.s3.now();
             Wait::goes_on(&mut wait, TTL_MS, now);
             let insist = Wait::insists(&mut wait, TTL_MS, now);
-            let claimant = Claimant { node_id: &node_id, advertise_addr: None, ttl_ms: TTL_MS, last_epoch: 0, insist, stuck: false };
-            let who = match try_claim_or_request_yield(s3, &lock_key, claimant, |_| {}) {
-                LeaseClaim::Claimed { written: Some(written), epoch, .. } => {
-                    let until = Mutex::new(Some(now + lease_use(TTL_MS)));
-                    let lease = Self { s3: Arc::clone(s3), db, lock_key, node_id, epoch, until, changed: Condvar::new() };
-                    return Ok((lease, written));
+            // The clocks of two servers can differ, so ours alone doesn't say that its owner is gone.
+            let watch_it = Some(&mut watch);
+            let claimant = Claimant { node_id: &self.node_id, advertise_addr: None, ttl_ms: TTL_MS, last_epoch: 0, insist, stuck: false, watch: watch_it };
+            self.asked.store(true, Ordering::SeqCst);
+            let why = match try_claim_or_request_yield(&self.s3, lock_key, claimant, |_| {}) {
+                LeaseClaim::Claimed { written, shared, epoch } => {
+                    self.epoch.store(epoch, Ordering::SeqCst);
+                    self.asked.store(false, Ordering::SeqCst);
+                    self.had_an_owner.fetch_or(shared, Ordering::SeqCst);
+                    *self.written.lock() = written;
+                    *self.until.lock() = Some(now + lease_use(TTL_MS));
+                    return self.is_stopped();
                 }
-                LeaseClaim::Busy { owner_id: Some(id), owner_addr, .. } => Some(owner_addr.map_or(id.clone(), |addr| format!("{id} at {addr}"))),
-                _ => None,
-            };
-            if began.elapsed() >= WAITS_FOR_IT {
-                return Err(VfsError::S3(S3Error::Config(match who {
-                    Some(who) => format!(
+                LeaseClaim::Busy { owner_id: None, .. } => format!(
+                    "the bucket refused each try to take the write lease of '{db}' for {} s. Nothing was changed. Run it again",
+                    waits.as_secs()
+                ),
+                LeaseClaim::Busy { owner_id: Some(id), owner_addr, .. } => {
+                    self.had_an_owner.store(true, Ordering::SeqCst);
+                    let who = [Some(id), owner_addr].into_iter().flatten().collect::<Vec<_>>().join(" at ");
+                    // In an app, it can be the caller itself.
+                    let own = if waits == WAITS { ". If this app has a transaction open there itself, end that first" } else { "" };
+                    format!(
                         "another process ({who}) has the write lease of '{db}' and didn't give it back within {} s. It may have commits that \
-                         aren't uploaded yet. Nothing was changed. Run it again, or stop that process first",
-                        WAITS_FOR_IT.as_secs()
-                    ),
-                    None => format!("the bucket gives no answer about {lock_key}. Nothing was changed"),
-                })));
+                         aren't uploaded yet. If it was killed, this works in a few seconds. Nothing was changed. Run it again, or stop that \
+                         process first{own}",
+                        waits.as_secs()
+                    )
+                }
+                LeaseClaim::Error(e) => {
+                    // The next request would take as long.
+                    self.asked.store(false, Ordering::SeqCst);
+                    let why = format!("the write lease of '{db}' can't be had: {e}. Nothing was changed");
+                    match e {
+                        S3Error::Status { status: 401 | 403, .. } => {
+                            return Err(VfsError::S3(S3Error::Config(format!("{why}. The key for the bucket has to be allowed to read and write {lock_key}"))));
+                        }
+                        e if !e.is_retryable() && !e.is_refused_for_now() => return Err(VfsError::S3(S3Error::Config(why))),
+                        _ => why,
+                    }
+                }
+            };
+            if began.elapsed() >= waits {
+                seen().lock().insert(place, watch);
+                return Err(VfsError::S3(S3Error::Config(why)));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
 
+    /// Whoever had it has uploaded everything before we got it, or is gone. If nobody had it, an app may write without it.
+    pub(crate) fn had_an_owner(&self) -> bool {
+        self.had_an_owner.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.give_back(true);
+    }
+
+    fn is_stopped(&self) -> Result<(), VfsError> {
+        match self.stopped.load(Ordering::SeqCst) {
+            true => Err(VfsError::S3(S3Error::Config(format!("`{}` was stopped. Nothing was changed in '{}'", self.command, self.db)))),
+            false => Ok(()),
+        }
+    }
+
+    fn has_time_left(&self) -> bool {
+        self.until.lock().is_some_and(|until| until > self.s3.now())
+    }
+
     /// Before each commit. Whoever has the lease now may have written already. `uploaded`: what goes if there is no commit.
     pub(crate) fn is_still_ours(&self, uploaded: &[String]) -> Result<(), VfsError> {
-        if self.until.lock().is_some_and(|until| until > self.s3.now()) {
+        // If its time is over, nobody else may have taken it yet. Its file says so.
+        if self.has_time_left() || self.renew() {
             return Ok(());
         }
         for key in uploaded {
             let _ = self.s3.delete_object(key);
         }
+        self.is_stopped()?;
         Err(overtaken_in_the_bucket(format!(
             "the write lease of '{}' ran out, because the bucket didn't answer for too long. Nothing was changed. Run it again",
             self.db
         )))
     }
 
-    fn renew(&self, mut written: (WriteLockRecord, String), command: &str) {
+    /// Whether we may use it after that.
+    fn renew(&self) -> bool {
+        let mut written = self.written.lock();
+        if let Some(written) = written.as_mut().filter(|_| self.until.lock().is_some()) {
+            let renewed = renew_claim(self.s3.as_ref(), &self.lock_key, TTL_MS, written);
+            let mut until = self.until.lock();
+            // Given back meanwhile. Without an answer, the next try comes in a second: nobody else gets it before it has run out.
+            if until.is_some() && renewed.is_some() {
+                *until = renewed;
+            }
+        }
+        self.has_time_left()
+    }
+
+    fn keep(&self) {
         let (began, mut told) = (Instant::now(), false);
-        let mut until = self.until.lock();
-        while until.is_some() {
-            until = self.changed.wait_for(until, Duration::from_millis(TTL_MS as u64 / 4));
+        loop {
+            let mut until = self.until.lock();
+            if until.is_some() {
+                until = self.changed.wait_for(until, Duration::from_millis(TTL_MS as u64 / 4));
+            }
             if until.is_none() {
                 return;
             }
@@ -123,24 +232,43 @@ impl KeptLease {
             if !told && began.elapsed() >= SHORT {
                 told = true;
                 say_soon(&format!(
-                    "{}: `{command}` keeps the write lease until it is done. Until then, apps can read this database, but their writes end with \
+                    "{}: `{}` keeps the write lease until it is done. Until then, apps can read this database, but their writes end with \
                      \"database is locked\"",
-                    self.db
+                    self.db, self.command
                 ));
             }
-            let renewed = renew_claim(self.s3.as_ref(), &self.lock_key, TTL_MS, &mut written);
-            until = self.until.lock();
-            // Given back meanwhile. Without an answer, the next try comes in a second: nobody else gets it before it has run out.
-            if until.is_some() && renewed.is_some() {
-                *until = renewed;
-            }
+            self.renew();
         }
     }
 
     fn give_back(&self, in_doubt: bool) {
         if self.until.lock().take().is_some() {
             self.changed.notify_all();
-            give_lease_back(self.s3.as_ref(), &self.lock_key, &self.node_id, self.epoch, in_doubt);
+            give_lease_back(self.s3.as_ref(), &self.lock_key, &self.node_id, self.epoch.load(Ordering::SeqCst), in_doubt);
+        } else if self.asked.swap(false, Ordering::SeqCst) {
+            take_wish_back(self.s3.as_ref(), &self.lock_key, &self.node_id);
+        }
+    }
+}
+
+/// We don't wait any more. Otherwise the owner would give it to us, and nobody could write until it had run out.
+pub(super) fn take_wish_back(s3: &dyn BlockingObjectStore, lock_key: &str, node_id: &str) {
+    let started = Instant::now();
+    for _ in 0..RENEWAL_TRIES {
+        let Ok(obj) = s3.get_object(lock_key) else { return };
+        let Ok(mut rec) = serde_json::from_slice::<WriteLockRecord>(&obj.body) else { return };
+        if rec.owner == node_id {
+            // We have just got it.
+            return give_lease_back(s3, lock_key, node_id, rec.epoch, !rec.given);
+        }
+        if rec.yield_to.as_deref() != Some(node_id) {
+            return;
+        }
+        (rec.yield_to, rec.unsaved, rec.takes_turn) = (None, None, false);
+        match s3.put_if_match(lock_key, serde_json::to_vec(&rec).unwrap(), &obj.etag) {
+            Err(S3Error::PreconditionFailed(_)) => {}
+            Err(_) if started.elapsed() < Duration::from_secs(1) => {}
+            _ => return,
         }
     }
 }

@@ -22,7 +22,7 @@ pub use crate::logical::{
     MergeGranularity, RowChange, TableDiffEntry, TableRowDiff,
 };
 use crate::logical::{
-    DirtyScopeHint, apply_merge_plan_atomic, compute_dirty_scope_from_modified_pages,
+    DirtyScopeHint, apply_merge_plan_if, compute_dirty_scope_from_modified_pages,
     NOT_IN_A_COPY, diff_connections_scoped, merge_dirty_scopes, plan_three_way_merge,
 };
 use crate::ltx::{
@@ -4304,7 +4304,7 @@ fn merge_branch_at(
                         let numbers = LogicalMergePlan { sequences: plan.higher_on_target.clone(), ..Default::default() };
                         let raise = || {
                             let db = S3SqliteDb::open_with_store(Arc::clone(&store), target_opts())?;
-                            apply_merge_plan_atomic(db.conn(), &numbers, &[])?;
+                            apply_merge_plan_if(db.conn(), &numbers, &[], || lease.is_still_ours(&[]))?;
                             Ok::<_, VfsError>(db.stats().current_txid)
                         };
                         match raise() {
@@ -4359,8 +4359,7 @@ fn merge_branch_at(
             )));
         }
 
-        lease.is_still_ours(&[])?;
-        apply_merge_plan_atomic(target_db.conn(), &plan, &merge_opts.validate_sql)?;
+        apply_merge_plan_if(target_db.conn(), &plan, &merge_opts.validate_sql, || lease.is_still_ours(&[]))?;
         let new_target_txid = target_db.stats().current_txid;
         crate::vfs::invalidate_prefetched_prefix(target_prefix);
 
@@ -4392,7 +4391,8 @@ fn merge_branch_at(
         return write(lease);
     }
     with_kept_lease(&store, &target_ps, "merge", |lease| {
-        if read_prefix_head_meta(&store, &target_ps)?.1 == target_head_txid {
+        // If it has moved although nobody had the lease, an app writes without it, and may have more in memory. Then `write` refuses.
+        if !lease.had_an_owner() || read_prefix_head_meta(&store, &target_ps)?.1 == target_head_txid {
             return write(lease);
         }
         merge_branch_at(
@@ -4707,9 +4707,9 @@ mod tests {
         let e = rekey_prefix_with_store(Arc::clone(&store), "prod/src", new_key.clone(), None).unwrap_err().to_string();
         assert!(e.contains("another process (stale-pod) has the write lease of 'prod/src'"), "{e}");
         assert_eq!((lock()["owner"].as_str(), lock()["epoch"].as_u64(), commits()), (Some("stale-pod"), Some(7), before));
-        // Once it has run out, we get it, and give it back.
+        // Once that pod has stopped, we get it, and give it back.
         let mut over = lock();
-        over["expires_at_ms"] = 1.into();
+        over["expires_at_ms"] = 0.into();
         store.put_object("prod/src/write_lock.json", serde_json::to_vec(&over).unwrap()).unwrap();
         rekey_prefix_with_store(Arc::clone(&store), "prod/src", new_key.clone(), None).unwrap();
         assert_eq!((lock()["owner"].as_str(), lock()["epoch"].as_u64(), commits()), (Some(""), Some(9), before + 1));

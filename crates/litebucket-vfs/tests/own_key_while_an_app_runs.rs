@@ -218,6 +218,7 @@ fn run(sync: SyncMode, lease: bool, during: During, dies_at: u64) -> (bool, Vec<
 
 #[test]
 fn a_running_app_learns_the_own_key() {
+    litebucket_vfs::wait_longer_for_leases(); // as the program does
     let mut cases = Vec::new();
     for (sync, lease) in [(SyncMode::Strict, false), (SyncMode::Strict, true), (SyncMode::Batched, true), (SyncMode::Batched, false)] {
         for during in [During::Nothing, During::ReadTransaction, During::WriteTransaction, During::Compacted] {

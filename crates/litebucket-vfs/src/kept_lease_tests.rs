@@ -1,5 +1,6 @@
 //! Commands that write into a database that an app has open.
 
+use super::kept_lease::{self, TTL_MS, WAITS};
 use super::lease_tests::{Store, insert};
 use super::*;
 use crate::{MergeConflictPolicy, merge_branch_with_store, promote_branch_with_store, rekey_prefix_with_store, restore_in_place_with_store};
@@ -114,7 +115,9 @@ fn without_the_lease_nothing_changes() {
 fn an_open_transaction_does_not_keep_a_command_out() {
     let (store, app) = app_with_a_branch(None);
     app.conn().execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES(3)").unwrap();
-    let done = (0..4).find_map(|_| merge(&store, false).ok());
+    // Between two calls nobody waits, and the app may renew it. The command line waits for longer than that in one go.
+    let until = Instant::now() + Duration::from_secs(40);
+    let done = std::iter::from_fn(|| (Instant::now() < until).then(|| merge(&store, false))).find_map(Result::ok);
     assert!(done.is_some_and(|report| report.applied), "it can't write");
     let committed = app.conn().execute_batch("COMMIT").is_ok() && app.flush().is_ok();
     let _ = app.conn().execute_batch("ROLLBACK");
@@ -124,15 +127,220 @@ fn an_open_transaction_does_not_keep_a_command_out() {
     assert_eq!(there == 1, committed, "it was told the wrong thing");
 }
 
+/// A key for the bucket that may not read or write the lease's file. Waiting doesn't help, and nobody else is to blame.
+#[test]
+fn a_key_that_may_not_have_the_lease_hears_it_at_once() {
+    for what in ["get", "put"] {
+        for somebody_has_it in [false, true] {
+            let (store, app) = app_with_a_branch(None);
+            if !somebody_has_it {
+                app.release_write_lease();
+            }
+            *store.refuses.lock() = (what, 403);
+            let began = Instant::now();
+            let e = with_kept_lease(&bucket(&store), "app/", "test", |_| Ok(())).unwrap_err().to_string();
+            assert!(began.elapsed() < WAITS / 2, "{what}: {:?}", began.elapsed());
+            assert!(e.contains("403") && e.contains("allowed to read and write app/write_lock.json") && !e.contains("another process"), "{what}, {somebody_has_it}: {e}");
+            *store.refuses.lock() = ("", 0);
+        }
+    }
+}
+
+/// Each claim gets a 409. Nobody has the lease, so nobody is named.
+#[test]
+fn a_bucket_that_refuses_each_claim_is_no_other_process() {
+    let store = Arc::new(Store::default());
+    *store.refuses.lock() = ("put", 409);
+    let e = with_kept_lease(&bucket(&store), "app/", "test", |_| Ok(())).unwrap_err().to_string();
+    assert!(e.contains("the bucket refused each try") && e.contains("Nothing was changed") && !e.contains("another process"), "{e}");
+}
+
+/// A bucket in which "app 1" has the lease, and nobody renews it.
+fn somebody_has_it() -> Arc<Store> {
+    let store = Arc::new(Store::default());
+    with_kept_lease(&bucket(&store), "app/", "first", |_| Ok(())).unwrap();
+    store.change(|lease| (lease.owner, lease.expires_at_ms) = ("app 1".into(), Utc::now().timestamp_millis() + 60_000));
+    store
+}
+
 /// Many servers wait, and there is room for one wish. A command asks less often than they do, so it would never have its turn.
 #[test]
 fn a_command_gets_its_turn_among_others() {
+    let store = somebody_has_it();
+    store.change(|lease| (lease.yield_to, lease.takes_turn) = (Some("app 2".into()), true));
+    std::thread::scope(|threads| {
+        threads.spawn(|| with_kept_lease(&bucket(&store), "app/", "second", |_| Ok(())).unwrap_err());
+        let until = Instant::now() + WAITS;
+        while !store.lease().yield_to.is_some_and(|who| who.starts_with("command-second-")) {
+            assert!(Instant::now() < until, "its wish is never there");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+}
+
+/// It gives up, or is stopped while it waits. If its wish stayed, the owner would give the lease to nobody. And it can get it in that very moment.
+#[test]
+fn who_waits_no_more_takes_its_wish_back() {
+    let store = somebody_has_it();
+    let wait = || with_kept_lease(&bucket(&store), "app/", "test", |_| Ok(())).unwrap_err().to_string();
+    let e = wait();
+    assert!(e.contains("another process (app 1)") && e.contains("If this app has a transaction open there itself, end that first"), "{e}");
+    assert_eq!((store.lease().owner.as_str(), store.lease().yield_to), ("app 1", None));
+
+    std::thread::scope(|threads| {
+        let waits = threads.spawn(wait);
+        while store.lease().yield_to.is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Not `give_up_kept_leases`: other tests have theirs.
+        let mine = kept_lease::of(&bucket(&store));
+        mine.stop();
+        let e = waits.join().unwrap();
+        assert!(e.contains("`test` was stopped"), "{e}");
+    });
+    assert_eq!((store.lease().owner.as_str(), store.lease().yield_to), ("app 1", None));
+
+    for (next, owner) in [(None, ""), (Some("app 2"), "app 2")] {
+        store.change(|lease| (lease.owner, lease.given, lease.yield_to) = ("me".into(), true, next.map(Into::into)));
+        kept_lease::take_wish_back(&*store, "app/write_lock.json", "me");
+        assert_eq!((store.lease().owner.as_str(), store.lease().yield_to), (owner, None));
+    }
+    // Somebody else's wish stays.
+    store.change(|lease| (lease.owner, lease.yield_to) = ("app 1".into(), Some("app 2".into())));
+    kept_lease::take_wish_back(&*store, "app/write_lock.json", "me");
+    assert_eq!(store.lease().yield_to.as_deref(), Some("app 2"));
+}
+
+/// By our clock, its lease has always run out: ours is ahead. As long as it goes on renewing it, nobody takes it away.
+#[test]
+fn a_clock_that_is_wrong_takes_no_lease_away() {
+    let store = somebody_has_it();
+    let ends = Arc::new(AtomicBool::new(false));
+    let owner = std::thread::spawn({
+        let (store, ends) = (Arc::clone(&store), Arc::clone(&ends));
+        move || {
+            while !ends.load(Ordering::SeqCst) {
+                store.change(|lease| lease.expires_at_ms = Utc::now().timestamp_millis() - 10_000);
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    });
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(TTL_MS as u64 + 500) {
+        with_kept_lease(&bucket(&store), "app/", "test", |_| Ok(())).unwrap_err();
+    }
+    ends.store(true, Ordering::SeqCst);
+    owner.join().unwrap();
+    assert_eq!(store.lease().owner, "app 1");
+    // Now it's gone. Each call is shorter than its time, and goes on where the last one has stopped.
+    let gone = Instant::now();
+    while with_kept_lease(&bucket(&store), "app/", "test", |_| Ok(())).is_err() {
+        assert!(gone.elapsed() < Duration::from_millis(2 * TTL_MS as u64), "nobody gets it any more");
+    }
+    assert!(gone.elapsed() > Duration::from_millis(TTL_MS as u64 - 600), "too early: {:?}", gone.elapsed());
+}
+
+/// The bucket was so slow that its time is over. But nobody else has had it: only a wish is there.
+#[test]
+fn a_lease_that_nobody_has_taken_is_still_ours() {
     let store = Arc::new(Store::default());
-    let mut lease = with_kept_lease(&bucket(&store), "app/", "first", |_| Ok(store.lease())).unwrap();
-    (lease.owner, lease.yield_to, lease.takes_turn) = ("app 1".into(), Some("app 2".into()), true);
-    store.put_object("app/write_lock.json", serde_json::to_vec(&lease).unwrap()).unwrap();
-    with_kept_lease(&bucket(&store), "app/", "second", |_| Ok(())).unwrap_err();
-    assert!(store.lease().yield_to.is_some_and(|who| who.starts_with("command-second-")));
+    with_kept_lease(&bucket(&store), "app/", "test", |lease| {
+        for wish in [None, Some("app 1")] {
+            store.change(|lease| lease.yield_to = wish.map(Into::into));
+            store.later.fetch_add(10_000, Ordering::SeqCst);
+            lease.is_still_ours(&[])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(store.lease().owner, "app 1");
+}
+
+/// The app has taken the lease while a command was at work: after a long silence of the bucket, for example. Its commits are in its memory, and the
+/// number that the command wants is still free. So only this one look before each commit keeps them.
+#[test]
+fn a_command_that_has_lost_the_lease_writes_nothing() {
+    let (small, large) = ("INSERT INTO t VALUES(60)", "CREATE TABLE big(v); INSERT INTO big VALUES(randomblob(17500000))");
+    let file = std::env::temp_dir().join(format!("{}.lbo", uuid::Uuid::new_v4()));
+    for (name, sql) in [("restore", small), ("restore", large), ("rekey", small), ("promote", small), ("merge", small), ("apply", small)] {
+        let store = Arc::new(Store::default());
+        let app = open(&store, "app", None);
+        app.conn().execute_batch(&format!("CREATE TABLE t(v INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); {sql}; PRAGMA litebucket_flush")).unwrap();
+        crate::clone_sqlite_prefix_with_store(bucket(&store), "app", "branch", None, None, false, None).unwrap();
+        let branch = open(&store, "branch", None);
+        assert!(insert(&branch, 50));
+        drop(branch);
+        let changes = (name == "apply").then(|| {
+            let options = crate::OverlayOptions { source: "litebucket://app".into(), ..Default::default() };
+            let sandbox = crate::OverlaySession::create_with_store(&file, options, bucket(&store), None).unwrap();
+            sandbox.conn().execute_batch("INSERT INTO t VALUES(50)").unwrap();
+            crate::freeze_overlay(&sandbox, &[]).unwrap()
+        });
+        assert!(insert(&app, 2));
+        app.flush().unwrap();
+        let head = app.current_txid();
+        assert_eq!(app.commit_pages_count() > DEFAULT_SNAPSHOT_CHUNK_PAGES, sql == large, "restore has a path of its own for them");
+        drop(app);
+        let files = || store.list_prefix("app/").unwrap().into_iter().filter(|o| !o.key.ends_with("write_lock.json")).map(|o| (o.key, o.etag)).collect::<Vec<_>>();
+        let (before, lost) = (files(), Arc::new(AtomicBool::new(false)));
+        // At its first request with the lease.
+        let is_lost = Arc::clone(&lost);
+        *store.hook.lock() = Some(("app/", Box::new(move |store| {
+            if store.lease().owner.starts_with("command-") && !is_lost.swap(true, Ordering::SeqCst) {
+                store.later.fetch_add(10_000, Ordering::SeqCst);
+                store.change(|lease| (lease.owner, lease.epoch) = ("app 1".into(), lease.epoch + 1));
+            }
+        })));
+        let done = match name {
+            "restore" => restore_in_place_with_store(bucket(&store), "app", head - 1, None).map(drop),
+            "rekey" => rekey_prefix_with_store(bucket(&store), "app", EncryptionKey::from_bytes([1; 32]), None).map(drop),
+            "promote" => promote_branch_with_store(bucket(&store), "branch", "app", None, true, None, None).map(drop),
+            "merge" => merge_branch_with_store(bucket(&store), "branch", "app", Some(head - 1), MergeConflictPolicy::Fail, false, None, None).map(drop),
+            _ => crate::apply_overlay_changeset_with_store(bucket(&store), "app", None, changes.as_ref().unwrap()).map(drop),
+        };
+        *store.hook.lock() = None;
+        assert!(lost.load(Ordering::SeqCst), "{name}: it was never lost: {done:?}");
+        let e = done.expect_err(&format!("{name}: it has written")).to_string();
+        assert!(e.contains("the write lease of 'app' ran out"), "{name}: {e}");
+        assert_eq!(files(), before, "{name}");
+        assert_eq!(store.lease().owner, "app 1", "{name}");
+        let _ = std::fs::remove_file(&file);
+    }
+}
+
+/// The database has moved while `merge` made its plan. Whoever gives the lease back has uploaded everything, so the plan is made anew. Nobody had
+/// the lease: then an app writes without it, and what it has in memory would be lost.
+#[test]
+fn merge_only_plans_again_after_somebody_with_the_lease() {
+    for with_the_lease in [true, false] {
+        let (store, app) = app_with_a_branch(None);
+        drop(app);
+        let has_moved = AtomicBool::new(false);
+        *store.hook.lock() = Some(("get app/write_lock.json", Box::new(move |store| {
+            if !has_moved.swap(true, Ordering::SeqCst) {
+                let mut o = S3VfsOptions::new("app");
+                o.sync_mode = SyncMode::Strict;
+                let shared = store.copy();
+                let db = S3SqliteDb::open_with_store(bucket(&shared), o).unwrap();
+                assert!(insert(&db, 7));
+                drop(db);
+                store.take_from(&shared);
+                if with_the_lease {
+                    // It was killed a while ago.
+                    store.change(|lease| (lease.owner, lease.expires_at_ms) = ("app 1".into(), 0));
+                }
+            }
+        })));
+        let done = merge(&store, false);
+        *store.hook.lock() = None;
+        match with_the_lease {
+            true => assert!(done.unwrap().applied),
+            false => assert!(done.unwrap_err().to_string().contains("retry merge")),
+        }
+        let db = open(&store, "app", None);
+        let there: i64 = db.conn().query_row("SELECT count(*) FROM t WHERE v = 7", [], |r| r.get(0)).unwrap();
+        assert_eq!(there, 1);
+    }
 }
 
 /// What gets a new key has passed the check, also if the app has written since.
@@ -172,15 +380,17 @@ fn a_long_command_keeps_the_lease() {
 fn a_command_that_ends_early_gives_the_lease_back() {
     for how in ["ctrl-c", "error", "panic"] {
         let store = Arc::new(Store::default());
+        // What it finds out. An `assert!` in there would only be one more panic that is caught.
+        let (mut had_it, mut piece_is_gone) = (false, how != "ctrl-c");
         let run = || {
             with_kept_lease(&bucket(&store), "app/", "test", |lease| {
-                assert!(store.lease().owner.starts_with("command-test-"));
+                had_it = store.lease().owner.starts_with("command-test-");
                 match how {
                     "ctrl-c" => {
                         store.put_object("app/snapshots/piece", vec![1])?;
-                        give_up_kept_leases();
+                        lease.stop();
                         let done = lease.is_still_ours(&["app/snapshots/piece".into()]);
-                        assert!(store.list_prefix("app/snapshots/").unwrap().is_empty());
+                        piece_is_gone = store.list_prefix("app/snapshots/").unwrap().is_empty();
                         done
                     }
                     "error" => Err(VfsError::Fenced),
@@ -189,7 +399,12 @@ fn a_command_that_ends_early_gives_the_lease_back() {
             })
         };
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-        assert!(!matches!(done, Ok(Ok(()))), "{how}: it must not go on to write");
+        assert!(had_it && piece_is_gone, "{how}: {had_it}, {piece_is_gone}");
+        match how {
+            "ctrl-c" => assert!(done.unwrap().unwrap_err().to_string().contains("`test` was stopped. Nothing was changed")),
+            "error" => assert!(matches!(done.unwrap(), Err(VfsError::Fenced))),
+            _ => assert_eq!(*done.unwrap_err().downcast::<&str>().unwrap(), "on purpose"),
+        }
         let lease = store.lease();
         assert!(lease.owner.starts_with("command-test-") && lease.expires_at_ms == 0, "{how}: {lease:?}");
         let e = with_kept_lease(&bucket(&store), "app/", "next", |_| Ok(store.lease().epoch)).unwrap();

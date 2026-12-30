@@ -172,6 +172,8 @@ fn killed_at_any_request_the_database_still_opens_and_a_second_run_finishes() {
             if both != Ok(rows + 3) {
                 wrong.push(format!("killed before request {survived}: {both:?}"));
             } else if !done {
+                // The lease of the first run. Otherwise each second one would wait until it has run out.
+                b.objects.write().remove("main/write_lock.json");
                 let again = rekey_envelope_with_store(dy(&b), "main", old(), new(), Some("k2".into()));
                 let after = again.map_err(|e| e.to_string()).and_then(|_| read(&b, "main", new()));
                 if after != Ok(rows + 3) {
