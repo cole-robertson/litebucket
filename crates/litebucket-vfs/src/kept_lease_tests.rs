@@ -319,7 +319,7 @@ fn a_lease_that_nobody_has_taken_is_still_ours() {
             store.change(|lease| lease.yield_to = wish.map(Into::into));
             store.later.fetch_add(10_000, Ordering::SeqCst);
             lease.is_still_ours(&[])?;
-            lease.has_landed();
+            lease.has_landed(4, 5);
         }
         Ok(())
     })
@@ -506,32 +506,50 @@ fn an_upload_of_a_command_that_arrives_late_takes_no_commit_away() {
 }
 
 /// A server was killed while its upload was on its way. `merge` takes its lease, and finds that there is nothing left to write. Nobody has seen
-/// since whether that upload arrives, so the next one has to hear of it.
+/// since whether that upload arrives, so the next one has to hear of it. The same if a `COMMIT` has nothing to write. No plan of `merge` is like that
+/// now: it only has what makes a difference, and says "noop" otherwise.
 #[test]
 fn a_command_that_writes_nothing_hands_the_doubt_on() {
-    let (store, app) = app_with_a_branch(None);
-    drop(app);
-    let has_moved = AtomicBool::new(false);
-    *store.hook.lock() = Some(("get app/write_lock.json", Box::new(move |store| {
-        if !has_moved.swap(true, Ordering::SeqCst) {
+    for commits in [false, true] {
+        let (store, app) = app_with_a_branch(None);
+        drop(app);
+        let strict = |store: &Arc<Store>| {
             let mut o = S3VfsOptions::new("app");
             o.sync_mode = SyncMode::Strict;
-            let shared = store.copy();
-            let db = S3SqliteDb::open_with_store(bucket(&shared), o).unwrap();
-            assert!(insert(&db, 50));
-            store.take_from(&shared);
-            assert!(insert(&db, 7));
-            let late = format!("app/ltx/{:016x}.ltx", db.current_txid());
-            *store.late.lock() = Some((late.clone(), shared.get_object(&late).unwrap().body.to_vec()));
-            store.change(|lease| (lease.owner, lease.epoch, lease.expires_at_ms) = ("app 1".into(), lease.epoch + 2, 0));
+            S3SqliteDb::open_with_store(bucket(store), o).unwrap()
+        };
+        let has_moved = AtomicBool::new(false);
+        *store.hook.lock() = Some(("get app/write_lock.json", Box::new(move |store| {
+            if !has_moved.swap(true, Ordering::SeqCst) {
+                let shared = store.copy();
+                let db = strict(&shared);
+                // The same as on the branch.
+                assert!(insert(&db, 50));
+                store.take_from(&shared);
+                assert!(insert(&db, 7));
+                let late = format!("app/ltx/{:016x}.ltx", db.current_txid());
+                *store.late.lock() = Some((late.clone(), shared.get_object(&late).unwrap().body.to_vec()));
+                store.change(|lease| (lease.owner, lease.epoch, lease.expires_at_ms) = ("app 1".into(), lease.epoch + 2, 0));
+            }
+        })));
+        if commits {
+            with_kept_lease(&bucket(&store), "app/", "test", |lease| {
+                let db = strict(&store);
+                let before = db.current_txid();
+                crate::logical::apply_merge_plan_if(db.conn(), &Default::default(), &[], || lease.is_still_ours(&[]))?;
+                lease.has_landed(before, db.current_txid());
+                Ok(())
+            })
+            .unwrap();
+        } else {
+            let done = merge(&store, false).unwrap();
+            assert_eq!(done.mode, "noop", "{done:?}");
         }
-    })));
-    let done = merge(&store, false).unwrap();
-    *store.hook.lock() = None;
-    assert_eq!(done.mode, "noop", "{done:?}");
-    let app = open(&store, "app", None);
-    assert!(insert(&app, 300) && !store.the_late_one_arrives(), "it took the number of the app's commit");
-    app.flush().unwrap();
+        *store.hook.lock() = None;
+        let app = open(&store, "app", None);
+        assert!(insert(&app, 300) && !store.the_late_one_arrives(), "commits: {commits}: it took the number of the app's commit");
+        app.flush().unwrap();
+    }
 }
 
 /// A command that makes nothing of an error, returns early, or panics. Whoever writes the next one can't get it wrong: only a commit that is in the
@@ -539,16 +557,20 @@ fn a_command_that_writes_nothing_hands_the_doubt_on() {
 #[test]
 fn only_a_commit_that_has_landed_gives_the_lease_back_in_good_order() {
     type Command = fn(&KeptLease);
-    let commands: [(&str, bool, Command); 5] = [
+    let commands: [(&str, bool, Command); 6] = [
         ("writes nothing", true, |_| ()),
         ("landed", true, |lease| {
             lease.is_still_ours(&[]).unwrap();
-            lease.has_landed();
+            lease.has_landed(4, 5);
+        }),
+        ("a COMMIT that wrote nothing", false, |lease| {
+            lease.is_still_ours(&[]).unwrap();
+            lease.has_landed(4, 4);
         }),
         ("makes nothing of an error", false, |lease| lease.is_still_ours(&[]).unwrap()),
         ("its second one has no answer", false, |lease| {
             lease.is_still_ours(&[]).unwrap();
-            lease.has_landed();
+            lease.has_landed(4, 5);
             lease.is_still_ours(&[]).unwrap();
         }),
         ("panics", false, |lease| {

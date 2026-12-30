@@ -1184,7 +1184,7 @@ pub fn restore_in_place_with_store(
             let len = ltx_bytes.len();
             lease.is_still_ours(&[])?;
             commit_version(store.as_ref(), &ps, (next_txid, None), ltx_bytes, None, &[], LOOK_FOR_THE_NEW_VERSION)?;
-            lease.has_landed();
+            lease.has_landed(next_txid - 1, next_txid);
             (cp, len)
         } else {
             // Large DB (> 16 MB): stream 16 MB chunks directly into immutable snapshot chunks
@@ -1202,7 +1202,7 @@ pub fn restore_in_place_with_store(
             let len = ltx_bytes.len();
             lease.is_still_ours(&written_for(&manifest))?;
             commit_version(store.as_ref(), &ps, (next_txid, None), ltx_bytes, Some(&manifest), &written_for(&manifest), LOOK_FOR_THE_NEW_VERSION)?;
-            lease.has_landed();
+            lease.has_landed(next_txid - 1, next_txid);
             let mkey = format!("{ps}manifest.json");
             // Best-effort monotonic CAS on manifest.json (never overwrite a newer snapshot!)
             for _ in 0..4 {
@@ -1491,7 +1491,7 @@ fn rekey_prefix_wrapped(
                           has said OK.";
         lease.is_still_ours(&written_for(&manifest))?;
         commit_version(store.as_ref(), &ps, (next_txid, None), ltx_bytes, Some(&manifest), &written_for(&manifest), if_unclear)?;
-        lease.has_landed();
+        lease.has_landed(prev_txid, next_txid);
         let mkey = format!("{ps}manifest.json");
         for _ in 0..4 {
             match store.get_object(&mkey) {
@@ -3918,7 +3918,7 @@ fn promote_branch_at(
         );
         lease.is_still_ours(&copied_keys)?;
         commit_version(store.as_ref(), &target_ps, (next_txid, None), ltx_bytes, Some(&promoted_manifest), &copied_keys, LOOK_FOR_THE_NEW_VERSION)?;
-        lease.has_landed();
+        lease.has_landed(target_head_txid, next_txid);
 
         // Advance `{target_ps}manifest.json` via `If-Match` CAS (preserving live `wrapped_dek` / TTL).
         let mkey = format!("{target_ps}manifest.json");
@@ -4310,9 +4310,11 @@ fn merge_branch_at(
                         let raise = || {
                             let db = S3SqliteDb::open_with_store(Arc::clone(&store), target_opts())?;
                             lease.covers(&db);
+                            let raised_from = db.stats().current_txid;
                             apply_merge_plan_if(db.conn(), &numbers, &[], || lease.is_still_ours(&[]))?;
-                            lease.has_landed();
-                            Ok::<_, VfsError>(db.stats().current_txid)
+                            let txid = db.stats().current_txid;
+                            lease.has_landed(raised_from, txid);
+                            Ok::<_, VfsError>(txid)
                         };
                         match raise() {
                             Ok(txid) => promo.new_target_txid = txid,
@@ -4368,8 +4370,8 @@ fn merge_branch_at(
 
         lease.covers(&target_db);
         apply_merge_plan_if(target_db.conn(), &plan, &merge_opts.validate_sql, || lease.is_still_ours(&[]))?;
-        lease.has_landed();
         let new_target_txid = target_db.stats().current_txid;
+        lease.has_landed(live_txid, new_target_txid);
         crate::vfs::invalidate_prefetched_prefix(target_prefix);
 
         Ok(MergeReport {

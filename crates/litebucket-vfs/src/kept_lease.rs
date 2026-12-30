@@ -228,9 +228,12 @@ impl KeptLease {
         )))
     }
 
-    /// The commit is in the bucket. An earlier one without an answer had the same number, so it can't land any more either.
-    pub(crate) fn has_landed(&self) {
-        self.in_doubt.store(false, Ordering::SeqCst);
+    /// The commit is in the bucket, and has moved the database from txid `before` to `now`. An earlier one without an answer had the same number, so it
+    /// can't land any more either. A `COMMIT` that has written nothing uploads nothing, and says nothing about an earlier one.
+    pub(crate) fn has_landed(&self, before: u64, now: u64) {
+        if now > before {
+            self.in_doubt.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Whether we may use it after that.
