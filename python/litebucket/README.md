@@ -25,7 +25,7 @@ conn.commit()
 litebucket.branch("myapp/primary", "myapp/agent-run-42")
 ```
 
-**When `commit()` raises, roll back, and look whether the transaction was saved before you run it again.** After `disk I/O error`, that happens; after `database is locked`, very rarely. [An example](#disk-io-error-after-a-commit). `with conn:` rolls back by itself. In SQLAlchemy, `with Session(engine) as s, s.begin():` does too, but `with Session(engine) as s: ... s.commit()` does not: call `s.rollback()` there.
+**When `commit()` raises, roll back, and look whether the transaction was saved before you run it again.** After `disk I/O error`, that can be. After `database is locked`, it isn't saved in strict mode, the default. We know one exception: a proxy between the app and the bucket that sends an upload twice. [An example](#disk-io-error-after-a-commit). `with conn:` rolls back by itself. In SQLAlchemy, `with Session(engine) as s, s.begin():` does too, but `with Session(engine) as s: ... s.commit()` does not: call `s.rollback()` there.
 
 **After any error from the bucket inside a transaction, call `rollback()`, ignore its error, and run the whole transaction again.** With `autocommit=False`, close the connection instead, and open a new one. A statement needed something from the bucket and didn't get it: it mostly says `interrupted` or `disk I/O error`, and `litebucket.last_error()` says why. If `commit()` itself raises, look first, as above. **If your app goes on all the same:** after `disk I/O error`, what you wrote before it is gone, what you write after it is saved by itself, and `commit()` says OK. After `interrupted` from a query, the transaction is still open, with everything that you wrote before it. Up to v0.8.3, every query says `disk I/O error`. In newer versions, mostly these do: a statement that writes, **a full-text search,** a query in an R-Tree, a query beside another one that is still open (also an `INSERT … RETURNING` that is half read), SQL that a function of yours runs during a query, and often a query after a write to an R-Tree or a full-text table in the same transaction.
 
@@ -82,7 +82,7 @@ except sqlite3.OperationalError as error:
     save(order_id, 4200)  # finds the order if it was saved
 ```
 
-As long as the bucket is away, the second try fails as well. In strict mode, a `COMMIT` can take minutes to fail if the bucket doesn't answer at all.
+As long as the bucket is away, the second try fails as well. Without an answer, a strict `COMMIT` fails after 30 s, or later if it is large (37 s with 1 MB). A transaction first looks for the commits of others, and that can take another two minutes.
 
 ## Local overlays
 

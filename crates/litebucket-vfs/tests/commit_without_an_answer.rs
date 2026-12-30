@@ -496,8 +496,8 @@ fn others_have_taken_its_txid() {
             *case.node.next.lock().unwrap() = vec![Next::Others { lands: false, run: Box::new(run) }];
             let (said, _) = case.commit(why);
             let saved = case.saved();
-            // Strict mode sends it again and is refused.
-            let no = if why == Strict { "database is locked" } else { "disk I/O error" };
+            // Strict mode finds their file. But once others have compacted, it could also have been there before theirs, and nobody can tell.
+            let no = if why == Strict && !cleans_up { "database is locked" } else { "disk I/O error" };
             if said != Err(no.into()) || saved != Ok(i64::from(theirs == "mine")) {
                 return Err(format!("{commits} commits with '{theirs}', cleaned up: {cleans_up}: it said {said:?}, saved: {saved:?}"));
             }

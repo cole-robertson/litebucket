@@ -68,6 +68,13 @@ impl Bucket {
             let _ = self.objects.put(key, body, |there| there.is_none());
         }
     }
+    fn look(&self, key: &str) -> Option<(Bytes, String)> {
+        let found = self.objects.all.lock().unwrap().get(key).cloned();
+        if key.contains("/ltx/") && found.is_none() && self.looks.fetch_add(1, SeqCst) + 1 == self.all_arrive_after.load(SeqCst) {
+            self.all_arrive();
+        }
+        found
+    }
     fn commits(&self) -> usize {
         self.objects.all.lock().unwrap().keys().filter(|key| key.contains("/ltx/")).count()
     }
@@ -78,15 +85,11 @@ impl BlockingObjectStore for Bucket {
         Ok(())
     }
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
-        let found = self.objects.all.lock().unwrap().get(key).cloned();
-        if key.contains("/ltx/") && found.is_none() && self.looks.fetch_add(1, SeqCst) + 1 == self.all_arrive_after.load(SeqCst) {
-            self.all_arrive();
-        }
-        found.map(|(body, etag)| ObjectData { body, etag }).ok_or_else(|| S3Error::NotFound(key.into()))
+        let (body, etag) = self.look(key).ok_or_else(|| S3Error::NotFound(key.into()))?;
+        Ok(ObjectData { body, etag })
     }
     fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Bytes, S3Error> {
-        let found = self.objects.all.lock().unwrap().get(key).cloned();
-        let body = found.ok_or_else(|| S3Error::NotFound(key.into()))?.0;
+        let body = self.look(key).ok_or_else(|| S3Error::NotFound(key.into()))?.0;
         let end = (end_inclusive as usize + 1).min(body.len());
         Ok(body.slice((start as usize).min(end)..end))
     }
