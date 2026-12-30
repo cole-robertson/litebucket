@@ -1510,7 +1510,7 @@ impl WalReplicator {
                 prefix = %self.prefix,
                 path = %self.db_path.display(),
                 journal_mode = %mode,
-                "local SQLite database is not in WAL mode (run `PRAGMA journal_mode=WAL;`); falling back to full-DB snapshots on every write instead of incremental WAL streaming"
+                "this database isn't in WAL mode. Run `PRAGMA journal_mode = WAL` once, the file remembers it. Without it, the app can't write while each pass reads the database, and one over 16 MB gets no new backup as long as the app writes without a pause"
             );
         }
     }
@@ -3353,7 +3353,8 @@ impl WalReplicator {
 
         // One consistent state of the database, held until its last page has been read. Checkpoints,
         // restarts of the WAL and writers may all happen meanwhile: see `local_snapshot`.
-        let snapshot = LocalSnapshot::open(&self.db_path, self.how_to_stamp());
+        let chunk_pages = self.chunk_pages();
+        let snapshot = LocalSnapshot::open(&self.db_path, self.how_to_stamp(), chunk_pages);
         // If it's refused, nothing changes for the app: SQLite must not copy frames now that nobody can read after a crash.
         if !snapshot.as_ref().is_err_and(|e| Standstill::refusal(e).is_some()) {
             self.release_read_mark();
@@ -3366,7 +3367,6 @@ impl WalReplicator {
         let file_len = snapshot.file_len;
         let commit_pages = snapshot.commit_pages;
         let latest_cc = Some(snapshot.change_counter);
-        let chunk_pages = self.chunk_pages();
         let now_ms = Utc::now().timestamp_millis();
         let pfx = prefix_slash(&self.prefix);
 
@@ -3376,6 +3376,9 @@ impl WalReplicator {
         let same_file = self.file == which_file(&self.db_path);
         let mut precomputed_hashes: Option<Vec<[u8; 16]>> = None;
         if mode == "wal_reset_sync"
+            // Without a WAL, `open` has read these already. A larger database is read in pieces, and whatever takes time between two of them, such as this comparison or
+            // a question to the bucket, lets the app write there. Then all of it was for nothing.
+            && (snapshot.wal_mode || commit_pages <= chunk_pages)
             // Another file can be another database, and a backup with a part missing only gets whole again with all pages.
             && same_file
             && !self.is_broken()

@@ -9393,7 +9393,8 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
 
     // One consistent state of the database for the whole upload, whatever the app does meanwhile.
     // The caller remembers the file's time, not we.
-    let snapshot = crate::local_snapshot::LocalSnapshot::open(local_path, |_| None)?;
+    let chunk_pages = chunk_pages.max(4);
+    let snapshot = crate::local_snapshot::LocalSnapshot::open(local_path, |_| None, chunk_pages)?;
     let page_size = snapshot.page_size;
     let file_len = snapshot.file_len;
     let commit_pages = snapshot.commit_pages;
@@ -9407,7 +9408,6 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     let encryption_key = replaced.as_ref().map_or(encryption_key, |old| old.data_key.clone());
 
     let now_ms = Utc::now().timestamp_millis();
-    let chunk_pages = chunk_pages.max(4);
 
     // Small DBs (<= 16 MB / 4,096 pages): upload directly as a single `ltx/0000...0001.ltx`.
     // Large DBs (> 16 MB, e.g. 16 GB!): stream one 16 MB chunk at a time into immutable

@@ -8,7 +8,7 @@
 //! The app is a separate OS process, because POSIX locks never conflict inside one process.
 #![cfg(unix)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use litebucket_cas::BlockingObjectStore;
@@ -21,7 +21,7 @@ use rusqlite::Connection;
 
 #[path = "support/live_db.rs"]
 mod live_db;
-use live_db::{Scratch, WRITE, hook_store, make_db, other_process};
+use live_db::{Scratch, WRITE, hook_store, make_db, make_db_with, other_process};
 
 /// Take the database for itself, write, and checkpoint into the main file.
 ///
@@ -179,8 +179,84 @@ fn rollback_journal_app_is_not_blocked_and_never_mixed() {
     }
 }
 
+/// Without a WAL, whoever reads the database holds up every write. The bucket can take minutes to answer, so nobody asks it anything with that lock.
+#[test]
+fn without_a_wal_the_app_can_write_during_every_request() {
+    type Upload = Box<dyn FnOnce() -> Result<(), VfsError>>;
+    // What comes before it, and then the upload itself.
+    type Prepare = fn(Arc<dyn BlockingObjectStore>, PathBuf) -> Upload;
+    let first: Prepare = |store, db| Box::new(move || replicator(&store, &db, false).sync_once().map(drop));
+    let push: Prepare = |store, db| Box::new(move || push_sqlite_file_with_store(store, "live/db", &db, false).map(drop));
+    let force: Prepare = |store, db| {
+        push_sqlite_file_with_store(Arc::clone(&store), "live/db", &db, false).unwrap();
+        Box::new(move || push_sqlite_file_with_store(store, "live/db", &db, true).map(drop))
+    };
+    // It compares the pages with those of the last one.
+    let later: Prepare = |store, db| {
+        let mut rep = replicator(&store, &db, false);
+        for _ in 0..3 {
+            rep.sync_once().unwrap();
+            other_process(&db, WRITE).unwrap();
+        }
+        Box::new(move || rep.sync_once().map(drop))
+    };
+    for rows in [500, 16_000] {
+        for (what, prepare) in [("the first backup", first), ("push", push), ("push --force", force), ("a later upload", later)] {
+            let dir = Scratch::new("asks");
+            let db = dir.file("app.sqlite3");
+            make_db_with(&db, "DELETE", rows);
+            let (hooks, store) = hook_store();
+            let upload = prepare(Arc::clone(&store), db.clone());
+            let results = Arc::new(Mutex::new(Vec::new()));
+            let (seen, path) = (Arc::clone(&results), db.clone());
+            hooks.at_each_request(move |key| seen.lock().push((key.to_string(), other_process(&path, WRITE))));
+            let done = upload();
+            hooks.clear_hook();
+            let results = results.lock();
+            let held_up: Vec<_> = results.iter().filter(|(_, wrote)| wrote.is_err()).collect();
+            assert!(!results.is_empty() && held_up.is_empty(), "{rows} rows, {what}: {held_up:?}");
+            if rows > 4_000 && what == "a later upload" {
+                assert!(results[0].0.contains("/snapshots/"), "it asks for {}, although it doesn't compare anything", results[0].0);
+            }
+            match done {
+                Ok(()) => drop(assert_one_version(&store, "live/db", &dir.file("copy.sqlite3"))),
+                // A large one is read in several pieces, and there are requests between them.
+                Err(e) => assert!(rows > 4_000 && e.to_string().contains("changed while"), "{rows} rows, {what}: {e}"),
+            }
+        }
+    }
+}
+
+/// Up to 16 MB, everything is read under one lock. So an app that never stops writing gets its backup, also without a WAL.
+#[test]
+fn without_a_wal_a_small_database_gets_through_beside_an_app_that_never_stops() {
+    const ALL: &str = "UPDATE t SET k = k + 1;";
+    for (what, write) in [("a few pages", WRITE), ("too many of them", ALL)] {
+        for passive in [false, true] {
+            let dir = Scratch::new("busy");
+            let db = dir.file("app.sqlite3");
+            make_db_with(&db, "DELETE", 1_000);
+            let (hooks, store) = hook_store();
+            let mut rep = replicator(&store, &db, passive);
+            rep.sync_once().unwrap();
+            let (path, newest) = (db.clone(), || assert_one_version(&store, "live/db", &dir.file("copy.sqlite3")));
+            hooks.at_each_request(move |_| other_process(&path, WRITE).unwrap());
+            let during = |db: &Path| other_process(db, WRITE).unwrap();
+            let mut rep = rep.with_mutants(WalReplicatorMutantHooks { while_comparing: Some(during), ..Default::default() });
+            for round in 0..3 {
+                other_process(&db, write).unwrap();
+                let there = newest();
+                let pass = rep.sync_once();
+                assert!(pass.is_ok() && newest() > there, "{what}, passive: {passive}, round {round}: {pass:?}");
+            }
+        }
+    }
+}
+
 /// If the WAL is gone, all pages are compared with the last upload, piece by piece. Before each one, an app writes to all parts of
 /// the database and copies that into the main file. Only our read transaction keeps it from doing so, from before the first piece on.
+///
+/// Without a WAL, there's no such transaction. So 64 MB aren't compared at all: the app would write while we do, and never get a backup.
 #[test]
 fn comparing_the_pages_never_mixes_two_states() {
     for (journal_mode, passive) in [("WAL", false), ("WAL", true), ("DELETE", false), ("DELETE", true)] {
@@ -188,7 +264,7 @@ fn comparing_the_pages_never_mixes_two_states() {
         let dir = Scratch::new("compare");
         let db = dir.file("app.sqlite3");
         make_db(&db, journal_mode);
-        let (hooks, store) = hook_store();
+        let (_, store) = hook_store();
         let mut rep = replicator(&store, &db, passive);
         let newest = || assert_one_version(&store, "live/db", &dir.file("copy.sqlite3"));
         // The second one has something to compare with.
@@ -198,18 +274,15 @@ fn comparing_the_pages_never_mixes_two_states() {
         }
         rep.sync_once().unwrap();
         other_process(&db, WRITE).unwrap();
-        // With a rollback journal, the first one is refused: until the first piece has been read, we hold the lock.
         let write = |db: &Path| drop(other_process(db, &format!("{WRITE} PRAGMA wal_checkpoint(PASSIVE);")));
         let mut rep = rep.with_mutants(WalReplicatorMutantHooks { while_comparing: Some(write), ..Default::default() });
-        let (before, pass) = (hooks.committed_frames(), rep.sync_once());
+        let pass = rep.sync_once();
         let k: i64 = Connection::open(&db).unwrap().query_row("SELECT max(k) FROM t", [], |r| r.get(0)).unwrap();
         if journal_mode == "WAL" {
             assert_eq!((pass.unwrap().mode.as_str(), newest()), ("wal_reset_delta", 3), "{what}");
             assert!(k > 50, "{what}: the app has only written {k} times");
         } else {
-            // Here, nobody can hold a state without holding up the app. So nothing is uploaded.
-            assert!(pass.unwrap_err().to_string().contains("changed while"), "{what}");
-            assert_eq!((hooks.committed_frames(), newest(), k), (before, 2, 4), "{what}");
+            assert_eq!((pass.unwrap().mode.as_str(), newest(), k), ("wal_reset_sync", 3, 3), "{what}");
         }
         let mut rep = rep.with_mutants(WalReplicatorMutantHooks::default());
         rep.sync_once().unwrap();

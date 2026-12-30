@@ -19,9 +19,10 @@
 //!   checkpoint copies meanwhile is a page we do not take from there. If the whole WAL had been
 //!   copied back already, the read-mark blocks every checkpoint and the main file stands still;
 //!   the WAL can be restarted then, which [`read_settled_wal`] deals with. Writers never wait.
-//! - **Rollback journals.** A reader blocks every commit, so the lock is held only while a range of
-//!   pages is being read, never during an upload. Each range is read under a lock *and* at the file
-//!   change counter the snapshot started with. If the app wrote in between, the upload fails.
+//! - **Rollback journals.** A reader blocks every commit, so nobody may wait for the bucket with this
+//!   lock. [`LocalSnapshot::open`] reads the first `at_once` pages itself, and once it returns, there is
+//!   no lock. The rest is read range by range, each under a lock *and* at the file change counter the
+//!   snapshot started with. If the app wrote in between, the upload fails.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
@@ -61,7 +62,7 @@ pub(crate) struct LocalSnapshot {
     /// Holds the read transaction, and the only descriptor pages are read through.
     conn: Mutex<Connection>,
     path: PathBuf,
-    wal_mode: bool,
+    pub(crate) wal_mode: bool,
     pub(crate) page_size: usize,
     pub(crate) file_len: u64,
     main_pages: u32,
@@ -75,16 +76,19 @@ pub(crate) struct LocalSnapshot {
     /// How far into the WAL this snapshot reaches.
     pub(crate) wal: Option<SnapshotWal>,
     overlay: BTreeMap<u32, Vec<u8>>,
+    /// Without a WAL: what `open` has read.
+    first_pages: Vec<(u32, Vec<u8>)>,
     pub(crate) schema_root_pages: HashSet<u32>,
     refused: AtomicBool,
 }
 
 impl LocalSnapshot {
     /// `stamp_of` is only called while nobody else can put anything new into the main file, so it may
-    /// wait for the file clock.
+    /// wait for the file clock. `at_once`: without a WAL, so many pages are read under one lock.
     pub(crate) fn open(
         path: &Path,
         stamp_of: fn(&Path) -> Option<(u64, u64)>,
+        at_once: u32,
     ) -> Result<Self, VfsError> {
         // Once for all, as a link can be pointed at another file meanwhile.
         let path = &real_path(path);
@@ -140,7 +144,7 @@ impl LocalSnapshot {
         });
         overlay.retain(|&pgno, _| pgno <= commit_pages);
 
-        Ok(Self {
+        let mut snapshot = Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
             wal_mode,
@@ -155,19 +159,27 @@ impl LocalSnapshot {
             stamp_of,
             wal,
             overlay,
+            first_pages: Vec::new(),
             schema_root_pages,
             refused: AtomicBool::new(false),
-        })
+        };
+        if !wal_mode {
+            snapshot.first_pages = snapshot.read_pages(1, at_once.min(commit_pages))?;
+        }
+        Ok(snapshot)
     }
 
     /// Pages `first..=last` as of this snapshot, ready to be encoded.
     pub(crate) fn read_pages(&self, first: u32, last: u32) -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
+        if let Some(pages) = self.first_pages.get(first as usize - 1..last as usize) {
+            return Ok(pages.to_vec());
+        }
         let count = (last - first + 1) as usize;
         let mut pages = Vec::with_capacity(count);
         let last_in_main = last.min(self.main_pages);
         {
             let conn = self.conn.lock();
-            // `open` leaves its transaction open, so that a small database is read under one lock.
+            // `open` begins its transaction before it asks how large the database is.
             if conn.is_autocommit() {
                 begin_read(&conn)?;
                 if change_counter_of(&read_header(&conn)?) != self.main_change_counter {
