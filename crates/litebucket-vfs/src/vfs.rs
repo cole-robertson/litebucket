@@ -196,7 +196,7 @@ impl GrowingBucket {
 
 #[derive(Debug, Error)]
 pub enum VfsError {
-    #[error("s3 error: {0}")]
+    #[error("{}", in_words(.0))]
     S3(#[from] S3Error),
     #[error("ltx error: {0}")]
     Ltx(#[from] LtxError),
@@ -213,6 +213,24 @@ pub enum VfsError {
         crate::ops::first_names(.others)
     )]
     DatabasesBelow { prefix: String, others: Vec<String> },
+}
+
+/// Many errors that have nothing to do with a bucket have the kinds of an [`S3Error`]: what's wrong with a local database, a branch or an option. They are whole
+/// sentences, and "s3 error: precondition failed (412) on key changeset 'cs-1' is already applied" only leads people astray. What the bucket says names an object.
+fn in_words(e: &S3Error) -> String {
+    let is_a_sentence = |s: &str| s.contains(' ') && ![".json", ".ltx", ".lbp", ".lbi", ".lock", ".probe"].iter().any(|end| s.ends_with(end));
+    match e {
+        S3Error::Config(why) => why.clone(),
+        S3Error::PreconditionFailed(why) if is_a_sentence(why) => why.clone(),
+        // Some say only what is missing: "commits after txid 5".
+        S3Error::NotFound(why) if is_a_sentence(why) && why.contains('\'') => why.clone(),
+        e => format!("s3 error: {e}"),
+    }
+}
+
+/// Somebody else has changed something in the bucket meanwhile. `with_retry` in our packages for Ruby and Laravel repeats what says "412".
+pub(crate) fn overtaken_in_the_bucket(why: String) -> VfsError {
+    VfsError::S3(S3Error::PreconditionFailed(format!("{why} (412)")))
 }
 
 fn busy(why: &str) -> VfsError {
@@ -10476,9 +10494,7 @@ pub fn verify_prefix_streaming_with_store(
         // Another process may have cleaned up what we were reading. Then this handle has moved on.
         let now = db.current_txid();
         if now != txid {
-            return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-                "'{prefix}' moved from txid {txid} to {now} while it was verified; run it again"
-            ))));
+            return Err(overtaken_in_the_bucket(format!("'{prefix}' moved from txid {txid} to {now} while it was verified; run it again")));
         }
         let s3 = Arc::clone(&db.state.inner.lock().s3);
         with_the_way_back(&s3, prefix, txid, verdict)
@@ -12107,9 +12123,7 @@ pub(crate) fn commit_version(
         for key in uploaded {
             let _ = s3.delete_object(key);
         }
-        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-            "others have written to '{prefix}' meanwhile, so nothing was changed. Stop the app's writes and run it again"
-        ))));
+        return Err(overtaken_in_the_bucket(format!("others have written to '{prefix}' meanwhile, so nothing was changed. Stop the app's writes and run it again")));
     }
     let pieces = commit.map(|commit| (commit, uploaded));
     put.map_err(VfsError::S3)

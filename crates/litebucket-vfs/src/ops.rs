@@ -35,7 +35,7 @@ use crate::vfs::{FrameState, frame_states};
 use crate::vfs::{
     BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, PushOptions, S3SqliteDb, S3VfsOptions, SnapshotManifest,
     VfsError, VfsStats, branch_pin_object_key, commit_version, fetch_ltx_headers_batch_pub, new_life, nothing_there,
-    open_own_sqlite, parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_fork,
+    open_own_sqlite, overtaken_in_the_bucket, parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_fork,
     put_empty_manifest, release_retired_branch_pins, txid_in_name, validate_snapshot_manifest, with_write_lease,
 };
 
@@ -1542,9 +1542,7 @@ fn still_at(checked: u64, now: u64, what: &str) -> Result<(), VfsError> {
     if checked == now {
         return Ok(());
     }
-    Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-        "{what} moved from txid {checked} to {now} after it was checked; nothing was published, run it again"
-    ))))
+    Err(overtaken_in_the_bucket(format!("{what} moved from txid {checked} to {now} after it was checked; nothing was published, run it again")))
 }
 
 /// Rich Litestream-style diagnostic inspection of an S3/R2 database prefix (O(1) S3 GETs, zero page downloads!).
@@ -3316,10 +3314,7 @@ pub fn set_branch_ttl_with_store(
 }
 
 pub(crate) fn deleted_meanwhile(ps: &str) -> VfsError {
-    VfsError::S3(S3Error::PreconditionFailed(format!(
-        "'{}' was deleted or replaced while it was read; nothing was changed",
-        ps.trim_end_matches('/')
-    )))
+    overtaken_in_the_bucket(format!("'{}' was deleted or replaced while it was read; nothing was changed", ps.trim_end_matches('/')))
 }
 
 pub(crate) fn read_manifest(
@@ -3712,9 +3707,9 @@ fn promote_branch_at(
         && !force
         && target_head_txid != exp
     {
-        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+        return Err(overtaken_in_the_bucket(format!(
             "target '{target_prefix}' diverged: expected txid {exp}, live head is {target_head_txid} (re-branch or pass --force)"
-        ))));
+        )));
     }
 
     let (branch_manifest_pre, branch_head_txid, _) = read_prefix_head_meta(&store, &branch_ps)?;
@@ -4037,9 +4032,7 @@ pub fn merge_branch_with_store_opts(
     if let Some(exp_br) = expect_branch_txid
         && branch_head_txid != exp_br
     {
-        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
-            "branch '{branch_prefix}' changed since review (expected txid {exp_br}, live head is {branch_head_txid})"
-        ))));
+        return Err(overtaken_in_the_bucket(format!("branch '{branch_prefix}' changed since review (expected txid {exp_br}, live head is {branch_head_txid})")));
     }
 
     let base_txid = match base_txid_override {
@@ -4321,9 +4314,9 @@ pub fn merge_branch_with_store_opts(
     let target_db = S3SqliteDb::open_with_store(Arc::clone(&store), target_opts())?;
     let live_txid = target_db.stats().current_txid;
     if live_txid != target_head_txid {
-        return Err(VfsError::S3(S3Error::PreconditionFailed(format!(
+        return Err(overtaken_in_the_bucket(format!(
             "target '{target_prefix}' advanced concurrently during 3-way merge (expected txid {target_head_txid}, live head is {live_txid}); retry merge"
-        ))));
+        )));
     }
 
     apply_merge_plan_atomic(target_db.conn(), &plan, &merge_opts.validate_sql)?;
@@ -5398,7 +5391,9 @@ mod tests {
             Some(kek.clone()),
             Some(kek.clone()),
         );
-        assert!(bad.is_err(), "stale expect_target_txid must fail closed");
+        let why = bad.map(|_| ()).expect_err("stale expect_target_txid must fail closed").to_string();
+        // `with_retry` in Ruby and Laravel looks for this number.
+        assert!(why.starts_with("target 'git/main' diverged") && why.ends_with("(412)"), "{why}");
 
         // 7. Atomic CAS promote onto `git/main` reuses untouched parent chunks and copies only dirty ones!
         let promo = promote_branch_with_store(
