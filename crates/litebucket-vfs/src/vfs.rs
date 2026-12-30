@@ -1502,6 +1502,13 @@ const OK_WITHOUT_UPLOADS: Duration = Duration::from_secs(10);
 /// after the last sign of one: it waited for the lease, or has had it.
 const SHARED_FOR: Duration = Duration::from_secs(10);
 
+/// In `Batched` mode, we keep the lease this long from the claim if others wait for it, as long as we go on writing. A handover takes three
+/// times as long as a commit, and there was one after each commit if two processes wrote all the time. In `Strict` mode, each connection asks
+/// for the lease by itself, so many wait for it, and one that seldom writes would wait too long.
+const TURN: Duration = Duration::from_millis(250);
+/// We don't go on writing if nobody here has written for this long. The next look at the lease asks again, so a short pause doesn't end a turn.
+const TURN_IDLE: Duration = Duration::from_millis(20);
+
 /// Commits began to wait, and since then none of our uploads has got through. It goes on if those commits are lost: the app must
 /// not hear OK for another ten seconds then.
 struct NoUpload {
@@ -2141,6 +2148,9 @@ struct DbInner {
     lease_epoch: u64,
     /// We have claimed the lease, and nobody has begun to write with it since.
     lease_unused_since: Option<Instant>,
+    lease_claimed_at: Option<Instant>,
+    /// Somebody waits for the end of our [`TURN`].
+    turn_is_awaited: bool,
     /// A handover has uploaded everything, and is about to write the lease's file. A process that ends waits for that.
     handing_over: bool,
     /// So many threads are giving the lease back right now. It isn't ours any more, but its file doesn't say so yet.
@@ -2680,7 +2690,7 @@ impl DbInner {
         self.commits += 1;
         self.writer_base_commits = Some(self.commits);
         self.flushes += 1;
-        self.last_write_at = Some(Instant::now());
+        self.last_write_at = Some(self.s3.now());
         self.own_commit_loaded = true;
     }
 
@@ -4449,6 +4459,21 @@ impl DbInner {
     /// Our time isn't over yet, so nobody else can have written.
     fn has_the_lease(&self) -> bool {
         self.lease_held_until.is_some_and(|until| until > self.s3.now())
+    }
+
+    /// See [`TURN`].
+    fn is_our_turn(&self) -> bool {
+        let within = |at: Option<Instant>, limit| at.is_some_and(|at| self.s3.now() - at < limit);
+        self.sync_mode == SyncMode::Batched
+            && within(self.lease_claimed_at, TURN)
+            && (self.writer_owner.is_some() || within(self.last_write_at, TURN_IDLE))
+    }
+
+    /// Whether to look after the lease again: regularly, and once as soon as our turn is over if somebody waits for that.
+    fn lease_poll_is_due(&mut self, interval: Duration) -> bool {
+        let turn_is_over = self.turn_is_awaited && !self.is_our_turn();
+        self.turn_is_awaited &= !turn_is_over;
+        turn_is_over || self.last_lease_poll.is_none_or(|at| self.s3.now() - at >= interval)
     }
 
     fn lease_is_shared(&self) -> bool {
@@ -11637,7 +11662,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
                 g.flushes += 1;
                 // If others are further already, the next write has to load that first.
                 g.fenced = seen.is_some_and(|snapshot| snapshot.txid > next_txid);
-                g.last_write_at = Some(Instant::now());
+                g.last_write_at = Some(g.s3.now());
                 Ok(())
             }
             Err(VfsError::Fenced) => {
@@ -11818,7 +11843,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
             let own = g.connection_commits.remove(&file_id).filter(|_| !hide);
             g.connection_commits.insert(file_id, OwnCommits::add(own, &fate));
         }
-        g.last_write_at = Some(Instant::now());
+        g.last_write_at = Some(g.s3.now());
         g.last_activity_at = Instant::now();
         g.sync_fast_read();
         let bg_flush_enabled = g.flush_interval_ms > 0;
@@ -11998,7 +12023,7 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
                 g.fenced = false;
                 g.had_manifest |= seen.is_some();
                 g.seen_snapshot = seen;
-                g.last_write_at = Some(Instant::now());
+                g.last_write_at = Some(g.s3.now());
                 g.standby_unchanged_polls = 0;
                 g.maybe_auto_compact();
                 Ok(())
@@ -14170,7 +14195,8 @@ fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
         if g.lease_unused_since.is_some_and(|since| s3.now() - since < Duration::from_millis(250)) {
             return None;
         }
-        if std::mem::replace(&mut g.yielding, true) {
+        g.turn_is_awaited = g.is_our_turn();
+        if g.turn_is_awaited || std::mem::replace(&mut g.yielding, true) {
             return None;
         }
     }
@@ -14246,7 +14272,7 @@ impl Handover {
         let mut cur_target = self.target.clone();
         let mut takes_turn = self.takes_turn;
         let mut ok = false;
-        for attempt in 0..4 {
+        for attempt in 0..RENEWAL_TRIES {
             let in_doubt = {
                 let g = arc.lock();
                 if g.needs_write_lease() {
@@ -14679,6 +14705,7 @@ fn ensure_write_lease_unlocked(
                 g.lease_epoch = epoch;
                 if held.is_none() {
                     g.lease_unused_since = Some(s3.now());
+                    g.lease_claimed_at = g.lease_unused_since;
                     // Whoever waits has begun to only now: they may have had it in between.
                     g.lease_wanted = None;
                 }
@@ -14750,7 +14777,7 @@ fn ensure_write_lease_unlocked(
                     return Err(ffi::SQLITE_BUSY);
                 }
                 g.fenced = false;
-                g.last_write_at = Some(Instant::now());
+                g.last_write_at = Some(g.s3.now());
                 g.writer_base_commits = Some(g.commits);
                 g.writer_base_reset_gen = Some(g.pager_reset_gen);
                 g.lease_unused_since = None;
@@ -14834,7 +14861,7 @@ fn ensure_write_lease_unlocked(
             g.known_owner_addr = g.advertise_addr.clone();
             g.fenced = false;
             g.look_again = false;
-            g.last_write_at = Some(Instant::now());
+            g.last_write_at = Some(g.s3.now());
             // CRITICAL SQLITE PAGER SAFETY (applies to SHARED, RESERVED, PENDING, AND stale NONE!):
             // If ANY remote txid or pending_refresh advanced `pager_reset_gen` since this
             // connection last validated `dbFileVers`, return `SQLITE_BUSY` ONCE (while KEEPING our
@@ -15184,8 +15211,7 @@ fn ensure_global_scheduler_started() {
                             } else {
                                 let active_recently = g
                                     .last_write_at
-                                    .map(|t| t.elapsed() < Duration::from_secs(5))
-                                    .unwrap_or(false);
+                                    .is_some_and(|t| g.s3.now() - t < Duration::from_secs(5));
                                 let max_poll_ms =
                                     ((g.write_lease_ttl_ms.max(400) as u64) / 4).clamp(100, 800);
                                 let poll_interval = if active_recently {
@@ -15193,9 +15219,7 @@ fn ensure_global_scheduler_started() {
                                 } else {
                                     Duration::from_millis(max_poll_ms)
                                 };
-                                let now = g.s3.now();
-                                let due = g.last_lease_poll.is_none_or(|t| now - t >= poll_interval);
-                                let poll_flag = if due
+                                let poll_flag = if g.lease_poll_is_due(poll_interval)
                                     && g.lease_poll_in_flight
                                         .compare_exchange(
                                             false,
@@ -15205,7 +15229,7 @@ fn ensure_global_scheduler_started() {
                                         )
                                         .is_ok()
                                 {
-                                    g.last_lease_poll = Some(now);
+                                    g.last_lease_poll = Some(g.s3.now());
                                     Some(Arc::clone(&g.lease_poll_in_flight))
                                 } else {
                                     None
@@ -16262,6 +16286,8 @@ impl DbInner {
             lease_etag: None,
             lease_epoch: 0,
             lease_unused_since: None,
+            lease_claimed_at: None,
+            turn_is_awaited: false,
             handing_over: false,
             giving_back: 0,
             yielding: false,
@@ -20162,6 +20188,8 @@ fn open_dynamic_uri_state(
         lease_etag: None,
         lease_epoch: 0,
         lease_unused_since: None,
+        lease_claimed_at: None,
+        turn_is_awaited: false,
         handing_over: false,
         giving_back: 0,
         yielding: false,

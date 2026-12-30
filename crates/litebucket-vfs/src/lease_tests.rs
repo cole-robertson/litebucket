@@ -22,6 +22,8 @@ struct Store {
     lease_fails: AtomicUsize,
     lists_fail: AtomicBool,
     hook: Mutex<Option<(&'static str, Hook)>>,
+    /// The stopwatch stands still here, until the test goes on.
+    time: Mutex<Option<Instant>>,
 }
 
 impl Store {
@@ -58,6 +60,9 @@ impl Store {
 }
 
 impl BlockingObjectStore for Store {
+    fn now(&self) -> Instant {
+        self.time.lock().unwrap_or_else(Instant::now)
+    }
     fn ensure_bucket(&self) -> Result<(), S3Error> {
         Ok(())
     }
@@ -129,9 +134,15 @@ fn owner_on(store: Arc<Store>) -> (Arc<Store>, S3SqliteDb, Arc<Mutex<DbInner>>) 
     db.conn().execute_batch("CREATE TABLE IF NOT EXISTS t(v); PRAGMA litebucket_flush; INSERT INTO t VALUES(1)").unwrap();
     let inner = Arc::clone(&db.state.inner);
     assert!(inner.lock().has_staged() && inner.lock().lease_held_until.is_some());
-    inner.lock().lease_unused_since = None;
+    no_turn(&inner);
     leave_alone(&inner);
     (store, db, inner)
+}
+
+/// As if it had claimed the lease long ago: whoever asks for it gets it at once.
+fn no_turn(inner: &Mutex<DbInner>) {
+    let mut g = inner.lock();
+    (g.lease_unused_since, g.lease_claimed_at) = (None, None);
 }
 
 fn leave_alone(inner: &Arc<Mutex<DbInner>>) {
@@ -342,6 +353,99 @@ fn a_turn_lasts_long_enough_to_begin() {
     let lease = store.lease();
     assert_eq!((lease.owner.as_str(), lease.given, lease.takes_turn), ("other", true, true));
     assert_eq!(Wait::ms(&inner.lock().lease_wanted, Instant::now()), 0, "nobody waits for ours any more");
+}
+
+/// The owner has claimed the lease just now, and somebody waits for it. Time only passes with the second value.
+fn its_turn(sync_mode: SyncMode) -> (Arc<Store>, S3SqliteDb, impl Fn(u64)) {
+    let (store, db, inner) = owner_with_a_waiting_commit();
+    db.conn().execute_batch("PRAGMA litebucket_flush").unwrap();
+    db.release_write_lease();
+    *store.time.lock() = Some(Instant::now());
+    db.conn().execute_batch("UPDATE t SET v = 1; PRAGMA litebucket_flush").unwrap();
+    db.conn().busy_timeout(Duration::ZERO).unwrap();
+    store.change(|lease| (lease.yield_to, lease.takes_turn) = (Some("other".into()), true));
+    inner.lock().sync_mode = sync_mode;
+    let clock = Arc::clone(&store);
+    (store, db, move |ms| *clock.time.lock().as_mut().unwrap() += Duration::from_millis(ms))
+}
+
+/// A handover takes longer than a commit. With one after each commit, two busy processes hardly got to write.
+#[test]
+fn whoever_goes_on_writing_keeps_the_lease_for_a_turn() {
+    let (store, db, pass) = its_turn(SyncMode::Batched);
+    for v in 2..18 {
+        assert!(!db.poll_write_lease_once() && insert(&db, v), "gone after {} commits", v - 2);
+        pass(15);
+    }
+    // 240 ms. It would go on writing, but its turn is over.
+    pass(10);
+    assert!(db.poll_write_lease_once());
+    assert_eq!((store.lease().owner.as_str(), stored(&store)), ("other", (1..18).collect()));
+    assert!(!insert(&db, 18));
+}
+
+#[test]
+fn a_turn_ends_early() {
+    // Without a write for 20 ms. An open transaction is one, however long its COMMIT takes.
+    let (_store, db, pass) = its_turn(SyncMode::Batched);
+    db.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+    pass(60);
+    assert!(!db.poll_write_lease_once() && db.state.inner.lock().turn_is_awaited, "in the middle of a transaction");
+    db.conn().execute_batch("ROLLBACK").unwrap();
+    assert!(db.poll_write_lease_once());
+    // If it stops.
+    let (store, db, _) = its_turn(SyncMode::Batched);
+    assert!(!db.poll_write_lease_once());
+    db.release_write_lease();
+    assert_eq!(store.lease().owner, "other");
+    // In strict mode, there is none.
+    let (_store, db, _) = its_turn(SyncMode::Strict);
+    assert!(db.poll_write_lease_once());
+}
+
+/// Whoever waits for the end of a turn doesn't also have to wait for the next regular look.
+#[test]
+fn the_end_of_a_turn_is_noticed() {
+    let (_store, db, pass) = its_turn(SyncMode::Batched);
+    let due = || {
+        let mut g = db.state.inner.lock();
+        g.last_lease_poll = Some(g.s3.now());
+        g.lease_poll_is_due(Duration::from_secs(1))
+    };
+    assert!(!db.poll_write_lease_once() && !due());
+    pass(60);
+    assert!(due() && !due(), "if the bucket doesn't answer, it would look again and again");
+    assert!(db.poll_write_lease_once());
+}
+
+/// Nobody may write any more when the lease's own time is over, whatever the turn says.
+#[test]
+fn the_leases_own_time_counts_during_a_turn() {
+    let (_store, db, pass) = its_turn(SyncMode::Batched);
+    pass(3_100);
+    let inner = &db.state.inner;
+    {
+        let mut g = inner.lock();
+        (g.lease_claimed_at, g.last_write_at) = (Some(g.s3.now()), Some(g.s3.now()));
+    }
+    assert!(inner.lock().is_our_turn() && !insert(&db, 2));
+}
+
+/// Others write their wishes into the lease's file, each one right before a try to hand it over.
+#[test]
+fn many_wishes_during_a_handover() {
+    let (store, db, pass) = its_turn(SyncMode::Batched);
+    pass(250);
+    let mut left = 7;
+    let wish = move |store: &Store| {
+        if left > 0 {
+            left -= 1;
+            store.change(|lease| lease.yield_to = Some(format!("other {left}")));
+        }
+    };
+    *store.hook.lock() = Some(("put app/write_lock", Box::new(wish)));
+    assert!(db.poll_write_lease_once());
+    assert_eq!(store.lease().owner, "other 0");
 }
 
 /// Who waits, and how they write it down.
@@ -1385,6 +1489,7 @@ fn a_late_claim_and_the_owner_who_takes_its_lease_back() {
     assert_eq!(store.lease().owner, inner.lock().node_id);
     // They ask again, and get it in the ordinary way.
     assert!(!insert(&other, 100));
+    no_turn(&inner);
     assert!(poll_write_lease(&inner).expect("nobody hands it over").run());
     other.conn().busy_timeout(Duration::from_secs(5)).unwrap();
     assert!(insert(&other, 100));
