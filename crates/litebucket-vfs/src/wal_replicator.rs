@@ -5204,6 +5204,11 @@ impl WalReplicatorPool {
         &self.fenced_prefixes
     }
 
+    /// The last pass over this database has failed, or its file is gone although it is named. Not a tenant that was deleted.
+    pub fn is_failing(&self, prefix: &str) -> bool {
+        self.failing.contains(prefix) && self.replicators.contains_key(prefix)
+    }
+
     pub fn snapshot(&self) -> ReplicatePoolSnapshot {
         let mut fenced: Vec<String> = self.fenced_prefixes.iter().cloned().collect();
         fenced.sort();

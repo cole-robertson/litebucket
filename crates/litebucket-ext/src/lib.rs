@@ -1035,6 +1035,8 @@ unsafe fn replicate_start_here(
 
             let mut told = (std::time::Instant::now(), Vec::new());
             let mut refusals = litebucket_vfs::vfs::Refusals::default();
+            // Why each database fails that does so right now. One that is shut out isn't tried again, so no later pass says it.
+            let mut errors = std::collections::BTreeMap::new();
             let mut update_status = |pool: &litebucket_vfs::WalReplicatorPool,
                                  outcomes: &[Result<
                 litebucket_vfs::WalSyncReport,
@@ -1053,10 +1055,12 @@ unsafe fn replicate_start_here(
                         }
                         // This line has said it. If another one fails as well, only the status names that.
                         if !is_refusal || last_err.is_none() {
-                            last_err = Some(line);
+                            last_err = Some(line.clone());
                         }
+                        errors.insert(pfx.clone(), line);
                     }
                 }
+                errors.retain(|db, _| pool.is_failing(db));
                 // The app may never ask for the status. Again each minute, as nothing changes by itself.
                 let (at, fenced) = (&told.0, &snap.fenced_prefixes);
                 if !fenced.is_empty() && (told.1 != *fenced || at.elapsed().as_secs() >= 60) {
@@ -1075,9 +1079,7 @@ unsafe fn replicate_start_here(
                 st.total_compactions = snap.total_compactions;
                 st.total_errors = snap.total_errors;
                 st.total_full_syncs = snap.total_full_syncs;
-                if last_err.is_some() {
-                    st.last_error = last_err;
-                }
+                st.last_error = last_err.or_else(|| errors.values().next().cloned());
             };
 
             let first = pool.sync_pass();
