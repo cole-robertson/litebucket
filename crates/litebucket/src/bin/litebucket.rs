@@ -125,7 +125,7 @@ CLOUD OBJECT STORAGE & OPTIONAL S3/R2 DURABILITY:
   litebucket gc-branches [--prefix <parent>] [--dry-run]
   litebucket playground [--listen <127.0.0.1:8080>] [--prefix <playground/main>] [--memory]
   litebucket compact   [--prefix <prefix>] [--retain <txids>] [--retain-hours <H>]
-  litebucket sql       [--prefix <prefix>] [--txid <N> | --at <ts>] [--rw] "<SQL>"
+  litebucket sql       [--prefix <prefix>] [--txid <N> | --at <ts>] [--rw] [--sql-file <path>] "<SQL>"
   litebucket rekey     [--prefix <prefix>] [--envelope] [--kek-id <id>]
   litebucket shred     --prefix <prefix> --yes [--with-databases-below]
   litebucket sync-local [--prefix <prefix>] -o <replica.sqlite3> [--interval-ms <ms>] [--once]
@@ -211,7 +211,13 @@ async fn with_threads() -> ExitCode {
         print_usage();
         return ExitCode::SUCCESS;
     }
-    let wrong = options::what_is_wrong(&args);
+    // `sql` checks itself what goes together with an overlay. Every other command is refused below if the environment names one, whatever its options are.
+    let (is_sql, beside_an_overlay) = (args[0] == "sql", workflows::env_overlay().is_some());
+    let mut wrong = if beside_an_overlay && !is_sql { Vec::new() } else { options::what_is_wrong(&args) };
+    let is_overlay = beside_an_overlay || is_sql && args.iter().any(|arg| workflows::litebucket_scheme(arg.strip_prefix("--db=").unwrap_or(arg)));
+    if wrong.is_empty() && !is_overlay {
+        wrong = options::what_is_passed_over(&args, local_db(&args[0], &args[1..]).is_some());
+    }
     if options::is_service(&args[0]) {
         for wrong in wrong {
             litebucket_vfs::vfs::say_on_stderr(&format!("{wrong}. It goes on without it"), std::time::Instant::now() + Duration::from_secs(1));
@@ -360,6 +366,20 @@ fn extract_local_db_path(args: &[String], value_flags: &[&str]) -> Option<PathBu
         i += 1;
     }
     None
+}
+
+/// The local file that `command` is for. `None`: it's for a database in the bucket. What the one has and the other hasn't is in `options.rs`.
+fn local_db(command: &str, args: &[String]) -> Option<PathBuf> {
+    extract_local_db_path(args, &options::with_a_value(command))
+}
+
+/// What stands behind `--sql-file` or `--sql`. `-` is stdin.
+fn given_statement(args: &[String]) -> std::io::Result<Option<String>> {
+    let (file, sql) = (flag_val(args, "--sql-file"), flag_val(args, "--sql"));
+    match file.as_deref().or(sql.as_deref()) {
+        Some("-") => std::io::read_to_string(std::io::stdin()).map(Some),
+        _ => file.map(std::fs::read_to_string).transpose().map(|text| text.or(sql)),
+    }
 }
 
 fn parse_merge_options(
@@ -1132,7 +1152,7 @@ fn resolve_encryption_key(args: &[String]) -> Result<Option<EncryptionKey>, Stri
 }
 
 async fn cmd_verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
-    if let Some(db_path) = extract_local_db_path(args, &["--db", "--target"]) {
+    if let Some(db_path) = local_db("verify", args) {
         let target = flag_val(args, "--target").unwrap_or_else(|| "main".into());
         let repo = LocalBranchRepo::open(&db_path)?;
         let rep = repo.verify(&target)?;
@@ -1392,9 +1412,7 @@ async fn cmd_pitr(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
 }
 
 async fn cmd_restore(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
-    if let Some(db_path) =
-        extract_local_db_path(args, &["--db", "--rev", "--to", "--expect-head"])
-    {
+    if let Some(db_path) = local_db("restore", args) {
         let rev_id = flag_val(args, "--rev")
             .ok_or("usage: litebucket restore <app.sqlite3> --rev <rev_id> [--to main] [--expect-head <rev_id>]")?;
         let target = flag_val(args, "--to").unwrap_or_else(|| "main".into());
@@ -1451,10 +1469,7 @@ async fn cmd_clone(
     default_virtual_branch: bool,
 ) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     if default_virtual_branch
-        && let Some(db_path) = extract_local_db_path(
-            args,
-            &["--db", "--from", "--to", "--rev", "--ttl"],
-        )
+        && let Some(db_path) = local_db("branch", args)
     {
         let from_branch = flag_val(args, "--from").unwrap_or_else(|| "main".into());
         let to_branch = flag_val(args, "--to").ok_or(
@@ -2610,7 +2625,7 @@ fn cmd_prune(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + S
 
 async fn cmd_gc_branches(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let dry_run = args.iter().any(|a| a == "--dry-run");
-    if let Some(db_path) = extract_local_db_path(args, &["--db"]) {
+    if let Some(db_path) = local_db("gc-branches", args) {
         let repo = LocalBranchRepo::open(&db_path)?;
         let report = repo.gc_branches(None, dry_run)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -2648,7 +2663,7 @@ async fn cmd_diff(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
         Some(v) => v.parse::<usize>().map_err(|_| format!("invalid --limit '{v}'"))?,
         None => 200,
     };
-    if let Some(db_path) = extract_local_db_path(args, &["--db", "--from", "--to", "--limit"]) {
+    if let Some(db_path) = local_db("diff", args) {
         let from = flag_val(args, "--from").unwrap_or_else(|| "main".into());
         let to = flag_val(args, "--to").ok_or(
             "usage: litebucket diff <app.sqlite3> --from <base> --to <branch> [--tables] [--rows] [--limit <N>]",
@@ -2693,19 +2708,7 @@ async fn cmd_diff(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
 
 async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let merge_opts = parse_merge_options(args)?;
-    if let Some(db_path) = extract_local_db_path(
-        args,
-        &[
-            "--db",
-            "--from",
-            "--to",
-            "--base-rev",
-            "--granularity",
-            "--on-conflict",
-            "--resolve",
-            "--validate-sql",
-        ],
-    ) {
+    if let Some(db_path) = local_db("merge", args) {
         let from = flag_val(args, "--from").ok_or(
             "usage: litebucket merge <app.sqlite3> --from <branch> [--to main] [--base-rev <id>] [--granularity column|row] [--on-conflict fail|branch-wins|target-wins] [--resolve <k>=<p>]... [--validate-sql \"<SQL>\"]... [--dry-run]",
         )?;
@@ -2801,7 +2804,7 @@ async fn cmd_ttl(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
         )?;
         Some(litebucket_vfs::parse_ttl_duration_secs(&spec)?)
     };
-    if let Some(db_path) = extract_local_db_path(args, &["--db", "--branch", "--ttl"]) {
+    if let Some(db_path) = local_db("ttl", args) {
         let branch = flag_val(args, "--branch")
             .ok_or("usage: litebucket ttl <app.sqlite3> --branch <name> (--ttl <dur> | --clear)")?;
         let repo = LocalBranchRepo::open(&db_path)?;
@@ -2892,17 +2895,7 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     let rw = args.iter().any(|a| a == "--rw");
     let sandbox = args.iter().any(|a| a == "--sandbox");
     let allow_tables = flag_vals(args, "--allow-table");
-    let explicit_db = extract_local_db_path(
-        args,
-        &[
-            "--db",
-            "--branch",
-            "--rev",
-            "--sql",
-            "--sql-file",
-            "--allow-table",
-        ],
-    );
+    let explicit_db = local_db("sql", args);
     let explicit_url = args
         .iter()
         .find(|arg| workflows::litebucket_scheme(arg))
@@ -2936,24 +2929,7 @@ async fn cmd_sql(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
             .clone()
             .or_else(|| flag_val(args, "--branch"))
             .unwrap_or_else(|| "main".into());
-        let mut sql_arg = if let Some(sql_file) = flag_val(args, "--sql-file") {
-            if sql_file == "-" {
-                use std::io::Read as _;
-                let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf)?;
-                Some(buf)
-            } else {
-                Some(std::fs::read_to_string(&sql_file)?)
-            }
-        } else {
-            flag_val(args, "--sql")
-        };
-        if sql_arg.as_deref() == Some("-") {
-            use std::io::Read as _;
-            let mut buf = String::new();
-            std::io::stdin().read_to_string(&mut buf)?;
-            sql_arg = Some(buf);
-        }
+        let mut sql_arg = given_statement(args)?;
         if sql_arg.is_none() {
             let db_str = db_path.to_string_lossy();
             let mut skipped_db = flag_val(args, "--db").is_some();
@@ -3169,30 +3145,8 @@ async fn cmd_cloud_sql(
     let prefix = default_prefix(args)?;
     let txid_flag = flag_val(args, "--txid");
     let at_flag = flag_val(args, "--at");
-    let mut sql_arg = flag_val(args, "--sql");
-    if sql_arg.is_none() {
-        let mut i = 0;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--prefix" | "--txid" | "--at" | "--sql" | "--tenant-key-id" => i += 2,
-                "--rw" => i += 1,
-                other
-                    if other.starts_with("--prefix=")
-                        || other.starts_with("--txid=")
-                        || other.starts_with("--at=")
-                        || other.starts_with("--sql=")
-                        || other.starts_with("--tenant-key-id=") =>
-                {
-                    i += 1;
-                }
-                other => {
-                    sql_arg = Some(other.to_string());
-                    i += 1;
-                }
-            }
-        }
-    }
-    let sql = sql_arg.ok_or("usage: litebucket sql [--prefix <p>] [--at <ts>|--txid <N>] [--rw] \"<SQL>\"")?;
+    let sql = given_statement(args)?.or_else(|| options::taken_apart("sql", args).1.last().map(ToString::to_string));
+    let sql = sql.ok_or("usage: litebucket sql [--prefix <p>] [--at <ts>|--txid <N>] [--rw] [--sql-file <path>] \"<SQL>\"")?;
     let tenant_key_id = resolve_tenant_key_id(args);
     let prefix = if rw { prefix } else { that_is_there(&s3_cfg, prefix).await? };
 
@@ -4334,7 +4288,7 @@ async fn cmd_shred(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
     if !has("--yes") {
         return Err("refusing to shred without --yes (usage: litebucket shred [<app.sqlite3> --branch <name> | --prefix <p>] --yes)".into());
     }
-    if let Some(db_path) = extract_local_db_path(args, &["--db", "--branch"]) {
+    if let Some(db_path) = local_db("shred", args) {
         let branch = flag_val(args, "--branch")
             .ok_or("usage: litebucket shred <app.sqlite3> --branch <name> --yes")?;
         let repo = LocalBranchRepo::open(&db_path)?;
