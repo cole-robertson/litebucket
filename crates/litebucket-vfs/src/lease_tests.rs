@@ -953,6 +953,49 @@ fn a_forked_child_has_its_own_room_for_the_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Not even for the second that an upload waits: it can be on the thread that renews leases, and it has its database in hand. Whoever waits does so each time, and a busy
+/// machine isn't slow five times in a row.
+#[test]
+fn a_refresh_does_not_wait_a_second_for_the_disk() {
+    let dir = std::env::temp_dir().join(format!("lb-no-second-{}", uuid::Uuid::new_v4().simple()));
+    let store = Arc::new(Store::default());
+    let open = |follows: bool| {
+        let mut o = S3VfsOptions::new("app");
+        (o.sync_mode, o.cache_pages) = (SyncMode::Strict, 4);
+        if follows {
+            (o.disk_cache_dir, o.disk_cache_bytes) = (Some(dir.clone()), 8 << 20);
+        }
+        S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap()
+    };
+    let writer = open(false);
+    writer.conn().execute_batch("CREATE TABLE t(v)").unwrap();
+    let mut follower = open(true);
+    let cache = follower.state.inner.lock().disk_cache.clone().unwrap();
+    let took = (1..=5).map(|id| {
+        until("nothing is on its way", || cache.on_their_way() == 0);
+        let (hangs, begun) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+        let (still, begins) = (Arc::clone(&hangs), Arc::clone(&begun));
+        *cache.before_disk.lock() = Some(Arc::new(move |op| {
+            if op == "write" {
+                begins.store(true, Ordering::SeqCst);
+                until("the disk is well", || !still.load(Ordering::SeqCst));
+            }
+        }));
+        assert!(insert(&writer, id));
+        let began = Instant::now();
+        follower.catch_up().unwrap();
+        let took = began.elapsed();
+        until("it was on its way to the disk", || begun.load(Ordering::SeqCst));
+        hangs.store(false, Ordering::SeqCst);
+        took
+    });
+    let took: Vec<_> = took.collect();
+    assert!(took.iter().any(|took| *took < crate::disk_cache::HANGS / 2), "it waits each time: {took:?}");
+    *cache.before_disk.lock() = None;
+    drop((writer, follower, cache));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Reads go on during a cleanup. What they fetch has its old name, and nobody asks for that any more afterwards. It must not push out pages that are needed.
 #[test]
 fn what_is_fetched_during_a_cleanup_doesnt_stay_on_the_disk() {
