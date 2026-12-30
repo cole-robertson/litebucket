@@ -9,11 +9,15 @@ use std::sync::{Arc, OnceLock};
 use bytes::Bytes;
 use litebucket_cas::{BlockingObjectStore, ListedObject, ObjectData, S3Error, S3MetricsSnapshot};
 use litebucket_vfs::{
-    LogicalMergeOptions, S3SqliteDb, S3VfsOptions, branch_sqlite_prefix_with_store_ttl,
+    LogicalMergeOptions, MergeConflictPolicy, S3SqliteDb, S3VfsOptions, branch_sqlite_prefix_with_store_ttl,
     clone_sqlite_prefix_with_store, diff_connections, diff_prefixes_with_store_opts,
     merge_branch_with_store_opts, push_sqlite_file_with_store,
 };
 use parking_lot::RwLock;
+
+#[path = "support/random_changes.rs"]
+mod random_changes;
+use random_changes::{Rng, backfill, change, key_of, tables};
 
 type Objects = BTreeMap<String, (Bytes, String)>;
 
@@ -24,6 +28,7 @@ struct Bucket {
     scope: OnceLock<String>,
     /// 1: main takes everything up to its next manifest. 2: nothing any more.
     closing: AtomicU64,
+    asked: AtomicU64,
 }
 
 impl Bucket {
@@ -47,6 +52,7 @@ impl BlockingObjectStore for Bucket {
         Ok(())
     }
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
         let g = self.objects.read();
         let (body, etag) = g.get(key).ok_or_else(|| S3Error::NotFound(key.into()))?;
         Ok(ObjectData { body: body.clone(), etag: etag.clone() })
@@ -531,4 +537,135 @@ fn a_merge_in_the_bucket_lets_rows_exchange_a_unique_value() {
     let db = w.open(MAIN, 32);
     let there: String = db.conn().query_row("SELECT group_concat(id || title) FROM (SELECT * FROM posts ORDER BY id)", [], |r| r.get(0)).unwrap();
     assert_eq!(there, "1b,2a,3d");
+}
+
+/// Every table of both sides, and every row of them.
+fn all_rows(db: &S3SqliteDb) -> BTreeMap<String, Vec<String>> {
+    let names: Vec<String> = db.conn().prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY 1").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let read = |t: &String| {
+        // `sqlite_sequence` has its rows in the order in which the tables got their first one.
+        let id = if t == "sqlite_sequence" { "name" } else { key_of(t) };
+        let mut all = db.conn().prepare(&format!("SELECT {id}, * FROM {t} ORDER BY 1, 2")).unwrap();
+        let columns = all.column_count();
+        all.query_map([], |r| Ok(format!("{:?}", (0..columns).map(|i| r.get(i)).collect::<Result<Vec<rusqlite::types::Value>, _>>()?))).unwrap().map(Result::unwrap).collect()
+    };
+    names.iter().map(|t| (t.clone(), read(t))).collect()
+}
+
+impl World {
+    /// Merge as a user does, or by reading every table as a whole, each on a copy of the bucket. The report, every row of the target afterwards, and how many
+    /// tables weren't read.
+    fn merge_everything(&self, policy: MergeConflictPolicy, whole: bool) -> (String, BTreeMap<String, Vec<String>>, usize) {
+        let copy = World { bucket: Arc::default(), chunk_pages: self.chunk_pages };
+        *copy.bucket.objects.write() = self.bucket.objects.read().clone();
+        copy.bucket.etags.store(1 << 32, Ordering::Relaxed);
+        let every_table = || [MAIN, BRANCH].iter().flat_map(|side| all_rows(&self.open(side, 32)).into_keys()).collect::<BTreeSet<_>>();
+        let opts = LogicalMergeOptions { policy, dirty_tables_hint: whole.then(every_table), ..Default::default() };
+        let mut skipped = 0;
+        let merged = merge_branch_with_store_opts(copy.store(), BRANCH, MAIN, None, None, &opts, None, None).map(|mut r| {
+            skipped = std::mem::take(&mut r.tables_skipped);
+            serde_json::to_string(&r).unwrap()
+        });
+        (merged.unwrap_or_else(|e| format!("refused: {e}")), all_rows(&copy.open(MAIN, 32)), skipped)
+    }
+}
+
+/// `INT PRIMARY KEY`, `BIGINT PRIMARY KEY` and `INTEGER PRIMARY KEY DESC` aren't the rowid, although they are integers. Many tables that came from another
+/// database have one. The target has to be asked for the key, not for the row with this number.
+#[test]
+fn a_merge_in_the_bucket_finds_rows_whose_key_isnt_the_rowid() {
+    for key in ["INT PRIMARY KEY", "BIGINT PRIMARY KEY", "INTEGER PRIMARY KEY DESC", "TEXT PRIMARY KEY", "INTEGER PRIMARY KEY"] {
+        for new_on_both in [false, true] {
+            let w = World::new(8);
+            // Row 1 has the id 90,000, and so on, down to 60,003.
+            w.sql(MAIN, &format!("CREATE TABLE t (id {key}, v TEXT); WITH RECURSIVE i(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM i WHERE n < 9999) INSERT INTO t SELECT 90000 - n * 3, 'as seeded, and long enough to need some pages' FROM i"));
+            w.compact(MAIN, 32);
+            w.sql(MAIN, "UPDATE t SET v = 'before the fork' WHERE id = 90000");
+            w.branch(MAIN, BRANCH, None);
+            w.sql(BRANCH, "UPDATE t SET v = 'branch' WHERE id = 75000; DELETE FROM t WHERE id = 63000; INSERT INTO t VALUES (100, 'new on the branch')");
+            w.sql(MAIN, "UPDATE t SET v = 'main' WHERE id = 81000; INSERT INTO t VALUES (200, 'new on main')");
+            if new_on_both {
+                w.sql(BRANCH, "INSERT INTO t VALUES (300, 'branch')");
+                w.sql(MAIN, "INSERT INTO t VALUES (300, 'main')");
+            }
+            let (report, rows, _) = w.merge_everything(MergeConflictPolicy::Fail, false);
+            let right = w.merge_everything(MergeConflictPolicy::Fail, true);
+            assert_eq!((&report, &rows), (&right.0, &right.1), "{key}");
+            let there = |id: u32, v: &str| rows["t"].iter().any(|r| r.contains(&format!("Integer({id}), Text(\"{v}\")")) || r.contains(&format!("Text(\"{id}\"), Text(\"{v}\")")));
+            let as_seeded = "as seeded, and long enough to need some pages";
+            let merged = !new_on_both;
+            assert_eq!(report.contains("insert_insert") || report.contains("\"conflicts\":[{"), new_on_both, "{key}: {report}");
+            assert_eq!(
+                [there(75000, "branch"), there(63000, as_seeded), there(100, "new on the branch"), there(81000, "main"), there(200, "new on main")],
+                [merged, !merged, merged, true, true],
+                "{key}, new on both sides: {new_on_both}: {report}"
+            );
+        }
+    }
+}
+
+/// Each read in the bucket is a request. Rows all over a large table come with fewer if the table is read as a whole. And whoever asks for rows by a key that
+/// is a text needs one for its index and one for the row, although rows that were written together lie together.
+#[test]
+fn many_rows_in_the_bucket_dont_need_a_request_each() {
+    for key in ["TEXT PRIMARY KEY", "INTEGER PRIMARY KEY"] {
+        let w = World::new(4096);
+        let id = if key.starts_with("TEXT") { "hex(randomblob(16))" } else { "n" };
+        w.sql(MAIN, &format!("CREATE TABLE t (id {key}, v TEXT); WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 60000) INSERT INTO t SELECT {id}, printf('%0300d', n) FROM i"));
+        w.compact(MAIN, 32);
+        w.sql(MAIN, "CREATE TABLE beat (id INTEGER PRIMARY KEY)");
+        for (place, which) in [("together", "rowid BETWEEN 30001 AND 30200"), ("scattered", "rowid % 300 = 1")] {
+            w.branch(MAIN, place, None);
+            w.sql(place, &format!("UPDATE t SET v = 'branch' WHERE {which}"));
+            w.sql(MAIN, "INSERT INTO beat VALUES (NULL)");
+            let asked = |what: &dyn Fn()| {
+                let before = w.bucket.asked.load(Ordering::Relaxed);
+                what();
+                w.bucket.asked.load(Ordering::Relaxed) - before
+            };
+            let diff = asked(&|| assert_eq!(diff_prefixes_with_store_opts(w.store(), MAIN, place, None, None, true, true, 9999).unwrap().row_diffs.len(), 2));
+            let merge = |whole: bool| {
+                let every_table = || ["t", "beat"].iter().map(|t| t.to_string()).collect();
+                let opts = LogicalMergeOptions { dry_run: true, dirty_tables_hint: whole.then(every_table), ..Default::default() };
+                asked(&|| assert_eq!(merge_branch_with_store_opts(w.store(), place, MAIN, None, None, &opts, None, None).unwrap().rows_updated, 200))
+            };
+            let (merged, everything) = (merge(false), merge(true));
+            // One place after the other, or one key after the other, it was 1,808 for `diff`, and 218 and 925 for `merge`.
+            let (most_for_diff, most_for_merge) = if place == "together" { (u64::MAX, 120) } else { (800, 700) };
+            assert!(diff < most_for_diff && merged < most_for_merge, "{key}, {place}: diff {diff}, merge {merged}, merge that reads everything {everything}");
+        }
+    }
+}
+
+/// The same databases and changes as in `local_merge_state`, in a bucket.
+#[test]
+fn a_merge_in_the_bucket_misses_nothing_at_random() {
+    let seeds = std::env::var("MERGE_SEEDS").unwrap_or("0..8".into());
+    let (from, to) = seeds.split_once("..").unwrap();
+    let mut narrow_backfills = 0;
+    for seed in from.parse::<u64>().unwrap()..to.parse().unwrap() {
+        let mut rng = Rng::new(seed);
+        let with_a_backfill = seed % 3 == 0;
+        // With small chunks, a backfill is stored as whole chunks, and then the merge reads everything.
+        let w = World::new(if with_a_backfill { 4096 } else { [8, 64][rng.below(2)] });
+        w.sql(MAIN, &format!("BEGIN; {} COMMIT;", tables(with_a_backfill)));
+        w.compact(MAIN, 32);
+        w.sql(MAIN, "UPDATE auto_a SET a = 'before the fork' WHERE id = 1");
+        w.branch(MAIN, BRANCH, None);
+        w.sql(BRANCH, &change(&mut rng, "branch").join("; "));
+        w.sql(MAIN, &change(&mut rng, "target").join("; "));
+        if with_a_backfill {
+            w.sql(BRANCH, &backfill(&mut rng));
+        }
+        w.check_diff(&format!("seed {seed}"), MAIN, BRANCH);
+        let policy = [MergeConflictPolicy::Fail, MergeConflictPolicy::BranchWins, MergeConflictPolicy::TargetWins][rng.below(3)];
+        let (merged, right) = (w.merge_everything(policy, false), w.merge_everything(policy, true));
+        assert_eq!(merged.0, right.0, "seed {seed}, {policy:?}: the report");
+        for (table, rows) in &right.1 {
+            assert_eq!(Some(rows), merged.1.get(table), "seed {seed}, {policy:?}: {table}, after {}", merged.0);
+        }
+        assert_eq!(merged.1.len(), right.1.len(), "seed {seed}, {policy:?}: another table");
+        narrow_backfills += u32::from(with_a_backfill && merged.2 > 0);
+    }
+    assert!(narrow_backfills > 0, "every merge of a backfill has read everything");
 }

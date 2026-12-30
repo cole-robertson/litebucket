@@ -8,8 +8,12 @@ use litebucket_vfs::rusqlite::types::{FromSql, Value};
 use litebucket_vfs::rusqlite::{Connection, Row};
 use litebucket_vfs::{
     ChangesetApplyMode, LocalBranchRepo, LogicalMergeOptions, MergeBarrierHooks, MergeConflictPolicy, apply_merge_plan_atomic, build_logical_changeset,
-    plan_three_way_merge,
+    plan_changeset_against_target, plan_three_way_merge, set_at_place_for_test,
 };
+
+#[path = "support/random_changes.rs"]
+mod random_changes;
+use random_changes::{Rng, backfill, change, key_of, tables};
 
 struct Dir(PathBuf);
 
@@ -139,27 +143,218 @@ fn an_insert_into_an_autoincrement_table_reads_no_other_table() {
     assert_eq!(one::<String>(&db, "SELECT group_concat(name || seq) FROM (SELECT * FROM sqlite_sequence ORDER BY name)"), "comments2,posts3,users3");
 }
 
-/// One row of a large table has changed. Whoever reads all the others comes across a text that isn't one.
+/// One row of a large table has changed, or a hundred all over it. Whoever reads all the others comes across a text that isn't one.
 #[test]
 fn a_changeset_and_revert_read_only_what_has_changed() {
+    for (which, rows) in [("id = 5", 1), ("id % 40 = 5", 100)] {
+        let dir = Dir::new();
+        let db = dir.0.join("app.sqlite3");
+        exec(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT);
+                   WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 4000) INSERT INTO t SELECT i, hex(zeroblob(100)) FROM s;
+                   UPDATE t SET a = CAST(x'ff' AS TEXT) WHERE id = 1025");
+        let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+        let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
+        exec(&work, &format!("UPDATE t SET a = 'new' WHERE {which} AND id <> 1005"));
+        let rows = rows - usize::from(rows > 1);
+        let changeset = repo.create_changeset("work", "main", None).unwrap();
+        assert_eq!((changeset.rows_inserted, changeset.rows_updated, changeset.rows_deleted), (0, rows, 0));
+        assert!(repo.validate_changeset(&changeset.id, &LogicalMergeOptions::default()).unwrap().valid);
+        assert!(repo.apply_changeset(&changeset.id, &LogicalMergeOptions::default()).unwrap().applied);
+        let new = || one::<i64>(&db, "SELECT count(*) FROM t WHERE a = 'new'") as usize;
+        assert_eq!(new(), rows);
+        assert!(repo.revert_revisions(&changeset.base_rev_id, &changeset.source_rev_id, "main", &LogicalMergeOptions::default()).unwrap().applied);
+        assert_eq!(new(), 0);
+        // The control.
+        let everything = std::panic::catch_unwind(|| build_logical_changeset(&Connection::open(&db).unwrap(), &Connection::open(&work).unwrap(), "", "", "", None));
+        assert!(!matches!(everything, Ok(Ok(_))), "{everything:?}");
+    }
+}
+
+/// 2,000 rows with a text as key, so the target is asked by key. On the branch, `sql` has run.
+fn with_a_change(key: &str, sql: &str) -> (Dir, PathBuf, LocalBranchRepo) {
     let dir = Dir::new();
     let db = dir.0.join("app.sqlite3");
-    exec(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT);
-               WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 2000) INSERT INTO t SELECT i, hex(zeroblob(100)) FROM s;
-               UPDATE t SET a = CAST(x'ff' AS TEXT) WHERE id = 1000");
+    exec(&db, &format!("CREATE TABLE t (id {key}, a TEXT); WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 2000) INSERT INTO t SELECT i, 'as it was' FROM s"));
     let (repo, _) = LocalBranchRepo::init(&db).unwrap();
-    let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
-    exec(&work, "UPDATE t SET a = 'new' WHERE id = 5");
+    exec(Path::new(&repo.branch("main", "work", None, None, false).unwrap().path), sql);
+    (dir, db, repo)
+}
+
+/// `revert` plans once before it has the lock, only so that the rows are in memory. What the app writes right after that counts, too.
+#[test]
+fn a_revert_sees_what_the_app_wrote_right_before_the_lock() {
+    thread_local!(static APP: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) });
+    for (key, policy, row_6) in [("TEXT PRIMARY KEY", MergeConflictPolicy::Fail, "branch"), ("INTEGER PRIMARY KEY", MergeConflictPolicy::Fail, "branch"), ("TEXT PRIMARY KEY", MergeConflictPolicy::TargetWins, "as it was")] {
+        let (_dir, db, repo) = with_a_change(key, "UPDATE t SET a = 'branch' WHERE id IN ('5', '6')");
+        let changeset = repo.create_changeset("work", "main", None).unwrap();
+        assert!(repo.apply_changeset(&changeset.id, &LogicalMergeOptions::default()).unwrap().applied);
+        APP.set(db.clone());
+        set_at_place_for_test(|place| {
+            if place == "planned without the lock" {
+                APP.with_borrow(|db| exec(db, "UPDATE t SET a = 'app' WHERE id = '5'"));
+            }
+        });
+        let report = repo.revert_revisions(&changeset.base_rev_id, &changeset.source_rev_id, "main", &LogicalMergeOptions { policy, ..Default::default() });
+        set_at_place_for_test(|_| ());
+        let report = report.unwrap();
+        assert_eq!((report.applied, report.conflicts.len()), (policy != MergeConflictPolicy::Fail, 1), "{key}, {policy:?}");
+        assert_eq!(one::<String>(&db, "SELECT group_concat(a) FROM (SELECT a FROM t WHERE id IN ('5', '6') ORDER BY id)"), format!("app,{row_6}"), "{key}, {policy:?}");
+    }
+}
+
+/// `diff` compares the pages, and then it reads the rows in the places that differ, one after the other. What the app commits in between isn't a change of the
+/// branch, and no part of it may look like one. Without the app, the report has to be the same.
+#[test]
+fn a_diff_shows_one_state_of_the_live_database() {
+    thread_local!(static APP: std::cell::RefCell<(PathBuf, String, usize)> = const { std::cell::RefCell::new((PathBuf::new(), String::new(), 0)) });
+    // Both change the first and the last of the places, and a row between them that is the same on both sides.
+    let transaction = "BEGIN; UPDATE t SET a = 'app' WHERE rowid IN (1, 1001, 1951); COMMIT";
+    // The row gets a new place at the end of the table. Its key was there at every moment.
+    let upsert = "INSERT OR REPLACE INTO t SELECT id, 'app' FROM t WHERE rowid IN (1, 1951)";
+    for (key, places) in [("INTEGER PRIMARY KEY", 2), ("TEXT PRIMARY KEY", 2), ("TEXT PRIMARY KEY", 40)] {
+        for journal in ["WAL", "DELETE"] {
+            for sql in [transaction, upsert] {
+                for command in ["diff", "pr"] {
+                    let (_dir, db, repo) = with_a_change(key, &format!("UPDATE t SET a = 'branch' WHERE rowid % {} = 1 OR rowid = 1951", 2000 / places));
+                    exec(&db, &format!("PRAGMA journal_mode = {journal}"));
+                    let what_it_says = || match command {
+                        "diff" => serde_json::to_value(repo.diff("main", "work", true, true, 100).unwrap()).unwrap(),
+                        _ => repo.create_pr("work", "main", "title", "author").unwrap().diff_summary,
+                    };
+                    let before = what_it_says();
+                    APP.set((db.clone(), sql.into(), 0));
+                    set_at_place_for_test(|place| {
+                        if place == "pages compared" {
+                            APP.with_borrow_mut(|(db, sql, written)| {
+                                let app = Connection::open(db).unwrap();
+                                app.busy_timeout(std::time::Duration::ZERO).unwrap();
+                                *written += usize::from(app.execute_batch(sql).is_ok());
+                            });
+                        }
+                    });
+                    let said = what_it_says();
+                    set_at_place_for_test(|_| ());
+                    assert_eq!(said, before, "{key}, {places} places, {journal}, {command}: {sql}");
+                    // With another journal than a WAL, the app has to wait. Here it doesn't, and gets an error.
+                    let written = APP.with_borrow(|(_, _, written)| *written);
+                    assert_eq!(written, usize::from(journal == "WAL"), "{key}, {journal}: whether the app could write");
+                    assert_eq!(one::<i64>(&db, "SELECT count(*) FROM t WHERE a = 'app'") > 0, journal == "WAL");
+                }
+            }
+        }
+    }
+}
+
+/// While `diff` reads one state, the app can have to wait for it. So everything that comes from the disk is read before that. Linux counts it for each thread.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_diff_reads_the_pages_before_anybody_has_to_wait() {
+    thread_local!(static READ: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) });
+    fn note(place: &str) {
+        let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+        let bytes = io.lines().find_map(|line| line.strip_prefix("rchar: ")).unwrap().parse().unwrap();
+        READ.with_borrow_mut(|read| read.push((place.into(), bytes)));
+    }
+    for journal in ["WAL", "DELETE"] {
+        let (_dir, db, repo) = with_a_change("TEXT PRIMARY KEY", "UPDATE t SET a = 'branch' WHERE rowid IN (1, 1951)");
+        exec(&db, &format!("PRAGMA journal_mode = {journal}"));
+        READ.take();
+        note("begun");
+        set_at_place_for_test(note);
+        repo.diff("main", "work", true, true, 100).unwrap();
+        set_at_place_for_test(|_| ());
+        let read = READ.take();
+        let at = |name: &str| read.iter().find(|(place, _)| place == name).unwrap_or_else(|| panic!("{name}: {read:?}")).1;
+        let (before, meanwhile) = (at("the WAL was empty") - at("begun"), at("pages compared") - at("the WAL was empty"));
+        // The same once more, but from memory. A disk that clones files says which pages are the same, then it's little both times.
+        assert!(before * 10 >= meanwhile * 8, "{journal}: {before} bytes before, {meanwhile} while somebody can wait");
+    }
+}
+
+/// The app commits after `diff` has seen an empty WAL, and before it reads. Then the pages of the file are an old state, and the rows a new one.
+#[test]
+fn a_diff_whose_wal_fills_up_right_before_it_reads() {
+    thread_local!(static APP: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) });
+    for key in ["INTEGER PRIMARY KEY", "TEXT PRIMARY KEY"] {
+        let (_dir, db, repo) = with_a_change(key, "UPDATE t SET a = 'branch' WHERE rowid IN (1, 1951)");
+        exec(&db, "PRAGMA journal_mode = WAL");
+        let files = || std::fs::read_dir(repo.catalog_dir().join("revisions")).unwrap().map(|file| file.unwrap().file_name()).collect::<BTreeSet<_>>();
+        let before = files();
+        APP.set(db.clone());
+        // It stays open, or closing it would empty the WAL again.
+        thread_local!(static OPEN: std::cell::RefCell<Vec<Connection>> = const { std::cell::RefCell::new(Vec::new()) });
+        set_at_place_for_test(|place| {
+            if place == "the WAL was empty" && OPEN.with_borrow(Vec::is_empty) {
+                let app = Connection::open(APP.with_borrow(PathBuf::clone)).unwrap();
+                app.execute_batch("UPDATE t SET a = 'app' WHERE rowid IN (1, 1001)").unwrap();
+                OPEN.with_borrow_mut(|open| open.push(app));
+            }
+        });
+        let said = repo.diff("main", "work", true, true, 100);
+        set_at_place_for_test(|_| ());
+        let said = serde_json::to_value(said.unwrap().row_diffs).unwrap();
+        // What a diff says that begins after it.
+        assert_eq!(said, serde_json::to_value(repo.diff("main", "work", true, true, 100).unwrap().row_diffs).unwrap(), "{key}");
+        assert_eq!(said[0]["changes"].as_array().map(Vec::len), Some(3), "{key}: {said}");
+        assert_eq!(files(), before, "{key}: the copy that it took is still there");
+        OPEN.take();
+    }
+}
+
+/// The comparison for the reviewer can fail, here because the app has written a row that nobody can ask for by its key. Then no changeset is left without its
+/// pull request: it would keep two copies of the database.
+#[test]
+fn a_pull_request_that_fails_leaves_no_changeset() {
+    let (_dir, db, repo) = with_a_change("TEXT PRIMARY KEY", "UPDATE t SET a = 'branch' WHERE id = '5'");
+    exec(&db, "INSERT INTO t VALUES (NULL, 'app')");
+    let why = repo.create_pr("work", "main", "title", "author").map(|_| ()).unwrap_err().to_string();
+    assert!(why.contains("NULL or duplicate primary key"), "{why}");
+    assert_eq!((repo.list_changesets(None).unwrap().len(), repo.list_prs(None).unwrap().len()), (0, 0));
+    exec(&db, "DELETE FROM t WHERE id IS NULL");
+    repo.create_pr("work", "main", "title", "author").unwrap();
+    assert_eq!((repo.list_changesets(None).unwrap().len(), repo.list_prs(None).unwrap().len()), (1, 1));
+}
+
+/// The same bytes, but another type: `WHERE a = 'as it was'` doesn't find the row any more.
+#[test]
+fn a_text_that_became_a_blob_is_a_change() {
+    let (_dir, db, repo) = with_a_change("TEXT PRIMARY KEY", "UPDATE t SET a = CAST(a AS BLOB) WHERE id = '5'");
     let changeset = repo.create_changeset("work", "main", None).unwrap();
-    assert_eq!((changeset.rows_inserted, changeset.rows_updated, changeset.rows_deleted), (0, 1, 0));
+    let kind = || one::<String>(&db, "SELECT typeof(a) FROM t WHERE id = '5'");
+    assert_eq!(changeset.rows_updated, 1);
     assert!(repo.apply_changeset(&changeset.id, &LogicalMergeOptions::default()).unwrap().applied);
-    let length = || one::<i64>(&db, "SELECT length(a) FROM t WHERE id = 5");
-    assert_eq!(length(), 3);
+    assert_eq!(kind(), "blob");
     assert!(repo.revert_revisions(&changeset.base_rev_id, &changeset.source_rev_id, "main", &LogicalMergeOptions::default()).unwrap().applied);
-    assert_eq!(length(), 200);
-    // The control.
-    let everything = std::panic::catch_unwind(|| build_logical_changeset(&Connection::open(&db).unwrap(), &Connection::open(&work).unwrap(), "", "", "", None));
-    assert!(!matches!(everything, Ok(Ok(_))), "{everything:?}");
+    assert_eq!(kind(), "text");
+}
+
+/// SQLite allows `NULL` in a `TEXT PRIMARY KEY`, as often as you like. Nobody can ask for such a row by its key.
+#[test]
+fn a_changed_row_with_null_as_its_key_is_refused() {
+    let (_dir, _, repo) = with_a_change("TEXT PRIMARY KEY", "INSERT INTO t VALUES (NULL, 'new')");
+    let why = [repo.create_changeset("work", "main", None).unwrap_err(), repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap_err()];
+    assert!(why.iter().all(|e| e.to_string().contains("cannot safely address NULL or duplicate primary key in \"t\"")), "{why:?}");
+}
+
+/// A migration gave the live table a key of two columns, and the branch has one. That's a conflict that says so, not an error about parameters.
+#[test]
+fn a_live_table_with_another_key_is_a_conflict() {
+    let (_dir, db, repo) = with_a_change("TEXT PRIMARY KEY", "UPDATE t SET a = 'new' WHERE id = '5'");
+    exec(&db, "CREATE TABLE n (id TEXT, a TEXT, PRIMARY KEY (id, a)); INSERT INTO n SELECT * FROM t; DROP TABLE t; ALTER TABLE n RENAME TO t");
+    let report = repo.merge("work", "main", None, &LogicalMergeOptions::default()).unwrap();
+    assert_eq!((report.applied, report.conflicts.iter().map(|c| c.kind.as_str()).collect::<Vec<_>>()), (false, vec!["schema_conflict"]), "{report:?}");
+}
+
+/// Whoever gives us a changeset has to give us the one that was approved.
+#[test]
+fn a_changeset_that_somebody_has_edited_is_refused() {
+    let (_dir, db, repo) = with_a_change("TEXT PRIMARY KEY", "UPDATE t SET a = 'new' WHERE id = '5'");
+    let mut changeset = repo.create_changeset("work", "main", None).unwrap().changeset;
+    let plan = |changeset: &_| plan_changeset_against_target(&Connection::open(&db).unwrap(), changeset, &LogicalMergeOptions::default()).map(|_| ());
+    plan(&changeset).unwrap();
+    changeset.table_changes[0].updates[0].after.insert("a".into(), "edited".into());
+    let why = plan(&changeset).unwrap_err().to_string();
+    assert!(why.contains("digest"), "{why}");
 }
 
 /// Everything but the rows, and the table in which LiteBucket writes down what it has applied.
@@ -669,53 +864,6 @@ fn a_merge_keeps_the_higher_number_of_autoincrement() {
     }
 }
 
-struct Rng(u64);
-
-impl Rng {
-    fn below(&mut self, n: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 % n as u64) as usize
-    }
-}
-
-/// Some changes, most of them next to `sqlite_sequence`.
-fn change(path: &Path, rng: &mut Rng, side: &str) {
-    for _ in 0..1 + rng.below(12) {
-        let auto = ["auto_a".to_string(), "auto_b".to_string(), format!("one_of_many_tables_with_ids_of_its_own_{}", rng.below(60))][rng.below(3)].clone();
-        let (n, id) = (rng.below(1_000), 1 + rng.below(330));
-        exec(path, &match rng.below(24) {
-            0..=3 => format!("INSERT INTO {auto} (a) VALUES ('{side}{n}')"),
-            4 => format!("DELETE FROM {auto} WHERE id = (SELECT max(id) FROM {auto})"),
-            5 => format!("INSERT OR IGNORE INTO {auto} (id, a) VALUES ({}, '{side}')", id * 7),
-            6 => format!("UPDATE {auto} SET a = '{side}{n}' WHERE id = {id}"),
-            7 => format!("DELETE FROM {auto} WHERE id = {id}"),
-            8 => format!("UPDATE sqlite_sequence SET seq = {} WHERE name = '{auto}'", n * 3),
-            9 => format!("DELETE FROM sqlite_sequence WHERE name = '{auto}'"),
-            10 => format!("INSERT INTO no_key VALUES ('{side}{n}'); UPDATE no_key SET a = '{side}' WHERE rowid = {id}"),
-            11 => format!("DELETE FROM no_key WHERE rowid = {id}"),
-            12 => format!("INSERT OR REPLACE INTO without_rowid VALUES ('{}', '{side}')", id * 2),
-            13 => format!("DELETE FROM without_rowid WHERE k = '{id}'; UPDATE by_text SET a = '{side}{n}' WHERE k = '{id}'"),
-            14 => format!("CREATE TABLE IF NOT EXISTS new_{} (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); INSERT INTO new_{0} (a) VALUES ('{side}')", if n % 2 == 0 { side } else { "both" }),
-            15 => format!("DROP TABLE IF EXISTS one_to_drop_{}", n % 9),
-            16 => format!("DELETE FROM {} WHERE rowid BETWEEN {id} AND {}", ["auto_a", "auto_b", "no_key", "by_text"][n % 4], id + n / 5),
-            // Made again, often with the same root page.
-            18 => "DROP TABLE auto_b; CREATE TABLE auto_b (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); INSERT INTO auto_b (a) SELECT a FROM auto_a LIMIT 250".into(),
-            19 | 20 => {
-                let t = ["two_keys", "two_keys_without_rowid"][n % 2];
-                format!("UPDATE {t} SET v = '{side}{n}' WHERE a = '{}' AND b = {id}; DELETE FROM {t} WHERE b = {}; INSERT OR REPLACE INTO {t} VALUES ('{side}', {n}, 'new')", id % 7, id / 2)
-            }
-            // Pages that belong only to an index, and pages that move.
-            21 => "REINDEX".into(),
-            22 => "PRAGMA incremental_vacuum".into(),
-            // Changed, and changed back.
-            17 => format!("UPDATE auto_b SET a = 'x' || a WHERE id = {id}; UPDATE auto_b SET a = substr(a, 2) WHERE id = {id}"),
-            _ => format!("UPDATE auto_a SET a = '{}' WHERE id = {id}", side.repeat(n * 5)),
-        });
-    }
-}
-
 /// All rows, `sqlite_sequence` too.
 fn rows(path: &Path) -> Vec<String> {
     let c = Connection::open(path).unwrap();
@@ -723,12 +871,7 @@ fn rows(path: &Path) -> Vec<String> {
     // `revert` leaves a note, which isn't one of the app's rows.
     let mut names = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name != '_litebucket_reverted_changes' ORDER BY name").unwrap();
     for t in names.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap) {
-        // A row with a key of its own gets another rowid if it's deleted and inserted again.
-        let id = match t.as_str() {
-            "without_rowid" | "by_text" => "k",
-            "two_keys" | "two_keys_without_rowid" => "a || b",
-            _ => "rowid",
-        };
+        let id = key_of(&t);
         let mut all = c.prepare(&format!("SELECT {id}, * FROM {t} ORDER BY 1, 2")).unwrap();
         let columns = all.column_count();
         let row = |r: &Row| Ok(format!("{t} {:?}", (0..columns).map(|i| r.get(i)).collect::<Result<Vec<Value>, _>>()?));
@@ -739,6 +882,23 @@ fn rows(path: &Path) -> Vec<String> {
     out
 }
 
+/// To a column with `NOCASE`, `Key5` and `KEY5` are the same key. Whoever asks for both gets the row twice, and that's no reason to refuse.
+#[test]
+fn a_key_in_other_capitals_is_merged_and_taken_back() {
+    let dir = Dir::new();
+    let db = dir.0.join("app.sqlite3");
+    exec(&db, "CREATE TABLE t (id TEXT PRIMARY KEY COLLATE NOCASE, a TEXT); WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 2000) INSERT INTO t SELECT 'Key' || i, 'a' FROM s");
+    let (repo, _) = LocalBranchRepo::init(&db).unwrap();
+    let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
+    exec(&work, "UPDATE t SET id = upper(id) WHERE id = 'key5'");
+    let changeset = repo.create_changeset("work", "main", None).unwrap();
+    let id = || one::<String>(&db, "SELECT id FROM t WHERE id = 'key5'");
+    assert!(repo.apply_changeset(&changeset.id, &LogicalMergeOptions::default()).unwrap().applied);
+    assert_eq!(id(), "KEY5");
+    assert!(repo.revert_revisions(&changeset.base_rev_id, &changeset.source_rev_id, "main", &LogicalMergeOptions::default()).unwrap().applied);
+    assert_eq!((id().as_str(), one::<i64>(&db, "SELECT count(*) FROM t")), ("Key5", 2000));
+}
+
 /// Branch and target change at random. The merge has to do what one does that reads both completely.
 #[test]
 fn a_merge_misses_nothing_next_to_sqlite_sequence() {
@@ -746,32 +906,20 @@ fn a_merge_misses_nothing_next_to_sqlite_sequence() {
     let (from, to) = seeds.split_once("..").unwrap();
     let mut narrow = 0;
     for seed in from.parse::<u64>().unwrap()..to.parse().unwrap() {
-        let mut rng = Rng((seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut rng = Rng::new(seed);
         let dir = Dir::new();
         let db = dir.0.join("app.sqlite3");
+        let with_a_backfill = seed % 6 == 0;
         // On small pages, `sqlite_sequence` has several of them.
         let page = [512, 1024, 4096, 16_384, 65_536][rng.below(5)];
-        let many: String = (0..60).map(|i| format!("CREATE TABLE one_of_many_tables_with_ids_of_its_own_{i} (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); INSERT INTO one_of_many_tables_with_ids_of_its_own_{i} (a) VALUES ('a'), ('b');")).collect();
-        let many = many + &(0..9).map(|i| format!("CREATE TABLE one_to_drop_{i} (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); INSERT INTO one_to_drop_{i} (a) VALUES ('a');")).collect::<String>();
-        exec(&db, &format!(
-            "PRAGMA page_size = {page}; PRAGMA auto_vacuum = {}; PRAGMA journal_mode = WAL; BEGIN; {many}
-             CREATE TABLE auto_a (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); CREATE INDEX auto_a_a ON auto_a (a);
-             CREATE TABLE auto_b (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT);
-             CREATE TABLE no_key (a TEXT);
-             CREATE TABLE without_rowid (k TEXT PRIMARY KEY, a TEXT) WITHOUT ROWID;
-             CREATE TABLE by_text (k TEXT PRIMARY KEY, a TEXT);
-             CREATE TABLE two_keys (a TEXT, b INTEGER, v TEXT, PRIMARY KEY (a, b)); CREATE INDEX two_keys_v ON two_keys (v);
-             CREATE TABLE two_keys_without_rowid (a TEXT, b INTEGER, v TEXT, PRIMARY KEY (b, a)) WITHOUT ROWID;
-             WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 300) INSERT INTO auto_a (a) SELECT 'a' || i FROM s;
-             INSERT INTO auto_b (a) SELECT a FROM auto_a; INSERT INTO no_key SELECT a FROM auto_a;
-             INSERT INTO without_rowid SELECT id, a FROM auto_a; INSERT INTO by_text SELECT id, a FROM auto_a;
-             INSERT INTO two_keys SELECT id % 7, id, a FROM auto_a; INSERT INTO two_keys_without_rowid SELECT * FROM two_keys; COMMIT;",
-            rng.below(3)
-        ));
+        exec(&db, &format!("PRAGMA page_size = {page}; PRAGMA auto_vacuum = {}; PRAGMA journal_mode = WAL; BEGIN; {} COMMIT;", rng.below(3), tables(with_a_backfill)));
         let (repo, init) = LocalBranchRepo::init(&db).unwrap();
         let work = PathBuf::from(repo.branch("main", "work", None, None, false).unwrap().path);
-        change(&work, &mut rng, "branch");
-        change(&db, &mut rng, "target");
+        change(&mut rng, "branch").iter().for_each(|sql| exec(&work, sql));
+        change(&mut rng, "target").iter().for_each(|sql| exec(&db, sql));
+        if with_a_backfill {
+            exec(&work, &backfill(&mut rng));
+        }
         match rng.below(12) {
             0 => exec(&work, "VACUUM"),
             1 => exec(&db, "VACUUM"),
