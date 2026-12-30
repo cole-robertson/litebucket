@@ -441,6 +441,14 @@ LITEBUCKET_PREVIOUS_ENCRYPTION_KEY=$OLD_KEK LITEBUCKET_ENCRYPTION_KEY=$NEW_KEK \
   litebucket rekey --prefix prod/main --envelope --kek-id kms-v2
 ```
 
+**Use WAL mode for every database that `replicate` backs up.** Once is enough, the file remembers it. It answers `wal`. If it says `database is locked`, the app was just writing, so run it again:
+
+```bash
+sqlite3 /data/app.sqlite3 "PRAGMA journal_mode = WAL"
+```
+
+Rails and `with_litebucket()` in Rust do that by themselves. Laravel for PHP doesn't: write `'journal_mode' => 'WAL'` instead of `null` under `sqlite` in `config/database.php`. **Without WAL mode,** SQLite lets nobody write while somebody reads, so the app waits a moment at each upload. And a database over 16 MB gets no new backup as long as the app writes without a pause.
+
 **Customers without a backup:** in the bucket, the name of a customer can only have small letters, digits, `-` and `_`, 63 at most. So `storage/tenants/Acme.sqlite3` is in `litebucket/tenants/acme`, and `shop.example.com.sqlite3` has no place. Nor has a link, or the second one of two files with the same place, such as `Acme.sqlite3` next to `acme.sqlite3`. That one doesn't get the place by itself later either, also if the first file is deleted. If nobody needs that one's backup any more, the line says which note to delete, so that it can. For each such file, stderr says `NO BACKUP of …` with the reason, `--once` ends with 1, and `litebucket_wal_databases_left_out` in `/metrics` counts them. The same goes for a customer's folder that can't be read. If nobody can read `storage/tenants` itself, `/ready` says 503 as well. In a customer's folder, only one database is backed up. If there are more, stderr names them once, and `--once` still ends with 0, because that can be on purpose. Give each a place of its own, **and name everything else that's backed up now as well, with the place it has now.** Otherwise, the others lose their backup:
 
 ```bash

@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use rusqlite::Connection;
 
 pub type Hook = Box<dyn FnMut(usize) + Send>;
+type AtRequest = Box<dyn FnMut(&str) + Send>;
 
 /// In-memory bucket that calls `hook(n)` while the `n`-th snapshot chunk is being uploaded.
 #[derive(Default)]
@@ -24,6 +25,7 @@ pub struct HookStore {
     puts: AtomicUsize,
     chunk_puts: AtomicUsize,
     hook: Mutex<Option<Hook>>,
+    at_each_request: Mutex<Option<AtRequest>>,
 }
 
 impl HookStore {
@@ -32,8 +34,14 @@ impl HookStore {
         *self.hook.lock() = Some(Box::new(hook));
     }
 
+    /// `act` gets the name of the object, and the answer waits for it.
+    pub fn at_each_request(&self, act: impl FnMut(&str) + Send + 'static) {
+        *self.at_each_request.lock() = Some(Box::new(act));
+    }
+
     pub fn clear_hook(&self) {
         *self.hook.lock() = None;
+        *self.at_each_request.lock() = None;
     }
 
     pub fn committed_frames(&self) -> usize {
@@ -41,6 +49,9 @@ impl HookStore {
     }
 
     fn check_up(&self, key: &str) -> Result<(), S3Error> {
+        if let Some(act) = self.at_each_request.lock().as_mut() {
+            act(key);
+        }
         if self.down.load(Ordering::SeqCst) {
             return Err(S3Error::Status { status: 503, key: key.into(), body: "outage".into() });
         }
@@ -145,11 +156,15 @@ impl Drop for Scratch {
 
 /// About 64 MB, which is four snapshot chunks.
 pub fn make_db(path: &Path, journal_mode: &str) {
+    make_db_with(path, journal_mode, 16_000);
+}
+
+pub fn make_db_with(path: &Path, journal_mode: &str, rows: u32) {
     let conn = Connection::open(path).unwrap();
     conn.execute_batch(&format!(
         "PRAGMA page_size = 4096; PRAGMA journal_mode = {journal_mode}; PRAGMA synchronous = OFF;
          CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, pad BLOB NOT NULL);
-         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 16000)
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows})
          INSERT INTO t SELECT i, 0, randomblob(3600) FROM n;"
     ))
     .unwrap();
