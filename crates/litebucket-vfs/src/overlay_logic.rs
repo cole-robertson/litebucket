@@ -484,7 +484,7 @@ pub fn apply_overlay_changeset(
     if overlay_target_identity(source)? != artifact.target_identity {
         return Err(reject("target replaced during open"));
     }
-    apply_to_connection(&mut conn, artifact)
+    apply_to_connection(&mut conn, artifact, Some(&|| Ok(())))
 }
 
 /// Inject the same scoped object store and effective tenant key used at creation.
@@ -504,11 +504,21 @@ pub fn apply_overlay_changeset_with_store(
     opts.encryption_key = key;
     opts.auto_refresh_on_lock = true;
     opts.hotlist = false;
+    let target = Arc::clone(&store);
     let mut db = S3SqliteDb::open_with_store(store, opts)?;
     if db.current_txid() == 0 || db.current_txid() < artifact.base_txid {
         return Err(reject("target is missing or older than the reviewed base"));
     }
-    let result = apply_to_connection(db.conn_mut(), artifact);
+    // First without writing anything: for a conflict, the app doesn't have to wait.
+    apply_to_connection(db.conn_mut(), artifact, None)?;
+    let ps = format!("{prefix}/");
+    let result = crate::vfs::with_kept_lease(&target, &ps, "apply", |lease| {
+        lease.covers(&db);
+        let before = db.current_txid();
+        let done = apply_to_connection(db.conn_mut(), artifact, Some(&|| lease.is_still_ours(&[])))?;
+        lease.has_landed(before, db.current_txid());
+        Ok(done)
+    });
     invalidate_prefetched_prefix(prefix);
     result
 }
@@ -578,9 +588,11 @@ fn prepare_schema(conn: &Connection, artifact: &OverlayChangeset) -> Result<(), 
     Ok(())
 }
 
+/// `commit`: or only find out whether it would work.
 fn apply_to_connection(
     conn: &mut Connection,
     artifact: &OverlayChangeset,
+    may_commit: Option<&dyn Fn() -> Result<(), VfsError>>,
 ) -> Result<OverlayApplyReport, VfsError> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
@@ -622,7 +634,13 @@ fn apply_to_connection(
     if schema_digest(&schema(&tx)?)? != artifact.result_schema_sha256 {
         return Err(reject("applied schema does not match reviewed DDL"));
     }
-    tx.commit()?;
+    match may_commit {
+        Some(may_commit) => {
+            may_commit()?;
+            tx.commit()?;
+        }
+        None => tx.rollback()?,
+    }
     Ok(OverlayApplyReport {
         applied: true,
         sha256: artifact.sha256.clone(),

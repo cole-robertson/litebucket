@@ -8,20 +8,26 @@ use std::collections::BTreeMap;
 const LOCK: &str = "app/write_lock.json";
 const TTL: i64 = 4_000;
 
-type Hook = Box<dyn FnMut(&Store) + Send>;
+pub(super) type Hook = Box<dyn FnMut(&Store) + Send>;
 
 /// A bucket in memory. `hook` runs before each request `at` a key with this in it.
 #[derive(Default)]
-struct Store {
+pub(super) struct Store {
     objects: Mutex<BTreeMap<String, (Bytes, String)>>,
     count: AtomicU64,
     asked: Mutex<Vec<String>>,
     /// Commits get a 503, and are not stored.
-    uploads_fail: AtomicBool,
+    pub(super) uploads_fail: AtomicBool,
+    /// The first of them, which can still arrive.
+    pub(super) late: Mutex<Option<(String, Vec<u8>)>>,
     /// So many writes of the lease's file get a 503, and are not stored.
     lease_fails: AtomicUsize,
     lists_fail: AtomicBool,
-    hook: Mutex<Option<(&'static str, Hook)>>,
+    /// What the bucket refuses to do with the lease's file, "get" or "put", and the status.
+    pub(super) refuses: Mutex<(&'static str, u16)>,
+    /// Our stopwatch is so many ms ahead: as if that much time had passed.
+    pub(super) later: AtomicU64,
+    pub(super) hook: Mutex<Option<(&'static str, Hook)>>,
 }
 
 impl Store {
@@ -43,14 +49,33 @@ impl Store {
         objects.insert(key.into(), (body.into(), etag.clone()));
         Ok(etag)
     }
-    fn uploads(&self) -> usize {
+    /// For somebody who asks this bucket within a hook: that one has no hook.
+    pub(super) fn copy(&self) -> Arc<Store> {
+        Arc::new(Store { objects: Mutex::new(self.objects.lock().clone()), count: AtomicU64::new(1_000_000), ..Default::default() })
+    }
+    pub(super) fn take_from(&self, other: &Store) {
+        *self.objects.lock() = other.objects.lock().clone();
+    }
+    pub(super) fn uploads(&self) -> usize {
         self.asked.lock().iter().filter(|what| what.starts_with("put app/ltx/")).count()
     }
-    fn lease(&self) -> WriteLockRecord {
+    pub(super) fn lease(&self) -> WriteLockRecord {
         serde_json::from_slice(&self.objects.lock()[LOCK].0).unwrap()
     }
+    /// Whether it still found its place.
+    pub(super) fn the_late_one_arrives(&self) -> bool {
+        let (key, body) = self.late.lock().take().expect("nothing is on its way");
+        self.put(&key, body, |there| there.is_none()).is_ok()
+    }
+    fn may(&self, what: &str, key: &str) -> Result<(), S3Error> {
+        let (refused, status) = *self.refuses.lock();
+        match key == LOCK && refused == what {
+            true => Err(S3Error::Status { status, key: key.into(), body: "refused".into() }),
+            false => Ok(()),
+        }
+    }
     /// Somebody else changes the lease's file.
-    fn change(&self, change: impl FnOnce(&mut WriteLockRecord)) {
+    pub(super) fn change(&self, change: impl FnOnce(&mut WriteLockRecord)) {
         let mut lease = self.lease();
         change(&mut lease);
         self.put(LOCK, serde_json::to_vec(&lease).unwrap(), |_| true).unwrap();
@@ -58,11 +83,15 @@ impl Store {
 }
 
 impl BlockingObjectStore for Store {
+    fn now(&self) -> Instant {
+        Instant::now() + Duration::from_millis(self.later.load(Ordering::SeqCst))
+    }
     fn ensure_bucket(&self) -> Result<(), S3Error> {
         Ok(())
     }
     fn get_object(&self, key: &str) -> Result<ObjectData, S3Error> {
         self.asks(format!("get {key}"));
+        self.may("get", key)?;
         let objects = self.objects.lock();
         let (body, etag) = objects.get(key).ok_or_else(|| S3Error::NotFound(key.into()))?;
         Ok(ObjectData { body: body.clone(), etag: etag.clone() })
@@ -78,13 +107,16 @@ impl BlockingObjectStore for Store {
     }
     fn put_if_none_match(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         self.asks(format!("put {key}"));
+        self.may("put", key)?;
         if key.contains("/ltx/") && self.uploads_fail.load(Ordering::SeqCst) {
+            self.late.lock().get_or_insert_with(|| (key.into(), body));
             return Err(S3Error::Status { status: 503, key: key.into(), body: "try later".into() });
         }
         self.put(key, body, |there| there.is_none())
     }
     fn put_if_match(&self, key: &str, body: Vec<u8>, etag: &str) -> Result<String, S3Error> {
         self.asks(format!("put {key}"));
+        self.may("put", key)?;
         let left = self.lease_fails.load(Ordering::SeqCst);
         if key == LOCK && left > 0 {
             self.lease_fails.store(left - 1, Ordering::SeqCst);
@@ -110,6 +142,9 @@ impl BlockingObjectStore for Store {
         litebucket_cas::S3Metrics::default().snapshot()
     }
     fn reset_metrics(&self) {}
+    fn bucket_scope(&self) -> Option<String> {
+        Some(format!("{self:p}"))
+    }
 }
 
 fn now() -> i64 {
@@ -158,6 +193,24 @@ fn a_renewal_begins_early_and_keeps_the_wish() {
     assert_eq!((lease.yield_to.as_deref(), lease.takes_turn, lease.unsaved), (Some("other"), true, Some(1)));
     drop(handover); // it gave up, for example because a transaction was open
     assert!(poll_write_lease(&inner).is_some(), "the next check has forgotten who waits");
+}
+
+/// Whoever has asked gives up while the last commits are uploaded for it. If it got the lease, nobody could write until that had run out.
+#[test]
+fn a_handover_to_somebody_who_has_given_up_sets_the_lease_free() {
+    for then in [None, Some("third")] {
+        let (store, _db, inner) = owner_with_a_waiting_commit();
+        store.change(|lease| (lease.yield_to, lease.takes_turn) = (Some("other".into()), true));
+        let handover = poll_write_lease(&inner).expect("nobody hands it over");
+        *store.hook.lock() = Some(("put app/ltx/", Box::new(move |store| {
+            super::kept_lease::take_wish_back(store, LOCK, "other");
+            store.change(|lease| lease.yield_to = then.map(Into::into));
+        })));
+        assert!(handover.run());
+        let lease = store.lease();
+        assert_eq!((lease.owner.as_str(), lease.given, lease.expires_at_ms > 0), (then.unwrap_or(""), then.is_some(), then.is_some()), "{lease:?}");
+        assert!(!lease.takes_turn && store.uploads() == 2, "{lease:?}");
+    }
 }
 
 /// Up to v0.8.1, each one that waits writes over the wishes of the others, so the file changes between any two requests.
@@ -369,7 +422,7 @@ fn a_wish_for_the_lease() {
         let store = Arc::new(Store::default());
         store.put(LOCK, serde_json::to_vec(&lease).unwrap(), |_| true).unwrap();
         let dynamic = Arc::clone(&store) as Arc<dyn BlockingObjectStore>;
-        let me = Claimant { node_id: "me", advertise_addr: None, ttl_ms: TTL, last_epoch: 0, insist, stuck: false };
+        let me = Claimant { node_id: "me", advertise_addr: None, ttl_ms: TTL, last_epoch: 0, insist, stuck: false, watch: None };
         let claim = try_claim_or_request_yield(&dynamic, LOCK, me, |_| panic!("{name}: nobody was killed"));
         assert!(matches!(claim, LeaseClaim::Busy { .. }), "{name}");
         assert_eq!(store.lease().yield_to.as_deref(), wish, "{name}");
@@ -383,7 +436,7 @@ fn a_wish_for_the_lease() {
         let dynamic = Arc::clone(&store) as Arc<dyn BlockingObjectStore>;
         // Whoever gives it away counts the epoch up. So one that is given has another epoch than the last one we had.
         let last_epoch = if given { 1 } else { 3 };
-        let me = Claimant { node_id: "me", advertise_addr: None, ttl_ms: TTL, last_epoch, insist: false, stuck };
+        let me = Claimant { node_id: "me", advertise_addr: None, ttl_ms: TTL, last_epoch, insist: false, stuck, watch: None };
         let claim = try_claim_or_request_yield(&dynamic, LOCK, me, |_| panic!("nobody was killed"));
         assert_eq!(matches!(claim, LeaseClaim::Claimed { .. }), claims, "given: {given}, stuck: {stuck}");
         assert_eq!(store.lease().yield_to.as_deref(), Some("other"), "given: {given}, stuck: {stuck}");
@@ -392,7 +445,7 @@ fn a_wish_for_the_lease() {
     let store = Arc::new(Store::default());
     store.put(LOCK, b"broken".to_vec(), |_| true).unwrap();
     let dynamic = Arc::clone(&store) as Arc<dyn BlockingObjectStore>;
-    let me = Claimant { node_id: "me", advertise_addr: None, ttl_ms: TTL, last_epoch: 0, insist: false, stuck: false };
+    let me = Claimant { node_id: "me", advertise_addr: None, ttl_ms: TTL, last_epoch: 0, insist: false, stuck: false, watch: None };
     let mut unclean = false;
     let claim = try_claim_or_request_yield(&dynamic, LOCK, me, |last| unclean = last.is_none());
     assert!(matches!(claim, LeaseClaim::Claimed { .. }) && unclean, "it was taken for a lease that was given back");
@@ -1226,7 +1279,7 @@ fn no_uploads_for(db: &S3SqliteDb, inner: &Arc<Mutex<DbInner>>, secs: u64) {
     g.no_upload.as_mut().expect("a commit waits").since = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
 }
 
-fn insert(db: &S3SqliteDb, id: i64) -> bool {
+pub(super) fn insert(db: &S3SqliteDb, id: i64) -> bool {
     db.conn().execute("INSERT INTO t VALUES(?1)", [id]).is_ok()
 }
 

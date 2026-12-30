@@ -15,6 +15,7 @@ use rusqlite::{Connection, OpenFlags};
 use litebucket_cas::fork::{MadeIn, PerProcess, call_once};
 use litebucket_cas::settings::yes_or_no;
 use litebucket_cas::threads::beside;
+use litebucket_cas::watch::{Held, Watch};
 use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error, S3MetricsSnapshot, StillOnTheWay};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -43,6 +44,10 @@ use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 mod the_end;
 #[path = "waits.rs"]
 mod waits;
+#[path = "kept_lease.rs"]
+mod kept_lease;
+pub use kept_lease::{give_up_kept_leases, wait_longer_for_leases};
+pub(crate) use kept_lease::{KeptLease, with_kept_lease};
 use the_end::SaysWhatWaits;
 
 #[path = "overlay.rs"]
@@ -53,6 +58,9 @@ mod own_upload_tests;
 #[cfg(test)]
 #[path = "lease_tests.rs"]
 mod lease_tests;
+#[cfg(test)]
+#[path = "kept_lease_tests.rs"]
+mod kept_lease_tests;
 #[cfg(test)]
 #[path = "push_tests.rs"]
 mod push_tests;
@@ -13776,7 +13784,7 @@ enum LeaseClaim {
         /// It was given the lease and hasn't claimed it yet.
         given: bool,
     },
-    Error,
+    Error(S3Error),
 }
 
 /// Who wants the write lease.
@@ -13790,6 +13798,8 @@ struct Claimant<'a> {
     insist: bool,
     /// None of our uploads gets through, so whoever has asked for the lease gets it, even if ours has run out.
     stuck: bool,
+    /// What we have seen of the owner. `None`: our clock alone says whether its lease has run out.
+    watch: Option<&'a mut Watch>,
 }
 
 /// `unclean` runs before a claim is sent that takes the lease from an owner who hasn't given it up with everything
@@ -13800,7 +13810,7 @@ fn try_claim_or_request_yield(
     claimant: Claimant<'_>,
     unclean: impl FnOnce(Option<&WriteLockRecord>),
 ) -> LeaseClaim {
-    let Claimant { node_id, advertise_addr, ttl_ms, last_epoch, insist, stuck } = claimant;
+    let Claimant { node_id, advertise_addr, ttl_ms, last_epoch, insist, stuck, watch } = claimant;
     let now = s3.unix_ms();
     let addr_opt = advertise_addr.map(|s| s.to_string());
     match s3.get_object(lock_key) {
@@ -13824,7 +13834,7 @@ fn try_claim_or_request_yield(
                     unsaved: None,
                     given: false,
                 },
-                Err(_) => LeaseClaim::Error,
+                Err(e) => LeaseClaim::Error(e),
             }
         }
         Ok(obj) => {
@@ -13849,7 +13859,7 @@ fn try_claim_or_request_yield(
                         unsaved: None,
                         given: false,
                     },
-                    Err(_) => LeaseClaim::Error,
+                    Err(e) => LeaseClaim::Error(e),
                 };
             };
 
@@ -13862,7 +13872,9 @@ fn try_claim_or_request_yield(
             // gone. They have as long as another lease lasts to fetch it: without an upload, we would leave it to them for good.
             let time_to_fetch = rec.expires_at_ms.saturating_add(ttl_ms) > now;
             let leaves_it = stuck && !rec.given && rec.owner == node_id && asked.is_some() && time_to_fetch;
-            if !leaves_it && (ours || rec.owner.is_empty() || rec.expires_at_ms <= now) {
+            let held = || Held { owner: rec.owner.clone(), epoch: rec.epoch, expires_at_ms: rec.expires_at_ms, ttl_ms: None, renewals: None };
+            let has_run_out = watch.map_or(rec.expires_at_ms <= now, |watch| watch.is_over(held(), None, ttl_ms, s3.now(), now));
+            if !leaves_it && (ours || rec.owner.is_empty() || has_run_out) {
                 let next_epoch = rec.epoch.saturating_add(1);
                 // Giving it back is one more, too. So with two more, there was another owner in between.
                 let shared = asked.is_some()
@@ -13889,7 +13901,7 @@ fn try_claim_or_request_yield(
                         unsaved: None,
                         given: false,
                     },
-                    Err(_) => LeaseClaim::Error,
+                    Err(e) => LeaseClaim::Error(e),
                 }
             } else if rec.owner == node_id {
                 // Another peer wrote `yield_to = Some(peer)` onto our lease: DO NOT overwrite
@@ -13911,7 +13923,9 @@ fn try_claim_or_request_yield(
                 if !leaves_it && if asked.is_some() { insist } else { !mine } {
                     rec.yield_to = Some(node_id.to_string());
                     rec.takes_turn = true;
-                    let _ = s3.put_if_match(lock_key, serde_json::to_vec(&rec).unwrap(), &obj.etag);
+                    if let Err(e @ S3Error::Status { status: 401 | 403, .. }) = s3.put_if_match(lock_key, serde_json::to_vec(&rec).unwrap(), &obj.etag) {
+                        return LeaseClaim::Error(e); // the owner never hears of us
+                    }
                 }
                 LeaseClaim::Busy {
                     owner_id,
@@ -13921,7 +13935,7 @@ fn try_claim_or_request_yield(
                 }
             }
         }
-        Err(_) => LeaseClaim::Error,
+        Err(e) => LeaseClaim::Error(e),
     }
 }
 
@@ -14269,11 +14283,9 @@ impl Handover {
                             }
                             cur_etag = fresh.etag;
                             cur_epoch = fresh_rec.epoch;
-                            if let Some(t) = fresh_rec.yield_to
-                                && t != node_id {
-                                    cur_target = t;
-                                    takes_turn = fresh_rec.takes_turn;
-                                }
+                            // Whoever has asked may have given up meanwhile. Then it's free.
+                            cur_target = fresh_rec.yield_to.filter(|t| t != &node_id).unwrap_or_default();
+                            takes_turn = fresh_rec.takes_turn;
                         } else {
                             break;
                         }
@@ -14286,12 +14298,12 @@ impl Handover {
                 // In doubt: let it expire under our name, as in `release_write_lease_unlocked`.
                 owner: if in_doubt { node_id.clone() } else { cur_target.clone() },
                 epoch: cur_epoch.saturating_add(1),
-                expires_at_ms: if in_doubt { 0 } else { now + ttl_ms },
+                expires_at_ms: if in_doubt || cur_target.is_empty() { 0 } else { now + ttl_ms },
                 yield_to: None,
                 owner_addr: None,
                 unsaved: None,
-                given: !in_doubt,
-                takes_turn: takes_turn && !in_doubt,
+                given: !in_doubt && !cur_target.is_empty(),
+                takes_turn: takes_turn && !in_doubt && !cur_target.is_empty(),
             };
             if s3
                 .put_if_match(
@@ -14453,11 +14465,11 @@ pub(crate) fn with_write_lease<T>(
         return Ok(None);
     }
     let until = Instant::now() + Duration::from_millis(ttl_ms).saturating_sub(Duration::from_secs(1));
-    let claimant = Claimant { node_id: &node_id, advertise_addr: None, ttl_ms: ttl_ms as i64, last_epoch: 0, insist: false, stuck: false };
+    let claimant = Claimant { node_id: &node_id, advertise_addr: None, ttl_ms: ttl_ms as i64, last_epoch: 0, insist: false, stuck: false, watch: None };
     let epoch = match try_claim_or_request_yield(s3, &lock_key, claimant, |_| {}) {
         LeaseClaim::Claimed { epoch, .. } => epoch,
         LeaseClaim::Busy { .. } => return Ok(None),
-        LeaseClaim::Error => return Err(VfsError::S3(S3Error::Config(format!("no answer about {lock_key}. Try again")))),
+        LeaseClaim::Error(e) => return Err(VfsError::S3(S3Error::Config(format!("no answer about {lock_key} ({e}). Try again")))),
     };
     let done = write(until);
     give_lease_back(s3.as_ref(), &lock_key, &node_id, epoch, done.is_err());
@@ -14643,7 +14655,7 @@ fn ensure_write_lease_unlocked(
     }
 
     let req_started = s3.now();
-    let claimant = Claimant { node_id: &node_id, advertise_addr: advertise_addr.as_deref(), ttl_ms, last_epoch, insist, stuck };
+    let claimant = Claimant { node_id: &node_id, advertise_addr: advertise_addr.as_deref(), ttl_ms, last_epoch, insist, stuck, watch: None };
     let claim = match held {
         Some(epoch) => LeaseClaim::Claimed { written: None, epoch, shared: false },
         None => try_claim_or_request_yield(&s3, &lock_key, claimant, |last| {
@@ -14890,7 +14902,7 @@ fn ensure_write_lease_unlocked(
             }
             Err(ffi::SQLITE_BUSY)
         }
-        LeaseClaim::Error => {
+        LeaseClaim::Error(_) => {
             let mut g = inner.lock();
             release_tentative_writer(&mut g);
             Err(ffi::SQLITE_BUSY)
@@ -18186,7 +18198,8 @@ unsafe extern "C" fn main_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c
                 g.pending_truncate_pages = None;
                 return ffi::SQLITE_OK;
             }
-            let look = std::mem::take(&mut g.look_for_lease).then(|| (Arc::clone(&g.s3), g.write_lock_key()));
+            // What is written into a sandbox stays on this disk.
+            let look = (std::mem::take(&mut g.look_for_lease) && g.local.is_none()).then(|| (Arc::clone(&g.s3), g.write_lock_key()));
             (page1, g.dirty_pages.written(), look)
         };
         if let Some((s3, lock_key)) = look {
@@ -24075,6 +24088,7 @@ mod tests {
             last_epoch,
             insist: true,
             stuck: false,
+            watch: None,
         };
         let claim = try_claim_or_request_yield(
             &store_dyn,

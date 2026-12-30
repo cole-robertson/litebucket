@@ -509,6 +509,7 @@ fn a_lost_answer_breaks_nothing() {
 
 /// The answer is lost for good. The command says that it doesn't know, and the same command once more makes it right.
 fn can_run_again(command: Command) {
+    litebucket_vfs::wait_longer_for_leases(); // as the program does
     let (b, old, said) = with_a_lost_answer(command, true);
     let e = said.expect_err("nobody can know");
     assert!(e.contains("not clear whether") && e.contains("before you run it again"), "{command:?} said {e}");
@@ -897,6 +898,8 @@ fn two_restores_to_the_same_version_at_the_same_time() {
             let (weak, deleted) = (Arc::downgrade(&b), file.clone());
             let strike = move || {
                 let Some(b) = weak.upgrade() else { return };
+                // Up to v0.8.3, a command doesn't ask for the write lease.
+                b.objects.write().remove("main/write_lock.json").expect("the first one has it");
                 big.run(&b, piece, old).unwrap();
                 if compacts {
                     app(&b, "main", piece, 32, None).compact_and_gc().unwrap();
