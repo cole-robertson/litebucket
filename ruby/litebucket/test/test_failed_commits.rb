@@ -4,6 +4,7 @@
 # `solid_queue`), and `node` for the in-memory S3 server.
 
 require "json"
+require "net/http"
 require "tmpdir"
 require "rails"
 require "active_record/railtie"
@@ -39,6 +40,22 @@ class Order < ActiveRecord::Base
   after_commit { Order.heard << :saved }
   after_rollback { Order.heard << :taken_back }
   def self.heard = @heard ||= []
+end
+
+# Triggers keep its full-text index. Hardly anything of this database is in memory, so that pages can be missing.
+class Doc < ActiveRecord::Base
+  DATABASE = "#{LiteBucket.database_uri("docs", sync: :strict, disk_cache_mb: 0, readahead: 1, cache_pages: 4)}&warmup=off"
+  SCHEMA = <<~SQL
+    BEGIN;
+    CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT);
+    CREATE TABLE cold(id INTEGER PRIMARY KEY, x);
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) INSERT INTO cold SELECT i, randomblob(3000) FROM n;
+    CREATE VIRTUAL TABLE words USING fts5(body, content='docs', content_rowid='id');
+    CREATE TRIGGER adds AFTER INSERT ON docs BEGIN INSERT INTO words(rowid, body) VALUES (new.id, new.body); END;
+    INSERT INTO docs(body) VALUES ('some words'), ('some words'), ('some words');
+    COMMIT;
+  SQL
+  establish_connection(adapter: "sqlite3", pool: 1, default_transaction_mode: "immediate", database: DATABASE)
 end
 
 Minitest.after_run do
@@ -83,6 +100,29 @@ class FailedCommitsTest < Minitest::Test
     assert_equal [1, 2], Order.order(:no).pluck(:no)
   end
 
+  # Not the COMMIT fails here, but the write to the index. In older versions, the next one on this connection could damage it.
+  def test_a_record_with_a_full_text_index_is_taken_back_and_can_be_saved
+    Doc.connection.raw_connection.execute_batch(Doc::SCHEMA)
+    Doc.connection_pool.disconnect!
+    run = ->(sql) { Doc.connection.select_rows(sql) }
+    run.call("PRAGMA cache_size = 5")
+    doc = Doc.new(body: "fresh text")
+    error = assert_raises(ActiveRecord::StatementInvalid) do
+      Doc.transaction do
+        # The texts are in memory now, and the index isn't.
+        ["SELECT * FROM words", "SELECT sum(length(x)) FROM cold", "SELECT * FROM docs"].each(&run)
+        during_an_outage { doc.save! }
+      end
+    end
+    assert_match(/interrupted/, error.message)
+    assert_includes LiteBucket.last_error, "503"
+    assert_equal [true, nil], [doc.new_record?, doc.id]
+    doc.save!
+    Doc.connection.execute("INSERT INTO words(words, rank) VALUES ('integrity-check', 1)")
+    assert_equal [[4]], run.call("SELECT rowid FROM words WHERE words MATCH 'fresh'")
+    assert_equal [["0408"]], run.call("SELECT hex(block) FROM words_data WHERE id = 1"), "4 texts with 8 words"
+  end
+
   def test_a_rollback_of_the_app_still_rolls_back
     Order.transaction { Order.create!(no: 1); raise ActiveRecord::Rollback }
     assert_equal 0, Order.count
@@ -90,6 +130,17 @@ class FailedCommitsTest < Minitest::Test
   end
 
   private
+
+  def during_an_outage
+    toggle = lambda do |away|
+      Process.kill(:USR2, MOCK_S3.pid)
+      sleep 0.01 until (Net::HTTP.get_response(URI(ENDPOINT)).code == "503") == away
+    end
+    toggle.call(true)
+    yield
+  ensure
+    toggle.call(false)
+  end
 
   def refused(&)
     Order.heard.clear

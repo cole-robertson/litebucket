@@ -18520,6 +18520,9 @@ unsafe extern "C" fn main_file_control(
                 }
                 return ffi::SQLITE_NOTFOUND;
             }
+            if name.eq_ignore_ascii_case("locking_mode") && value.eq_ignore_ascii_case(b"exclusive") {
+                explain_exclusive(state);
+            }
             if name.eq_ignore_ascii_case("synchronous") && !unsafe { *az.add(2) }.is_null() {
                 let value = unsafe { CStr::from_ptr(*az.add(2)) }.to_string_lossy();
                 if turns_sync_off(&value) {
@@ -18595,6 +18598,22 @@ fn is_wal(value: &[u8]) -> bool {
     !value.is_empty() && b"wal".get(..value.len()).is_some_and(|wal| wal.eq_ignore_ascii_case(value))
 }
 
+/// SQLite never gives its lock back then, and only whoever takes it anew gets the newest version. It isn't refused: no commit that said OK is lost, and
+/// whoever is alone with the database reads faster in strict mode.
+#[cold]
+fn explain_exclusive(state: &S3DbState) {
+    static SAID: PerProcess<Mutex<HashSet<String>>> = PerProcess::new();
+    let before = last_vfs_error();
+    say_once(
+        &SAID,
+        state,
+        "PRAGMA locking_mode = EXCLUSIVE: this connection doesn't see what other servers write. Once one of them has written, or the answer to one of \
+         its own uploads is lost, each of its COMMITs says \"database is locked\". PRAGMA locking_mode = NORMAL and one query get it out.",
+    );
+    // It's no error, so whoever asks for the reason of one still gets that.
+    before.map_or_else(clear_last_vfs_error, set_last_vfs_error);
+}
+
 /// With normal locking, SQLite refuses WAL itself: it needs shared memory for that, and our VFS has none. With
 /// `locking_mode = EXCLUSIVE` it doesn't need any, and every COMMIT would say OK and only be in this process's memory.
 #[cold]
@@ -18604,8 +18623,7 @@ fn refuse_wal(state: &S3DbState) {
         &SAID,
         state,
         "PRAGMA journal_mode = WAL is refused, because commits would only be in this process's memory. The old journal mode stays. \
-         Better take PRAGMA locking_mode = EXCLUSIVE out: it brings nothing for a database in a bucket, because other processes \
-         don't see that lock.",
+         Better take PRAGMA locking_mode = EXCLUSIVE out: other processes don't see that lock.",
     );
 }
 

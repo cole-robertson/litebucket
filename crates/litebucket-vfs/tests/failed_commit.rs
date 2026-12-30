@@ -603,6 +603,26 @@ fn exclusive_locking_mode_never_says_ok_for_a_lost_commit() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The line on stderr promises both, and names the way out (`explain_exclusive`).
+#[test]
+fn exclusive_locking_is_stuck_after_a_rivals_commit_until_it_is_normal_again() {
+    let case = Case::new(Cause::Rival);
+    let c = case.db.conn();
+    let write = |id: i64| c.execute("INSERT INTO t VALUES (?1, 'ours')", [id]).map_err(|e| e.sqlite_error_code());
+    pragma(c, "locking_mode", "EXCLUSIVE");
+    assert_eq!(litebucket_vfs::last_vfs_error(), None, "it's no error");
+    write(2).unwrap();
+    let rival = S3SqliteDb::open_with_store(case.bucket.clone(), S3VfsOptions::new(PREFIX)).unwrap();
+    rival.conn().execute_batch("INSERT INTO t VALUES (3, 'theirs')").unwrap();
+    for _ in 0..3 {
+        assert_eq!((write(4), ids(c)), (Err(Some(ErrorCode::DatabaseBusy)), vec![1, 2]));
+    }
+    pragma(c, "locking_mode", "NORMAL");
+    ids(c);
+    write(4).unwrap();
+    assert_eq!((ids(c), case.in_bucket()), (vec![1, 2, 3, 4], vec![1, 2, 3, 4]));
+}
+
 /// A statement on its own is a whole transaction: SQLite rolls it back by itself, and running it
 /// again is right.
 #[test]

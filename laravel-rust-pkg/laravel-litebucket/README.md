@@ -21,6 +21,10 @@ Choose your database the standard way — **zero mode flags**:
 - **Ephemeral cloud (Laravel Cloud, Fly, Cloud Run, K8s):** set **`DATABASE_URL=litebucket://prod/main`** (optional `?sync=strict`). Fails fast at boot if bucket credentials are missing. On Laravel Cloud, attach an Object Storage bucket (`LARAVEL_CLOUD_DISK_CONFIG` / `FILESYSTEM_*` auto-discovered; use `LITEBUCKET_DISK` to select a non-default bucket) for **0** manual S3 vars; elsewhere set `LITEBUCKET_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (or `LITEBUCKET_ACCESS_KEY_ID` / `LITEBUCKET_SECRET_ACCESS_KEY` if `AWS_*` is used for other AWS services).
 - **Persistent VPS / Kamal / Fly Volume:** keep `DATABASE_URL=sqlite:///data/production.sqlite3` and run `litebucket replicate /data -- ./your-app` (Litestream precedent). Behind `migrate &&` or in a start script, write `exec litebucket …`, or the newest rows can be missing in the bucket after a stop. In a systemd unit, set `KillMode=mixed`, or your app gets `SIGTERM` twice. [Why](https://github.com/cole-robertson/litebucket/blob/main/README.md#sigterm-has-to-reach-litebucket)
 
+**After a transaction that failed, load its models again, or run the whole block again.** A model that you use after the block still has its new values. The same update on it again says OK and writes nothing, because Laravel compares it with the model in memory. That is so after any rollback, also with a local SQLite file.
+
+**Don't set `PRAGMA locking_mode = EXCLUSIVE` on a database in the bucket.** Such a connection never sees what other servers write. After their first commit, or if the answer to one of its own uploads gets lost, each `COMMIT` says `database is locked`, also if you have only one server. `PRAGMA locking_mode = NORMAL` and one query get it out.
+
 ## Writable overlays
 
 `with_litebucket()` recognizes `DATABASE_URL=litebucket://local?overlay=/tmp/agent.lbo` for an existing local overlay. A remote pin can use `litebucket://prod/main?overlay=/tmp/agent.lbo&overlay_create=1&txid=42` with read-only base credentials. The provider disables write forwarding for the selected overlay.
