@@ -378,7 +378,7 @@ Or build from source: `cargo install litebucket`.
 
 ```bash
 # Auto-discover storage/production.sqlite3 + storage/tenants/*.sqlite3 and replicate (every 1s)
-# Expose Prometheus /metrics, /healthz, and /ready on :9100. They never wait for an upload.
+# Expose Prometheus /metrics, /healthz, and /ready on :9100. The port opens once the first pass is through. After that, they never wait for an upload.
 # /ready answers 200 once the first pass was good, and 503 if the last good one is more than 30 s ago, also because
 # production.sqlite3 or a --db file was there and is gone. Don't restart the app only because of it, read the lines on stderr
 # first: the newest rows may only be on this server. It also says 503 if production.sqlite3 or a --db file can't be uploaded, or
@@ -466,7 +466,7 @@ litebucket replicate --lock-file storage/litebucket.lock \
 
 > **A branch in the bucket is a database with a prefix of its own.** `--branch`, `--rev`, `--sandbox`, `--allow-table` and, for `restore`, `--to` are only for a local file. **Up to v0.8.3, a command for the bucket passed over them without a word:** `litebucket shred --prefix app --branch work --yes` deleted all of `app`, `litebucket sql --branch work --rw "DELETE …"` deleted in the live database, and `litebucket restore --prefix app --txid 1 --to old` replaced `app`. A command is also for the bucket if it finds no local file and `DATABASE_URL`, `LITEBUCKET_PREFIX` or `S3_PREFIX` names a database. A word that nobody uses was passed over as well: `litebucket promote app.db --from work --to main` replaced `main` in the bucket, and `litebucket compact other/db` worked on the database from the environment. Newer versions end with an error, and nothing is done. After such a `restore` or `sql`, `litebucket history --prefix app` shows the commits, and `litebucket restore --prefix app --txid <the last one before it>` brings them back, as long as they're kept (7 days by default). After `shred`, there's no way back in the bucket.
 
-> **Before you delete or replace a database:** Stop every app that has the database open before you `shred` it, let `gc-branches` delete it, or replace it with `--force`, also with a nightly `push --force`. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and `integrity_check` doesn't find all of that. **The replicator counts too** (`litebucket replicate`, the gem's `litebucket-replicate`, or one that your app starts): if it runs while you `shred` its backup, it goes on and says OK, but the backup can't be restored any more. To get a good backup again **as long as the live database file is there**, stop it, run `shred` once more, and start it. **If that file is gone, don't run `shred` again:** it would delete the last copy. Try `litebucket pull` of v0.8.0 first (`cargo install litebucket --version 0.6.0 --root old`). **As long as an app runs v0.8.0 or older, stop it before a `restore` too:** it could write rows into the wrong table afterwards.
+> **Before you delete or replace a database:** Stop every app that has the database open before you `shred` it, let `gc-branches` delete it, or replace it with `--force`, also with a nightly `push --force`. Start them again afterwards. A running app doesn't notice in time. It can write its old database back over the new one, or show rows of both databases in one answer, and `integrity_check` doesn't find all of that. **The replicator counts too** (`litebucket replicate`, the gem's `litebucket-replicate`, or one that your app starts): if it runs while you `shred` its backup, it goes on and says OK, but the backup can't be restored any more. To get a good backup again **as long as the live database file is there**, stop it, run `shred` once more, and start it. **If that file is gone, don't run `shred` again:** it would delete the last copy. Try `litebucket pull` of v0.8.0 first (`cargo install litebucket --version 0.6.0 --root old`). **Before `litebucket merge`, `speculate apply`, `promote`, `restore` or `rekey` on a database in the bucket, stop the app or its writes, too.** Otherwise a commit that said OK shortly before or after it can be lost. An app with v0.8.0 or older could also write rows into the wrong table after a `restore`.
 
 > **Before you put another file in the place of a local database,** for example yesterday's copy: stop everything that has it open, the app and `replicate`, too. Move the old file away together with its `-wal` and `-shm`, put the new one there, and start again:
 >
@@ -505,6 +505,49 @@ At a stop, `litebucket run` and `litebucket replicate` let your app end, and upl
 - **Ask for customers that you already have.** In batched mode, the first commit of a new database says OK before it's in the bucket, so another process can still get a no for a moment.
 - **It says whether there is a database,** not whether its newest commits are there.
 
+### Putting the bucket back to an older state
+
+**Within the retention period, you don't need this.** Stop everything that writes to the database, and let LiteBucket do it: the older state becomes the newest commit.
+
+```bash
+litebucket restore --prefix app/db --at=-2h
+```
+
+If that doesn't reach back far enough, you can put the files themselves back: from a copy of the bucket, or with your provider's restore. This is about databases that apps open in the bucket. With `replicate`, the app's data is in the local file, and an older bucket doesn't change it.
+
+> **Stop every app first, put the bucket back, and only then start them again.** That includes workers, cron jobs, open consoles, and every `replicate`. An app that keeps running doesn't notice anything: its next `COMMIT` says OK, but lands behind a gap. As soon as the app restarts, nobody can open the database any more. Or the app's next cleanup writes its own, newer state back over the older one, and nobody says so.
+
+**1. Look at the older state before you replace anything.** If this doesn't end with exit code 0, that copy is no good:
+
+```bash
+LITEBUCKET_BUCKET=my-bucket-copy litebucket verify --prefix app/db
+```
+
+**2. Stop all apps, and keep the newest state as a file.** You may still need it:
+
+```bash
+litebucket pull --prefix app/db -o newest.sqlite3
+```
+
+**3. Empty the folder, and copy the older state into it.** `rm` also deletes databases below this name, such as `app/db/eu`, so look with `--dryrun` first:
+
+```bash
+aws s3 rm s3://my-bucket/app/db/ --recursive
+aws s3 sync s3://my-bucket-copy/app/db/ s3://my-bucket/app/db/
+```
+
+With your provider's restore, or with old versions of the files, the same goes: the whole folder to one and the same moment, with `manifest.json`, `ltx/` and `snapshots/`, and nothing in it that's newer.
+
+**4. Check, and then start the apps:**
+
+```bash
+litebucket verify --prefix app/db
+```
+
+**If an app was still running, also if you notice it only afterwards:** stop every app, and do steps 3 and 4 once more. That helps in both cases, as your copy in the other bucket is still the same. What that app has written since then can be only in the app itself. If you need it, save it from inside the app before you stop it: `VACUUM INTO 'file:/data/newest.sqlite3?vfs=unix'`.
+
+**Make such copies while no app writes, and under the same name in another bucket.** Files are replaced and deleted while they are copied. In our tests, about 3 of 10 copies made with `aws s3 sync` while an app was writing couldn't be restored, and twice `aws s3 sync` had ended without an error. And a copy under another name can't be opened there once there is a `manifest.json`: it names its files with the whole path. `litebucket pull` has neither problem: it can run next to an app at any time, and gives you one SQLite file.
+
 ### Delete a database for good
 
 ```bash
@@ -514,8 +557,8 @@ litebucket shred --prefix tenants/acme/main --yes
 This deletes the files of one database from the bucket, with the older states that LiteBucket could restore. `shred_tenant!` and `shred_prefix!` in Ruby, `shred_prefix` in Python, `shredPrefix` in Node, and `sqlite:shred` and `tenant:delete` in Laravel for Rust do the same, and all of this counts for them, too.
 
 - **Close the database first, in every process on every server, and make sure that nothing opens it again.** Otherwise it comes back: an app that still has it open can write all of the old rows into the bucket again. The deletion and the app's commits say OK, there is no message, and the database can be opened as before. If you aren't sure, restart the app everywhere, and run `shred` again.
-- **Its branches go as well,** if they lie below that name, such as `tenants/acme/main/sandboxes/1`.
-- **If other databases lie below that name, nothing is deleted,** and the error names them. For example, the gem puts `queue`, `cache` and `cable` below `shop/production`. If they are meant to go as well, add `--with-databases-below` (in Laravel, too), `with_databases_below: true` in Ruby, `with_databases_below=True` in Python, or `{ withDatabasesBelow: true }` in Node.
+- **Its branches go as well,** if they lie below that name, such as `tenants/acme/main/sandboxes/1`. **So do clones and copies (`branch --copy`) that were made from one of its branches,** also if they stand on their own. There's no error, and at most a line on stderr. Look in the bucket first, and copy what you want to keep to a name somewhere else: `litebucket clone --from tenants/acme/main/sandboxes/1 --to kept/1`.
+- **If other databases lie below that name, nothing is deleted,** and the error names them. That goes for a clone or a copy of this database itself, too. **Up to v0.8.2, all of them are deleted, too, and nobody asks.** For example, the gem puts `queue`, `cache` and `cable` below `shop/production`. If they are meant to go as well, add `--with-databases-below` (in Laravel, too), `with_databases_below: true` in Ruby, `with_databases_below=True` in Python, or `{ withDatabasesBelow: true }` in Node.
 - **If it breaks off, repeat it until it reports success.** An interrupted `shred` leaves objects behind, and nothing else removes them.
 - **Restore points of its branches that build on it disappear, too.**
 
@@ -524,47 +567,99 @@ This deletes the files of one database from the bucket, with the older states th
 **It doesn't delete these. Look for them yourself:**
 
 - **Old versions of the files, if your bucket keeps them** (versioning). Everything can be brought back from them. Delete them too, or let a lifecycle rule do it. In S3, `aws s3api list-object-versions --bucket <bucket> --prefix tenants/acme/main/` must not list anything any more. If the bucket has a retention lock, they stay until it runs out.
-- **Copies under other names:** clones, branches made with `--copy`, files from `litebucket pull`, the backup that `litebucket replicate` makes of a local file, and backups or replicas of the whole bucket.
+- **Copies under other names,** if those don't lie below that name: clones, branches made with `--copy`, files from `litebucket pull`, the backup that `litebucket replicate` makes of a local file, and backups or replicas of the whole bucket.
 - **The servers' disk cache, if you use `disk_cache_persistent`.** Pages of the database stay in the files `l2-persist-*`. Stop the app on each server, delete them, and start it again.
 
 ### A backup that nobody can restore
 
 `replicate` looks now and then whether everything that a restore needs is still in the bucket: at most once a minute, and only if it has uploaded something since. If a part is missing twice in a row, it says so on stderr every five minutes, and `litebucket_wal_prefix_broken` is 1 for that database in `/metrics`. New commits are still uploaded, but they don't repair the backup, and a restart usually doesn't either.
 
-It only asks whether the files are there, not whether somebody can read them. It doesn't notice damaged files, a missing key, or a piece that is missing in the backup of a branch's parent. And if a database over 16 MB was uploaded as a whole and its `manifest.json` didn't arrive, it notices missing pieces only after the next cleanup. `litebucket verify` notices all of this, so run it now and then.
+It only asks whether the files are there, not whether somebody can read them. It doesn't notice damaged files, a missing key, or a piece that is missing in the backup of a branch's parent. And if a database over 16 MB was uploaded as a whole and its `manifest.json` didn't arrive, it notices missing pieces only after the next cleanup. `litebucket verify` notices all of this.
 
-> **The local file is the only complete copy at that moment.** Stop, delete or deploy nothing before there is a second one. In a container without a volume, the file goes away when the container stops.
+**If a piece is damaged,** `litebucket verify` notices it, but only until a cleanup has merged that piece with others: after that, nobody can tell any more. `replicate` and apps clean up by themselves. So run `verify` regularly, not only before a restore.
 
-**1. Check.** If this ends with exit code 0, the backup can be restored and the line was wrong. Then there is nothing to do. With `--per-tenant-key`, add `--tenant-key-id acme`, here and to every `verify` below.
+> **The local file is the only complete copy at that moment.** Delete nothing before there is a second one. In a container without a volume, the file goes away when the container stops. Stop and deploy nothing there, and begin with "In a container without a volume" below.
+
+**1. Check.** If this ends with exit code 0, the backup can be restored and the line was wrong. Then there is nothing to do. With `--per-tenant-key`, add `--tenant-key-id acme`, here and to every `verify` and `pull` below. Don't check with a restore instead: from a damaged piece without encryption, `pull` and a new server can restore wrong rows without an error.
 
 ```bash
 litebucket verify --prefix app/db
 ```
 
-**2. Make a copy under a new name.** You don't have to stop anything. The log has this command with your names and paths:
+**2. Stop `replicate`, and start it again with a new name for the backup.** It uploads the whole database there once, and deletes nothing. The app can keep running: what it writes in between is in the file, and goes up with the rest. Only the part after the `=` changes:
 
 ```bash
-litebucket safe-copy --db '/data/app.db=app/db-copy-20261227-1505'
-litebucket verify --prefix app/db-copy-20261227-1505
+litebucket replicate --db /data/app.db=app/db-20261228
 ```
 
-**What the app writes after this command is not in the copy.** To have that as well, make another copy under another name. `safe-copy` only ever writes the first commit under a name that nothing has used, and never deletes anything, so it can't damage a copy, not even once a server uses it. If the backup is encrypted, the command in the log also has `--encrypted`: then it ends with an error if `LITEBUCKET_ENCRYPTION_KEY` is missing, instead of uploading in clear text.
+**Take a name that nothing has used,** for example with today's date. It must not lie below the old one, such as `app/db/new`.
 
-**Take the path that the app uses.** Under another name for the same file, such as a hard link, the newest rows are missing, and the command still says OK. A symbolic link is fine.
+**If you replicate a whole folder,** one variable gives every database in it a new name, `production.sqlite3` and all customers. Each of them is uploaded once as a whole. (Not with `LITEBUCKET_REPLICATE_DBS` for the gem: there, you name each database yourself, so change the names there.) For the program, and for the gem's `litebucket-replicate`:
 
-**With a large database, the app can have to wait after the copy.** After 369 MB, an app that kept writing couldn't write for 14 to 34 seconds, and some of its writes failed with `database is locked`. No row was lost. The reason is that `replicate` then moves everything that has piled up in the `-wal` file into the database. If the database isn't in WAL mode, the copy can end with an error while the app writes. Then try again under another name.
+```bash
+LITEBUCKET_PREFIX_ROOT=litebucket-20261228 litebucket replicate /rails/storage
+```
 
-**3. Repair it, if the file is still there after a stop** (a server, or a container with a volume). Stop `replicate`, delete the broken backup, and start `replicate` again. It uploads the whole database:
+```bash
+LITEBUCKET_PREFIX_ROOT=litebucket-20261228 bundle exec litebucket-replicate
+```
+
+With `--tenants-dir`, change `--prefix-root` instead. **It doesn't work for a single customer:** if you name one with `--db` next to the folder, that file is backed up under both names from then on, and the line about the broken one keeps coming.
+
+**With Kamal,** put the variable under `env:` in `config/deploy.yml`, where all roles get it, and deploy. The new replicator waits until the old one has stopped. If `replicate` is an accessory, a deploy doesn't change it: change its `cmd:` and run `kamal accessory reboot <its name>`.
+
+**3. Change the name everywhere else, too, or a new server comes up without your data.** A backup is only read when something goes wrong, so nobody notices the old name until then. If a piece is missing there, `replicate` ends with an error on an empty disk and fetches nothing, and the app can create an empty database. **If a piece is only damaged, it can restore old or wrong rows without an error, and `PRAGMA integrity_check` can say "ok".** So run `litebucket verify` on that name before you rely on a restored copy. Look for the old name in:
+
+- the settings of every server that runs `replicate` for this database, also of one that is only started in an emergency: the command, `LITEBUCKET_PREFIX_ROOT` and `LITEBUCKET_REPLICATE_DBS`
+- [the lines in `bin/docker-entrypoint`](ruby/litebucket/README.md#moving-to-a-new-server) that fetch the backup on a new server. There, the names stand in the lines themselves, so the variable isn't enough
+- the command that fetches the customers' databases on a new server: `replicate` doesn't fetch those from a folder by itself
+- your restore test, and each script or runbook with `pull`, `verify`, `history`, `sql` or `branch`
+- alerts that name the backup
+
+**4. Restore from the new name, and compare it with the live database.** Look for the newest row that your app shows, not only for exit code 0:
+
+```bash
+litebucket verify --prefix app/db-20261228
+litebucket pull --prefix app/db-20261228 -o /tmp/check.db
+```
+
+**5. Keep the old name for as long as you may need its older states.** The new name only goes back to the restart. Every state from before the damage can still be fetched under the old name, and `history` lists them. **Take a commit from before the damage, and look at its rows.** With a later one, `pull` ends with an error if a piece is missing. If a piece is only damaged, it can end with exit code 0 and give you wrong rows. `--at` with a time after the damage ends with exit code 0 as well: it takes the last state that it can restore. A line on stderr says which one that is, so read it.
+
+```bash
+litebucket history --prefix app/db
+litebucket pull --prefix app/db --txid 12 -o /tmp/older.db
+```
+
+Nobody cleans up there any more, so these states don't expire, and you pay for the storage until you delete them. **Do that only once step 4 was right, and after you've looked through step 3 again.** If `bin/docker-entrypoint` still asks for the old names then, it finds no backup on a new server, `db:prepare` creates empty databases, and `replicate` puts them in the place of your new backup.
 
 ```bash
 litebucket shred --prefix app/db --yes
 ```
 
-`shred` also deletes all older points in time of this backup. Once the first upload is done, check again as in step 1. The copy can go after that. If the backup has branches, or if other databases lie below its name, such as `app/db/eu`, `shred` ends with an error and deletes nothing. **Don't add `--with-databases-below` then,** or those are gone, too. Instead, give the database a new name in your settings and start `replicate` again: it uploads everything there.
+**`shred` also deletes the branches of this backup that lie below its name,** such as `app/db/preview`, and clones and copies (`branch --copy`) that were made from one of them. There's no error, and at most a line on stderr. So look in the bucket first: next to `ltx/`, `snapshots/` and `branches/`, no other folder may be listed.
 
-**In a container without a volume,** don't stop anything yet. Make a fresh copy as in step 2, put its name into your settings instead of the old name, and deploy. The new container fetches the copy, and from then on that name is its live backup. **What the app has written between that command and the stop is lost.**
+```bash
+aws s3 ls s3://my-bucket/app/db/
+```
 
-**Without the `litebucket` program:** the Ruby gem and the Python and Node packages also replicate, but have no command for step 2. Install the program (newer than v0.8.1: up to that version, it ends with "unknown subcommand" and uploads nothing) with the line at the top of this section. It reads the same `LITEBUCKET_*` and `AWS_*` variables. Don't use the gem's `litebucket-replicate --db` for the copy: that always uploads to `<prefix>/production`, so it writes into your main backup.
+Copy what you want to keep to a name somewhere else, for example with `litebucket clone --from app/db/preview --to kept/preview`.
+
+If other databases lie below its name, such as `app/db/eu`, or if a branch somewhere else still needs it, `shred` ends with an error and deletes nothing. **Don't add `--with-databases-below` then,** or those other databases are gone, too. **Up to v0.8.2, `shred` also deletes those other databases, and doesn't ask.**
+
+**In a container without a volume,** don't stop anything yet. First make a copy under a new name. The log has this command with your names and paths, and everything can keep running:
+
+```bash
+litebucket safe-copy --db '/data/app.db=app/db-copy-20261228-1505'
+litebucket verify --prefix app/db-copy-20261228-1505
+```
+
+Then put that name into your settings instead of the old one, also everywhere from step 3, and deploy. The new container fetches the copy, and from then on that name is its live backup. **What the app has written between that command and the stop is lost.** To lose less, make another copy under another name right before the deploy, and use that one.
+
+- `safe-copy` only ever writes the first commit under a name that nothing has used, and never deletes anything, so it can't damage a copy, not even once a server uses it. If the backup is encrypted, the command in the log also has `--encrypted`: then it ends with an error if `LITEBUCKET_ENCRYPTION_KEY` is missing, instead of uploading in clear text.
+- **Take the path that the app uses.** Under another name for the same file, such as a hard link, the newest rows are missing, and the command still says OK. A symbolic link is fine.
+- **With a large database, the app can have to wait after the copy.** After 369 MB, an app that kept writing couldn't write for 14 to 34 seconds, and some of its writes failed with `database is locked`. No row was lost. The reason is that `replicate` then moves everything that has piled up in the `-wal` file into the database. If the database isn't in WAL mode, the copy can end with an error while the app writes. Then try again under another name.
+
+**Without the `litebucket` program:** the Ruby gem and the Python and Node packages can do step 2 alone. In Python and Node, the new name is the `prefix` of that database in `dbs`. For all other steps, install the program (newer than v0.8.1: up to that version, `safe-copy` ends with "unknown subcommand" and uploads nothing) with the line at the top of this section. It reads the same `LITEBUCKET_*` and `AWS_*` variables. Don't use the gem's `litebucket-replicate --db` for a copy: that always uploads to `<prefix>/production`, so it writes into your main backup.
 
 ### A backup that stands still
 
@@ -646,7 +741,7 @@ LiteBucket uses one unified **RAM-first** cache & warmup model:
   - Per-tenant RFC 5869 HKDF-SHA256 key derivation (`tenant_key_id`), `pass:` stretched with **600,000 PBKDF2-HMAC-SHA256** iterations, encrypted `/tmp` dirty-page spill files (`0600` + `O_NOFOLLOW`), encryption-downgrade rejection, and zeroized secret buffers.
   - HMAC-SHA256 write-forwarding loop tokens & `_lb_txid` read-your-writes cookies, strict SSRF peer validation (`LITEBUCKET_ALLOWED_PEERS`, blocking metadata IPs / IPv4-mapped IPv6 / userinfo / path injection), and symlink-safe tenant discovery & `VolumeLock` (`0600` + `O_NOFOLLOW`).
 - **Multi-Replica Write Forwarding, Sub-RTT Standby Push & 1-PUT Virtual CoW Branching:** set `LITEBUCKET_ADVERTISE_ADDR` and `WriteForwardingMiddleware` serves reads locally at L1 RAM speed (~1 µs), forwards writes to the active lease holder over HTTP/2 keep-alive, pushes debounced HMAC-signed `POST /_litebucket/notify` commit invalidations to standbys (auto-discovered via `X-LiteBucket-Peer` or configured via `LITEBUCKET_STANDBY_PEERS`) with exponential backoff during quiet periods, stamps HMAC-signed `_lb_txid` cookies so follow-up reads on *any* replica see fresh writes without sticky sessions, and runs a write itself if the leader can't be reached. For explicit cross-node/API causal consistency, use `encode_bookmark` / `catch_up_to_bookmark` (`S3SqliteDb::bookmark()` / `at_least_bookmark()`). Create instant O(1) preview/staging branches with `litebucket branch` / `sqlite:branch` (1-PUT virtual CoW with fail-closed parent GC pins and zero chunk copies; `--copy` to materialize via `CopyObject`).
-- **Whole-DB Rolling Checksum, DST & Multi-Process Chaos Proof:** every snapshot chunk and `manifest.json` carries a non-linear SplitMix64-mixed cumulative XOR rolling `db_checksum` verified on `pull` and zero-disk streaming `litebucket verify --deep` / `sqlite:verify`. Verified across **9-world DST** (including `wal_replicator` crash/restart/concurrent-checkpoint worlds, `pooled_chaos` multi-process × multi-connection `Batched` + `VACUUM` + 412 fence overlap, and `virtual_branch` multi-level 1-PUT CoW branching + parent GC pin protection under S3 503 / ambiguous-PUT chaos), **19/19** fault-injection mutants, real multi-process OS `SIGKILL` + concurrent `VACUUM` TCP chaos tests, live 2-process RustFS/Node/Python multi-replica E2E tests, and live RustFS WAL-replication & RPO=0 `SIGTERM` drain proofs.
+- **Whole-DB Rolling Checksum, DST & Multi-Process Chaos Proof:** every snapshot chunk and `manifest.json` carries a non-linear SplitMix64-mixed cumulative XOR rolling `db_checksum`. `litebucket verify`, zero-disk streaming `litebucket verify --deep` and `sqlite:verify` check it, and the checksum of each commit after the snapshot. `pull` only checks it if the newest state is the snapshot itself. Verified across **9-world DST** (including `wal_replicator` crash/restart/concurrent-checkpoint worlds, `pooled_chaos` multi-process × multi-connection `Batched` + `VACUUM` + 412 fence overlap, and `virtual_branch` multi-level 1-PUT CoW branching + parent GC pin protection under S3 503 / ambiguous-PUT chaos), **19/19** fault-injection mutants, real multi-process OS `SIGKILL` + concurrent `VACUUM` TCP chaos tests, live 2-process RustFS/Node/Python multi-replica E2E tests, and live RustFS WAL-replication & RPO=0 `SIGTERM` drain proofs.
 
 ## Agent Skills & LLM Docs
 
