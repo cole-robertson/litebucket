@@ -1797,7 +1797,7 @@ async fn the_second_ctrl_c(app: &App) {
     };
     ctrl_c().await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let (does, app) = if app.get().is_some_and(|(pid, others)| app_runs(Some(*pid), others)) {
+    let (does, app) = if locked(app).as_ref().is_some_and(|(pid, others)| app_runs(Some(*pid), others)) {
         ("it waits for the app to end, and uploads what is missing in the bucket", "the app is killed, and ")
     } else {
         ("it uploads what is missing in the bucket", "")
@@ -3447,34 +3447,6 @@ async fn open_port(port: tokio::net::TcpSocket, app: Option<&mut Child>) -> std:
     open
 }
 
-/// An app may take its time to end, and goes on saving meanwhile. Docker kills everything 10 s after the signal (`asked`), and then only what is
-/// uploaded is left. So from the fifth second on, this uploads without a pause. Not before: most apps have ended by then, and if the bucket is
-/// silent for a moment, an upload that hangs holds up the last one, after the app. None begins that would make that one come too late.
-/// Whoever is still alive after 10 s has more time, and it goes on.
-async fn uploads_until(
-    all_have_ended: impl Future<Output = ()>,
-    pass: &(impl Fn(bool) -> Result<bool, VfsError> + Clone + Send + 'static),
-    pass_ms: &std::sync::atomic::AtomicU64,
-    asked: Instant,
-) {
-    const DOCKER_WAITS: Duration = Duration::from_secs(10);
-    tokio::pin!(all_have_ended);
-    let mut wait = Duration::from_secs(5).saturating_sub(asked.elapsed());
-    loop {
-        tokio::select! {
-            _ = &mut all_have_ended => return,
-            _ = tokio::time::sleep(wait) => wait = Duration::from_millis(100),
-        }
-        let two = Duration::from_millis(2 * pass_ms.load(std::sync::atomic::Ordering::Relaxed));
-        if asked.elapsed() < DOCKER_WAITS && asked.elapsed() + two > DOCKER_WAITS {
-            continue;
-        }
-        let pass = pass.clone();
-        // What goes wrong is on stderr, and the last pass comes after this.
-        let _ = tokio::task::spawn_blocking(move || pass(false)).await;
-    }
-}
-
 fn spawn_replicate_child(
     exec_cmd: Option<&str>,
     trailing_cmd: &[String],
@@ -3515,44 +3487,80 @@ fn spawn_replicate_child(
     Ok(None)
 }
 
-/// Returns the signal that the app gets for it. The images of php-fpm and nginx stop with SIGQUIT, and at that one these finish their requests
-/// first. SIGTERM cuts them off. It listens from the call on, not only from the first `await`.
-fn wait_for_termination_signal() -> impl Future<Output = i32> {
+/// SIGTERM, Ctrl-C and SIGQUIT. It listens from `new` on, and what comes between two calls of `next` isn't lost.
+struct Signals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{Signal, SignalKind, signal};
-        async fn came(signal: std::io::Result<Signal>) {
-            match signal {
-                Ok(mut signal) => drop(signal.recv().await),
-                Err(_) => std::future::pending().await,
-            }
+    all: [Option<tokio::signal::unix::Signal>; 3],
+}
+
+impl Signals {
+    fn new() -> Self {
+        #[cfg(unix)]
+        use tokio::signal::unix::{SignalKind, signal};
+        Self {
+            #[cfg(unix)]
+            all: [SignalKind::terminate(), SignalKind::interrupt(), SignalKind::quit()].map(|kind| signal(kind).ok()),
         }
-        let [term, ctrl_c, quit] = [SignalKind::terminate(), SignalKind::interrupt(), SignalKind::quit()].map(signal);
-        async {
+    }
+
+    /// Returns the signal that the app gets for it. The images of php-fpm and nginx stop with SIGQUIT, and at that one these finish their requests
+    /// first. SIGTERM cuts them off.
+    async fn next(&mut self) -> i32 {
+        #[cfg(unix)]
+        {
+            async fn came(signal: &mut Option<tokio::signal::unix::Signal>) {
+                match signal {
+                    Some(signal) => drop(signal.recv().await),
+                    None => std::future::pending().await,
+                }
+            }
+            let [term, ctrl_c, quit] = &mut self.all;
             tokio::select! {
                 _ = came(term) => libc::SIGTERM,
                 _ = came(ctrl_c) => libc::SIGTERM,
                 _ = came(quit) => libc::SIGQUIT,
             }
         }
-    }
-    #[cfg(not(unix))]
-    async {
-        let _ = tokio::signal::ctrl_c().await;
-        libc::SIGTERM
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            libc::SIGTERM
+        }
     }
 }
 
-/// The app of `replicate` once it runs, and who was our child right before that.
-type App = std::sync::OnceLock<(u32, BTreeSet<i32>)>;
+/// The first one. It listens from the call on, not only from the first `await`.
+fn wait_for_termination_signal() -> impl Future<Output = i32> {
+    let mut signals = Signals::new();
+    async move { signals.next().await }
+}
 
-/// The signal that the app gets for a stop, and when that came. Also if it's a while ago, and as often as somebody asks.
-type Stop = watch::Receiver<Option<(i32, Instant)>>;
+/// The app of `replicate` once it runs, and who was our child right before that. Locked while it's being started.
+type App = std::sync::Mutex<Option<(u32, BTreeSet<i32>)>>;
 
-async fn stopped(stop: &mut Stop) -> (i32, Instant) {
-    match stop.wait_for(Option::is_some).await.ok().and_then(|came| *came) {
-        Some(came) => came,
-        None => std::future::pending().await,
+fn locked(app: &App) -> std::sync::MutexGuard<'_, Option<(u32, BTreeSet<i32>)>> {
+    app.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// To the app's group. Once somebody has asked how the app has ended, its number is free, and the signal could reach a stranger.
+#[cfg(unix)]
+fn pass_on(signal: i32, app: u32) {
+    // SAFETY: `waitid` only writes to `how`, for which zeros are valid. With `WNOWAIT`, the app can still be asked for by its owner.
+    unsafe {
+        let mut how: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(libc::P_PID, app, &mut how, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 {
+            libc::kill(-(app as libc::pid_t), signal);
+        }
+    }
+}
+
+/// Whether a stop has come.
+type Stop = watch::Receiver<bool>;
+
+/// Also if it's a while ago, and as often as somebody asks.
+async fn stopped(stop: &mut Stop) {
+    if stop.wait_for(|came| *came).await.is_err() {
+        std::future::pending().await
     }
 }
 
@@ -3650,14 +3658,30 @@ fn safe_copy(store: &Arc<dyn litebucket_cas::BlockingObjectStore>, key: Option<E
 /// and `--tenants-dir` in one parallel pool, `--exec` process supervision, and zero-RPO `SIGTERM`
 /// final WAL drain).
 async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
-    let ((came, stop), app) = (watch::channel(None), App::new());
+    let ((came, stop), app) = (watch::channel(false), Arc::new(App::default()));
     // It starts no app, so a signal simply ends it.
     if args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--once") {
         return replicate(args, stop, &app).await;
     }
     // From the beginning: process 1 of a container doesn't get a signal that nobody listens for, and would start the app after the stop.
-    let signal = wait_for_termination_signal();
-    tokio::spawn(async move { came.send_replace(Some((signal.await, Instant::now()))) });
+    let (mut signals, theirs) = (Signals::new(), Arc::clone(&app));
+    tokio::spawn(async move {
+        loop {
+            let signal = signals.next().await;
+            // While the app is being started, this waits. So it either isn't started any more, or it gets the signal.
+            let app = locked(&theirs);
+            // As process 1, v0.8.3 doesn't hear SIGQUIT, and goes on uploading until the kill. That stays: only the app hears it now. If it ends then, it has ended by itself.
+            #[cfg(unix)]
+            if signal == libc::SIGQUIT && let Some((pid, _)) = *app {
+                drop(app);
+                pass_on(signal, pid);
+                info!("passed SIGQUIT on to the app, and going on until that ends");
+                continue;
+            }
+            came.send_replace(true);
+            break;
+        }
+    });
     // `select!` drops what has lost. This has to stay as it is until the process is gone: with the lock of `--lock-file`, the next one would begin while the app still writes.
     let replicates = replicate(args, stop, &app);
     tokio::pin!(replicates);
@@ -3665,8 +3689,9 @@ async fn cmd_replicate(args: &[String]) -> Result<u8, Box<dyn std::error::Error 
         done = &mut replicates => done,
         // Nothing is uploaded any more then, and nobody says that everything is fine.
         () = the_second_ctrl_c(&app) => {
-            if let Some((pid, others)) = app.get() {
-                kill_everything(Some(*pid), others).await;
+            let started = locked(&app).clone();
+            if let Some((pid, others)) = started {
+                kill_everything(Some(pid), &others).await;
             }
             std::process::exit(130);
         }
@@ -3714,7 +3739,7 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
              \x20 --once                      Run one replication pass (and auto-restore if absent) then exit. If a --db file isn't there and\n\
              \x20                             has no backup, stderr says so, and it's no error. Without --once, it's one at the end, if\n\
              \x20                             none of them has ever been there\n\
-             \x20 --exec \"<shell cmd>\"        Supervise app process, end it at SIGTERM, SIGINT or SIGQUIT, and drain final WAL before exit\n\
+             \x20 --exec \"<shell cmd>\"        Supervise app process, end it at SIGTERM or SIGINT, pass SIGQUIT on to it, and drain final WAL before exit\n\
              \x20 -- <cmd...>                 Supervise app argv directly (alternative to --exec)"
         );
         return Ok(0);
@@ -3935,17 +3960,15 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
     // What the endpoints answer with. The pool itself is locked for as long as a pass takes.
     let status = Arc::new(std::sync::Mutex::new(pool.lock().unwrap_or_else(|e| e.into_inner()).status()));
 
-    // How long the last one took, and when the last one without an error began: it only has what was there by then.
-    let pass_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // When the last one without an error began: it only has what was there by then.
     let all_uploaded = Arc::new(std::sync::Mutex::new(None::<Instant>));
     let run_pool_pass = {
         let (pool, status, refusals) = (Arc::clone(&pool), Arc::clone(&status), Arc::new(std::sync::Mutex::new(Refusals::default())));
-        let (pass_ms, all_uploaded) = (Arc::clone(&pass_ms), Arc::clone(&all_uploaded));
+        let all_uploaded = Arc::clone(&all_uploaded);
         move |emit_noop: bool| -> Result<bool, VfsError> {
             let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
             let began = Instant::now();
             let outcomes = guard.sync_pass();
-            pass_ms.store(began.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
             *status.lock().unwrap_or_else(|e| e.into_inner()) = guard.status();
             let mut single_fenced = false;
             let mut had_error = false;
@@ -4005,12 +4028,14 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
         let (all_uploaded, mut stop) = (Arc::clone(&all_uploaded), stop.clone());
         async move {
             stopped(&mut stop).await;
-            // Later than the first upload in `uploads_until`, or it would also come if all is well.
+            // Most apps have ended by then. What a longer one still saves is only uploaded once it has ended.
             tokio::time::sleep(Duration::from_secs(7)).await;
             let last = all_uploaded.lock().unwrap_or_else(|e| e.into_inner()).map(|at| at.elapsed().as_secs());
             if last.is_none_or(|ago| ago > 2) {
-                let last = last.map_or("not everything has been uploaded even once".into(), |ago| format!("the last time that everything was uploaded was {ago} s ago"));
-                error!("asked to end 7 s ago, and {last}. What is missing in the bucket is only on this disk. Whoever kills this process now loses it if the disk goes, too");
+                let last = last.map_or("not everything has been uploaded even once. What is missing in the bucket".into(), |ago| {
+                    format!("the last time that everything was uploaded was {ago} s ago. What the app has saved since then")
+                });
+                warn!("asked to end 7 s ago, and {last} is only on this disk. Whoever kills this process now loses it if the disk goes, too");
             }
         }
     });
@@ -4044,16 +4069,17 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
         None => None,
     };
     // After a stop, no app begins any more. The rest is as always: what is missing goes up, and then it ends.
-    let is_too_late = stop.borrow().is_some() && (exec_cmd.is_some() || !trailing_cmd.is_empty());
+    let (is_too_late, mut child) = {
+        let mut started = locked(app);
+        let is_too_late = *stop.borrow() && (exec_cmd.is_some() || !trailing_cmd.is_empty());
+        // Only now: whatever has put itself in the background during the first upload isn't the app's, and goes on running at a stop.
+        let others = our_children();
+        let child = if is_too_late { None } else { spawn_replicate_child(exec_cmd.as_deref(), trailing_cmd)? };
+        *started = child.as_ref().and_then(Child::id).map(|pid| (pid, others));
+        (is_too_late, child)
+    };
     if is_too_late {
         info!("asked to end before the app was started, so it isn't started any more");
-    }
-    // Only now: whatever has put itself in the background during the first upload isn't the app's, and goes on running at a stop.
-    let others = our_children();
-    let mut child = if is_too_late { None } else { spawn_replicate_child(exec_cmd.as_deref(), trailing_cmd)? };
-    let group = child.as_ref().and_then(Child::id);
-    if let Some(pid) = group {
-        let _ = app.set((pid, others.clone()));
     }
     let draining_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let metrics_task = if let Some(port) = port {
@@ -4086,11 +4112,16 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
         tokio::select! {
             // After a slow upload, the next one is due as well. The stop comes first.
             biased;
-            (signal, asked) = stopped(&mut stop) => {
+            _ = stopped(&mut stop) => {
                 draining_flag.store(true, std::sync::atomic::Ordering::Release);
                 info!("litebucket replicate received termination signal; stopping child & running final WAL drain");
                 let code = if let Some(ref mut c) = child {
-                    uploads_until(end_all_of_it(c, group, &others, signal, Duration::from_secs(25)), &run_pool_pass, &pass_ms, asked).await;
+                    // For the second Ctrl-C: whoever has made a session of its own (`setsid`) becomes our child once its parent has ended, or that couldn't find it.
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
+                    }
+                    terminate_pgroup_gracefully(c, Duration::from_secs(25)).await;
                     c.try_wait().ok().flatten().map(exit_status_to_code).unwrap_or(0)
                 } else {
                     0
@@ -4130,10 +4161,6 @@ async fn replicate(args: &[String], mut stop: Stop, app: &App) -> Result<u8, Box
                 let code = status_res.map(exit_status_to_code).unwrap_or(1);
                 draining_flag.store(true, std::sync::atomic::Ordering::Release);
                 info!(exit_code = code, "supervised process exited; running final WAL drain");
-                if let Some(ref mut c) = child {
-                    // No stop has come yet, or that would have been its turn.
-                    uploads_until(end_all_of_it(c, group, &others, libc::SIGTERM, Duration::from_secs(25)), &run_pool_pass, &pass_ms, Instant::now()).await;
-                }
                 for attempt in 0..3 {
                     let final_pass = run_pool_pass.clone();
                     match tokio::task::spawn_blocking(move || final_pass(false)).await {
@@ -4569,33 +4596,6 @@ mod tests {
         assert_eq!(flag_val(&args, "--missing"), None);
         let trailing = s(&["--prefix"]);
         assert_eq!(flag_val(&trailing, "--prefix"), None);
-    }
-
-    /// The app has to end, and one more pass to follow, before Docker loses patience. That counts from the signal, also if the app only hears of it
-    /// later. Whoever is alive after 10 s has more time.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn uploads_while_the_app_ends_never_make_the_stop_take_too_long() {
-        // The signal came so many seconds ago, a pass takes, the app ends after: so many passes, and all is over within
-        let cases = [(0, 1, 4, 0, 5), (0, 3, 6, 0, 7), (0, 2, 8, 1, 9), (4, 2, 4, 1, 5), (0, 3, 12, 1, 14)];
-        let all = cases.map(|(ago, takes, ends_after, passes, at_most)| {
-            tokio::spawn(async move {
-                let (done, began) = (Arc::new(std::sync::atomic::AtomicU64::new(0)), Instant::now());
-                let count = Arc::clone(&done);
-                let pass = move |_: bool| {
-                    std::thread::sleep(Duration::from_secs(takes));
-                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    Ok(true)
-                };
-                let pass_ms = std::sync::atomic::AtomicU64::new(takes * 1_000);
-                uploads_until(tokio::time::sleep(Duration::from_secs(ends_after)), &pass, &pass_ms, began - Duration::from_secs(ago)).await;
-                let case = format!("{ago} s ago, {takes} s a pass, ends after {ends_after} s: {:?}", began.elapsed());
-                assert_eq!(done.load(std::sync::atomic::Ordering::Relaxed), passes, "{case}");
-                assert!(began.elapsed() < Duration::from_secs(at_most), "{case}");
-            })
-        });
-        for case in all {
-            case.await.unwrap();
-        }
     }
 
     #[tokio::test]

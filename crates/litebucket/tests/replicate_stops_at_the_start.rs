@@ -127,6 +127,26 @@ fn ends_within(child: &mut Child, seconds: u64) -> Option<i32> {
 
 const APP: [&str; 4] = ["--", "sh", "-c", "touch \"$STARTED\"; exec sleep 100"];
 
+/// SIGQUIT is a stop before the app has started, and after that, only the app gets it. Whenever it comes, it's one of the two, or this app would run for 100 s.
+#[test]
+fn a_sigquit_around_the_start_of_the_app_is_never_lost() {
+    std::thread::scope(|all| {
+        for ms in (0..200).step_by(10) {
+            all.spawn(move || {
+                let lab = Lab::new();
+                let mut replicate = lab.replicate(&APP).stderr(std::fs::File::create(lab.dir.join("log")).unwrap()).spawn().unwrap();
+                lab.way.is_used();
+                std::thread::sleep(Duration::from_millis(ms));
+                gets(&replicate, libc::SIGQUIT);
+                let code = ends_within(&mut replicate, 20);
+                assert!(code.is_some(), "after {ms} ms, app started: {}: {}", lab.app_started(), lab.said());
+                assert!(!lab.app_started() || !lab.said().contains("received termination signal"), "after {ms} ms, the app got SIGTERM: {}", lab.said());
+                assert_eq!(lab.rows_in_the_bucket(), ROWS, "after {ms} ms");
+            });
+        }
+    });
+}
+
 /// Its rows may only be on this disk.
 #[test]
 fn a_stop_during_the_first_upload_lets_it_finish_and_starts_no_app() {
