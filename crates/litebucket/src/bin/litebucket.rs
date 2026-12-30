@@ -117,9 +117,9 @@ CLOUD OBJECT STORAGE & OPTIONAL S3/R2 DURABILITY:
   litebucket restore   (--txid <N> | --at <ISO8601|-5m>) [--prefix <prefix>]
   litebucket clone     --from <src> --to <dst> [--txid <N> | --at <ts>] [--redact <file.sql>] [--force]
   litebucket branch    --from <src> --to <dst> [--ttl <30m|24h|7d>] [--copy] [--force]
-  litebucket diff      --from <base> --to <branch> [--tables] [--rows] [--limit <N>]
-  litebucket promote   --from <branch> --to <target> [--expect-txid <N>] [--force]
-  litebucket merge     --from <branch> --to <target> [--base-txid <N>] [--expect-branch-txid <N>] [--granularity column|row]
+  litebucket diff      --from <base> --to <branch> [--tables] [--rows] [--limit <N>] [--tenant-key-id <id>]
+  litebucket promote   --from <branch> --to <target> [--expect-txid <N>] [--force] [--tenant-key-id <id>]
+  litebucket merge     --from <branch> --to <target> [--base-txid <N>] [--expect-branch-txid <N>] [--tenant-key-id <id>] [--granularity column|row]
                        [--on-conflict fail|branch-wins|target-wins] [--resolve <table:pk>=<policy>]... [--validate-sql "<SQL>"]... [--dry-run]
   litebucket ttl       --prefix <branch> (--ttl <30m|24h|7d> | --clear)
   litebucket gc-branches [--prefix <parent>] [--dry-run]
@@ -2686,11 +2686,11 @@ async fn cmd_diff(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
     }
     let s3_cfg = S3Config::from_env()?;
     let from = flag_val(args, "--from")
-        .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables] [--rows] [--limit <N>]")?;
+        .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables] [--rows] [--limit <N>] [--tenant-key-id <id>]")?;
     let to = flag_val(args, "--to")
-        .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables] [--rows] [--limit <N>]")?;
+        .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables] [--rows] [--limit <N>] [--tenant-key-id <id>]")?;
     let (from, to) = (that_is_there(&s3_cfg, from).await?, that_is_there(&s3_cfg, to).await?);
-    let key = EncryptionKey::from_env()?;
+    let key = resolve_encryption_key(args)?;
     let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
             Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
@@ -2728,10 +2728,10 @@ async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
     }
     let s3_cfg = S3Config::from_env()?;
     let from = flag_val(args, "--from").ok_or(
-        "usage: litebucket merge --from <branch> --to <target> [--base-txid <N>] [--expect-branch-txid <N>] [--granularity column|row] [--on-conflict fail|branch-wins|target-wins] [--resolve <k>=<p>]... [--validate-sql \"<SQL>\"]... [--dry-run]",
+        "usage: litebucket merge --from <branch> --to <target> [--base-txid <N>] [--expect-branch-txid <N>] [--tenant-key-id <id>] [--granularity column|row] [--on-conflict fail|branch-wins|target-wins] [--resolve <k>=<p>]... [--validate-sql \"<SQL>\"]... [--dry-run]",
     )?;
     let to = flag_val(args, "--to").ok_or(
-        "usage: litebucket merge --from <branch> --to <target> [--base-txid <N>] [--expect-branch-txid <N>] [--granularity column|row] [--on-conflict fail|branch-wins|target-wins] [--resolve <k>=<p>]... [--validate-sql \"<SQL>\"]... [--dry-run]",
+        "usage: litebucket merge --from <branch> --to <target> [--base-txid <N>] [--expect-branch-txid <N>] [--tenant-key-id <id>] [--granularity column|row] [--on-conflict fail|branch-wins|target-wins] [--resolve <k>=<p>]... [--validate-sql \"<SQL>\"]... [--dry-run]",
     )?;
     let base_txid = match flag_val(args, "--base-txid") {
         Some(v) => Some(v.parse::<u64>().map_err(|_| format!("invalid --base-txid '{v}'"))?),
@@ -2741,7 +2741,7 @@ async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
         Some(v) => Some(v.parse::<u64>().map_err(|_| format!("invalid --expect-branch-txid '{v}'"))?),
         None => None,
     };
-    let key = EncryptionKey::from_env()?;
+    let key = resolve_encryption_key(args)?;
     let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
             Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
@@ -2771,15 +2771,15 @@ async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
 async fn cmd_promote(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
     let from = flag_val(args, "--from")
-        .ok_or("usage: litebucket promote --from <branch> --to <target> [--expect-txid <N>] [--force]")?;
+        .ok_or("usage: litebucket promote --from <branch> --to <target> [--expect-txid <N>] [--force] [--tenant-key-id <id>]")?;
     let to = flag_val(args, "--to")
-        .ok_or("usage: litebucket promote --from <branch> --to <target> [--expect-txid <N>] [--force]")?;
+        .ok_or("usage: litebucket promote --from <branch> --to <target> [--expect-txid <N>] [--force] [--tenant-key-id <id>]")?;
     let expect_txid = match flag_val(args, "--expect-txid") {
         Some(v) => Some(v.parse::<u64>().map_err(|_| format!("invalid --expect-txid '{v}'"))?),
         None => None,
     };
     let force = args.iter().any(|a| a == "--force");
-    let key = EncryptionKey::from_env()?;
+    let key = resolve_encryption_key(args)?;
     let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
             Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
