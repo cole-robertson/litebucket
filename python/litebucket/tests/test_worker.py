@@ -18,6 +18,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_litebucket import PKG_ROOT, MockS3Process, litebucket  # noqa: E402
@@ -619,6 +620,8 @@ class TestWorker(unittest.TestCase):
                 sys.stdin.readline()
                 s = rep.status()
                 assert s["running"] and s["total_syncs"] >= before["total_syncs"], (before, s)
+                wait_for(lambda s: not s["last_error"])
+                s = rep.status()
                 print(s["worker_restarts"], s["total_errors"], s["last_error"], flush=True)
                 os.kill(os.getpid(), signal.SIGKILL)
             """, stderr=stderr, stdin=subprocess.PIPE)
@@ -636,11 +639,40 @@ class TestWorker(unittest.TestCase):
             written = int(app.stdout.readline())
             # The app still hasn't asked, and is alive.
             self.wait_until(lambda: len(self.rows()[1]) == written, "acknowledged rows are not in the backup")
-            self.assertEqual(app.communicate("status\n", timeout=120)[0], "3 3 litebucket-worker died and was started again\n")
+            self.assertEqual(app.communicate("status\n", timeout=120)[0], "3 3 None\n")
         self.assertEqual(log.read_text().count("litebucket-worker ended: signal: 9"), 3, log.read_text())
         self.assert_no_worker_is_left()
         local, cloud = self.rows()
         self.assertEqual(local, cloud)
+
+    def test_a_worker_that_was_started_again_is_an_error_until_its_first_good_pass(self) -> None:
+        mock_s3 = MockS3Process()
+        self.addCleanup(mock_s3.close)
+        self.addCleanup(mock_s3.proc.send_signal, signal.SIGCONT)
+        with mock.patch.dict(os.environ, AWS_ENDPOINT_URL=mock_s3.endpoint):
+            app = self.app("""
+                wait_for(lambda s: s["total_syncs"] >= 1)
+                print("ready", flush=True)
+                sys.stdin.readline()
+                wait_for(lambda s: s["worker_restarts"] == 1 and s["running"])
+                print(rep.status()["last_error"], flush=True)
+                sys.stdin.readline()
+                wait_for(lambda s: not s["last_error"])
+                s = rep.status()
+                print(s["worker_restarts"], s["total_errors"], s["last_error"], flush=True)
+                rep.stop()
+            """, stdin=subprocess.PIPE)
+        self.addCleanup(app.kill)
+        assert app.stdout is not None and app.stdin is not None
+        self.assertEqual(app.stdout.readline(), "ready\n")
+        [pid] = self.workers()
+        mock_s3.proc.send_signal(signal.SIGSTOP)  # the bucket falls silent
+        os.kill(pid, signal.SIGKILL)
+        app.stdin.write("ask\n")
+        app.stdin.flush()
+        self.assertEqual(app.stdout.readline(), "litebucket-worker died and was started again\n")
+        mock_s3.proc.send_signal(signal.SIGCONT)
+        self.assertEqual(app.communicate("ask again\n", timeout=120)[0], "1 1 None\n")
 
     def test_stopped_while_the_worker_is_dead_it_still_uploads_the_last_commit(self) -> None:
         for n in range(1, 6):

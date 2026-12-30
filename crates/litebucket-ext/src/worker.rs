@@ -161,7 +161,8 @@ impl Replicator {
             let sum = status[name].as_u64().unwrap_or(0) + self.counted[name].as_u64().unwrap_or(0);
             status[name] = sum.into();
         }
-        if status["last_error"].is_null() && self.deaths > 0 {
+        // The new one counts its databases after its first pass. If that one was good, nothing is wrong any more.
+        if status["last_error"].is_null() && self.deaths > 0 && status["active_databases"] == 0 {
             status["last_error"] = "litebucket-worker died and was started again".into();
         }
         status["worker_restarts"] = self.deaths.into();
