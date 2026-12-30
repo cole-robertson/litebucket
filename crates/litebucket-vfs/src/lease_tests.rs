@@ -1366,6 +1366,118 @@ fn a_lease_that_nobody_fetches_goes_back_to_its_owner() {
     }
 }
 
+/// A transaction is open, and somebody has asked for the lease. For us, it runs out in `ours` ms, and for everybody else in `theirs`.
+fn open_transaction(ours: i64, theirs: i64) -> (Arc<Store>, S3SqliteDb, Arc<Mutex<DbInner>>) {
+    let (store, db, inner) = owner_with_a_waiting_commit();
+    db.flush().unwrap();
+    db.conn().execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES(2)").unwrap();
+    store.change(|lease| (lease.expires_at_ms, lease.yield_to) = (now() + theirs, Some("other".into())));
+    let until = Instant::now() + Duration::from_secs(60) - Duration::from_millis((60_000 - ours) as u64);
+    inner.lock().lease_held_until = Some(until);
+    (store, db, inner)
+}
+
+/// Whoever has asked is gone, for example killed. A handover waits for the end of the transaction, and its `COMMIT` needs the lease again. If one looks
+/// after the other, the `COMMIT` hardly ever finds a gap between them.
+#[test]
+fn an_open_transaction_gets_its_lease_back_from_somebody_who_is_gone() {
+    let (store, db, inner) = open_transaction(-1_000, -1);
+    let ended = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            while !ended.load(Ordering::SeqCst) {
+                poll_write_lease_unlocked(&inner);
+            }
+        });
+        // If one begins, it's under way by then, and lasts for 0.8 s.
+        std::thread::sleep(Duration::from_millis(100));
+        db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+        let (began, done) = (Instant::now(), db.conn().execute_batch("COMMIT"));
+        let took = began.elapsed();
+        ended.store(true, Ordering::SeqCst);
+        assert!(done.is_ok() && took < Duration::from_millis(600), "{done:?} after {took:?}");
+    });
+    db.flush().unwrap();
+    assert_eq!(stored(&store), [1, 2]);
+}
+
+/// Our own time ends a second before that of the others. From then on, we don't begin a handover any more, and don't write any more either. So there is
+/// no moment in which we do neither and believe that we have it. The `COMMIT` waits until the others see that it's over, too.
+#[test]
+fn a_handover_ends_with_our_own_time() {
+    let (_store, _db, inner) = open_transaction(500, 1_500);
+    assert!(inner.lock().has_the_lease() && poll_write_lease(&inner).is_some(), "it has to be handed over as long as we have it");
+
+    let (store, db, inner) = open_transaction(-1, 700);
+    let epoch = store.lease().epoch;
+    assert!(!inner.lock().has_the_lease() && poll_write_lease(&inner).is_none());
+    db.conn().busy_timeout(Duration::ZERO).unwrap();
+    assert!(db.conn().execute_batch("COMMIT").is_err() && !db.conn().is_autocommit(), "nobody has it now");
+    db.conn().busy_timeout(Duration::from_secs(3)).unwrap();
+    db.conn().execute_batch("COMMIT").unwrap();
+    assert!(store.lease().epoch > epoch, "it has claimed it again");
+    db.flush().unwrap();
+    assert_eq!(stored(&store), [1, 2]);
+}
+
+/// It runs out while a handover is under way. That one ends by itself, and no other one begins.
+#[test]
+fn a_lease_that_runs_out_during_a_handover() {
+    let (store, db, inner) = open_transaction(100, 200);
+    let handover = poll_write_lease(&inner).expect("it still has it");
+    std::thread::sleep(Duration::from_millis(250));
+    std::thread::scope(|threads| {
+        let handed_over = threads.spawn(|| handover.run());
+        db.conn().busy_timeout(Duration::from_secs(5)).unwrap();
+        db.conn().execute_batch("COMMIT").unwrap();
+        assert!(!handed_over.join().unwrap());
+    });
+    db.flush().unwrap();
+    assert_eq!(stored(&store), [1, 2]);
+}
+
+/// Without an open transaction, it is handed over as before, however late.
+#[test]
+fn without_a_transaction_it_is_handed_over_however_late() {
+    let (store, db, inner) = open_transaction(-1_000, -1);
+    db.conn().execute_batch("ROLLBACK").unwrap();
+    assert!(poll_write_lease(&inner).expect("nobody hands it over").run());
+    assert_eq!((store.lease().owner.as_str(), store.lease().given), ("other", true));
+}
+
+/// Whoever waits is alive, and takes the lease as soon as it has run out. Then our transaction builds on an old state, and hears so.
+#[test]
+fn whoever_waits_takes_it_from_an_open_transaction() {
+    let (store, db, inner) = open_transaction(-1_000, -1);
+    assert!(poll_write_lease(&inner).is_none());
+    let mut o = S3VfsOptions::new("app");
+    (o.sync_mode, o.write_lease, o.write_lease_ttl_ms, o.flush_interval_ms) = (SyncMode::Batched, true, TTL, 0);
+    let other = S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap();
+    assert!(insert(&other, 100), "it has run out");
+    other.flush().unwrap();
+    db.conn().busy_timeout(Duration::from_millis(300)).unwrap();
+    db.conn().execute_batch("COMMIT").unwrap_err();
+    let _ = db.conn().execute_batch("ROLLBACK");
+    assert_eq!(stored(&store), [1, 100]);
+}
+
+/// A commit that has said OK waits for its upload, and the bucket has taken none for a while. So nobody renews the lease for it any more. The open
+/// transaction gets the lease back, and that commit is still there.
+#[test]
+fn a_commit_that_waits_beside_an_open_transaction_stays() {
+    let (store, db, inner) = owner_that_was_cut_off(1, true);
+    inner.lock().lease_shared_at = None;
+    inner.lock().lease_held_until = Some(Instant::now() + Duration::from_secs(1));
+    db.conn().execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES(2)").unwrap();
+    inner.lock().lease_held_until = Instant::now().checked_sub(Duration::from_millis(1));
+    store.change(|lease| lease.expires_at_ms = now() - 2 * TTL);
+    assert!(inner.lock().commits_that_wait() == 1 && poll_write_lease(&inner).is_none());
+    db.conn().busy_timeout(Duration::from_secs(3)).unwrap();
+    db.conn().execute_batch("COMMIT").unwrap();
+    db.flush().unwrap();
+    assert_eq!(stored(&store), [1, 2]);
+}
+
 /// They were only slow: their claim is on its way when the owner takes its lease back. One of the two has it, and no commit is lost.
 #[test]
 fn a_late_claim_and_the_owner_who_takes_its_lease_back() {

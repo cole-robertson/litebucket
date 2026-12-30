@@ -14170,6 +14170,11 @@ fn poll_write_lease(arc: &Arc<Mutex<DbInner>>) -> Option<Handover> {
         if g.lease_unused_since.is_some_and(|since| s3.now() - since < Duration::from_millis(250)) {
             return None;
         }
+        // An open transaction, and our time is over: the lease isn't renewed for that alone. Whoever waits can take it, so there is nothing to hand over.
+        // It would only keep the `COMMIT` of this transaction from claiming the lease again. If whoever has asked is gone, each would wait for the other.
+        if g.writer_owner.is_some() && !g.has_the_lease() {
+            return None;
+        }
         if std::mem::replace(&mut g.yielding, true) {
             return None;
         }
