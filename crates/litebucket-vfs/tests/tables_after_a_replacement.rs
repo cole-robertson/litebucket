@@ -492,6 +492,10 @@ fn restored(mut o: S3VfsOptions, list: List, before: &str, besides: &str, seen: 
         app.release_write_lease();
     }
     let knows = app.current_txid();
+    if waits {
+        // Up to v0.8.3, a command doesn't ask for the write lease. If it did, the app would upload that commit first.
+        bucket.delete_object(&format!("{DB}/write_lock.json")).unwrap();
+    }
     restore_in_place_with_store(bucket.clone(), DB, good, None).unwrap();
     let restore = format!("{DB}/ltx/{:016x}.ltx", knows + 1);
     let header = ltx::LtxHeader::decode(&bucket.get_object(&restore).unwrap().body).unwrap();

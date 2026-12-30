@@ -43,6 +43,10 @@ use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 mod the_end;
 #[path = "waits.rs"]
 mod waits;
+#[path = "kept_lease.rs"]
+mod kept_lease;
+pub use kept_lease::give_up_kept_leases;
+pub(crate) use kept_lease::{KeptLease, with_kept_lease};
 use the_end::SaysWhatWaits;
 
 #[path = "overlay.rs"]
@@ -53,6 +57,9 @@ mod own_upload_tests;
 #[cfg(test)]
 #[path = "lease_tests.rs"]
 mod lease_tests;
+#[cfg(test)]
+#[path = "kept_lease_tests.rs"]
+mod kept_lease_tests;
 #[cfg(test)]
 #[path = "push_tests.rs"]
 mod push_tests;

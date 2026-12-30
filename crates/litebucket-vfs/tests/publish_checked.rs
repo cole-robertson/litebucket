@@ -897,6 +897,8 @@ fn two_restores_to_the_same_version_at_the_same_time() {
             let (weak, deleted) = (Arc::downgrade(&b), file.clone());
             let strike = move || {
                 let Some(b) = weak.upgrade() else { return };
+                // Up to v0.8.3, a command doesn't ask for the write lease.
+                b.objects.write().remove("main/write_lock.json").expect("the first one has it");
                 big.run(&b, piece, old).unwrap();
                 if compacts {
                     app(&b, "main", piece, 32, None).compact_and_gc().unwrap();

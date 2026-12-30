@@ -146,10 +146,13 @@ If no process uses the lease, every commit looks whether somebody else has writt
 |---|---|---|
 | `litebucket sql --rw`, `litebucket repair` | Takes it | Fine |
 | `litebucket compact`, `litebucket watch-compact`, `LiteBucket.compact!` | Doesn't need it: no new commits | Fine, if all writers use the lease |
-| `litebucket merge`, `litebucket changeset apply` | **Writes without it** | One commit. The app's next upload can be refused, so stop its writes first |
+| `litebucket merge`, `litebucket speculate apply --to <name>` | Takes it before they write, waits up to 10 s for it, and gives it back at the end. If they don't get it: an error that says who has it, and nothing has changed | Fine, if all writers use the lease. Meanwhile, the app's writes wait |
+| `litebucket restore --prefix`, `rekey`, `promote` | The same | Fine, if all writers use the lease. `restore` and `promote --force` also replace what the app has written until they got the lease. If it takes longer than the app's `busy_timeout` (`rekey`, a large `restore`), its writes end with "database is locked", and a line on stderr says so. After `rekey`, the app needs the new key |
 | `litebucket clone` to a new name | Takes it for its two commits: for 30 seconds, and 8 more for each MB of the second one. It gives it back as soon as it's done, usually in less than a second. If an app has the lease, it makes one commit instead, which doesn't need it | If it is killed in between, apps with the lease wait until that has run out |
-| `litebucket restore`, `rekey`, `promote`, `push --force`, `branch --force`, `clone --force` | **Writes without it**, and tells the holder to read everything again | They replace the database. Stop the app's writes first |
+| `litebucket push --force`, `branch --force`, `clone --force` | **Writes without it**, and tells the holder to read everything again | They replace the database. Stop the app's writes first |
 | `litebucket replicate` | Doesn't use it | It has to be the only writer of its prefix |
+
+**Up to v0.8.3,** `merge`, `speculate apply`, `restore`, `rekey` and `promote` write without the lease. If an app has the database open in batched mode, a commit that said OK shortly after the command, or during it, can be lost. The next flush says so, and a line on stderr. Stop the app's writes before you run them, and also with a newer version if an app writes without the lease.
 
 **Known limit: flush only after the `COMMIT`, never inside an open transaction.** If another process has taken over and a transaction or a query is still open, a flush, closing the database or ending the process can wait for that very transaction, and hang. With the write lease, that takes a process that stood still for longer than its lease.
 

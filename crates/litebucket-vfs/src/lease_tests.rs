@@ -12,7 +12,7 @@ type Hook = Box<dyn FnMut(&Store) + Send>;
 
 /// A bucket in memory. `hook` runs before each request `at` a key with this in it.
 #[derive(Default)]
-struct Store {
+pub(super) struct Store {
     objects: Mutex<BTreeMap<String, (Bytes, String)>>,
     count: AtomicU64,
     asked: Mutex<Vec<String>>,
@@ -43,10 +43,10 @@ impl Store {
         objects.insert(key.into(), (body.into(), etag.clone()));
         Ok(etag)
     }
-    fn uploads(&self) -> usize {
+    pub(super) fn uploads(&self) -> usize {
         self.asked.lock().iter().filter(|what| what.starts_with("put app/ltx/")).count()
     }
-    fn lease(&self) -> WriteLockRecord {
+    pub(super) fn lease(&self) -> WriteLockRecord {
         serde_json::from_slice(&self.objects.lock()[LOCK].0).unwrap()
     }
     /// Somebody else changes the lease's file.
@@ -110,6 +110,9 @@ impl BlockingObjectStore for Store {
         litebucket_cas::S3Metrics::default().snapshot()
     }
     fn reset_metrics(&self) {}
+    fn bucket_scope(&self) -> Option<String> {
+        Some(format!("{self:p}"))
+    }
 }
 
 fn now() -> i64 {
@@ -1226,7 +1229,7 @@ fn no_uploads_for(db: &S3SqliteDb, inner: &Arc<Mutex<DbInner>>, secs: u64) {
     g.no_upload.as_mut().expect("a commit waits").since = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
 }
 
-fn insert(db: &S3SqliteDb, id: i64) -> bool {
+pub(super) fn insert(db: &S3SqliteDb, id: i64) -> bool {
     db.conn().execute("INSERT INTO t VALUES(?1)", [id]).is_ok()
 }
 

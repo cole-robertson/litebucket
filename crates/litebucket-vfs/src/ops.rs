@@ -36,7 +36,7 @@ use crate::vfs::{
     BranchPinRecord, MAX_VIRTUAL_BRANCH_ANCESTORS, PushOptions, S3SqliteDb, S3VfsOptions, SnapshotManifest,
     VfsError, VfsStats, branch_pin_object_key, commit_version, fetch_ltx_headers_batch_pub, new_life, nothing_there,
     open_own_sqlite, overtaken_in_the_bucket, parse_txid_from_key_pub, pull_sqlite_file_with_store_opts, push_sqlite_file_with_fork,
-    put_empty_manifest, release_retired_branch_pins, txid_in_name, validate_snapshot_manifest, with_write_lease,
+    put_empty_manifest, release_retired_branch_pins, txid_in_name, validate_snapshot_manifest, with_kept_lease, with_write_lease, KeptLease,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -1157,82 +1157,83 @@ pub fn restore_in_place_with_store(
         ))));
     }
 
-    // 2. Discover current head txid so restore appends monotonically as `head + 1`
-    let mut head_opts = S3VfsOptions::new(prefix);
-    head_opts.encryption_key = encryption_key.clone();
-    let head_db = S3SqliteDb::open_with_store(Arc::clone(&store), head_opts)?;
-    let next_txid = head_db.current_txid() + 1;
-    drop(head_db);
-
     let ps = canonical_prefix_slash(prefix, true)?;
-    let (old_commit_pages, uploaded) = if old_db.commit_pages_count() <= DEFAULT_SNAPSHOT_CHUNK_PAGES {
-        let (page_size, cp, pages) = old_db.snapshot_all_pages()?;
-        let data_key = old_db.data_key();
-        drop(old_db);
-        let now_ms = Utc::now().timestamp_millis();
-        let ltx_bytes = encode_ltx_with_key(
-            LTX_FLAG_INCREMENTAL,
-            page_size as u32,
-            cp,
-            next_txid,
-            next_txid,
-            now_ms,
-            &pages,
-            data_key.as_ref(),
-        )?;
-        let len = ltx_bytes.len();
-        commit_version(store.as_ref(), &ps, (next_txid, None), ltx_bytes, None, &[], LOOK_FOR_THE_NEW_VERSION)?;
-        (cp, len)
-    } else {
-        // Large DB (> 16 MB): stream 16 MB chunks directly into immutable snapshot chunks
-        // and commit atomically via `LTX_FLAG_CHUNK_COMMIT` + manifest CAS (O(16 MB) peak RAM!).
-        let manifest = old_db.stream_snapshot_to(&ps, next_txid)?;
-        drop(old_db);
-        let manifest_json = serde_json::to_vec(&manifest).unwrap();
-        let ltx_bytes = encode_chunk_commit_ltx(
-            manifest.page_size,
-            manifest.commit_pages,
-            next_txid,
-            manifest.updated_at_ms,
-            &manifest_json,
-        );
-        let len = ltx_bytes.len();
-        commit_version(store.as_ref(), &ps, (next_txid, None), ltx_bytes, Some(&manifest), &written_for(&manifest), LOOK_FOR_THE_NEW_VERSION)?;
-        let mkey = format!("{ps}manifest.json");
-        // Best-effort monotonic CAS on manifest.json (never overwrite a newer snapshot!)
-        for _ in 0..4 {
-            match store.get_object(&mkey) {
-                Err(S3Error::NotFound(_)) => {
-                    if store.put_if_none_match(&mkey, manifest_json.clone()).is_ok() {
-                        break;
-                    }
-                }
-                Ok(existing) => {
-                    let mut manifest = manifest.clone();
-                    if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                        if cur.snapshot_txid >= next_txid {
+    let (next_txid, old_commit_pages, uploaded) = with_kept_lease(&store, &ps, "restore", |lease| {
+        // 2. Discover current head txid so restore appends monotonically as `head + 1`
+        let mut head_opts = S3VfsOptions::new(prefix);
+        head_opts.encryption_key = encryption_key.clone();
+        let head_db = S3SqliteDb::open_with_store(Arc::clone(&store), head_opts)?;
+        let next_txid = head_db.current_txid() + 1;
+        drop(head_db);
+
+        let (commit_pages, uploaded) = if old_db.commit_pages_count() <= DEFAULT_SNAPSHOT_CHUNK_PAGES {
+            let (page_size, cp, pages) = old_db.snapshot_all_pages()?;
+            let data_key = old_db.data_key();
+            drop(old_db);
+            let now_ms = Utc::now().timestamp_millis();
+            let ltx_bytes = encode_ltx_with_key(
+                LTX_FLAG_INCREMENTAL,
+                page_size as u32,
+                cp,
+                next_txid,
+                next_txid,
+                now_ms,
+                &pages,
+                data_key.as_ref(),
+            )?;
+            let len = ltx_bytes.len();
+            lease.is_still_ours(&[])?;
+            commit_version(store.as_ref(), &ps, (next_txid, None), ltx_bytes, None, &[], LOOK_FOR_THE_NEW_VERSION)?;
+            (cp, len)
+        } else {
+            // Large DB (> 16 MB): stream 16 MB chunks directly into immutable snapshot chunks
+            // and commit atomically via `LTX_FLAG_CHUNK_COMMIT` + manifest CAS (O(16 MB) peak RAM!).
+            let manifest = old_db.stream_snapshot_to(&ps, next_txid)?;
+            drop(old_db);
+            let manifest_json = serde_json::to_vec(&manifest).unwrap();
+            let ltx_bytes = encode_chunk_commit_ltx(
+                manifest.page_size,
+                manifest.commit_pages,
+                next_txid,
+                manifest.updated_at_ms,
+                &manifest_json,
+            );
+            let len = ltx_bytes.len();
+            lease.is_still_ours(&written_for(&manifest))?;
+            commit_version(store.as_ref(), &ps, (next_txid, None), ltx_bytes, Some(&manifest), &written_for(&manifest), LOOK_FOR_THE_NEW_VERSION)?;
+            let mkey = format!("{ps}manifest.json");
+            // Best-effort monotonic CAS on manifest.json (never overwrite a newer snapshot!)
+            for _ in 0..4 {
+                match store.get_object(&mkey) {
+                    Err(S3Error::NotFound(_)) => {
+                        if store.put_if_none_match(&mkey, manifest_json.clone()).is_ok() {
                             break;
                         }
-                        manifest.keep_from(&cur);
-                        // This is the only place that has the key of an envelope-encrypted database.
-                        manifest.wrapped_dek = cur.wrapped_dek;
                     }
-                    let manifest_json = serde_json::to_vec(&manifest).unwrap();
-                    if restore_base::keep(store.as_ref(), &mkey, &existing).is_ok()
-                        && store.put_if_match(&mkey, manifest_json, &existing.etag).is_ok()
-                    {
-                        break;
+                    Ok(existing) => {
+                        let mut manifest = manifest.clone();
+                        if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                            if cur.snapshot_txid >= next_txid {
+                                break;
+                            }
+                            manifest.keep_from(&cur);
+                            // This is the only place that has the key of an envelope-encrypted database.
+                            manifest.wrapped_dek = cur.wrapped_dek;
+                        }
+                        let manifest_json = serde_json::to_vec(&manifest).unwrap();
+                        if restore_base::keep(store.as_ref(), &mkey, &existing).is_ok()
+                            && store.put_if_match(&mkey, manifest_json, &existing.etag).is_ok()
+                        {
+                            break;
+                        }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
-        }
-        (manifest.commit_pages, len)
-    };
-
-    // CAS-advance write_lock.json epoch so any stale lease holder observes the change
-    // immediately and catches up to the newly restored `next_txid`!
-    fence_write_lock_epoch(&store, &ps);
+            (manifest.commit_pages, len)
+        };
+        Ok((next_txid, commit_pages, uploaded))
+    })?;
 
     let source_ts = list_ltx_history_with_store(store, prefix)
         .ok()
@@ -1382,7 +1383,7 @@ pub(crate) fn written_for(manifest: &SnapshotManifest) -> Vec<String> {
     new.map(|c| c.key.clone()).chain(manifest.boot_pack_key.clone()).collect()
 }
 
-/// Re-encrypts a database under a new key. Stop the app's writes first: opens `prefix` with `new_key` (attached with
+/// Re-encrypts a database under a new key, with its write lease. Stop the writes of apps that don't use that first: opens `prefix` with `new_key` (attached with
 /// `previous_key` fallback if provided), verifies `PRAGMA integrity_check == ok`, streams ALL
 /// chunks re-encrypted under `new_key` at `head + 1`, commits atomically via
 /// `LTX_FLAG_CHUNK_COMMIT` + `manifest.json`, and returns a `RekeyReport`.
@@ -1450,7 +1451,7 @@ fn rekey_prefix_wrapped(
     if let Some(cp) = existing_chunk_pages {
         opts.snapshot_chunk_pages = cp;
     }
-    let db = S3SqliteDb::open_with_store(Arc::clone(&store), opts)?;
+    let mut db = S3SqliteDb::open_with_store(Arc::clone(&store), opts)?;
     // A `rekey --envelope` that was killed can have left it in a commit only.
     takes_own_key(db.has_own_key())?;
     let what = format!("'{prefix}'");
@@ -1458,73 +1459,77 @@ fn rekey_prefix_wrapped(
         // Or we would make the first commit, and what an app or a replicator begins there later couldn't be restored.
         return Err(VfsError::S3(S3Error::Config(format!("there is no database at {what}. Nothing was changed"))));
     }
-    let (prev_txid, check) = check_integrity_at_one_txid(&db, &what)?;
-    if check != "ok" {
-        return Err(VfsError::S3(S3Error::Config(format!(
-            "refusing to rekey corrupt DB ({check})"
-        ))));
-    }
-    let next_txid = prev_txid + 1;
-    let manifest = db.stream_rekey_all_chunks_to_txid(next_txid, &new_key)?;
-    still_at(prev_txid, db.current_txid(), &what)?;
-    drop(db);
+    let is_sound = |db: &S3SqliteDb| {
+        let (txid, check) = check_integrity_at_one_txid(db, &what)?;
+        match check == "ok" {
+            true => Ok(txid),
+            false => Err(VfsError::S3(S3Error::Config(format!("refusing to rekey corrupt DB ({check})")))),
+        }
+    };
+    let checked = is_sound(&db)?;
+    // All pieces are made from the newest state, so nobody else may write until the end.
+    with_kept_lease(&store, &ps, "rekey", |lease| {
+        db.catch_up()?;
+        let prev_txid = if db.current_txid() == checked { checked } else { is_sound(&db)? };
+        let next_txid = prev_txid + 1;
+        let manifest = db.stream_rekey_all_chunks_to_txid(next_txid, &new_key)?;
+        still_at(prev_txid, db.current_txid(), &what)?;
+        drop(db);
 
-    let mut manifest = SnapshotManifest { wrapped_dek, ..manifest };
-    let manifest_json = serde_json::to_vec(&manifest).unwrap();
-    let ltx_bytes = encode_chunk_commit_ltx(
-        manifest.page_size,
-        manifest.commit_pages,
-        next_txid,
-        manifest.updated_at_ms,
-        &manifest_json,
-    );
-    let if_unclear = ": is `litebucket verify --deep` fine with only the new key? Then it worked. Keep the old key until it \
-                      has said OK.";
-    commit_version(store.as_ref(), &ps, (next_txid, None), ltx_bytes, Some(&manifest), &written_for(&manifest), if_unclear)?;
-    let mkey = format!("{ps}manifest.json");
-    for _ in 0..4 {
-        match store.get_object(&mkey) {
-            Err(S3Error::NotFound(_)) => {
-                if store.put_if_none_match(&mkey, manifest_json.clone()).is_ok() {
-                    break;
-                }
-            }
-            Ok(existing) => {
-                if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                    if cur.snapshot_txid >= next_txid {
+        let mut manifest = SnapshotManifest { wrapped_dek, ..manifest };
+        let manifest_json = serde_json::to_vec(&manifest).unwrap();
+        let ltx_bytes = encode_chunk_commit_ltx(
+            manifest.page_size,
+            manifest.commit_pages,
+            next_txid,
+            manifest.updated_at_ms,
+            &manifest_json,
+        );
+        let if_unclear = ": is `litebucket verify --deep` fine with only the new key? Then it worked. Keep the old key until it \
+                          has said OK.";
+        lease.is_still_ours(&written_for(&manifest))?;
+        commit_version(store.as_ref(), &ps, (next_txid, None), ltx_bytes, Some(&manifest), &written_for(&manifest), if_unclear)?;
+        let mkey = format!("{ps}manifest.json");
+        for _ in 0..4 {
+            match store.get_object(&mkey) {
+                Err(S3Error::NotFound(_)) => {
+                    if store.put_if_none_match(&mkey, manifest_json.clone()).is_ok() {
                         break;
                     }
-                    manifest.keep_from(&cur);
                 }
-                let body = serde_json::to_vec(&manifest).unwrap();
-                if restore_base::keep(store.as_ref(), &mkey, &existing).is_ok()
-                    && store.put_if_match(&mkey, body, &existing.etag).is_ok()
-                {
-                    if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                        release_retired_branch_pins(
-                            store.as_ref(),
-                            &ps,
-                            &prev.parent_prefixes,
-                            &manifest.parent_prefixes,
-                        );
+                Ok(existing) => {
+                    if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                        if cur.snapshot_txid >= next_txid {
+                            break;
+                        }
+                        manifest.keep_from(&cur);
                     }
-                    break;
+                    let body = serde_json::to_vec(&manifest).unwrap();
+                    if restore_base::keep(store.as_ref(), &mkey, &existing).is_ok()
+                        && store.put_if_match(&mkey, body, &existing.etag).is_ok()
+                    {
+                        if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                            release_retired_branch_pins(
+                                store.as_ref(),
+                                &ps,
+                                &prev.parent_prefixes,
+                                &manifest.parent_prefixes,
+                            );
+                        }
+                        break;
+                    }
                 }
+                Err(_) => break,
             }
-            Err(_) => break,
         }
-    }
-    // CAS-advance write_lock.json epoch so any stale lease holder observes the change
-    // immediately and catches up to the rekeyed txid!
-    fence_write_lock_epoch(&store, &ps);
-
-    Ok(RekeyReport {
-        prefix: prefix.to_string(),
-        previous_txid: prev_txid,
-        new_txid: next_txid,
-        chunks_reencrypted: manifest.chunks.len(),
-        commit_pages: manifest.commit_pages,
-        integrity_check: check,
+        Ok(RekeyReport {
+            prefix: prefix.to_string(),
+            previous_txid: prev_txid,
+            new_txid: next_txid,
+            chunks_reencrypted: manifest.chunks.len(),
+            commit_pages: manifest.commit_pages,
+            integrity_check: "ok".to_string(),
+        })
     })
 }
 
@@ -3677,12 +3682,12 @@ pub fn promote_branch_with_store(
     target_key: Option<EncryptionKey>,
 ) -> Result<PromoteReport, VfsError> {
     promote_branch_at(
-        store, branch_prefix, target_prefix, expect_target_txid, force, branch_key, target_key, None,
+        store, branch_prefix, target_prefix, expect_target_txid, force, branch_key, target_key, None, None,
     )
 }
 
 /// [`promote_branch_with_store`], but only the version that was `planned`, if given: the branch at this
-/// txid, and still the one with this manifest.
+/// txid, and still the one with this manifest. `lease`: the target's, if the caller has it already.
 #[allow(clippy::too_many_arguments)]
 fn promote_branch_at(
     store: Arc<dyn BlockingObjectStore>,
@@ -3693,6 +3698,7 @@ fn promote_branch_at(
     branch_key: Option<EncryptionKey>,
     target_key: Option<EncryptionKey>,
     planned: Option<(u64, Option<&SnapshotManifest>)>,
+    lease: Option<&KeptLease>,
 ) -> Result<PromoteReport, VfsError> {
     let branch_ps = canonical_prefix_slash(branch_prefix, false)?;
     let target_ps = canonical_prefix_slash(target_prefix, false)?;
@@ -3702,15 +3708,16 @@ fn promote_branch_at(
         ))));
     }
 
-    let (target_manifest_opt, target_head_txid, _) = read_prefix_head_meta(&store, &target_ps)?;
-    if let Some(exp) = expect_target_txid
-        && !force
-        && target_head_txid != exp
-    {
-        return Err(overtaken_in_the_bucket(format!(
-            "target '{target_prefix}' diverged: expected txid {exp}, live head is {target_head_txid} (re-branch or pass --force)"
-        )));
-    }
+    let read_target = || {
+        let (manifest, head_txid, _) = read_prefix_head_meta(&store, &target_ps)?;
+        match expect_target_txid {
+            Some(exp) if !force && head_txid != exp => Err(overtaken_in_the_bucket(format!(
+                "target '{target_prefix}' diverged: expected txid {exp}, live head is {head_txid} (re-branch or pass --force)"
+            ))),
+            _ => Ok((manifest, head_txid)),
+        }
+    };
+    let (target_manifest_opt, _) = read_target()?;
 
     let (branch_manifest_pre, branch_head_txid, _) = read_prefix_head_meta(&store, &branch_ps)?;
     if branch_head_txid == 0 {
@@ -3819,141 +3826,154 @@ fn promote_branch_at(
         ))));
     }
 
-    let next_txid = target_head_txid + 1;
-    let now_ms = Utc::now().timestamp_millis();
-    let target_snaps_prefix = format!("{target_ps}snapshots/");
-    let uniq_full = uuid::Uuid::new_v4().simple().to_string();
-    let uniq = &uniq_full[..8];
-
-    let mut promoted_chunks = Vec::with_capacity(branch_manifest.chunks.len());
-    let mut copied_keys = Vec::new();
-    let mut chunks_reused = 0usize;
-    let mut chunks_copied = 0usize;
-
-    for (idx, chunk) in branch_manifest.chunks.iter().enumerate() {
-        // Not one of `a/snapshots/b`, if that is promoted into `a`: it would go with its database.
-        if database_of(&chunk.key) == Some(target_ps.as_str()) {
-            promoted_chunks.push(chunk.clone());
-            chunks_reused += 1;
-        } else {
-            let dst_key = format!(
-                "{target_snaps_prefix}chunk-{idx:06}-tx{next_txid:016x}-{uniq}.ltx"
-            );
-            copied_keys.push(dst_key.clone());
-            if let Err(e) = store.copy_object(&chunk.key, &dst_key) {
-                for k in &copied_keys {
-                    let _ = store.delete_object(k);
-                }
-                return Err(VfsError::S3(e));
-            }
-            let mut next_chunk = chunk.clone();
-            next_chunk.key = dst_key;
-            promoted_chunks.push(next_chunk);
-            chunks_copied += 1;
+    let publish = |lease: &KeptLease| {
+        // The checks above took a while, and until now the app could write.
+        let own_key = |m: &Option<SnapshotManifest>| m.as_ref().and_then(|m| Some(serde_json::to_string(m.wrapped_dek.as_ref()?).unwrap()));
+        let before = own_key(&target_manifest_opt);
+        let (target_manifest_opt, target_head_txid) = read_target()?;
+        if own_key(&target_manifest_opt) != before {
+            return Err(overtaken_in_the_bucket(format!("'{target_prefix}' got another key meanwhile. Nothing was changed. Run it again")));
         }
-    }
+        let next_txid = target_head_txid + 1;
+        let now_ms = Utc::now().timestamp_millis();
+        let target_snaps_prefix = format!("{target_ps}snapshots/");
+        let uniq_full = uuid::Uuid::new_v4().simple().to_string();
+        let uniq = &uniq_full[..8];
 
-    let target_wrapped_dek = target_manifest_opt
-        .as_ref()
-        .and_then(|m| m.wrapped_dek.clone());
-    let target_expires_at_ms = target_manifest_opt
-        .as_ref()
-        .and_then(|m| m.expires_at_ms);
-    let target_fork_parent_prefix = target_manifest_opt
-        .as_ref()
-        .and_then(|m| m.fork_parent_prefix.clone());
-    let target_fork_txid = target_manifest_opt
-        .as_ref()
-        .and_then(|m| m.fork_txid);
+        let mut promoted_chunks = Vec::with_capacity(branch_manifest.chunks.len());
+        let mut copied_keys = Vec::new();
+        let mut chunks_reused = 0usize;
+        let mut chunks_copied = 0usize;
 
-    let promoted_manifest = SnapshotManifest {
-        snapshot_txid: next_txid,
-        snapshot_key: promoted_chunks
-            .first()
-            .map(|c| c.key.clone())
-            .unwrap_or_default(),
-        page_size: branch_manifest.page_size,
-        commit_pages: branch_manifest.commit_pages,
-        updated_at_ms: now_ms,
-        chunk_pages: branch_manifest.chunk_pages,
-        chunks: promoted_chunks,
-        inline_chunk_b64: None,
-        hot_page_ranges: branch_manifest.hot_page_ranges.clone(),
-        db_checksum: branch_manifest.db_checksum,
-        boot_pack_key: None,
-        parent_prefixes: Vec::new(),
-        expires_at_ms: target_expires_at_ms,
-        wrapped_dek: target_wrapped_dek,
-        fork_parent_prefix: target_fork_parent_prefix,
-        fork_txid: target_fork_txid,
-        last_ltx: None,
-        life: None,
-    };
-
-    let manifest_json = serde_json::to_vec(&promoted_manifest).unwrap();
-    let ltx_bytes = encode_chunk_commit_ltx(
-        promoted_manifest.page_size,
-        promoted_manifest.commit_pages,
-        next_txid,
-        now_ms,
-        &manifest_json,
-    );
-    commit_version(store.as_ref(), &target_ps, (next_txid, None), ltx_bytes, Some(&promoted_manifest), &copied_keys, LOOK_FOR_THE_NEW_VERSION)?;
-
-    // Advance `{target_ps}manifest.json` via `If-Match` CAS (preserving live `wrapped_dek` / TTL).
-    let mkey = format!("{target_ps}manifest.json");
-    for _ in 0..4 {
-        match store.get_object(&mkey) {
-            Err(S3Error::NotFound(_)) => {
-                if store.put_if_none_match(&mkey, manifest_json.clone()).is_ok() {
-                    break;
-                }
-            }
-            Ok(existing) => {
-                if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
-                    && cur.snapshot_txid >= next_txid
-                {
-                    break;
-                }
-                let mut cas_manifest = promoted_manifest.clone();
-                if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                    if prev.wrapped_dek.is_some() {
-                        cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
+        for (idx, chunk) in branch_manifest.chunks.iter().enumerate() {
+            // Not one of `a/snapshots/b`, if that is promoted into `a`: it would go with its database.
+            if database_of(&chunk.key) == Some(target_ps.as_str()) {
+                promoted_chunks.push(chunk.clone());
+                chunks_reused += 1;
+            } else {
+                let dst_key = format!(
+                    "{target_snaps_prefix}chunk-{idx:06}-tx{next_txid:016x}-{uniq}.ltx"
+                );
+                copied_keys.push(dst_key.clone());
+                if let Err(e) = store.copy_object(&chunk.key, &dst_key) {
+                    for k in &copied_keys {
+                        let _ = store.delete_object(k);
                     }
-                    cas_manifest.keep_from(&prev);
+                    return Err(VfsError::S3(e));
                 }
-                let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
-                if crate::restore_base::keep(store.as_ref(), &mkey, &existing).is_ok()
-                    && store.put_if_match(&mkey, cas_bytes, &existing.etag).is_ok()
-                {
+                let mut next_chunk = chunk.clone();
+                next_chunk.key = dst_key;
+                promoted_chunks.push(next_chunk);
+                chunks_copied += 1;
+            }
+        }
+
+        let target_wrapped_dek = target_manifest_opt
+            .as_ref()
+            .and_then(|m| m.wrapped_dek.clone());
+        let target_expires_at_ms = target_manifest_opt
+            .as_ref()
+            .and_then(|m| m.expires_at_ms);
+        let target_fork_parent_prefix = target_manifest_opt
+            .as_ref()
+            .and_then(|m| m.fork_parent_prefix.clone());
+        let target_fork_txid = target_manifest_opt
+            .as_ref()
+            .and_then(|m| m.fork_txid);
+
+        let promoted_manifest = SnapshotManifest {
+            snapshot_txid: next_txid,
+            snapshot_key: promoted_chunks
+                .first()
+                .map(|c| c.key.clone())
+                .unwrap_or_default(),
+            page_size: branch_manifest.page_size,
+            commit_pages: branch_manifest.commit_pages,
+            updated_at_ms: now_ms,
+            chunk_pages: branch_manifest.chunk_pages,
+            chunks: promoted_chunks,
+            inline_chunk_b64: None,
+            hot_page_ranges: branch_manifest.hot_page_ranges.clone(),
+            db_checksum: branch_manifest.db_checksum,
+            boot_pack_key: None,
+            parent_prefixes: Vec::new(),
+            expires_at_ms: target_expires_at_ms,
+            wrapped_dek: target_wrapped_dek,
+            fork_parent_prefix: target_fork_parent_prefix,
+            fork_txid: target_fork_txid,
+            last_ltx: None,
+            life: None,
+        };
+
+        let manifest_json = serde_json::to_vec(&promoted_manifest).unwrap();
+        let ltx_bytes = encode_chunk_commit_ltx(
+            promoted_manifest.page_size,
+            promoted_manifest.commit_pages,
+            next_txid,
+            now_ms,
+            &manifest_json,
+        );
+        lease.is_still_ours(&copied_keys)?;
+        commit_version(store.as_ref(), &target_ps, (next_txid, None), ltx_bytes, Some(&promoted_manifest), &copied_keys, LOOK_FOR_THE_NEW_VERSION)?;
+
+        // Advance `{target_ps}manifest.json` via `If-Match` CAS (preserving live `wrapped_dek` / TTL).
+        let mkey = format!("{target_ps}manifest.json");
+        for _ in 0..4 {
+            match store.get_object(&mkey) {
+                Err(S3Error::NotFound(_)) => {
+                    if store.put_if_none_match(&mkey, manifest_json.clone()).is_ok() {
+                        break;
+                    }
+                }
+                Ok(existing) => {
+                    if let Ok(cur) = serde_json::from_slice::<SnapshotManifest>(&existing.body)
+                        && cur.snapshot_txid >= next_txid
+                    {
+                        break;
+                    }
+                    let mut cas_manifest = promoted_manifest.clone();
                     if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
-                        release_retired_branch_pins(
-                            store.as_ref(),
-                            &target_ps,
-                            &prev.parent_prefixes,
-                            &cas_manifest.parent_prefixes,
-                        );
+                        if prev.wrapped_dek.is_some() {
+                            cas_manifest.wrapped_dek = prev.wrapped_dek.clone();
+                        }
+                        cas_manifest.keep_from(&prev);
                     }
-                    break;
+                    let cas_bytes = serde_json::to_vec(&cas_manifest).unwrap();
+                    if crate::restore_base::keep(store.as_ref(), &mkey, &existing).is_ok()
+                        && store.put_if_match(&mkey, cas_bytes, &existing.etag).is_ok()
+                    {
+                        if let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&existing.body) {
+                            release_retired_branch_pins(
+                                store.as_ref(),
+                                &target_ps,
+                                &prev.parent_prefixes,
+                                &cas_manifest.parent_prefixes,
+                            );
+                        }
+                        break;
+                    }
                 }
+                Err(_) => break,
             }
-            Err(_) => break,
         }
+
+        crate::vfs::invalidate_prefetched_prefix(target_prefix);
+
+        Ok(PromoteReport {
+            branch_prefix: branch_prefix.to_string(),
+            target_prefix: target_prefix.to_string(),
+            previous_target_txid: target_head_txid,
+            new_target_txid: next_txid,
+            commit_pages: promoted_manifest.commit_pages,
+            chunks_reused,
+            chunks_copied,
+            zero_download: true,
+        })
+    };
+    match lease {
+        Some(lease) => publish(lease),
+        None => with_kept_lease(&store, &target_ps, "promote", publish),
     }
-
-    fence_write_lock_epoch(&store, &target_ps);
-    crate::vfs::invalidate_prefetched_prefix(target_prefix);
-
-    Ok(PromoteReport {
-        branch_prefix: branch_prefix.to_string(),
-        target_prefix: target_prefix.to_string(),
-        previous_target_txid: target_head_txid,
-        new_target_txid: next_txid,
-        commit_pages: promoted_manifest.commit_pages,
-        chunks_reused,
-        chunks_copied,
-        zero_download: true,
-    })
 }
 
 /// **Logical SQL 3-Way Branch Merge** (`litebucket merge`):
@@ -4007,6 +4027,24 @@ pub fn merge_branch_with_store_opts(
     merge_opts: &LogicalMergeOptions,
     branch_key: Option<EncryptionKey>,
     target_key: Option<EncryptionKey>,
+) -> Result<MergeReport, VfsError> {
+    merge_branch_at(
+        store, branch_prefix, target_prefix, base_txid_override, expect_branch_txid, merge_opts, branch_key, target_key, None,
+    )
+}
+
+/// `lease`: the target's. It's only taken once there is something to write, and if others have written until then, the plan is made anew with it.
+#[allow(clippy::too_many_arguments)]
+fn merge_branch_at(
+    store: Arc<dyn BlockingObjectStore>,
+    branch_prefix: &str,
+    target_prefix: &str,
+    base_txid_override: Option<u64>,
+    expect_branch_txid: Option<u64>,
+    merge_opts: &LogicalMergeOptions,
+    branch_key: Option<EncryptionKey>,
+    target_key: Option<EncryptionKey>,
+    lease: Option<&KeptLease>,
 ) -> Result<MergeReport, VfsError> {
     let branch_ps = canonical_prefix_slash(branch_prefix, false)?;
     let target_ps = canonical_prefix_slash(target_prefix, false)?;
@@ -4232,119 +4270,134 @@ pub fn merge_branch_with_store_opts(
         });
     }
 
-    // Fast-forward shortcut: when target hasn't moved since base_txid and no custom SQL invariant
-    // validators need transactional evaluation on target, try zero-copy CAS promote!
-    let target_opts = || {
-        let mut opts = S3VfsOptions::new(target_prefix);
-        opts.sync_mode = crate::vfs::SyncMode::Strict;
-        opts.encryption_key = target_key.clone();
-        opts.disk_cache_bytes = 0;
-        if let Some(ref m) = target_manifest_opt
-            && m.chunk_pages > 0
-        {
-            opts.snapshot_chunk_pages = m.chunk_pages;
-        }
-        opts
-    };
-    if target_head_txid == base_txid && merge_opts.validate_sql.is_empty() {
-        match promote_branch_at(
-            Arc::clone(&store),
-            branch_prefix,
-            target_prefix,
-            Some(target_head_txid),
-            false,
-            branch_key.clone(),
-            target_key.clone(),
-            // The version the plan above is about, and the caller approved.
-            Some((branch_head_txid, branch_manifest_opt.as_ref())),
-        ) {
-            Ok(mut promo) => {
-                // `sqlite_sequence` is that of the branch now. With a lower number there, `AUTOINCREMENT` would give an id again.
-                if !plan.higher_on_target.is_empty() {
-                    let numbers = LogicalMergePlan { sequences: plan.higher_on_target.clone(), ..Default::default() };
-                    let raise = || {
-                        let db = S3SqliteDb::open_with_store(Arc::clone(&store), target_opts())?;
-                        apply_merge_plan_atomic(db.conn(), &numbers, &[])?;
-                        Ok::<_, VfsError>(db.stats().current_txid)
-                    };
-                    match raise() {
-                        Ok(txid) => promo.new_target_txid = txid,
-                        Err(e) => {
-                            let numbers: Vec<_> = numbers.sequences.iter().map(|(table, seq)| format!("{seq} for {table}")).collect();
-                            let line = format!(
-                                "'{branch_prefix}' is merged, but AUTOINCREMENT can give an id again: in sqlite_sequence of '{target_prefix}', set seq to at least {}. {e}",
-                                numbers.join(", ")
-                            );
-                            crate::vfs::say_on_stderr(&line, std::time::Instant::now() + std::time::Duration::from_secs(1));
+    let write = |lease: &KeptLease| {
+        // Fast-forward shortcut: when target hasn't moved since base_txid and no custom SQL invariant
+        // validators need transactional evaluation on target, try zero-copy CAS promote!
+        let target_opts = || {
+            let mut opts = S3VfsOptions::new(target_prefix);
+            opts.sync_mode = crate::vfs::SyncMode::Strict;
+            opts.encryption_key = target_key.clone();
+            opts.disk_cache_bytes = 0;
+            if let Some(ref m) = target_manifest_opt
+                && m.chunk_pages > 0
+            {
+                opts.snapshot_chunk_pages = m.chunk_pages;
+            }
+            opts
+        };
+        if target_head_txid == base_txid && merge_opts.validate_sql.is_empty() {
+            match promote_branch_at(
+                Arc::clone(&store),
+                branch_prefix,
+                target_prefix,
+                Some(target_head_txid),
+                false,
+                branch_key.clone(),
+                target_key.clone(),
+                // The version the plan above is about, and the caller approved.
+                Some((branch_head_txid, branch_manifest_opt.as_ref())),
+                Some(lease),
+            ) {
+                Ok(mut promo) => {
+                    // `sqlite_sequence` is that of the branch now. With a lower number there, `AUTOINCREMENT` would give an id again.
+                    if !plan.higher_on_target.is_empty() {
+                        let numbers = LogicalMergePlan { sequences: plan.higher_on_target.clone(), ..Default::default() };
+                        let raise = || {
+                            let db = S3SqliteDb::open_with_store(Arc::clone(&store), target_opts())?;
+                            apply_merge_plan_atomic(db.conn(), &numbers, &[])?;
+                            Ok::<_, VfsError>(db.stats().current_txid)
+                        };
+                        match raise() {
+                            Ok(txid) => promo.new_target_txid = txid,
+                            Err(e) => {
+                                let numbers: Vec<_> = numbers.sequences.iter().map(|(table, seq)| format!("{seq} for {table}")).collect();
+                                let line = format!(
+                                    "'{branch_prefix}' is merged, but AUTOINCREMENT can give an id again: in sqlite_sequence of '{target_prefix}', set seq to at least {}. {e}",
+                                    numbers.join(", ")
+                                );
+                                crate::vfs::say_on_stderr(&line, std::time::Instant::now() + std::time::Duration::from_secs(1));
+                            }
                         }
+                        crate::vfs::invalidate_prefetched_prefix(target_prefix);
                     }
-                    crate::vfs::invalidate_prefetched_prefix(target_prefix);
+                    return Ok(MergeReport {
+                        schema_changes: plan.schema_changes(),
+                        gone_with_tables: plan.goes_along.clone(),
+                        branch_prefix: branch_prefix.to_string(),
+                        target_prefix: target_prefix.to_string(),
+                        base_txid,
+                        previous_target_txid: promo.previous_target_txid,
+                        branch_txid: branch_head_txid,
+                        new_target_txid: promo.new_target_txid,
+                        mode: "fast_forward".into(),
+                        applied: true,
+                        dry_run: false,
+                        policy: policy_str,
+                        granularity: gran_str,
+                        tables_created,
+                        tables_dropped: plan.tables_to_drop,
+                        rows_inserted: plan.rows_inserted,
+                        rows_updated: plan.rows_updated,
+                        rows_deleted: plan.rows_deleted,
+                        columns_merged: plan.columns_merged,
+                        tables_skipped: plan.tables_skipped,
+                        conflicts: plan.conflicts,
+                    });
                 }
-                return Ok(MergeReport {
-                    schema_changes: plan.schema_changes(),
-                    gone_with_tables: plan.goes_along.clone(),
-                    branch_prefix: branch_prefix.to_string(),
-                    target_prefix: target_prefix.to_string(),
-                    base_txid,
-                    previous_target_txid: promo.previous_target_txid,
-                    branch_txid: branch_head_txid,
-                    new_target_txid: promo.new_target_txid,
-                    mode: "fast_forward".into(),
-                    applied: true,
-                    dry_run: false,
-                    policy: policy_str,
-                    granularity: gran_str,
-                    tables_created,
-                    tables_dropped: plan.tables_to_drop,
-                    rows_inserted: plan.rows_inserted,
-                    rows_updated: plan.rows_updated,
-                    rows_deleted: plan.rows_deleted,
-                    columns_merged: plan.columns_merged,
-                    tables_skipped: plan.tables_skipped,
-                    conflicts: plan.conflicts,
-                });
+                Err(VfsError::S3(S3Error::PreconditionFailed(msg))) => {
+                    return Err(VfsError::S3(S3Error::PreconditionFailed(msg)));
+                }
+                Err(_) => {}
             }
-            Err(VfsError::S3(S3Error::PreconditionFailed(msg))) => {
-                return Err(VfsError::S3(S3Error::PreconditionFailed(msg)));
-            }
-            Err(_) => {}
         }
+
+        let target_db = S3SqliteDb::open_with_store(Arc::clone(&store), target_opts())?;
+        let live_txid = target_db.stats().current_txid;
+        if live_txid != target_head_txid {
+            return Err(overtaken_in_the_bucket(format!(
+                "target '{target_prefix}' advanced concurrently during 3-way merge (expected txid {target_head_txid}, live head is {live_txid}); retry merge"
+            )));
+        }
+
+        lease.is_still_ours(&[])?;
+        apply_merge_plan_atomic(target_db.conn(), &plan, &merge_opts.validate_sql)?;
+        let new_target_txid = target_db.stats().current_txid;
+        crate::vfs::invalidate_prefetched_prefix(target_prefix);
+
+        Ok(MergeReport {
+            schema_changes: plan.schema_changes(),
+            gone_with_tables: plan.goes_along.clone(),
+            branch_prefix: branch_prefix.to_string(),
+            target_prefix: target_prefix.to_string(),
+            base_txid,
+            previous_target_txid: target_head_txid,
+            branch_txid: branch_head_txid,
+            new_target_txid,
+            mode: "three_way".into(),
+            applied: true,
+            dry_run: false,
+            policy: policy_str,
+            granularity: gran_str,
+            tables_created,
+            tables_dropped: plan.tables_to_drop,
+            rows_inserted: plan.rows_inserted,
+            rows_updated: plan.rows_updated,
+            rows_deleted: plan.rows_deleted,
+            columns_merged: plan.columns_merged,
+            tables_skipped: plan.tables_skipped,
+            conflicts: plan.conflicts,
+        })
+    };
+    if let Some(lease) = lease {
+        return write(lease);
     }
-
-    let target_db = S3SqliteDb::open_with_store(Arc::clone(&store), target_opts())?;
-    let live_txid = target_db.stats().current_txid;
-    if live_txid != target_head_txid {
-        return Err(overtaken_in_the_bucket(format!(
-            "target '{target_prefix}' advanced concurrently during 3-way merge (expected txid {target_head_txid}, live head is {live_txid}); retry merge"
-        )));
-    }
-
-    apply_merge_plan_atomic(target_db.conn(), &plan, &merge_opts.validate_sql)?;
-    let new_target_txid = target_db.stats().current_txid;
-    crate::vfs::invalidate_prefetched_prefix(target_prefix);
-
-    Ok(MergeReport {
-        schema_changes: plan.schema_changes(),
-        gone_with_tables: plan.goes_along.clone(),
-        branch_prefix: branch_prefix.to_string(),
-        target_prefix: target_prefix.to_string(),
-        base_txid,
-        previous_target_txid: target_head_txid,
-        branch_txid: branch_head_txid,
-        new_target_txid,
-        mode: "three_way".into(),
-        applied: true,
-        dry_run: false,
-        policy: policy_str,
-        granularity: gran_str,
-        tables_created,
-        tables_dropped: plan.tables_to_drop,
-        rows_inserted: plan.rows_inserted,
-        rows_updated: plan.rows_updated,
-        rows_deleted: plan.rows_deleted,
-        columns_merged: plan.columns_merged,
-        tables_skipped: plan.tables_skipped,
-        conflicts: plan.conflicts,
+    with_kept_lease(&store, &target_ps, "merge", |lease| {
+        if read_prefix_head_meta(&store, &target_ps)?.1 == target_head_txid {
+            return write(lease);
+        }
+        merge_branch_at(
+            Arc::clone(&store), branch_prefix, target_prefix, base_txid_override, expect_branch_txid, merge_opts, branch_key.clone(), target_key.clone(), Some(lease),
+        )
     })
 }
 
@@ -4451,6 +4504,7 @@ mod tests {
             ("check_not_behind_compacted_snapshot", mine),
             ("clone_in_bucket", mine),
             ("commit_version", mine),
+            ("is_still_ours", mine),
             ("promote_branch_at", mine),
             ("drop", mine),
         ]);
@@ -4634,9 +4688,7 @@ mod tests {
                 .is_err()
         );
 
-        // MED-2: rekey advances write_lock.json epoch with `__ops_fence__` preserving the old
-        // holder's `expires_at_ms` (never zeroing it early!) so no peer can claim the lease while
-        // the old holder still counts on it.
+        // Somebody has the write lease, and doesn't give it back: they still count on it, so nothing may change.
         let old_expires = Utc::now().timestamp_millis() + 60_000;
         let lock_body = serde_json::json!({
             "owner": "stale-pod",
@@ -4649,12 +4701,18 @@ mod tests {
             .put_object("prod/src/write_lock.json", serde_json::to_vec(&lock_body).unwrap())
             .unwrap();
         let new_key = EncryptionKey::from_bytes([0xAB; 32]);
+        let lock = || serde_json::from_slice::<serde_json::Value>(&store.get_object("prod/src/write_lock.json").unwrap().body).unwrap();
+        let commits = || store.list_prefix("prod/src/ltx/").unwrap().len();
+        let before = commits();
+        let e = rekey_prefix_with_store(Arc::clone(&store), "prod/src", new_key.clone(), None).unwrap_err().to_string();
+        assert!(e.contains("another process (stale-pod) has the write lease of 'prod/src'"), "{e}");
+        assert_eq!((lock()["owner"].as_str(), lock()["epoch"].as_u64(), commits()), (Some("stale-pod"), Some(7), before));
+        // Once it has run out, we get it, and give it back.
+        let mut over = lock();
+        over["expires_at_ms"] = 1.into();
+        store.put_object("prod/src/write_lock.json", serde_json::to_vec(&over).unwrap()).unwrap();
         rekey_prefix_with_store(Arc::clone(&store), "prod/src", new_key.clone(), None).unwrap();
-        let post_lock = store.get_object("prod/src/write_lock.json").unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&post_lock.body).unwrap();
-        assert_eq!(v["owner"].as_str(), Some("__ops_fence__"));
-        assert_eq!(v["epoch"].as_u64(), Some(8));
-        assert_eq!(v["expires_at_ms"].as_i64(), Some(old_expires));
+        assert_eq!((lock()["owner"].as_str(), lock()["epoch"].as_u64(), commits()), (Some(""), Some(9), before + 1));
 
         // Empty prefix repair must fail closed (`ok == false`, `action == "empty_prefix"`).
         let empty_rep =

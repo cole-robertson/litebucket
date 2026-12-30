@@ -97,13 +97,20 @@ fn moving_cloud_head_partition_and_lost_commit_ack() {
         )
         .unwrap();
     assert_eq!(state, (100, 0));
-    bucket.set_faults(SimFaultConfig {
-        ambiguous_put_per_mille: 1000,
-        ..Default::default()
-    });
     // S3 persists this conditional PUT and loses its acknowledgment. Inspect
     // the durable result with a new reader, regardless of client outcome.
-    let outcome = apply();
+    // Only from the commit on: without an answer, it doesn't get the write lease.
+    bucket.arm_ltx_put_pause();
+    let outcome = std::thread::scope(|scope| {
+        let pending = scope.spawn(apply);
+        bucket.wait_ltx_put_entered();
+        bucket.set_faults(SimFaultConfig {
+            ambiguous_put_per_mille: 1000,
+            ..Default::default()
+        });
+        bucket.release_ltx_put_pause();
+        pending.join().unwrap()
+    });
     assert!(bucket.stats().injected_ambiguous_puts > 0, "{outcome:?}");
     bucket.set_faults(SimFaultConfig::default());
     assert!(

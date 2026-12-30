@@ -233,6 +233,9 @@ async fn with_threads() -> ExitCode {
     if matches!(args[0].as_str(), "merge" | "changeset" | "pr" | "revert") {
         litebucket_vfs::say_when_live();
     }
+    if matches!(args[0].as_str(), "merge" | "promote" | "rekey" | "restore" | "speculate") {
+        a_stop_gives_the_lease_back();
+    }
     let res = match args[0].as_str() {
         "overlay" | "worktree" | "speculate" | "repro" | "impact" => {
             tokio::task::spawn_blocking(move || workflows::dispatch(&args))
@@ -3533,6 +3536,36 @@ impl Signals {
 fn wait_for_termination_signal() -> impl Future<Output = i32> {
     let mut signals = Signals::new();
     async move { signals.next().await }
+}
+
+/// A command that has the write lease of a database gives it back before Ctrl-C, SIGTERM or a closed terminal ends it. Otherwise the app would
+/// have to wait until it runs out.
+fn a_stop_gives_the_lease_back() {
+    #[cfg(unix)]
+    for which in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        use tokio::signal::unix::{SignalKind, signal};
+        // Whoever has started us with `nohup` wants it ignored.
+        let ignored = which == libc::SIGHUP && unsafe {
+            let before = libc::signal(which, libc::SIG_DFL);
+            libc::signal(which, before);
+            before == libc::SIG_IGN
+        };
+        if ignored {
+            continue;
+        }
+        if let Ok(mut came) = signal(SignalKind::from_raw(which)) {
+            tokio::spawn(async move {
+                came.recv().await;
+                let back = tokio::task::spawn_blocking(litebucket_vfs::give_up_kept_leases);
+                let _ = tokio::time::timeout(Duration::from_secs(2), back).await;
+                // It still ends by the signal, so a script that called us ends, too.
+                unsafe {
+                    libc::signal(which, libc::SIG_DFL);
+                    libc::raise(which);
+                }
+            });
+        }
+    }
 }
 
 /// The app of `replicate` once it runs, and who was our child right before that. Locked while it's being started.

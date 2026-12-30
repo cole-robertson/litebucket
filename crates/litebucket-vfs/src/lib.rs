@@ -86,6 +86,7 @@ pub use page_index::{DEFAULT_SNAPSHOT_CHUNK_PAGES, SnapshotChunk};
 pub use runner::SpeculativeRunner;
 pub use rusqlite;
 pub use vfs::overlay::{CREATE_ELSEWHERE, OverlayOptions, OverlaySession};
+pub use vfs::give_up_kept_leases;
 pub use vfs::{
     CompactGcReport, DEFAULT_HOTLIST_MAX_PAGES, DeepVerifyReport, DefaultVfsDefaults, HostSqlite,
     MAX_HOT_PAGE_RANGES, MAX_HOT_PAGES_TOTAL, OpenDbsStats, PullReport, PushIntegrityCheck, PushOptions,
