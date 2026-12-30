@@ -101,6 +101,7 @@ jobs:
           --test edge_case_torture
           --test envelope_key
           --test envelope_killed
+          --test errors_in_words
           --test exchanged_values
           --test failed_commit
           --test failed_query
