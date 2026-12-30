@@ -33,6 +33,10 @@ struct Node {
     /// Whoever asks who has the write lease gets no answer.
     hides_the_lease: AtomicBool,
     asked_for_the_lease: AtomicUsize,
+    /// Neither to an upload of a commit nor to a question about it.
+    says_nothing: AtomicBool,
+    /// With HTTP/2, a question goes out as every other request.
+    asks_once: AtomicBool,
 }
 
 impl Node {
@@ -61,11 +65,17 @@ impl BlockingObjectStore for Node {
         let end = (end_inclusive as usize + 1).min(body.len());
         Ok(body.slice((start as usize).min(end)..end))
     }
-    fn get_within(&self, key: &str, range: Option<(u64, u64)>, _: Option<&str>, limit: Duration, _: Instant) -> Result<Option<ObjectData>, S3Error> {
+    fn asks_beside(&self) -> bool {
+        !self.asks_once.load(Ordering::SeqCst)
+    }
+    fn ask(&self, key: &str, range: Option<(u64, u64)>, _: Option<&str>, until: Option<Instant>) -> Result<Option<ObjectData>, S3Error> {
+        if self.says_nothing.load(Ordering::SeqCst) {
+            return Err(S3Error::TooSlow("no answer".into()));
+        }
         if key.ends_with("/write_lock.json") {
             self.asked_for_the_lease.fetch_add(1, Ordering::SeqCst);
             if self.hides_the_lease.load(Ordering::SeqCst) {
-                sleep(limit.min(Duration::from_secs(5)));
+                sleep(until.map_or(Duration::from_secs(5), |until| until.saturating_duration_since(Instant::now())).min(Duration::from_secs(5)));
                 return Err(S3Error::TooSlow("no answer".into()));
             }
         }
@@ -83,6 +93,9 @@ impl BlockingObjectStore for Node {
             return self.put(key, body, |there| there.is_none());
         }
         self.sent.lock().push(body.clone());
+        if self.says_nothing.load(Ordering::SeqCst) {
+            return Err(S3Error::TooSlow("no answer".into()));
+        }
         let fault = self.fault.lock().take();
         match fault {
             None => return self.put(key, body, |there| there.is_none()),
@@ -443,4 +456,45 @@ fn a_bucket_that_never_says_who_has_the_lease_is_asked_three_times() {
     db.state.inner.lock().look_for_lease = true;
     db.conn().execute_batch(ADD_ONE).unwrap();
     assert_eq!(node.asked_for_the_lease.load(Ordering::SeqCst), 3);
+}
+
+/// Each answer takes a second, and somebody waits for it with a limit of 0.3 s. But whether our upload is part of the history decides something for good:
+/// after a no, its commits are given up. So this question waits until it knows.
+#[test]
+fn a_slow_answer_does_not_mean_that_our_upload_is_lost() {
+    use std::io::{Read, Write};
+    let ltx = crate::ltx::encode_ltx(0, 4096, 1, 5, 5, 1, &BTreeMap::from([(1, vec![7; 4096])])).unwrap();
+    let flush = AmbiguousFlush { txid: 5, hdr: LtxHeader::decode(&ltx).unwrap(), ltx: Arc::new(ltx.clone()), on_the_way: Arc::default() };
+    let bucket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = S3Config::local_dev();
+    config.endpoint = format!("http://{}", bucket.local_addr().unwrap());
+    spawn(move || {
+        for mut stream in bucket.incoming().map_while(Result::ok) {
+            let ltx = ltx.clone();
+            spawn(move || {
+                let mut head = [0; 4096];
+                let n = stream.read(&mut head).unwrap();
+                sleep(Duration::from_secs(1));
+                let (status, body) = if String::from_utf8_lossy(&head[..n]).contains(".ltx") { (206, &ltx[..4096]) } else { (404, &[][..]) };
+                let range = if status == 206 { format!("content-range: bytes 0-4095/{}\r\n", ltx.len()) } else { String::new() };
+                let _ = stream.write_all(format!("HTTP/1.1 {status} X\r\nconnection: close\r\netag: \"v\"\r\n{range}content-length: {}\r\n\r\n", body.len()).as_bytes());
+                let _ = stream.write_all(body);
+            });
+        }
+    });
+    let s3 = BlockingS3Client::new(config).unwrap();
+    let limited = Patience::of(Duration::from_millis(300), &Arc::default());
+    assert!(flush.landed(&s3, "app/manifest.json", "app/ltx/0000000000000005.ltx"));
+    assert!(!limited.got_no_answer());
+}
+
+/// If the question got no answer for 30 s, although it went out again and again, that's the end. If it only goes out as every other one, as with HTTP/2, it isn't:
+/// then a commit has its four tries, as always.
+#[test]
+fn only_a_question_that_was_repeated_ends_a_commit() {
+    for (asks_once, tries) in [(false, 1), (true, 4)] {
+        let node = Node { says_nothing: AtomicBool::new(true), asks_once: AtomicBool::new(asks_once), ..Node::default() };
+        let e = put_commit(&node, "app", "app/ltx/0000000000000002.ltx", vec![7; 100]).unwrap_err();
+        assert!(e.is_retryable() && node.sent.lock().len() == tries, "{e}: {} uploads", node.sent.lock().len());
+    }
 }

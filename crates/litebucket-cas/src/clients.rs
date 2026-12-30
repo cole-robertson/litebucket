@@ -57,7 +57,7 @@ fn proxy_from(proxies: Arc<Matcher>) -> reqwest::Proxy {
 }
 
 /// For requests to a bucket.
-fn builder(connect_timeout_ms: u64) -> reqwest::ClientBuilder {
+pub(crate) fn builder(connect_timeout_ms: u64) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .proxy(proxy())
         .dns_resolver(Arc::new(Names))
@@ -88,6 +88,43 @@ pub(crate) fn new_blocking_http_client(connect_timeout_ms: u64, request_timeout_
     })
 }
 
+/// It has a thread of its own. When it goes, the runtime goes, with everything that runs there and its connections.
+pub(crate) struct Runtime {
+    handle: tokio::runtime::Handle,
+    stays: Option<oneshot::Sender<()>>,
+    /// Says so once they are gone.
+    gone: Mutex<Receiver<()>>,
+}
+
+impl Runtime {
+    pub(crate) fn new(name: &str) -> Result<Self, S3Error> {
+        let (settings, (tell, made), (stays, goes), (is_there, gone)) = (settings(), channel(), oneshot::channel(), channel());
+        let works = move || {
+            let runtime = settings.runtime.lock().unwrap_or_else(PoisonError::into_inner).build();
+            let _ = tell.send(runtime.as_ref().map(|runtime| runtime.handle().clone()).map_err(|e| e.to_string()));
+            let _ = runtime.map(|runtime| runtime.block_on(goes));
+            drop(is_there);
+        };
+        let refused = |e: String| S3Error::Config(format!("the system gives no thread for {name}: {e}"));
+        std::thread::Builder::new().name(name.into()).spawn(works).map_err(|e| refused(e.to_string()))?;
+        let handle = made.recv().map_err(|e| refused(e.to_string()))?.map_err(refused)?;
+        Ok(Self { handle, stays: Some(stays), gone: Mutex::new(gone) })
+    }
+
+    pub(crate) fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) -> tokio::task::JoinHandle<()> {
+        self.handle.spawn(work)
+    }
+}
+
+/// Whoever stops an upload looks right after that whether the file is there. So nothing may be sent any more by then, also on a busy machine.
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.stays = None;
+        let gone = self.gone.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let _ = gone.recv_timeout(Duration::from_secs(1));
+    }
+}
+
 /// So many wait for the next upload, each with a thread and maybe a connection.
 const IDLE_UPLOADERS: usize = 4;
 
@@ -101,20 +138,7 @@ const IDLE_UPLOADERS: usize = 4;
 pub(crate) struct Uploader {
     timeouts: (u64, u64),
     client: reqwest::Client,
-    runtime: tokio::runtime::Handle,
-    /// When it goes, the runtime goes, with its thread and its connections.
-    stays: Option<oneshot::Sender<()>>,
-    /// Says so once they are gone.
-    gone: Mutex<Receiver<()>>,
-}
-
-/// Whoever stops an upload looks right after that whether the file is there. So nothing may be sent any more by then, also on a busy machine.
-impl Drop for Uploader {
-    fn drop(&mut self) {
-        self.stays = None;
-        let gone = self.gone.get_mut().unwrap_or_else(PoisonError::into_inner);
-        let _ = gone.recv_timeout(Duration::from_secs(1));
-    }
+    runtime: Runtime,
 }
 
 impl Uploader {
@@ -134,18 +158,7 @@ impl Uploader {
     }
 
     fn new(timeouts: (u64, u64)) -> Result<Self, S3Error> {
-        let client = builder(timeouts.0).build()?;
-        let (settings, (tell, made), (stays, goes), (is_there, gone)) = (settings(), channel(), oneshot::channel(), channel());
-        let works = move || {
-            let runtime = settings.runtime.lock().unwrap_or_else(PoisonError::into_inner).build();
-            let _ = tell.send(runtime.as_ref().map(|runtime| runtime.handle().clone()).map_err(|e| e.to_string()));
-            let _ = runtime.map(|runtime| runtime.block_on(goes));
-            drop(is_there);
-        };
-        let refused = |e: String| S3Error::Config(format!("the system gives no thread for an upload: {e}"));
-        std::thread::Builder::new().name("litebucket-upload".into()).spawn(works).map_err(|e| refused(e.to_string()))?;
-        let runtime = made.recv().map_err(|e| refused(e.to_string()))?.map_err(refused)?;
-        Ok(Self { timeouts, client, runtime, stays: Some(stays), gone: Mutex::new(gone) })
+        Ok(Self { timeouts, client: builder(timeouts.0).build()?, runtime: Runtime::new("litebucket-upload")? })
     }
 
     /// The version of HTTP, and the status, the headers and the body of the answer. If the body breaks off, that's its end.

@@ -1201,7 +1201,7 @@ fn a_commit_goes_on_after_the_key_was_wrapped_anew() {
     let (db, another) = (own_key(), own_key());
     let used = db.state.inner.lock().manifest_wrapped_dek.clone();
     db.state.inner.lock().manifest_wrapped_dek = another.state.inner.lock().manifest_wrapped_dek.clone();
-    settle_first_key(&db.state.inner, Some(used), Instant::now() + Duration::from_secs(30)).unwrap();
+    settle_first_key(&db.state.inner, Some(used)).unwrap();
 }
 
 /// A commit is encrypted before the bucket says which key the database has. In between, another connection of the app can read

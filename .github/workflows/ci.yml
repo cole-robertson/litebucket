@@ -109,6 +109,7 @@ jobs:
           --test failed_query
           --test open_write_transaction
           --test reads_in_a_silent_outage
+          --test write_in_a_silence
           --test failed_reload
           --test fork
           --test gc_spares_new_database

@@ -31,6 +31,12 @@ pub const DYNAMIC_IAM_ACCESS_KEY_SENTINEL: &str = "__litebucket_aws_iam_dynamic_
 const DEFAULT_REFRESH_MARGIN_SECS: i64 = 300;
 /// After a failed refresh, credentials that are still valid are used this long before the next try.
 const REFRESH_RETRY_AFTER: Duration = Duration::from_secs(10);
+/// Somebody has just tried in vain to fetch new ones, which can take 15 s and more. So long, whoever has little time hears that at once.
+const JUST_FAILED: Duration = Duration::from_secs(3);
+
+fn nobody_could_fetch_any() -> S3Error {
+    S3Error::TooSlow("the AWS credentials have run out, and nobody could fetch new ones just now".into())
+}
 const ECS_LINK_LOCAL_HOST: &str = "http://169.254.170.2";
 const IMDS_DEFAULT_BASE_URL: &str = "http://169.254.169.254";
 
@@ -459,7 +465,7 @@ impl CredentialProvider {
                 refresh_margin_secs,
                 refresh_count,
             } => {
-                let now = Utc::now();
+                let (now, began) = (Utc::now(), Instant::now());
                 if let Some(c) = cache.read().unwrap_or_else(|e| e.into_inner()).as_ref()
                     && c.is_valid_at(now, *refresh_margin_secs)
                 {
@@ -485,6 +491,10 @@ impl CredentialProvider {
                 {
                     return Ok(c);
                 }
+                // While we waited for our turn. Otherwise, each one who waits would try it for as long.
+                if last_failure.is_some_and(|at| at >= began) {
+                    return Err(nobody_could_fetch_any());
+                }
                 let fetched =
                     shared_imds_blocking_client().and_then(|http| fetch_credentials_with_retries(http, source));
                 let fresh = match fetched {
@@ -504,6 +514,23 @@ impl CredentialProvider {
         }
     }
 
+    /// For whoever has little time: `get_blocking`, or `force_refresh_blocking` if the bucket has `refused` the ones that are there. An error at once if somebody has
+    /// just tried in vain to fetch any.
+    pub(crate) fn get_in_time(&self, refused: bool) -> Result<AwsCredentials, S3Error> {
+        if let ProviderMode::Dynamic { cache, refresh_lock, .. } = &*self.inner {
+            let still_valid = || cache.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|c| c.is_valid_at(Utc::now(), 0));
+            let last_failure = match refresh_lock.try_lock() {
+                Ok(last) => *last,
+                Err(TryLockError::Poisoned(e)) => *e.into_inner(),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            if last_failure.is_some_and(|at| at.elapsed() < JUST_FAILED) && (refused || !still_valid()) {
+                return Err(nobody_could_fetch_any());
+            }
+        }
+        if refused { self.force_refresh_blocking() } else { self.get_blocking() }
+    }
+
     /// Force an immediate credential refresh (e.g. after S3 returns `403 ExpiredToken`).
     /// No-op for static credentials.
     pub fn force_refresh_blocking(&self) -> Result<AwsCredentials, S3Error> {
@@ -516,9 +543,14 @@ impl CredentialProvider {
                 refresh_count,
                 ..
             } => {
-                let _guard = refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let began = Instant::now();
+                let mut last_failure = refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if last_failure.is_some_and(|at| at >= began) {
+                    return Err(nobody_could_fetch_any());
+                }
                 let http = shared_imds_blocking_client()?;
-                let fresh = fetch_credentials_with_retries(http, source)?;
+                let fresh = fetch_credentials_with_retries(http, source).inspect_err(|_| *last_failure = Some(Instant::now()))?;
+                *last_failure = None;
                 refresh_count.fetch_add(1, Ordering::Relaxed);
                 *cache.write().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
                 Ok(fresh)

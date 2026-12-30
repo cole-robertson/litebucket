@@ -22,7 +22,7 @@ console.log('txid:', effectiveTxid('myapp/primary'));
 branch('myapp/primary', 'myapp/pr-42');
 ```
 
-**`sync: 'strict'`, the default, asks the bucket before every query,** so each one shows the newest commit. **Only while the bucket doesn't answer, it can be an older one:** then a query shows the last version that this process has seen, without an error or a message. If the bucket answers with errors such as a 503, that takes less than a second, and about two minutes if it's silent. With `shared=1`, old rows can still come for about 2.5 seconds after the outage, if the connections read without a pause. If a query needs a page from the bucket while it doesn't answer, it can end with `disk I/O error`, or in a transaction with `interrupted`. Nothing that has been saved is lost by that: run it again later, and if it was in a transaction, all of that. A commit on top of an older version is refused, except after a compaction without the write lease, see below.
+**`sync: 'strict'`, the default, asks the bucket before every query,** so each one shows the newest commit. **Only while the bucket doesn't answer, it can be an older one:** then a query shows the last version that this process has seen, without an error or a message. If the bucket answers with errors such as a 503, that takes less than a second. If it's silent, a query waits for 3 s, and the ones in the next 3 s only for 0.2 s each. If its last answer took longer than 1.5 s, it's twice as long as that. (Amazon S3 and R2 speak HTTP/1.1. With a bucket that speaks HTTP/2, it's about two minutes.) With `shared=1`, old rows can still come for about 2.5 seconds after the outage, if the connections read without a pause. If a query needs a page from the bucket while it doesn't answer, it can end with `disk I/O error`, or in a transaction with `interrupted`. Nothing that has been saved is lost by that: run it again later, and if it was in a transaction, all of that. A commit on top of an older version is refused, except after a compaction without the write lease, see below.
 
 Asking costs a LIST for each query: about 430,000 a day for an app with 5 queries a second, or roughly 65 dollars a month at 5 dollars a million. An app that nobody uses makes none. With `refresh_ms: 500`, it looks every 500 ms at most, about 145,000 times a day. Then an answer can be half a second old, and up to about 5 seconds in an app that is rarely used.
 
@@ -87,7 +87,7 @@ try {
 }
 ```
 
-As long as the bucket is away, the second try fails as well. Without an answer, a strict `COMMIT` fails after 30 s, or later if it is large (37 s with 1 MB). A transaction first looks for the commits of others, and that can take another two minutes. It is synchronous in Node, so until then the process answers nobody, not even a health check.
+As long as the bucket is away, the second try fails as well. Without an answer, a strict `COMMIT` fails after 35 s, and one second later for each MiB. With a bucket that speaks HTTP/2, which Amazon S3 and R2 don't, it takes minutes. A transaction first looks for the commits of others. If the bucket says nothing then, a write ends with `database is locked`, and nothing is saved: after 3 s, or after 11 s with a `busy_timeout` of 5 s. All of that is synchronous in Node, so until then the process answers nobody, not even a health check.
 
 ## Local overlays
 

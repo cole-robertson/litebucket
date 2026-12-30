@@ -65,6 +65,8 @@ enum Next {
     TheLast { answers: bool },
     /// It arrives twice, and the second one hears that something is there. From then on, nothing gets an answer.
     TheLastTwice,
+    /// The same, but the second one hears that the bucket is busy with the first.
+    TheLastTwiceBusy,
 }
 
 /// One server's way to the bucket.
@@ -87,10 +89,8 @@ struct Node {
     is_busy: Arc<AtomicBool>,
     /// So many uploads of a `manifest.json` hear a 409.
     conflicts: AtomicUsize,
-    /// How long each answer takes, the last one that somebody has heard, and how long somebody has waited in vain since then, in ms.
+    /// How long each answer takes, in ms.
     answers_after: AtomicU64,
-    answered_after: AtomicU64,
-    in_vain: AtomicU64,
 }
 
 impl Node {
@@ -98,7 +98,6 @@ impl Node {
     fn no_answer(&self, key: &str, limit: Duration) -> S3Error {
         let over = self.over.0.lock().unwrap();
         drop(self.over.1.wait_timeout_while(over, limit, |over| !*over).unwrap());
-        self.in_vain.fetch_max(limit.as_millis() as u64, SeqCst);
         S3Error::TooSlow(format!("{key}: no answer"))
     }
     /// A bucket that's slow, but healthy.
@@ -108,8 +107,6 @@ impl Node {
             return Err(self.no_answer(key, limit));
         }
         std::thread::sleep(takes);
-        self.answered_after.store(takes.as_millis() as u64, SeqCst);
-        self.in_vain.store(0, SeqCst);
         Ok(())
     }
     fn end(&self) {
@@ -143,21 +140,21 @@ impl BlockingObjectStore for Node {
         let end = (end_inclusive as usize + 1).min(body.len());
         Ok(body.slice((start as usize).min(end)..end))
     }
-    fn get_within(&self, key: &str, range: Option<(u64, u64)>, if_none_match: Option<&str>, limit: Duration, _: Instant) -> Result<Option<ObjectData>, S3Error> {
-        if self.silent.load(SeqCst) {
-            return Err(self.no_answer(key, limit));
+    /// As the real client does it: the same question goes out again every two seconds. What reaches the bucket in a silence is lost, and the first answer counts.
+    fn ask(&self, key: &str, range: Option<(u64, u64)>, if_none_match: Option<&str>, until: Option<Instant>) -> Result<Option<ObjectData>, S3Error> {
+        let end = until.unwrap_or_else(|| Instant::now() + CLIENTS_LIMIT);
+        let left = || end.saturating_duration_since(Instant::now());
+        while self.silent.load(SeqCst) {
+            let e = self.no_answer(key, left().min(Duration::from_secs(2)));
+            if left().is_zero() || *self.over.0.lock().unwrap() {
+                return Err(e);
+            }
         }
-        self.takes_its_time(key, limit)?;
+        self.takes_its_time(key, left())?;
         if let Some((start, end)) = range {
             return Ok(Some(ObjectData { body: self.get_range(key, start, end)?, etag: String::new() }));
         }
         self.get_object(key).map(|found| Some(found).filter(|found| if_none_match != Some(found.etag.as_str())))
-    }
-    fn answers_in(&self) -> Duration {
-        Duration::from_millis(self.answered_after.load(SeqCst))
-    }
-    fn waited_in_vain(&self) -> Duration {
-        Duration::from_millis(self.in_vain.load(SeqCst))
     }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         self.bucket.put(key, &body, |_| true)
@@ -268,6 +265,10 @@ impl BlockingObjectStore for Node {
                 self.silent.store(true, SeqCst);
                 put()
             }),
+            Some(Next::TheLastTwiceBusy) => put().and_then(|_| {
+                self.silent.store(true, SeqCst);
+                Err(conflict())
+            }),
             Some(Next::Refused(status)) => Err(S3Error::Status { status, key: key.into(), body: "slow down".into() }),
             Some(Next::OthersAreFaster) => {
                 insert(&open(&self.bucket, true).1, "theirs");
@@ -357,22 +358,23 @@ fn start_strict() -> (Arc<Bucket>, Arc<Node>, S3SqliteDb) {
     (bucket, node, db)
 }
 
-/// Others wait for a strict `COMMIT`, so it has an end. What nobody knows then, the app hears, and the next `COMMIT` looks first.
+/// Others wait for a strict `COMMIT`, so it has an end: 30 s without any answer. What nobody knows then, the app hears, and the next `COMMIT` looks first.
 #[test]
-fn a_strict_commit_gives_up_after_thirty_seconds() {
+fn a_strict_commit_gives_up_after_thirty_seconds_without_an_answer() {
     let ((go_on, late), (tell, said)) = (channel(), channel());
     let ((go_on_too, late_too), (tell_too, said_too)) = (channel(), channel());
-    // Until when the bucket answers, what becomes of the uploads, and what is there after the next `COMMIT`.
+    // Until when the bucket answers, what becomes of the uploads, when it's over, and what is there after the next `COMMIT`.
     let cases = [
-        ("nothing arrives", Some(0), vec![], vec!["b"]),
-        ("it is still on its way", Some(1), vec![Next::Late(late, tell)], vec!["b"]),
-        ("it has arrived", None, vec![Next::TheLast { answers: false }], vec!["a", "b"]),
-        ("only the look afterwards gets no answer", None, vec![Next::TheLast { answers: true }], vec!["a", "b"]),
-        ("it arrives twice, and nobody says whose file is there", None, vec![Next::TheLastTwice], vec!["a", "b"]),
-        ("the second try has arrived", None, vec![Next::Late(late_too, tell_too), Next::TheLast { answers: false }], vec!["a", "b"]),
+        ("nothing arrives", Some(0), vec![], 35, vec!["b"]),
+        ("it is still on its way", Some(1), vec![Next::Late(late, tell)], 35, vec!["b"]),
+        ("it has arrived", None, vec![Next::TheLast { answers: false }], 35, vec!["a", "b"]),
+        ("only the look afterwards gets no answer", None, vec![Next::TheLast { answers: true }], 34, vec!["a", "b"]),
+        ("it arrives twice, and nobody says whose file is there", None, vec![Next::TheLastTwice], 30, vec!["a", "b"]),
+        ("it arrives twice, the bucket is busy with the first one, and nobody says whose it is", None, vec![Next::TheLastTwiceBusy], 30, vec!["a", "b"]),
+        ("the second try has arrived", None, vec![Next::Late(late_too, tell_too), Next::TheLast { answers: false }], 40, vec!["a", "b"]),
     ];
     std::thread::scope(|all| {
-        for (what, silent_after, next, there) in cases {
+        for (what, silent_after, next, over_after, there) in cases {
             all.spawn(move || {
                 let (bucket, node, db) = start_strict();
                 if silent_after == Some(1) {
@@ -382,9 +384,8 @@ fn a_strict_commit_gives_up_after_thirty_seconds() {
                         falls_silent.silent.store(true, SeqCst);
                     });
                 }
-                node.in_vain.store(30_000, SeqCst); // as after a `BEGIN` or another `COMMIT` in the same silence
                 let (ok, took, why) = a_strict_commit(&node, &db, 0, silent_after == Some(0), next);
-                assert!(!ok && took > Duration::from_secs(27) && took < Duration::from_secs(32), "{what}: {ok} after {took:?}");
+                assert!(!ok && (over_after..over_after + 2).contains(&took.as_secs()), "{what}: {ok} after {took:?}");
                 assert!(why.contains("may have been saved"), "{what}: {why}");
                 node.silent.store(false, SeqCst);
                 node.end();
@@ -413,8 +414,8 @@ fn a_strict_commit_sends_its_upload_again() {
     // Until when the bucket is silent, how large the upload is, what becomes of it, and how many tenths of a second it takes.
     let cases = [
         ("a silence of 3 s", 3, 0, vec![], 48..65),
-        ("a silence of 8 s", 8, 0, vec![], 150..165),
-        ("a silence of 20 s", 20, 0, vec![], 250..265),
+        ("a silence of 8 s", 8, 0, vec![], 80..105),
+        ("a silence of 20 s", 20, 0, vec![], 200..225),
         ("only this one hangs", 0, 0, hang(1), 48..65),
         ("only this one hangs, 5 MB", 0, 5_000_000, hang(1), 88..115),
         ("two of them hang", 0, 0, hang(2), 98..120),
@@ -445,27 +446,26 @@ fn a_strict_commit_sends_its_upload_again() {
     });
 }
 
-/// Each answer takes 2.5 s, and that's longer than the first look waits in a silence. So a look has to know how slow this bucket is. If it has only just
-/// become slow, the upload has waited for 5 s in vain, and the look after it may take twice as long.
+/// Whoever has asked first is the furthest, so a look waits for as long as it takes. Nobody has to know how slow the bucket is.
 #[test]
 fn a_slow_bucket_is_not_a_silent_one() {
     let cases = [
-        ("healthy", 2_500, 2_500, vec![], true, 50..56),
-        ("a 503", 2_500, 2_500, vec![Next::Refused(503)], true, 100..110),
-        ("a lost answer", 2_500, 2_500, vec![Next::ArrivesUnanswered], true, 100..110),
-        ("somebody else was faster", 2_500, 2_500, vec![Next::OthersAreFaster], false, 50..56),
-        ("a 503, and it was fast before", 2_500, 20, vec![Next::Refused(503)], true, 100..110),
-        ("no answer, and it was fast before", 2_500, 20, vec![Next::Vanishes], true, 125..135),
-        ("5.5 s, and it was fast before", 5_500, 20, vec![], true, 160..170),
-        ("5.5 s, and the first upload is lost", 5_500, 20, vec![Next::Vanishes], true, 265..275),
-        ("8 s, and it was fast before", 8_000, 20, vec![], true, 210..220),
+        ("healthy", 2_500, vec![], true, 50..56),
+        ("a 503", 2_500, vec![Next::Refused(503)], true, 100..110),
+        ("a lost answer", 2_500, vec![Next::ArrivesUnanswered], true, 100..110),
+        ("somebody else was faster", 2_500, vec![Next::OthersAreFaster], false, 50..56),
+        ("no answer", 2_500, vec![Next::Vanishes], true, 125..135),
+        ("5.5 s", 5_500, vec![], true, 160..170),
+        ("5.5 s, and the first upload is lost", 5_500, vec![Next::Vanishes], true, 265..275),
+        ("8 s, and the first upload is lost", 8_000, vec![Next::Vanishes], true, 340..350),
+        ("12 s", 12_000, vec![], true, 290..300),
+        ("20 s", 20_000, vec![], true, 450..460),
     ];
     std::thread::scope(|all| {
-        for (what, slow, known, next, saved, takes) in cases {
+        for (what, slow, next, saved, takes) in cases {
             all.spawn(move || {
                 let (bucket, node, db) = start_strict();
                 node.answers_after.store(slow, SeqCst);
-                node.answered_after.store(known, SeqCst);
                 let (ok, took, why) = a_strict_commit(&node, &db, 0, false, next);
                 assert!(ok == saved && takes.contains(&(took.as_millis() / 100)), "{what}: {ok} after {took:?}, {why}");
                 assert!(ok || !why.contains("may have been saved"), "{what}: {why}");
@@ -477,18 +477,22 @@ fn a_slow_bucket_is_not_a_silent_one() {
     });
 }
 
-/// The last answer took a minute, for example after a large upload. That says nothing about a silence.
+/// It's silent for 3 to 9 s, back for a moment, silent again. Each answer begins the 30 s anew, so this takes longer than that, and is OK in the end.
 #[test]
-fn after_a_very_slow_answer_a_silent_bucket_is_still_asked_again() {
+fn short_silences_one_after_the_other_have_no_end_of_their_own() {
     let (bucket, node, db) = start_strict();
-    node.answered_after.store(60_000, SeqCst);
-    let back = Arc::clone(&node);
+    let on_and_off = Arc::clone(&node);
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(8));
-        back.silent.store(false, SeqCst);
+        for (silent_ms, back_ms) in [(9_500, 1_200), (6_000, 2_300), (9_000, 2_300), (8_000, 60_000)] {
+            on_and_off.silent.store(true, SeqCst);
+            std::thread::sleep(Duration::from_millis(silent_ms));
+            on_and_off.silent.store(false, SeqCst);
+            std::thread::sleep(Duration::from_millis(back_ms));
+        }
     });
-    let (ok, took, why) = a_strict_commit(&node, &db, 0, true, vec![]);
-    assert!(ok && (14..17).contains(&took.as_secs()), "{ok} after {took:?}, {why}");
+    let hang = |uploads: usize| (0..uploads).map(|_| Next::Vanishes).collect::<Vec<_>>();
+    let (ok, took, why) = a_strict_commit(&node, &db, 0, true, hang(2));
+    assert!(ok && took > Duration::from_secs(20), "{ok} after {took:?}, {why}");
     node.end();
     assert_eq!(rows(&bucket), ["a"]);
 }
@@ -508,8 +512,8 @@ fn a_strict_commit_gives_up_after_four_uploads_without_an_answer() {
 fn a_silence_that_ends_just_before_the_end_is_noticed() {
     std::thread::scope(|all| {
         for (what, silent, until_ms, next) in [
-            ("it's there", false, 27_300, Next::TheLast { answers: false }),
-            ("it only goes out now", true, 24_500, Next::ArrivesUnanswered),
+            ("it's there", false, 32_300, Next::TheLast { answers: false }),
+            ("it only goes out now", true, 32_300, Next::ArrivesUnanswered),
         ] {
             all.spawn(move || {
                 let (bucket, node, db) = start_strict();
@@ -519,7 +523,7 @@ fn a_silence_that_ends_just_before_the_end_is_noticed() {
                     back.silent.store(false, SeqCst);
                 });
                 let (ok, took, why) = a_strict_commit(&node, &db, 0, silent, vec![next]);
-                assert!(ok && took > Duration::from_secs(27) && took < Duration::from_secs(30), "{what}: {ok} after {took:?}, {why}");
+                assert!(ok && took > Duration::from_secs(32) && took < Duration::from_secs(40), "{what}: {ok} after {took:?}, {why}");
                 assert_eq!(rows(&bucket), ["a"], "{what}");
             });
         }
@@ -543,6 +547,26 @@ fn a_bucket_that_is_busy_with_the_first_try_uses_up_none_of_the_others() {
                 node.end();
                 assert!(ok && seconds.contains(&took.as_secs()), "{what}: {ok} after {took:?}, {why}");
                 assert_eq!(rows(&bucket), ["a"], "{what}");
+            });
+        }
+    });
+}
+
+/// The lock of some store is stuck, so it says 409 for good. One of ours was sent before that, so nobody knows. That has an end, too: 30 s after the first 409. Another
+/// error in between doesn't begin that time anew.
+#[test]
+fn a_bucket_that_is_busy_for_good_ends_a_commit() {
+    let conflicts = |n: usize| (0..n).map(|_| Next::Refused(409));
+    std::thread::scope(|all| {
+        for (what, next) in [
+            ("only conflicts", [Next::Vanishes].into_iter().chain(conflicts(200)).collect::<Vec<_>>()),
+            ("a 503 after 20 s", [Next::Vanishes].into_iter().chain(conflicts(40)).chain([Next::Refused(503)]).chain(conflicts(200)).collect()),
+        ] {
+            all.spawn(move || {
+                let (_, node, db) = start_strict();
+                let (ok, took, why) = a_strict_commit(&node, &db, 0, false, next);
+                node.end();
+                assert!(!ok && why.contains("may have been saved") && (35..38).contains(&took.as_secs()), "{what}: {ok} after {took:?}, {why}");
             });
         }
     });

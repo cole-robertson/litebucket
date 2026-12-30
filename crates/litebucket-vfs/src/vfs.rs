@@ -15,7 +15,7 @@ use rusqlite::{Connection, OpenFlags};
 use litebucket_cas::fork::{MadeIn, PerProcess, call_once};
 use litebucket_cas::settings::yes_or_no;
 use litebucket_cas::threads::beside;
-use litebucket_cas::{BlockingObjectStore, BlockingS3Client, S3Config, S3Error, S3MetricsSnapshot, StillOnTheWay};
+use litebucket_cas::{BlockingObjectStore, BlockingS3Client, Patience, S3Config, S3Error, S3MetricsSnapshot, StillOnTheWay, StillOpen};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
@@ -334,23 +334,18 @@ struct SeenSnapshot {
 }
 
 impl SeenSnapshot {
+    /// Looks again. Returns the whole manifest if it's another one. `seen` is `None` after that if there is none.
     fn look(seen: &mut Option<Self>, s3: &dyn BlockingObjectStore, manifest_key: &str) -> Result<Option<SnapshotManifest>, VfsError> {
-        Self::look_until(seen, s3, manifest_key, None)
+        Self::look_for(seen, s3, manifest_key, false)
     }
 
-    /// Looks again. Returns the whole manifest if it's another one. `seen` is `None` after that if there is none. `until`: for a `COMMIT` that
-    /// others wait for. Otherwise a silent bucket takes the client's own limit, and that's minutes.
-    fn look_until(
-        seen: &mut Option<Self>,
-        s3: &dyn BlockingObjectStore,
-        manifest_key: &str,
-        until: Option<Instant>,
-    ) -> Result<Option<SnapshotManifest>, VfsError> {
+    /// `waits`: a `COMMIT` waits for it. In the background, there's time.
+    fn look_for(seen: &mut Option<Self>, s3: &dyn BlockingObjectStore, manifest_key: &str, waits: bool) -> Result<Option<SnapshotManifest>, VfsError> {
         let etag = seen.as_ref().map(|seen| seen.etag.as_str()).filter(|etag| !etag.is_empty());
-        let found = match (until, etag) {
-            (Some(until), _) => until_it_answers(s3, until, |limit| s3.get_within(manifest_key, None, etag, limit, until)),
-            (None, Some(etag)) => s3.get_object_if_none_match(manifest_key, etag),
-            (None, None) => s3.get_object(manifest_key).map(Some),
+        let found = match etag {
+            _ if waits => s3.ask(manifest_key, None, etag, None),
+            Some(etag) => s3.get_object_if_none_match(manifest_key, etag),
+            None => s3.get_object(manifest_key).map(Some),
         };
         let obj = match found {
             Ok(Some(obj)) => obj,
@@ -2223,6 +2218,7 @@ impl AmbiguousFlush {
     /// Whether it is part of the history, after others may have written on top of it. `key` is its own.
     /// No if nobody can tell any more: once a snapshot has passed its txid, a file there proves nothing.
     fn landed(&self, s3: &dyn BlockingObjectStore, manifest_key: &str, key: &str) -> bool {
+        let _all_the_time = Patience::usual(); // after a no, its commits are given up
         // The file first: it only counts with a manifest from after that.
         let file = fetch_ltx_header_and_index_store(s3, key).is_ok_and(|(hdr, _)| hdr == self.hdr);
         let mut seen = None;
@@ -2237,30 +2233,8 @@ impl AmbiguousFlush {
 const LOOK_FOR_OWN_UPLOAD: Duration = Duration::from_secs(2);
 /// How long it waits if the bucket is still busy with an earlier try.
 const PAUSE_WHILE_BUSY: Duration = Duration::from_millis(500);
-/// So long a question to a silent bucket waits for its answer, before it's asked again.
-const ASKS_FOR: Duration = Duration::from_secs(2);
-const ASKS_FOR_AT_MOST: Duration = Duration::from_secs(10);
-
-/// But a bucket that always takes longer isn't silent. (Its last answer can also have been the one after a large upload, or after a silence.)
-fn asks_for(s3: &dyn BlockingObjectStore) -> Duration {
-    (s3.answers_in() * 2).clamp(ASKS_FOR, ASKS_FOR_AT_MOST)
-}
-
-/// Asks until the bucket answers, but not after `until`. A single request into a silence waits for the client's 30 s, also if the bucket is back after
-/// three. But it can also have become slow. So after an upload or a question that has waited in vain, the next one may take twice as long. An error is an
-/// answer: the client has asked again by itself then.
-fn until_it_answers<T>(s3: &dyn BlockingObjectStore, until: Instant, ask: impl Fn(Duration) -> Result<T, S3Error>) -> Result<T, S3Error> {
-    loop {
-        let limit = asks_for(s3).max((s3.waited_in_vain() * 2).min(ASKS_FOR_AT_MOST)).min(until.saturating_duration_since(Instant::now()));
-        if limit.is_zero() {
-            return Err(S3Error::TooSlow("no answer in time".into()));
-        }
-        match ask(limit) {
-            Err(e) if e.is_no_answer() => {}
-            said => return said,
-        }
-    }
-}
+/// How long the bucket may be busy with an earlier try, from the first time that it says so. A store whose lock is stuck would say it for good.
+const BUSY_FOR: Duration = Duration::from_secs(30);
 
 /// An upload without an answer can be there all the same. If `COMMIT` said that it has failed, the app would write its rows again. So
 /// look at the file there: its header says whether it is ours. `None`: nobody can tell, or it can still land.
@@ -4688,7 +4662,7 @@ impl DbInner {
     ///
     /// `pieces`: for a commit in pieces, its own manifest, and the chunks that were uploaded for it.
     ///
-    /// `seen`: the manifest of the last look, so that an unchanged one costs no download. `None` with `pieces`. `until`: see [`SeenSnapshot::look_until`].
+    /// `seen`: the manifest of the last look, so that an unchanged one costs no download. `None` with `pieces`. `waits`: see [`SeenSnapshot::look_for`].
     fn check_not_behind_compacted_snapshot(
         s3: &dyn BlockingObjectStore,
         manifest_key: &str,
@@ -4696,10 +4670,10 @@ impl DbInner {
         tag: u64,
         pieces: Option<(&SnapshotManifest, &[String])>,
         seen: &mut Option<SeenSnapshot>,
-        until: Option<Instant>,
+        waits: bool,
     ) -> Result<(), VfsError> {
         let next_txid = parse_txid_from_key(key).unwrap_or(0);
-        let whole = match SeenSnapshot::look_until(seen, s3, manifest_key, until) {
+        let whole = match SeenSnapshot::look_for(seen, s3, manifest_key, waits) {
             Err(VfsError::S3(S3Error::Json(_))) => return Ok(()),
             whole => whole?,
         };
@@ -9938,8 +9912,7 @@ impl ReplacedDb {
             return Err(overtaken());
         }
         // This is the commit: only one writer can create the frame of a txid.
-        let until = Instant::now() + commit_time(s3.as_ref(), ltx_bytes.len());
-        match put_commit(s3.as_ref(), ps, ltx_key, ltx_bytes, until) {
+        match put_commit(s3.as_ref(), ps, ltx_key, ltx_bytes) {
             Ok(_) => {}
             Err(S3Error::PreconditionFailed(_)) => return Err(overtaken()),
             Err(e) => return Err(VfsError::S3(e)),
@@ -10723,6 +10696,8 @@ struct S3DbState {
     made_in: MadeIn,
     /// Counts the connections, see `DbInner::connections`.
     _connection: Arc<()>,
+    /// This connection has asked the bucket in vain.
+    in_vain: Arc<Mutex<Option<InVain>>>,
 }
 
 impl S3DbState {
@@ -10738,6 +10713,7 @@ impl S3DbState {
             fast_read_hits,
             made_in: MadeIn::this_process(),
             _connection: connection,
+            in_vain: Arc::default(),
         }
     }
 
@@ -10845,9 +10821,12 @@ fn lease_is_asked_for() -> bool {
     env_non_empty("LITEBUCKET_WRITE_LEASE").is_some_and(|v| is_truthy_flag(&v))
 }
 
+/// A `COMMIT` doesn't wait longer for a warning.
+const LOOK_FOR_THE_LEASE: Duration = Duration::from_secs(2);
+
 /// Before the first commit without the write lease: says so if the variable asks for one, or somebody else has one, once per
-/// database and process. Costs one small GET. `false`: a silent bucket hasn't said it. The `COMMIT` doesn't wait for that, and the next one asks again,
-/// three times in all. A bucket that's always so slow would hold up every `COMMIT` otherwise.
+/// database and process. Costs one small GET. `false`: a silent bucket hasn't said it, and the next `COMMIT` asks again, three times in all. A bucket
+/// that's always so slow would hold up every `COMMIT` otherwise.
 #[cold]
 fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) -> bool {
     // How often there was no answer. `None`: somebody is asking, or it's settled.
@@ -10863,8 +10842,7 @@ fn warn_if_others_use_the_lease(s3: &dyn BlockingObjectStore, lock_key: &str) ->
         say_soon(&line);
         return true;
     }
-    let limit = asks_for(s3);
-    let found = s3.get_within(lock_key, None, None, limit, Instant::now() + limit);
+    let found = s3.ask(lock_key, None, None, Some(Instant::now() + LOOK_FOR_THE_LEASE));
     if found.as_ref().is_err_and(S3Error::is_retryable) && in_vain < 2 {
         looked().insert(lock_key.to_string(), Some(in_vain + 1));
         return false;
@@ -11593,11 +11571,11 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
         let tag = LtxHeader::decode(&ltx_bytes)?.tag();
         let mut seen = None;
         // Its pieces are there already.
-        let (until, mut sent) = (Instant::now() + commit_time(s3.as_ref(), ltx_bytes.len()), false);
-        let verified_res = settle_first_key(inner, Some(own_key), until).and_then(|()| {
+        let mut sent = false;
+        let verified_res = settle_first_key(inner, Some(own_key)).and_then(|()| {
             sent = true;
             let new = crate::ops::written_for(&manifest);
-            put_commit_and_look(s3.as_ref(), &prefix, (&mkey, &ltx_key), ltx_bytes, tag, Some((&manifest, &new)), &mut seen, until).map(drop)
+            put_commit_and_look(s3.as_ref(), &prefix, (&mkey, &ltx_key), ltx_bytes, tag, Some((&manifest, &new)), &mut seen).map(drop)
         });
 
         // Best-effort monotonic CAS on `manifest.json` so future cold boots see the new chunks in Wave 1!
@@ -11995,12 +11973,10 @@ fn sync_commit_unlocked(inner: &Arc<Mutex<DbInner>>, overtaken: bool) -> Result<
 
         // Blocking network PUT runs WITHOUT holding DbInner's Mutex!
         // Then the upload has to turn out to be part of the history, whatever the write lease says.
-        // All of it together has one time limit.
-        let until = Instant::now() + commit_time(s3.as_ref(), ltx_bytes.len());
         let (mut etag, mut sent) = (ETag::default(), false);
-        let verified_res = settle_first_key(inner, Some(own_key), until).and_then(|()| {
+        let verified_res = settle_first_key(inner, Some(own_key)).and_then(|()| {
             sent = true;
-            etag = put_commit_and_look(s3.as_ref(), &prefix, (&mkey, &key), ltx_bytes, hdr.tag(), None, &mut seen, until)?;
+            etag = put_commit_and_look(s3.as_ref(), &prefix, (&mkey, &key), ltx_bytes, hdr.tag(), None, &mut seen)?;
             Ok(())
         });
 
@@ -12112,8 +12088,6 @@ const COMMIT_PUT_TIMEOUT_BASE_MS_DEFAULT: u64 = 5_000;
 /// that silently hangs blocks every other writer for the client-wide `request_timeout_ms`
 /// (30 s by default) before [`put_commit`] can retry; a timed-out
 /// attempt is a retryable transport error that the ambiguity probe resolves safely.
-///
-/// [`commit_time`] is for all of them together.
 fn commit_put_timeout(ltx_len: usize) -> Duration {
     static BASE_MS: OnceLock<u64> = OnceLock::new();
     let base_ms = *BASE_MS.get_or_init(|| {
@@ -12127,16 +12101,6 @@ fn commit_put_timeout(ltx_len: usize) -> Duration {
     Duration::from_millis(base_ms.saturating_add(per_mib_ms))
 }
 
-/// How long a `COMMIT` that uploads itself may take in all, for `bytes` of upload: 30 s and a second more for each 128 KB. Other writers wait for it
-/// meanwhile. There's always time for all tries, also if somebody gives each of them more.
-fn commit_time(s3: &dyn BlockingObjectStore, bytes: usize) -> Duration {
-    time_for_all_tries(commit_put_timeout(bytes) + asks_for(s3), bytes)
-}
-
-fn time_for_all_tries(one: Duration, bytes: usize) -> Duration {
-    Duration::from_secs(30 + bytes as u64 / (128 * 1024)).max(one * COMMIT_PUT_MAX_ATTEMPTS)
-}
-
 /// Before the first upload of a new encrypted database, `manifest.json` says which key it has: one of its own, wrapped, or none,
 /// and then it is the main key. Every upload path calls this. Whoever comes second finds out while nothing is lost: with
 /// two keys, nobody could open the database. And if the process ended before its own key was saved, nobody could ever read
@@ -12145,7 +12109,7 @@ fn time_for_all_tries(one: Duration, bytes: usize) -> Duration {
 /// `Fenced` if somebody else has chosen another key. Theirs counts, and the next query loads it. `used`: the own key that the
 /// upload is encrypted with already, if it has one. Another connection may have loaded the database since, and then this one
 /// doesn't count any more.
-fn settle_first_key(inner: &Arc<Mutex<DbInner>>, used: Option<Option<WrappedDek>>, until: Instant) -> Result<(), VfsError> {
+fn settle_first_key(inner: &Arc<Mutex<DbInner>>, used: Option<Option<WrappedDek>>) -> Result<(), VfsError> {
     {
         let g = inner.lock();
         if g.encryption_key.is_none() {
@@ -12171,11 +12135,11 @@ fn settle_first_key(inner: &Arc<Mutex<DbInner>>, used: Option<Option<WrappedDek>
         (Arc::clone(&g.s3), g.prefix.clone(), g.manifest_key(), seed)
     };
     // It is a part of the commit, so it gets the same tries.
-    match put_commit(s3.as_ref(), &prefix, &mkey, serde_json::to_vec(&seed).unwrap(), until) {
+    match put_commit(s3.as_ref(), &prefix, &mkey, serde_json::to_vec(&seed).unwrap()) {
         Ok(_) => {}
         Err(S3Error::PreconditionFailed(_)) => {
             // It is our own if an earlier commit has failed after this step. And the main key is the same for everybody.
-            let same = match until_it_answers(s3.as_ref(), until, |limit| s3.get_within(&mkey, None, None, limit, until)) {
+            let same = match s3.ask(&mkey, None, None, None) {
                 Ok(there) => there.is_some_and(|there| {
                     serde_json::from_slice::<SnapshotManifest>(&there.body).is_ok_and(|m| m.wrapped_dek == seed.wrapped_dek)
                 }),
@@ -12194,24 +12158,25 @@ fn settle_first_key(inner: &Arc<Mutex<DbInner>>, used: Option<Option<WrappedDek>
 }
 
 /// Uploads a commit that others wait for, or the first `manifest.json`, see [`put_commit_within`].
-fn put_commit(s3: &dyn BlockingObjectStore, prefix: &str, key: &str, file: Vec<u8>, until: Instant) -> Result<ETag, S3Error> {
-    put_commit_within(commit_put_timeout(file.len()), until, s3, prefix, key, file)
+fn put_commit(s3: &dyn BlockingObjectStore, prefix: &str, key: &str, file: Vec<u8>) -> Result<ETag, S3Error> {
+    put_commit_within(commit_put_timeout(file.len()), None, s3, prefix, key, file)
 }
 
-/// Uploads a commit, or the first `manifest.json`, to where nothing may be yet: up to four times, one after the other, and each for `limit` at most. By
-/// `until`, all of it is over.
+/// Uploads a commit, or the first `manifest.json`, to where nothing may be yet: up to four times, one after the other, and each for `limit` at most. If
+/// there's an `until`, all of it is over by then.
 ///
 /// A try that has run out of time goes on beside the next one, because on a slow line it is the furthest. Whatever comes out here, none is sent any
 /// further after that.
 ///
 /// After any error, the file can be there all the same, so each time we look whose it is. That look is also the question whether the bucket answers at
-/// all: an upload into a silence is lost, and takes its whole limit. So the next one only goes out after an answer.
+/// all: an upload into a silence is lost, and takes its whole limit. So the next one only goes out after an answer. If there's none for 30 s, that's the end.
+/// While the bucket is busy with an earlier one of ours (409), no try is used up, but for 30 s in all at most.
 ///
 /// `PreconditionFailed`: somebody else's file is there or on its way, and ours never will be. An error that `is_retryable`: ours may be there, or
 /// still arrive. Whoever hears "database is locked" writes the same row again, so never mix up those two.
 fn put_commit_within(
     limit: Duration,
-    until: Instant,
+    until: Option<Instant>,
     s3: &dyn BlockingObjectStore,
     prefix: &str,
     key: &str,
@@ -12219,16 +12184,18 @@ fn put_commit_within(
 ) -> Result<ETag, S3Error> {
     let began = Instant::now();
     // The time after that belongs to the last look.
-    let last_try = until - asks_for(s3).min(until.saturating_duration_since(began) / 4);
+    let last_try = until.map(|until| until - LOOK_FOR_OWN_UPLOAD.min(until.saturating_duration_since(began) / 4));
     // The header of a commit has a mark of its own.
     let ours = if file.starts_with(LTX_MAGIC) { &file[..file.len().min(LTX_HEADER_SIZE)] } else { &file[..] };
     let refused = || S3Error::PreconditionFailed(key.to_string());
     let mut on_the_way = StillOnTheWay::default();
     // What a try has heard that can still land.
     let mut unclear = None;
+    // It doesn't begin anew if there's another error in between.
+    let mut busy_since = None;
     let mut attempt = 0;
     loop {
-        let timeout = limit.min(last_try.saturating_duration_since(Instant::now()));
+        let timeout = last_try.map_or(limit, |last_try| limit.min(last_try.saturating_duration_since(Instant::now())));
         let err = if timeout.is_zero() {
             match unclear.take() {
                 Some(err) => err,
@@ -12247,20 +12214,23 @@ fn put_commit_within(
             }
         };
         // The bucket is still busy with another upload of this file, and that can be an earlier one of ours. What becomes of it turns out soon.
-        let is_busy = unclear.is_some() && matches!(err, S3Error::Status { status: 409, .. });
+        let is_conflict = matches!(err, S3Error::Status { status: 409, .. });
+        let is_busy = unclear.is_some() && is_conflict;
+        let is_stuck = is_busy && busy_since.get_or_insert_with(Instant::now).elapsed() >= BUSY_FOR;
         attempt += u32::from(!is_busy);
         let was_there = matches!(err, S3Error::PreconditionFailed(_));
         let is_no = !err.is_retryable() && !was_there;
         if is_no && unclear.is_none() {
             return Err(err);
         }
-        let is_last = timeout.is_zero() || is_no || attempt >= COMMIT_PUT_MAX_ATTEMPTS;
+        let is_last = timeout.is_zero() || is_no || is_stuck || attempt >= COMMIT_PUT_MAX_ATTEMPTS;
         if is_last {
             // Before the last look. Otherwise one could get through after it, and we would say that it has failed.
             on_the_way.end();
         }
-        let end = if is_last { until } else { last_try };
-        match until_it_answers(s3, end, |limit| s3.get_within(key, Some((0, ours.len() as u64 - 1)), None, limit, end)) {
+        let looked = s3.ask(key, Some((0, ours.len() as u64 - 1)), None, if is_last { until } else { last_try });
+        let is_over = is_last || until.is_none() && s3.asks_beside() && looked.as_ref().is_err_and(S3Error::is_no_answer);
+        match looked {
             Ok(Some(there)) if there.body == ours => {
                 info!(%prefix, %key, attempt, error = %err, "commit PUT reported an error but landed");
                 return Ok(ETag::new(&there.etag));
@@ -12271,23 +12241,24 @@ fn put_commit_within(
                 let unclear = unclear.or(Some(err).filter(|err| err.is_retryable() && !err.is_refused_for_now()));
                 let has_passed = parse_txid_from_key(key).filter(|_| unclear.is_some()).is_some_and(|txid| {
                     let (mkey, mut seen) = (format!("{}manifest.json", key.rsplit_once("ltx/").map_or("", |(ps, _)| ps)), None);
-                    SeenSnapshot::look_until(&mut seen, s3, &mkey, Some(until)).is_err() || seen.is_some_and(|snapshot| snapshot.txid >= txid)
+                    SeenSnapshot::look_for(&mut seen, s3, &mkey, true).is_err() || seen.is_some_and(|snapshot| snapshot.txid >= txid)
                 });
                 return Err(unclear.filter(|_| has_passed).unwrap_or_else(refused));
             }
             // Something was there, and it's cleaned up already.
             Err(S3Error::NotFound(_)) if was_there => return Err(unclear.unwrap_or(err)),
+            Err(S3Error::NotFound(_)) => {}
             // It can be ours, for example if somebody on the way has sent it twice.
-            Err(e) if was_there => {
-                unclear.get_or_insert_with(|| S3Error::TooSlow(format!("{key} is there, and nobody can look whose it is: {e}")));
+            Err(e) if was_there || is_conflict => {
+                unclear.get_or_insert_with(|| S3Error::TooSlow(format!("{key} is there or on its way, and nobody can look whose it is: {e}")));
             }
             Err(_) => {}
         }
-        warn!(%prefix, %key, attempt, error = %err, is_last, "commit PUT failed");
+        warn!(%prefix, %key, attempt, error = %err, is_over, "commit PUT failed");
         if err.is_retryable() && !err.is_refused_for_now() {
             unclear = Some(err);
         }
-        if is_last {
+        if is_over {
             // If each has heard a 409, it's somebody else's, and none of ours can still land.
             return Err(unclear.unwrap_or_else(refused));
         }
@@ -12306,14 +12277,13 @@ fn put_commit_and_look(
     tag: u64,
     pieces: Option<(&SnapshotManifest, &[String])>,
     seen: &mut Option<SeenSnapshot>,
-    until: Instant,
 ) -> Result<ETag, VfsError> {
-    let etag = match put_commit(s3, prefix, key, file, until) {
+    let etag = match put_commit(s3, prefix, key, file) {
         Ok(put) => put,
         Err(S3Error::PreconditionFailed(_)) => return Err(VfsError::Fenced),
         Err(e) => return Err(VfsError::S3(e)),
     };
-    match DbInner::check_not_behind_compacted_snapshot(s3, mkey, key, tag, pieces, seen, Some(until)) {
+    match DbInner::check_not_behind_compacted_snapshot(s3, mkey, key, tag, pieces, seen, true) {
         Err(VfsError::Fenced) => Err(VfsError::InDoubt("others have written and compacted since".into())),
         // It's there. Also after a clear no, only this look has failed.
         Err(VfsError::S3(e)) if !e.is_retryable() => Err(VfsError::S3(S3Error::TooSlow(format!("it's uploaded, but nobody can look whether it counts: {e}")))),
@@ -12342,12 +12312,10 @@ pub(crate) fn commit_version(
     let tag = LtxHeader::decode(&ltx)?.tag();
     // No app's `COMMIT` waits for this one. So it has as much time for its size as every other upload: a large one needs that over a slow line.
     let limit = Duration::from_secs(10 + ltx.len() as u64 / (128 * 1024));
-    // Without an end from the caller, it gets as long as it takes to notice four times that the bucket is silent, with the client's own limits.
-    let end = until.unwrap_or_else(|| Instant::now() + (limit + Duration::from_secs(120)) * COMMIT_PUT_MAX_ATTEMPTS);
     // Others had the whole upload to write on. Before our commit, it is certain that nothing has changed.
     let put = match DbInner::snapshot_contains(s3, &mkey, txid)? {
         true => Err(S3Error::PreconditionFailed(key.clone())),
-        false => put_commit_within(limit, end, s3, prefix, &key, ltx),
+        false => put_commit_within(limit, until, s3, prefix, &key, ltx),
     };
     if let Err(S3Error::PreconditionFailed(_)) = put {
         for key in uploaded {
@@ -12357,7 +12325,7 @@ pub(crate) fn commit_version(
     }
     let pieces = commit.map(|commit| (commit, uploaded));
     put.map_err(VfsError::S3)
-        .and_then(|_| DbInner::check_not_behind_compacted_snapshot(s3, &mkey, &key, tag, pieces, &mut None, None))
+        .and_then(|_| DbInner::check_not_behind_compacted_snapshot(s3, &mkey, &key, tag, pieces, &mut None, false))
         .map_err(|e| {
             VfsError::S3(S3Error::Config(format!(
                 "it is not clear whether '{prefix}' has changed ({e}). Stop the app's writes and look before you run it again{if_unclear}"
@@ -12539,8 +12507,7 @@ fn flush_staged_unlocked_impl(
     }
 
     // If this fails, the commits wait. If somebody else has created the database, they are lost (below).
-    let s3 = Arc::clone(&inner.lock().s3);
-    let key_saved = match settle_first_key(inner, None, Instant::now() + commit_time(s3.as_ref(), 0)) {
+    let key_saved = match settle_first_key(inner, None) {
         Err(e) if !matches!(e, VfsError::Fenced) => return Err(e),
         saved => saved,
     };
@@ -12592,7 +12559,7 @@ fn flush_staged_unlocked_impl(
                         hdr_p.tag(),
                         None,
                         &mut None,
-                        None,
+                        false,
                     ) {
                         if matches!(e, VfsError::Fenced) {
                             let mut g = wait_for_commit_publish_slot(inner);
@@ -12776,7 +12743,7 @@ fn flush_staged_unlocked_impl(
                 hdr.tag(),
                 None,
                 &mut seen,
-                None,
+                false,
             )
         }
         Err(S3Error::PreconditionFailed(_)) => Err(VfsError::Fenced),
@@ -14583,6 +14550,7 @@ fn ensure_write_lease_unlocked(
     shared_commits: u64,
     shared_reset_gen: u64,
     last_seen_reset_gen: u64,
+    in_vain: &Mutex<Option<InVain>>,
 ) -> Result<(), c_int> {
     let held_reserved_before = prev_lock >= ffi::SQLITE_LOCK_RESERVED;
     let release_tentative_writer = |g: &mut DbInner| {
@@ -14596,7 +14564,7 @@ fn ensure_write_lease_unlocked(
             g.writer_base_reset_gen = None;
         }
     };
-    let (s3, lock_key, node_id, advertise_addr, ttl_ms, ltx_prefix, start_after, base_txid, manifest_key, last_manifest_etag, pin_txid, held, look_first, last_epoch, insist, stuck) = {
+    let (s3, lock_key, node_id, advertise_addr, ttl_ms, ltx_prefix, start_after, base_txid, manifest_key, last_manifest_etag, pin_txid, held, look_first, last_epoch, insist, stuck, mut asks) = {
         let mut g = inner.lock();
         if let Some(owner) = g.writer_owner
             && owner != file_id {
@@ -14675,6 +14643,10 @@ fn ensure_write_lease_unlocked(
         }
         let look_again = g.look_again && prev_lock >= ffi::SQLITE_LOCK_SHARED;
         let ttl_ms = g.write_lease_ttl_ms;
+        // An answer that takes longer than the lease may be used is of no use.
+        let Some(asks) = Asks::for_the_lease(g.s3.as_ref(), lease_use(ttl_ms), in_vain) else {
+            return Err(ffi::SQLITE_BUSY);
+        };
         let now = g.s3.now();
         let insist = Wait::insists(&mut g.lease_wait, ttl_ms, now);
         // Reserve local writer slot while acquiring remote lease lock-free.
@@ -14703,6 +14675,7 @@ fn ensure_write_lease_unlocked(
             g.lease_epoch,
             insist,
             g.is_stuck(),
+            asks,
         )
     };
 
@@ -14863,6 +14836,7 @@ fn ensure_write_lease_unlocked(
                 g.lease_unused_since = None;
                 return Ok(());
             }
+            // SQLite never gets here: it only asks for this lock when it has `SHARED`. Tests that call this function do.
             let mut g = inner.lock();
             if g.yielding {
                 release_tentative_writer(&mut g);
@@ -14968,6 +14942,7 @@ fn ensure_write_lease_unlocked(
             unsaved,
             given,
         } => {
+            asks.went_well = true; // our wish to get it can have been lost
             let mut g = inner.lock();
             let mut line = None;
             if let Some(owner) = owner_id {
@@ -17466,6 +17441,88 @@ struct S3MainFile {
     user: *const *mut ffi::sqlite3,
     /// This connection is in [`overtaken_connections`] because of this file.
     overtaken: Option<usize>,
+    /// This transaction began on the last good version, because the bucket didn't say whether there's a newer one.
+    may_be_old: bool,
+}
+
+/// So long a transaction waits for an answer, or twice as long as the bucket has taken for its last one.
+const ASKS_FOR: Duration = Duration::from_secs(3);
+/// Right after somebody has waited so long in vain, the next ones only wait that long, or twice as long as the bucket has taken for its last answer.
+const ASKS_AGAIN_FOR: Duration = Duration::from_millis(200);
+/// SQLite comes back sooner than that, as long as the app's `busy_timeout` isn't over.
+const COMES_BACK_WITHIN: Duration = Duration::from_millis(200);
+
+/// A connection has asked the bucket in vain.
+struct InVain {
+    /// Until then, nobody waits as long again.
+    until: Instant,
+    /// When SQLite has last heard "busy" because of that.
+    busy: Option<Instant>,
+    /// The first question, also after `until`: if the bucket has become slow, it's the furthest, and says how slow.
+    asked: Arc<StillOpen>,
+}
+
+/// A transaction asks the bucket first: for the write lease, or in strict mode whether others have written. If there's no answer in time, a read goes on with
+/// the last good version, and a write hears `SQLITE_BUSY`. The app's `busy_timeout` decides then whether we ask again.
+///
+/// But SQLite only counts its own pauses for that, and not how long we take. With 5 s, it would ask some 60 times, and with 3 s for each question, that
+/// would be three minutes, in which nobody else runs in Ruby. So after a question in vain, there's a pause of the same length. The question stays open
+/// meanwhile, and as soon as anything comes from the bucket, the pause is over. An answer only counts for whoever has asked
+/// for it, and one that nobody waits for any longer is only a sign that the bucket is back. So nobody ever takes an old answer for a new one.
+struct Asks<'a> {
+    patience: Patience,
+    began: Instant,
+    limit: Duration,
+    /// All that was needed is there. Then it doesn't matter if some other answer got lost.
+    went_well: bool,
+    asked: Arc<StillOpen>,
+    in_vain: &'a Mutex<Option<InVain>>,
+}
+
+impl<'a> Asks<'a> {
+    /// A later answer than after `limit` would be of no use: the lease would be over by then. `None`: that's SQLite again, and it's still the same pause.
+    fn for_the_lease(s3: &dyn BlockingObjectStore, limit: Duration, in_vain: &'a Mutex<Option<InVain>>) -> Option<Self> {
+        (!is_a_pause(s3, limit, in_vain) || !is_sqlite_again(in_vain)).then(|| Self::with(limit, in_vain))
+    }
+
+    /// Whether others have written. `None` as above.
+    fn for_others(s3: &dyn BlockingObjectStore, in_vain: &'a Mutex<Option<InVain>>) -> Option<Self> {
+        let is_a_pause = is_a_pause(s3, Duration::MAX, in_vain);
+        let least = if is_a_pause { ASKS_AGAIN_FOR } else { ASKS_FOR };
+        (!is_a_pause || !is_sqlite_again(in_vain)).then(|| Self::with((s3.answers_in() * 2).max(least), in_vain))
+    }
+
+    fn with(limit: Duration, in_vain: &'a Mutex<Option<InVain>>) -> Self {
+        let asked = in_vain.lock().as_ref().map(|last| Arc::clone(&last.asked)).unwrap_or_default();
+        Self { patience: Patience::of(limit, &asked), began: Instant::now(), limit, went_well: false, asked, in_vain }
+    }
+}
+
+/// Whatever comes from the bucket ends it, unless that took longer than anybody could wait: then the next question would be in vain, too.
+fn is_a_pause(s3: &dyn BlockingObjectStore, limit: Duration, in_vain: &Mutex<Option<InVain>>) -> bool {
+    let mut in_vain = in_vain.lock();
+    if in_vain.as_ref().is_some_and(|last| last.asked.has_a_sign() && s3.answers_in() < limit) {
+        *in_vain = None;
+    }
+    in_vain.as_ref().is_some_and(|last| Instant::now() < last.until)
+}
+
+fn is_sqlite_again(in_vain: &Mutex<Option<InVain>>) -> bool {
+    in_vain.lock().as_ref().and_then(|last| last.busy).is_some_and(|busy| busy.elapsed() < COMES_BACK_WITHIN)
+}
+
+impl Drop for Asks<'_> {
+    fn drop(&mut self) {
+        if self.patience.got_no_answer() && !self.went_well {
+            // It can be longer than the limit: that counts for each request, and new credentials take their own time.
+            let until = Instant::now() + self.limit.max(self.began.elapsed());
+            let mut in_vain = self.in_vain.lock();
+            let last = in_vain.get_or_insert_with(|| InVain { until, busy: None, asked: Arc::clone(&self.asked) });
+            last.until = last.until.max(until);
+        } else {
+            *self.in_vain.lock() = None;
+        }
+    }
 }
 
 /// In Ruby, nobody may wait for others while SQLite has the connection: the `sqlite3` gem keeps Ruby's global lock meanwhile, so the others can't end
@@ -18386,6 +18443,17 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
     if file.is_null() {
         return ffi::SQLITE_IOERR_LOCK;
     }
+    let rc = unsafe { main_lock_inner(file, e_lock) };
+    if rc == ffi::SQLITE_BUSY
+        && let Some(state) = unsafe { (*(file as *mut S3MainFile)).state.as_ref() }
+        && let Some(last) = state.in_vain.lock().as_mut()
+    {
+        last.busy = Some(Instant::now());
+    }
+    rc
+}
+
+unsafe fn main_lock_inner(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c_int {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let file_id = file as usize;
         let f = unsafe { &mut *(file as *mut S3MainFile) };
@@ -18402,6 +18470,11 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
         }
 
         if e_lock >= ffi::SQLITE_LOCK_RESERVED {
+            // A read goes on with the last good version, but a write would only find out in its `COMMIT` that this isn't the newest one, or that the bucket
+            // still doesn't answer. Now it's certain that nothing is saved. With the write lease, that's asked for next, or nobody else can have written.
+            if prev < ffi::SQLITE_LOCK_RESERVED && f.may_be_old && !state.inner.lock().write_lease_enabled {
+                return ffi::SQLITE_BUSY;
+            }
             if prev == ffi::SQLITE_LOCK_NONE {
                 let mut g = state.inner.lock();
                 let _ = g.apply_pending_refresh_if_idle();
@@ -18413,6 +18486,7 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 f.shared_commits,
                 f.shared_reset_gen,
                 f.last_seen_reset_gen,
+                &state.in_vain,
             ) {
                 Ok(()) => {}
                 // It holds the write lock, and has written on top of a version that is gone. After "busy", SQLite would keep that lock and only
@@ -18474,6 +18548,7 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 {
                     return ffi::SQLITE_BUSY;
                 }
+                f.may_be_old = false;
                 g.last_activity_at = Instant::now();
                 let idle_for_swap = g.idle_for_swap();
                 let mut needs_reload_sync = false;
@@ -18484,8 +18559,14 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                     // After a refused commit it does that in the background, unless only this way brings the key, too.
                     let new_key = g.starts_over() && g.has_open_key();
                     if needs_reload_sync && g.pin_txid.is_none() && (new_key || !g.starts_over()) {
+                        let Some(mut asks) = Asks::for_others(g.s3.clone().as_ref(), &state.in_vain) else {
+                            return ffi::SQLITE_BUSY;
+                        };
                         g.pending_refresh = None;
-                        if let Err(e) = g.load_initial_index() {
+                        let loaded = g.load_initial_index();
+                        asks.went_well = loaded.is_ok();
+                        drop(asks);
+                        if let Err(e) = loaded {
                             set_last_vfs_error(format!("refresh before read failed: {e}"));
                             g.pending_refresh = Some(PendingRemoteRefresh::NeedsReload);
                             g.sync_fast_read();
@@ -18507,12 +18588,22 @@ unsafe extern "C" fn main_lock(file: *mut ffi::sqlite3_file, e_lock: c_int) -> c
                 {
                     let at_once = force_fence_catchup || (g.auto_refresh_on_lock && g.refresh_interval_ms == 0);
                     if at_once && idle_for_swap {
-                        if !needs_reload_sync
-                            && let Err(e) = g.catch_up_inner_opts(force_fence_catchup)
-                            && g.pending_refresh.is_some()
-                        {
-                            set_last_vfs_error(format!("refresh before read failed: {e}"));
-                            return ffi::SQLITE_BUSY;
+                        if !needs_reload_sync {
+                            let looked = Asks::for_others(g.s3.clone().as_ref(), &state.in_vain).map_or(Ok(0), |mut asks| {
+                                let looked = g.catch_up_inner_opts(force_fence_catchup);
+                                asks.went_well = looked.is_ok();
+                                looked
+                            });
+                            f.may_be_old = state.in_vain.lock().is_some();
+                            let reloads = g.pending_refresh.is_some();
+                            if let Err(e) = &looked
+                                && (reloads || f.may_be_old)
+                            {
+                                set_last_vfs_error(format!("refresh before read failed: {e}"));
+                            }
+                            if looked.is_err() && reloads {
+                                return ffi::SQLITE_BUSY;
+                            }
                         }
                         start_over.then(|| Arc::clone(&state.inner))
                     } else if at_once {
@@ -20655,8 +20746,8 @@ unsafe extern "C" fn vfs_open(
                 f.base.pMethods = &MAIN_IO_METHODS;
                 f.name = OpenDatabases::opened(z_name);
                 f.has_super_journal = false;
-                (f.user, f.overtaken) = (ptr::null(), None);
-                f.state = Box::into_raw(Box::new(state));
+                (f.user, f.overtaken, f.may_be_old) = (ptr::null(), None, false);
+                f.state = Box::into_raw(Box::new(S3DbState { in_vain: Arc::default(), ..state }));
                 f.lock_level = ffi::SQLITE_LOCK_NONE;
                 f.shared_commits = 0;
                 f.shared_reset_gen = init_gen;
@@ -20732,8 +20823,8 @@ unsafe extern "C" fn vfs_open(
                     f.base.pMethods = &MAIN_IO_METHODS;
                     f.name = OpenDatabases::opened(z_name);
                     f.has_super_journal = false;
-                    (f.user, f.overtaken) = (ptr::null(), None);
-                    f.state = Box::into_raw(Box::new(state));
+                    (f.user, f.overtaken, f.may_be_old) = (ptr::null(), None, false);
+                    f.state = Box::into_raw(Box::new(S3DbState { in_vain: Arc::default(), ..state }));
                     f.lock_level = ffi::SQLITE_LOCK_NONE;
                     f.shared_commits = 0;
                     f.shared_reset_gen = init_gen;
@@ -24219,7 +24310,7 @@ mod tests {
         opts.write_lease = true;
         let db = S3SqliteDb::open_with_store(store.clone(), opts).unwrap();
         db.state.inner.lock().yielding = true;
-        let rc = ensure_write_lease_unlocked(&db.state.inner, 1, ffi::SQLITE_LOCK_NONE, 0, 0, 0);
+        let rc = ensure_write_lease_unlocked(&db.state.inner, 1, ffi::SQLITE_LOCK_NONE, 0, 0, 0, &Mutex::default());
         assert_eq!(rc, Err(ffi::SQLITE_BUSY));
         db.state.inner.lock().yielding = false;
 
@@ -28199,10 +28290,6 @@ mod tests {
         // Small commits must not inherit the 30 s client-wide request timeout.
         assert_eq!(commit_put_timeout(4 * 1024), Duration::from_secs(5));
         assert_eq!(commit_put_timeout(3 * 1024 * 1024 + 7), Duration::from_secs(8));
-        // And all of it has an end.
-        let quick = MemStore::default();
-        assert_eq!([4 * 1024, 1 << 20, 15 << 20].map(|bytes| commit_time(&quick, bytes)), [30, 38, 150].map(Duration::from_secs));
-        assert_eq!(time_for_all_tries(Duration::from_secs(22), 4 * 1024), Duration::from_secs(88));
     }
 
     #[test]
@@ -28256,7 +28343,7 @@ mod tests {
             inner: MemStore::default(),
             seen: Mutex::new(Vec::new()),
         };
-        put_commit(&store, "p", "p/ltx/1.ltx", vec![7u8; 4096], Instant::now() + commit_time(&store, 4096)).unwrap();
+        put_commit(&store, "p", "p/ltx/1.ltx", vec![7u8; 4096]).unwrap();
         assert_eq!(*store.seen.lock(), vec![Duration::from_secs(5)]);
     }
 

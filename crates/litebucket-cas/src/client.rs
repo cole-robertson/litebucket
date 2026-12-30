@@ -17,6 +17,8 @@ use crate::credentials::{
 };
 use crate::fork::{MadeIn, PerProcess};
 use crate::on_the_way::StillOnTheWay;
+use crate::patience;
+use crate::questions::{Answer, NO_SIGN_FOR, Question, Questions};
 use crate::settings::yes_or_no;
 use crate::sigv4::{sign_request, uri_encode};
 use crate::threads::{Names, beside};
@@ -2270,6 +2272,8 @@ fn shared_blocking_http_client(
     Ok(client)
 }
 
+type Headers = Vec<(String, String)>;
+
 /// What is larger gets an [`Uploader`]. The system takes in a smaller one at once.
 const SMALL_UPLOAD_BYTES: usize = 64 * 1024;
 
@@ -2282,7 +2286,6 @@ pub struct BlockingS3Client {
     http_1: Arc<AtomicBool>,
     /// How long it took for its last answer, in ms.
     answers_in: Arc<AtomicU64>,
-    waited_in_vain: Arc<AtomicU64>,
     metrics: Arc<S3Metrics>,
     creds: CredentialProvider,
     made_in: MadeIn,
@@ -2308,7 +2311,6 @@ impl BlockingS3Client {
             http,
             http_1,
             answers_in: Arc::default(),
-            waited_in_vain: Arc::default(),
             metrics: Arc::new(S3Metrics::default()),
             creds,
             made_in: MadeIn::this_process(),
@@ -2326,23 +2328,50 @@ impl BlockingS3Client {
         self.creds.get_blocking()
     }
 
+    /// For a question. If new ones can't be fetched because nobody answers there, that's as if the bucket said nothing: whoever has little time doesn't try it again and
+    /// again. `refused`: the bucket says that the last ones have run out.
+    fn creds_in_time(&self, refused: bool) -> Result<AwsCredentials, S3Error> {
+        if self.patience().is_none() || !self.made_in.is_this_process() {
+            return if refused { self.creds.force_refresh_blocking() } else { self.request_creds() };
+        }
+        let got = self.creds.get_in_time(refused);
+        if got.as_ref().is_err_and(S3Error::is_no_answer) {
+            patience::no_answer();
+        }
+        got
+    }
+
     /// After every answer, also on a connection of its own.
-    fn heard(&self, version: reqwest::Version, began: Instant) {
+    fn heard(&self, version: reqwest::Version) {
         self.http_1.store(version < reqwest::Version::HTTP_2, Ordering::Relaxed);
-        self.answers_in.store(began.elapsed().as_millis() as u64, Ordering::Relaxed);
-        self.waited_in_vain.store(0, Ordering::Relaxed);
     }
 
-    fn heard_nothing(&self, began: Instant) {
-        self.waited_in_vain.fetch_max(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+    /// Whether a question goes out again beside the first one, and whoever waits has less time. Not with HTTP/2: there, all requests share a connection. A look for
+    /// an upload waits behind it, so it knows when that one is through, and what's asked in a connection of its own overtakes it. At `https`, only the first
+    /// answer says which one it is.
+    pub fn asks_beside(&self) -> bool {
+        self.http_1.load(Ordering::Relaxed)
     }
 
-    fn send(&self, request: reqwest::blocking::RequestBuilder) -> reqwest::Result<reqwest::blocking::Response> {
+    fn patience(&self) -> Option<Duration> {
+        patience::limit().filter(|_| self.asks_beside())
+    }
+
+    /// `timeout`: if not the usual one, or the one of this thread if that's shorter, see [`Patience`](crate::Patience).
+    fn send(&self, request: reqwest::blocking::RequestBuilder, timeout: Option<Duration>) -> reqwest::Result<reqwest::blocking::Response> {
         let began = Instant::now();
+        let usual = Duration::from_millis(self.config.request_timeout_ms);
+        let request = match timeout.or_else(|| self.patience().map(|limit| limit.min(usual))) {
+            Some(timeout) => request.timeout(timeout),
+            None => request,
+        };
         let answer = request.send();
         match &answer {
-            Ok(answer) => self.heard(answer.version(), began),
-            Err(e) if e.is_timeout() => self.heard_nothing(began),
+            Ok(answer) => {
+                self.heard(answer.version());
+                self.answers_in.store(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
+            Err(e) if e.is_timeout() && self.patience().is_some() => patience::no_answer(),
             Err(_) => {}
         }
         answer
@@ -2351,11 +2380,6 @@ impl BlockingS3Client {
     /// How long the bucket took for the beginning of its last answer.
     pub fn answers_in(&self) -> Duration {
         Duration::from_millis(self.answers_in.load(Ordering::Relaxed))
-    }
-
-    /// How long somebody has waited for an answer since then, and got none. It can be silent, or have become slow.
-    pub fn waited_in_vain(&self) -> Duration {
-        Duration::from_millis(self.waited_in_vain.load(Ordering::Relaxed))
     }
 
     pub fn config(&self) -> &S3Config {
@@ -2432,7 +2456,7 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             head_req = head_req.header("x-amz-security-token", tok);
         }
-        let head_resp = self.send(head_req)?;
+        let head_resp = self.send(head_req, None)?;
         let head_status = head_resp.status().as_u16();
         let head_headers = head_resp.headers().clone();
         if head_status == 200 {
@@ -2509,7 +2533,7 @@ impl BlockingS3Client {
                 .header("content-type", "application/xml")
                 .body(create_body);
         }
-        let resp = self.send(req)?;
+        let resp = self.send(req, None)?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         if status == 200 {
@@ -2565,17 +2589,92 @@ impl BlockingS3Client {
         got.map(|got| (got.body, got.etag)).ok_or_else(|| S3Error::NotFound(key.to_string()))
     }
 
-    /// `get_object`, `get_object_if_none_match` or `get_range_with_etag`, but if there's no answer within `limit`, that's an error. One that has begun
-    /// goes on until `until`: on a slow line, a large object needs longer. It asks again after an error, too.
-    pub fn get_within(
-        &self,
-        key: &str,
-        range: Option<(u64, u64)>,
-        if_none_match: Option<&str>,
-        limit: Duration,
-        until: Instant,
-    ) -> Result<Option<ObjectData>, S3Error> {
-        self.get_until(key, range, if_none_match, Some((limit, until)))
+    /// A download whose question goes out again beside itself if there's no answer, see `questions.rs`. It ends once nothing has come for
+    /// 30 s, and not after `until`. After an error, it's asked again as always. `None` is the answer "304 Not Modified". Not with HTTP/2, see [`Self::asks_beside`].
+    pub fn ask(&self, key: &str, range: Option<(u64, u64)>, if_none_match: Option<&str>, until: Option<Instant>) -> Result<Option<ObjectData>, S3Error> {
+        if !self.asks_beside() {
+            return self.get(key, range, if_none_match);
+        }
+        let mut attempt = 0;
+        let mut token_refreshed = false;
+        loop {
+            match self.ask_once(key, range, if_none_match, until) {
+                Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
+                    token_refreshed = true;
+                    let _ = self.creds_in_time(true)?;
+                }
+                Err(e) if e.is_retryable() && !e.is_no_answer() && attempt < self.config.max_retries => {
+                    self.metrics.retries.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(retry_backoff(attempt));
+                    attempt += 1;
+                }
+                said => return said,
+            }
+        }
+    }
+
+    fn ask_once(&self, key: &str, range: Option<(u64, u64)>, if_none_match: Option<&str>, until: Option<Instant>) -> Result<Option<ObjectData>, S3Error> {
+        let mut extra = Vec::new();
+        extra.extend(range.map(|(start, end)| ("range".to_string(), format!("bytes={start}-{end}"))));
+        extra.extend(if_none_match.map(|etag| ("if-none-match".to_string(), etag.to_string())));
+        // Without a thread for that, in line.
+        let Some((answer, creds)) = self.question(&self.config.object_path(key)?, &[], extra, until)? else {
+            return self.get_once(key, range, if_none_match, None, &mut Partial::default());
+        };
+        let etag = header(&answer.headers, ETAG).to_string();
+        let body = match (answer.status, range) {
+            (304, _) if if_none_match.is_some() => return Ok(None),
+            (404, _) => return Err(S3Error::NotFound(key.to_string())),
+            (200, None) => answer.body,
+            (200 | 206, Some((start, end))) => validate_range_response(key, answer.status, start, end, &answer.headers, answer.body)?,
+            _ => return Err(self.config.status_error(&creds, answer.status, key, &answer.headers, &String::from_utf8_lossy(&answer.body))),
+        };
+        self.metrics.bytes_downloaded.fetch_add(body.len() as u64, Ordering::Relaxed);
+        Ok(Some(ObjectData { body, etag }))
+    }
+
+    /// Whatever the bucket says to this `GET`, see `questions.rs`. `None`: the system gives no thread for it.
+    fn question(&self, path: &str, query: &[(String, String)], extra: Headers, until: Option<Instant>) -> Result<Option<(Answer, AwsCredentials)>, S3Error> {
+        let Ok(questions) = Questions::get(self.config.connect_timeout_ms) else { return Ok(None) };
+        // All that go out for this question have the same ones. New ones can take 15 s and more to fetch, and if these have run out meanwhile, that's an answer, too.
+        let creds = self.creds_in_time(false)?;
+        let (this, path, query, signs) = (self.clone(), path.to_string(), query.to_vec(), creds.clone());
+        let request = move |client: &reqwest::Client| {
+            if query.is_empty() {
+                let is_ranged = extra.iter().any(|(name, _)| name == "range");
+                let requests = if is_ranged { &this.metrics.range_requests } else { &this.metrics.get_requests };
+                requests.fetch_add(1, Ordering::Relaxed);
+            }
+            let (url, headers) = this.signed(&path, &query, extra.clone(), &signs)?;
+            Ok(headers.iter().fold(client.get(url), |request, (name, value)| request.header(name, value)).build()?)
+        };
+        let usual = Duration::from_millis(self.config.request_timeout_ms);
+        let mut question = Question::new(questions, Box::new(request), usual, Arc::clone(&self.answers_in));
+        match question.wait(self.patience().unwrap_or(NO_SIGN_FOR), until) {
+            Ok(answer) => {
+                self.heard(answer.version);
+                Ok(Some((answer, creds)))
+            }
+            Err(e) => {
+                if e.is_no_answer() {
+                    patience::stays_open(question);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Its address, and all of its headers.
+    fn signed(&self, path: &str, query: &[(String, String)], mut extra: Headers, creds: &AwsCredentials) -> Result<(String, Headers), S3Error> {
+        creds.append_session_header(&mut extra);
+        let host = self.config.host_header()?;
+        let signed = sign_request("GET", &host, path, query, &extra, &[], &creds.access_key, &creds.secret_key, &self.config.region, Utc::now());
+        extra.extend([
+            ("x-amz-date".to_string(), signed.amz_date),
+            ("x-amz-content-sha256".to_string(), signed.content_sha256),
+            ("authorization".to_string(), signed.authorization),
+        ]);
+        Ok((self.config.full_url(path, query)?, extra))
     }
 
     /// Every download but `get_range_once`. `None` is the answer "304 Not Modified".
@@ -2585,26 +2684,15 @@ impl BlockingS3Client {
         range: Option<(u64, u64)>,
         if_none_match: Option<&str>,
     ) -> Result<Option<ObjectData>, S3Error> {
-        self.get_until(key, range, if_none_match, None)
-    }
-
-    fn get_until(
-        &self,
-        key: &str,
-        range: Option<(u64, u64)>,
-        if_none_match: Option<&str>,
-        within: Option<(Duration, Instant)>,
-    ) -> Result<Option<ObjectData>, S3Error> {
-        let left = || within.map(|(_, until)| until.saturating_duration_since(Instant::now()));
+        if self.patience().is_some() {
+            return self.ask(key, range, if_none_match, None);
+        }
         let mut got = Partial::default();
-        // An answer has begun, but wasn't through in time. So the bucket isn't silent, and the rest gets all the time there is.
-        let mut has_begun = false;
         let mut attempt = 0;
         let mut token_refreshed = false;
         loop {
             let before = got.body.len();
-            let limit = within.zip(left()).map(|((limit, _), left)| if has_begun { left } else { limit.min(left) });
-            match self.get_once(key, range, if_none_match, limit, &mut got) {
+            match self.get_once(key, range, if_none_match, None, &mut got) {
                 Ok(data) => return Ok(data),
                 Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                     token_refreshed = true;
@@ -2613,20 +2701,12 @@ impl BlockingS3Client {
                 Err(e) if e.is_retryable() => {
                     // On a slow network, each request brings a part. It has only failed if that's too little, or if it stopped.
                     let came = got.body.len().saturating_sub(before) as u64;
-                    if within.is_some() && e.is_no_answer() {
-                        if came == 0 || left().is_none_or(|left| left.is_zero()) {
-                            return Err(e);
-                        }
-                        has_begun = true;
-                        continue;
-                    }
                     let failed = !matches!(e, S3Error::TooSlow(_)) || came <= got.len() / 16;
-                    let pause = retry_backoff(attempt);
-                    if failed && attempt >= self.config.max_retries || left().is_some_and(|left| left <= pause) {
+                    if failed && attempt >= self.config.max_retries {
                         return Err(e);
                     }
                     self.metrics.retries.fetch_add(1, Ordering::Relaxed);
-                    std::thread::sleep(pause);
+                    std::thread::sleep(retry_backoff(attempt));
                     attempt += u32::from(failed);
                 }
                 Err(e) => return Err(e),
@@ -2643,9 +2723,6 @@ impl BlockingS3Client {
         timeout: Option<Duration>,
         got: &mut Partial,
     ) -> Result<Option<ObjectData>, S3Error> {
-        let creds = self.request_creds()?;
-        let path = self.config.object_path(key)?;
-        let host = self.config.host_header()?;
         let have = got.body.len() as u64;
         let from = have + range.map_or(0, |(start, _)| start);
         let mut extra = Vec::new();
@@ -2660,35 +2737,12 @@ impl BlockingS3Client {
             extra.push(("if-none-match".to_string(), etag.to_string()));
         }
         let ranged = have > 0 || range.is_some();
-        creds.append_session_header(&mut extra);
-        let signed = sign_request(
-            "GET",
-            &host,
-            &path,
-            &[],
-            &extra,
-            &[],
-            &creds.access_key,
-            &creds.secret_key,
-            &self.config.region,
-            Utc::now(),
-        );
-        let url = self.config.full_url(&path, &[])?;
+        let creds = self.request_creds()?;
+        let (url, headers) = self.signed(&self.config.object_path(key)?, &[], extra, &creds)?;
         let requests = if ranged { &self.metrics.range_requests } else { &self.metrics.get_requests };
         requests.fetch_add(1, Ordering::Relaxed);
-        let mut req = self
-            .http
-            .get(url)
-            .header("x-amz-date", signed.amz_date)
-            .header("x-amz-content-sha256", signed.content_sha256)
-            .header(AUTHORIZATION, signed.authorization);
-        for (name, value) in &extra {
-            req = req.header(name, value);
-        }
-        if let Some(timeout) = timeout {
-            req = req.timeout(timeout);
-        }
-        let resp = self.send(req)?;
+        let req = headers.iter().fold(self.http.get(url), |request, (name, value)| request.header(name, value));
+        let resp = self.send(req, timeout)?;
         let status = resp.status().as_u16();
         if status == 304 && if_none_match.is_some() && have == 0 {
             let _ = resp.bytes();
@@ -2874,23 +2928,22 @@ impl BlockingS3Client {
         // Without a thread for one of its own, it goes on in the background.
         let of_its_own = body.len() > SMALL_UPLOAD_BYTES && self.http_1.load(Ordering::Relaxed);
         let uploader = if of_its_own { Uploader::get(&self.config).ok() } else { None };
-        let began = Instant::now();
         let answer = match &uploader {
             Some(uploader) => uploader.put(url, &headers, body.clone(), timeout).map(|(version, answer)| {
-                self.heard(version, began);
+                self.heard(version);
                 answer
             }),
             None => {
                 let request = headers.iter().fold(self.http.put(url), |request, (name, value)| request.header(*name, value));
-                let answer = self.send(request.body(body.clone()).timeout(timeout));
+                let answer = self.send(request.body(body.clone()), Some(self.patience().map_or(timeout, |limit| limit.min(timeout))));
                 answer.map(|answer| (answer.status().as_u16(), answer.headers().clone(), answer.bytes().unwrap_or_default())).map_err(S3Error::from)
             }
         };
         let (status, headers, answer) = match answer {
             Ok(answer) => answer,
             Err(e) => {
-                if e.is_no_answer() {
-                    self.heard_nothing(began);
+                if e.is_no_answer() && self.patience().is_some() {
+                    patience::no_answer();
                 }
                 let gave_up = matches!(&e, S3Error::Http(e) if e.is_timeout() && !e.is_connect());
                 if let (true, Some(uploader), Some(on_the_way)) = (gave_up, uploader, on_the_way) {
@@ -3030,7 +3083,7 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
-        let resp = self.send(req.body(Vec::new()))?;
+        let resp = self.send(req.body(Vec::new()), None)?;
         let status = resp.status();
         let headers = resp.headers().clone();
         if !status.is_success() {
@@ -3094,10 +3147,7 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
-        if let Some(timeout) = timeout {
-            req = req.timeout(timeout);
-        }
-        let resp = self.send(req)?;
+        let resp = self.send(req, timeout)?;
         let status = resp.status().as_u16();
         if status == 204 || status == 200 || status == 404 {
             Ok(())
@@ -3269,10 +3319,7 @@ impl BlockingS3Client {
         if let Some(ref tok) = creds.session_token {
             req = req.header("x-amz-security-token", tok);
         }
-        if let Some(timeout) = timeout {
-            req = req.timeout(timeout);
-        }
-        let resp = self.send(req.body(xml_body))?;
+        let resp = self.send(req.body(xml_body), timeout)?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         let resp_body = resp.text().unwrap_or_default();
@@ -3323,10 +3370,10 @@ impl BlockingS3Client {
                         Ok(pair) => break pair,
                         Err(e) if self.creds.is_dynamic() && is_expired_token_error(&e) && !token_refreshed => {
                             token_refreshed = true;
-                            let _ = self.creds.force_refresh_blocking()?;
+                            let _ = self.creds_in_time(true)?;
                             continue;
                         }
-                        Err(e) if e.is_retryable() && attempt < self.config.max_retries => {
+                        Err(e) if e.is_retryable() && attempt < self.config.max_retries && !(self.patience().is_some() && e.is_no_answer()) => {
                             self.metrics.retries.fetch_add(1, Ordering::Relaxed);
                             std::thread::sleep(retry_backoff(attempt));
                             attempt += 1;
@@ -3384,41 +3431,24 @@ impl BlockingS3Client {
         timeout: Option<Duration>,
     ) -> Result<(String, AwsCredentials), S3Error> {
         let path = self.config.bucket_path();
-        let host = self.config.host_header()?;
         let mut query = vec![
             ("list-type".to_string(), "2".to_string()),
             ("prefix".to_string(), prefix.to_string()),
         ];
         query.extend(more.into_iter().map(|(name, value)| (name.to_string(), value.to_string())));
+        if self.patience().is_some()
+            && let Some((answer, creds)) = self.question(&path, &query, Vec::new(), None)?
+        {
+            let xml = String::from_utf8_lossy(&answer.body);
+            return match answer.status {
+                200 => Ok((xml.into_owned(), creds)),
+                status => Err(self.config.status_error(&creds, status, prefix, &answer.headers, &xml)),
+            };
+        }
         let creds = self.request_creds()?;
-        let mut extra = Vec::new();
-        creds.append_session_header(&mut extra);
-        let signed = sign_request(
-            "GET",
-            &host,
-            &path,
-            &query,
-            &extra,
-            &[],
-            &creds.access_key,
-            &creds.secret_key,
-            &self.config.region,
-            Utc::now(),
-        );
-        let url = self.config.full_url(&path, &query)?;
-        let mut req = self
-            .http
-            .get(url)
-            .header("x-amz-date", signed.amz_date)
-            .header("x-amz-content-sha256", signed.content_sha256)
-            .header(AUTHORIZATION, signed.authorization);
-        if let Some(ref tok) = creds.session_token {
-            req = req.header("x-amz-security-token", tok);
-        }
-        if let Some(timeout) = timeout {
-            req = req.timeout(timeout);
-        }
-        let resp = self.send(req)?;
+        let (url, headers) = self.signed(&path, &query, Vec::new(), &creds)?;
+        let req = headers.iter().fold(self.http.get(url), |request, (name, value)| request.header(name, value));
+        let resp = self.send(req, timeout)?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         if status != 200 {
@@ -5080,49 +5110,6 @@ mod tests {
         assert!(client.http_1.load(Ordering::Relaxed));
     }
 
-    /// Whoever looks for a commit afterwards has to know how slow the bucket is, also after an upload on a connection of its own.
-    #[test]
-    fn a_large_upload_says_how_slow_the_bucket_is() {
-        let (client, _) = client_of(28_000, |_, _, sock, len| {
-            take(sock, len, 1024, 0);
-            std::thread::sleep(Duration::from_millis(if len > SMALL_UPLOAD_BYTES { 700 } else { 0 }));
-            say_ok(sock);
-        });
-        client.get_object("k").unwrap();
-        assert!(client.answers_in() < Duration::from_millis(300), "{:?}", client.answers_in());
-        client.put_if_none_match("k", vec![7; SMALL_UPLOAD_BYTES + 1]).unwrap();
-        assert!(client.answers_in() >= Duration::from_millis(700), "{:?}", client.answers_in());
-    }
-
-    /// Whoever asks or uploads, also on a connection of its own. After the next answer, only that one counts.
-    #[test]
-    fn who_has_waited_in_vain_says_so_until_the_next_answer() {
-        let silent = Arc::new(AtomicBool::new(false));
-        let says_nothing = Arc::clone(&silent);
-        let (client, _) = client_of(28_000, move |_, _, sock, len| {
-            take(sock, len, 1024, 0);
-            if says_nothing.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_secs(3));
-            } else {
-                say_ok(sock);
-            }
-        });
-        let limit = Duration::from_millis(600);
-        let in_vain = || (&client as &dyn crate::BlockingObjectStore).waited_in_vain();
-        for upload in [None, Some(1), Some(SMALL_UPLOAD_BYTES + 1)] {
-            silent.store(false, Ordering::SeqCst);
-            client.get_object("k").unwrap();
-            assert_eq!(in_vain(), Duration::ZERO, "{upload:?}");
-            silent.store(true, Ordering::SeqCst);
-            let said = match upload {
-                None => client.get_within("k", None, None, limit, Instant::now() + Duration::from_secs(20)).map(drop),
-                Some(bytes) => client.put_if_none_match_with_timeout("k", vec![7; bytes], limit).map(drop),
-            };
-            assert!(said.unwrap_err().is_no_answer() && (590..2_000).contains(&in_vain().as_millis()), "{upload:?}: {:?}", in_vain());
-            assert!(client.answers_in() < Duration::from_millis(300), "{upload:?}: {:?}", client.answers_in());
-        }
-    }
-
     /// There, an upload that's given up ends, and the next request only gets through after all that was on its way already.
     #[test]
     fn with_http_2_an_upload_takes_the_connection_of_all_others() {
@@ -5155,6 +5142,45 @@ mod tests {
         client.get_object("k").unwrap();
         client.put_if_none_match("k", vec![7; MB]).unwrap();
         assert_eq!(connections.load(Ordering::SeqCst), 1);
+        // Nor do questions get one of their own.
+        let _patience = crate::Patience::of(Duration::from_secs(3), &Arc::default());
+        client.get_object("k").unwrap();
+        client.ask("k", None, None, None).unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    /// With HTTP/2, whoever asks waits as long as always, and asks as often: all of it shares one connection, and a question beside an upload would overtake it.
+    #[test]
+    fn only_a_bucket_with_http_1_is_asked_again_beside_the_first_question() {
+        for http_1 in [true, false] {
+            let bucket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut config = cfg(&format!("http://{}", bucket.local_addr().unwrap()), true);
+            (config.request_timeout_ms, config.max_retries) = (400, 3);
+            let client = BlockingS3Client::new(config).unwrap();
+            client.http_1.store(http_1, Ordering::Relaxed);
+            let asked = Arc::new(AtomicUsize::new(0));
+            let counts = Arc::clone(&asked);
+            std::thread::spawn(move || {
+                for sock in bucket.incoming().map_while(Result::ok) {
+                    counts.fetch_add(1, Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(20));
+                        drop(sock);
+                    });
+                }
+            });
+            let limited = crate::Patience::of(Duration::from_millis(100), &Arc::default());
+            for ask in [&(|| client.get_object("k").is_err()) as &dyn Fn() -> bool, &|| client.list_prefix("k").is_err(), &|| client.ask("k", None, None, None).is_err()] {
+                let (began, before) = (Instant::now(), asked.load(Ordering::SeqCst));
+                assert!(ask());
+                let (took, times) = (began.elapsed(), asked.load(Ordering::SeqCst) - before);
+                assert!(if http_1 { times == 1 && took < Duration::from_millis(390) } else { times == 4 && took >= Duration::from_millis(1_600) }, "{http_1}: {times} times, {took:?}");
+            }
+            let began = Instant::now();
+            assert!(client.put_if_none_match_with_timeout("k", vec![7], Duration::from_millis(300)).is_err());
+            assert_eq!(began.elapsed() < Duration::from_millis(290), http_1);
+            assert_eq!(limited.got_no_answer(), http_1);
+        }
     }
 
     #[test]
@@ -5355,7 +5381,7 @@ mod tests {
         // The first request hears that the token has expired.
         let key = "prod/ltx/0000000000000001.ltx";
         goes_on_with_a_new_token(|_| ());
-        goes_on_with_a_new_token(|client| assert!(matches!(client.get_within(key, None, None, Duration::from_secs(5), Instant::now() + Duration::from_secs(5)), Err(S3Error::NotFound(_)))));
+        goes_on_with_a_new_token(|client| assert!(matches!(client.ask(key, None, None, None), Err(S3Error::NotFound(_)))));
     }
 
     fn goes_on_with_a_new_token(first: impl Fn(&BlockingS3Client)) {
@@ -5542,48 +5568,6 @@ mod tests {
                 assert!(error.contains(&format!("{named}, and it can't be created")) && error.contains("AccessDenied"), "{error}");
             }
         }
-    }
-
-    /// A `COMMIT` that others wait for asks like that. A short fault still doesn't matter to it.
-    #[test]
-    fn a_request_with_an_end_asks_again_after_an_error() {
-        for (errors, works) in [(3, true), (4, false)] {
-            let asked = Arc::new(AtomicUsize::new(0));
-            let counts = Arc::clone(&asked);
-            let endpoint = crate::answer::tests::server(move |_: &str| if counts.fetch_add(1, Ordering::SeqCst) < errors { (503, String::new()) } else { (200, "it".into()) });
-            let client = retrying(BlockingS3Client::new(cfg(&endpoint, true)).unwrap(), 3);
-            let said = client.get_within("k", None, None, Duration::from_secs(20), Instant::now() + Duration::from_secs(20));
-            assert_eq!((said.is_ok(), asked.load(Ordering::SeqCst)), (works, 4), "{errors} errors: {said:?}");
-        }
-        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = retrying(BlockingS3Client::new(cfg(&format!("http://{}", silent.local_addr().unwrap()), true)).unwrap(), 3);
-        let began = Instant::now();
-        let e = client.get_within("k", Some((0, 9)), None, Duration::from_millis(400), Instant::now() + Duration::from_secs(20)).unwrap_err();
-        assert!(e.is_retryable() && (Duration::from_millis(390)..Duration::from_secs(2)).contains(&began.elapsed()), "{e} after {:?}", began.elapsed());
-        // It doesn't wait for another try that would come too late.
-        let busy = crate::answer::tests::server(|_: &str| (503, String::new()));
-        let client = retrying(BlockingS3Client::new(cfg(&busy, true)).unwrap(), 8);
-        let began = Instant::now();
-        client.get_within("k", None, None, Duration::from_secs(20), Instant::now() + Duration::from_secs(1)).unwrap_err();
-        assert!(began.elapsed() < Duration::from_secs(1), "after {:?}", began.elapsed());
-    }
-
-    /// Each connection needs 1.7 s for all of it, and nobody waits longer than 0.6 s for the beginning of an answer.
-    #[test]
-    fn an_answer_that_has_begun_goes_on_after_its_limit() {
-        let object = an_object(0);
-        let served = object.clone();
-        let (client, heads) = client_of(29_000, move |_, head, sock, _| {
-            std::thread::sleep(Duration::from_millis(100));
-            give(head, sock, &served, "\"v1\"", MB / 32, 50);
-        });
-        let ask = |ends: u64| client.get_within("k", None, None, Duration::from_millis(600), Instant::now() + Duration::from_millis(ends));
-        assert!(ask(20_000).unwrap().unwrap().body == object);
-        let heads = heads.lock().unwrap().len();
-        assert_eq!(heads, 2, "requests");
-        assert!((100..600).contains(&client.answers_in().as_millis()), "{:?}", client.answers_in());
-        let began = Instant::now();
-        assert!(ask(900).unwrap_err().is_no_answer() && (800..1_400).contains(&began.elapsed().as_millis()), "{:?}", began.elapsed());
     }
 
     /// Whatever is asked, and whatever comes back: S3's own error, the same with a 200, a page from a proxy that repeats what it got, and half of one.

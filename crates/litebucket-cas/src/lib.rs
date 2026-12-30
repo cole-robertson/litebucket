@@ -5,6 +5,8 @@ pub mod credentials;
 pub mod fork;
 pub mod lease;
 mod on_the_way;
+mod patience;
+mod questions;
 pub mod settings;
 pub mod sigv4;
 pub mod stderr;
@@ -17,6 +19,7 @@ pub use client::{
     S3Metrics, S3MetricsSnapshot,
 };
 pub use on_the_way::StillOnTheWay;
+pub use patience::{Patience, StillOpen};
 pub use credentials::{
     AwsCredentials, CredentialProvider, DYNAMIC_IAM_ACCESS_KEY_SENTINEL, DynamicCredentialSource,
     detect_dynamic_source_from_lookup, is_expired_token_error,

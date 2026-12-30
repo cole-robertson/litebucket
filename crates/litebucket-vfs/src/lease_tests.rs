@@ -1753,7 +1753,7 @@ fn a_claim_that_loads_what_others_wrote_can_be_slow_too() {
                 std::thread::sleep(Duration::from_millis(3_040));
             }
         })));
-        let claim = ensure_write_lease_unlocked(&inner, 1, ffi::SQLITE_LOCK_NONE, commits, version, version);
+        let claim = ensure_write_lease_unlocked(&inner, 1, ffi::SQLITE_LOCK_NONE, commits, version, version, &Default::default());
         assert_eq!(claim, Err(ffi::SQLITE_BUSY), "it has loaded a newer version, so SQLite has to read again");
         {
             let mut g = inner.lock();
