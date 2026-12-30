@@ -284,6 +284,9 @@ jobs:
         run: cargo test -p litebucket-vfs --test local_branch_force --test nothing_has_changed
       - name: Forks
         run: cargo test -p litebucket-cas --lib fork
+      - name: Encryption, with the processor's own AES
+        run: |
+          cargo test -p litebucket-vfs --lib -- every_processor_encrypts_like_openssl | tee /dev/stderr | grep -q "1 passed"
       - name: Which files this process has open
         # That is asked of /dev/fd, which every system lists in its own way.
         run: |
@@ -346,7 +349,10 @@ jobs:
         with:
           ruby-version: "3.4"
       - name: Build release liblitebucket.dylib & the Node.js addon
-        run: cargo build --release -p litebucket-ext -p litebucket-node
+        # Without `.cargo/config.toml`, the `aes` crate doesn't use the processor's own AES. Everything still works then, but slowly. (Our TLS library always has such instructions.)
+        run: |
+          cargo build --release -p litebucket-ext -p litebucket-node
+          otool -tv target/release/liblitebucket.dylib | awk '/:$/ { ours = /3aes[0-9]/ } ours && /aese/ { n++ } END { print n + 0, "times aese"; exit !n }'
       - name: Ruby
         working-directory: ruby/litebucket
         env:

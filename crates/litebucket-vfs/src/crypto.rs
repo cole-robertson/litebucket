@@ -642,6 +642,24 @@ mod tests {
         assert!(key.decrypt_page(7, 7, 1, 4096, false, &ct).is_err());
     }
 
+    /// Whoever reads a page can have another processor than whoever wrote it, with an AES of its own or without. So each has to do the same as OpenSSL, both ways.
+    #[test]
+    fn every_processor_encrypts_like_openssl() {
+        // Made with node 20.19.6, which has OpenSSL 3.0.17 in it. 160 bytes, as the processor takes 8 blocks at once, and what's left one by one:
+        // node -e 'const e = crypto.createCipheriv("aes-256-gcm", "0123456789abcdef".repeat(2), Buffer.alloc(12, 7)); e.setAAD(Buffer.from("page"));
+        //     console.log(Buffer.concat([e.update(Buffer.from([...Array(160).keys()])), e.final(), e.getAuthTag()]).toString("hex"))'
+        let hex = "b483f5040b97422445c5279dba7e4062af98ff26c2852c5ec04dee08d11a3f4b48579e5a5d19e9434e5f61cd275cf0b896fbaaa5fab48fc3bcfd48f8c6f952fa\
+                   9e72f96ad7aad3101deb537e03dfbb39e7162b7292aaaba73baa44e01c9f7a16fbc6181b7c3d464f992cb0bb23d977754d38f0b2888bf86b5e96e16d7540b439\
+                   310be62f87029b7f22f77bf4066ef93ba8ddc96bae7238bc8dcb5c68e3ea53890937c389ea3684e7783e44ebdb0257ff";
+        let theirs: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        let (key, nonce, plain) = (EncryptionKey::from_bytes(*b"0123456789abcdef0123456789abcdef"), [7; 12], (0..160).collect::<Vec<u8>>());
+        let mut ours = plain.clone();
+        let tag = key.cipher.encrypt_in_place_detached(Nonce::from_slice(&nonce), b"page", &mut ours).unwrap();
+        ours.extend_from_slice(&tag);
+        assert_eq!(ours, theirs);
+        assert_eq!(key.decrypt_aead(b"page", &[&nonce[..], &theirs].concat()).unwrap(), plain);
+    }
+
     #[test]
     fn per_tenant_hkdf_key_isolation_and_rotation() {
         let master_v1 = EncryptionKey::parse(

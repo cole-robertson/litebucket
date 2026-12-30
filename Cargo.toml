@@ -50,3 +50,7 @@ opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# The code of the encryption is generic, so it's compiled in here, and not in the crates that it comes from. For size, it's three times slower.
+[profile.dist.package.litebucket-vfs]
+opt-level = 3

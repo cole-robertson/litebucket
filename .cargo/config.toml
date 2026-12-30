@@ -1,0 +1,4 @@
+# On x86, the encryption uses the processor's own AES by itself. On ARM, `aes` and `polyval` only have that code in them with these flags. They ask the
+# system at the start, and without AES in the processor, they do as before. (A `RUSTFLAGS` in the environment takes the place of this.)
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]
