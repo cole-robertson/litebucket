@@ -1506,6 +1506,41 @@ async fn cli_safe_copy_ends_with_an_error_if_there_is_no_safe_copy() {
     assert_eq!((code, &there), (Some(0), &copied), "{said}");
 }
 
+/// A tenant's database has a key of its own, made from the main key and the tenant's name. These commands took the main key itself, so they
+/// always ended with "disk I/O error".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_diff_merge_and_promote_take_the_key_of_a_tenant() {
+    for as_option in [true, false] {
+        let (s3, tmp) = (MockS3::default(), TempDirGuard::new("tenant-key"));
+        let (addr, _srv) = s3.clone().start().await;
+        let file = tmp.path().join("a.sqlite3").display().to_string();
+        rusqlite::Connection::open(&file).unwrap().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v); INSERT INTO t VALUES (1, 'main')").unwrap();
+        let run = |args: &[&str]| {
+            let mut cmd = cli_cmd(&format!("http://{addr}"));
+            cmd.args(args).env("LITEBUCKET_ENCRYPTION_KEY", "ab".repeat(32)).env_remove("LITEBUCKET_TENANT_KEY_ID");
+            match as_option {
+                true => cmd.args(["--tenant-key-id", "acme"]),
+                false => cmd.env("LITEBUCKET_TENANT_KEY_ID", "acme"),
+            };
+            let out = cmd.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}, as an option: {as_option}: {said}");
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let sql = |prefix: &str, sql: &str| run(&["sql", "--prefix", prefix, "--rw", sql]);
+        run(&["push", "--prefix", "app/acme", &file]);
+        for (command, id) in [("merge", 2), ("promote", 3)] {
+            let branch = format!("app/acme-{command}");
+            run(&["branch", "--from", "app/acme", "--to", &branch]);
+            sql(&branch, &format!("INSERT INTO t VALUES ({id}, 'by {command}')"));
+            let diff = run(&["diff", "--from", "app/acme", "--to", &branch, "--rows"]);
+            assert!(diff.contains(&format!("by {command}")), "{diff}");
+            run(&[command, "--from", &branch, "--to", "app/acme"]);
+            assert!(sql("app/acme", "SELECT v FROM t").contains(&format!("by {command}")), "{command}");
+        }
+    }
+}
+
 /// The copy's name has become the live backup of a new server, and somebody types the command in once more on the old one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_safe_copy_never_writes_where_something_is() {
