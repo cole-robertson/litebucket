@@ -112,15 +112,16 @@ impl Folder {
             FORBIDDEN => return Err(S3Error::Status { status: 403, key: key.into(), body: WRONG_KEY.into() }),
             _ => {}
         }
-        let began = Instant::now();
+        let (began, mut was_silent) = (Instant::now(), false);
         while self.state.load(SeqCst) == SILENT {
+            was_silent = true;
             if began.elapsed() >= limit {
                 return Err(no_answer(key));
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         // What was sent into the silence never arrives, but the client goes on waiting.
-        if began.elapsed() >= Duration::from_millis(5) {
+        if was_silent {
             std::thread::sleep(limit.saturating_sub(began.elapsed()));
             return Err(no_answer(key));
         }
