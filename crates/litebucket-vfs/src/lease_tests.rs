@@ -510,6 +510,638 @@ fn until(what: &str, so: impl Fn() -> bool) {
     }
 }
 
+/// Somebody else's write to the disk cache, which all databases of a process share, hangs. Whoever waited for that with a database in hand couldn't renew its write
+/// lease, and commits that said OK are still in memory then.
+#[test]
+fn nobody_waits_for_somebody_elses_write_to_the_disk_cache() {
+    let dir = std::env::temp_dir().join(format!("lb-busy-cache-{}", uuid::Uuid::new_v4().simple()));
+    let store = Arc::new(Store::default());
+    let open = |prefix: &str, sync_mode, write_lease| {
+        let mut o = S3VfsOptions::new(prefix);
+        (o.sync_mode, o.write_lease, o.write_lease_ttl_ms, o.flush_interval_ms) = (sync_mode, write_lease, 60_000, 0);
+        (o.cache_pages, o.disk_cache_dir, o.disk_cache_bytes) = (4, Some(dir.clone()), 8 << 20);
+        S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap()
+    };
+    let (batched, strict) = (open("app", SyncMode::Batched, true), open("strict", SyncMode::Strict, true));
+    for db in [&batched, &strict] {
+        let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO t SELECT zeroblob(1000) FROM n";
+        db.conn().execute_batch(&format!("CREATE TABLE t(v); {rows}")).unwrap();
+        db.flush().unwrap();
+        leave_alone(&db.state.inner);
+    }
+    open("later", SyncMode::Strict, true).conn().execute_batch("CREATE TABLE t(v); INSERT INTO t VALUES(1)").unwrap();
+    let reader = Mutex::new(open("app", SyncMode::Batched, false));
+    leave_alone(&reader.lock().state.inner);
+    let cache = batched.state.inner.lock().disk_cache.clone().unwrap();
+    let rows = |db: &S3SqliteDb| db.conn().query_row("SELECT count(*) FROM t WHERE length(v) > 0", [], |r| r.get::<_, i64>(0)).unwrap();
+    // This can run on a thread that renews leases.
+    let refresh = "what another process has written";
+    let steps: [(&str, &dyn Fn()); 8] = [
+        ("a COMMIT that uploads itself", &|| assert!(insert(&strict, 1))),
+        ("an upload in the background", &|| assert!(insert(&batched, 1) && batched.flush().is_ok())),
+        (refresh, &|| assert!(reader.lock().catch_up().is_ok())),
+        ("a page that is read", &|| assert_eq!((rows(&batched), rows(&strict), rows(&reader.lock())), (301, 301, 301))),
+        ("a cleanup", &|| _ = batched.compact_and_gc().unwrap()),
+        ("the lease", &|| _ = batched.poll_write_lease_once()),
+        ("a database that is opened", &|| assert_eq!(rows(&open("later", SyncMode::Batched, false)), 1)),
+        ("the status", &|| assert!(batched.stats().disk_cache_pages > 0)),
+    ];
+    let mut waited = Vec::new();
+    for (what, step) in steps {
+        // A refresh leaves its pages to a thread. If that still writes, it would be the one that is held up here.
+        until("nobody writes for the step before", || cache.on_their_way() == 0);
+        if what == refresh {
+            cache.forget_all(); // or its pages are there already
+        }
+        let ((has_it, is_taken), (go_on, may_go)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let was_free_to_go = Arc::new(AtomicBool::new(false));
+        let (is_free, first) = (Arc::clone(&was_free_to_go), Mutex::new(Some((has_it, may_go))));
+        *cache.before_disk.lock() = Some(Arc::new(move |_| {
+            let first = first.lock().take();
+            // Whoever waits for it lets it run into this limit. A slow machine doesn't matter then.
+            if let Some((has_it, may_go)) = first {
+                has_it.send(()).unwrap();
+                is_free.store(may_go.recv_timeout(Duration::from_secs(10)).is_ok(), Ordering::SeqCst);
+            }
+        }));
+        std::thread::scope(|threads| {
+            threads.spawn(|| cache.insert(what, 0, &[0; 4096]));
+            is_taken.recv().unwrap();
+            step();
+            let _ = go_on.send(());
+        });
+        if !was_free_to_go.load(Ordering::SeqCst) {
+            waited.push(what);
+        }
+    }
+    *cache.before_disk.lock() = None;
+    assert!(waited.is_empty(), "waited for the disk: {waited:?}");
+    // The next commit gets there before the upload is over, so whoever closes the database then leaves nothing behind.
+    let before = cache.len();
+    assert!(insert(&batched, 2) && batched.flush().unwrap());
+    assert!(cache.len() > before);
+    assert_eq!(rows(&batched), 302);
+    drop((batched, strict, reader));
+    let file = cache.path().to_path_buf();
+    drop(cache);
+    assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The upload is over, and only the write to the disk cache hangs, or takes long. The next commits say OK, so they have to go up as well.
+#[test]
+fn commits_go_up_while_the_disk_hangs() {
+    for hangs in [true, false] {
+        let dir = std::env::temp_dir().join(format!("lb-goes-on-{}", uuid::Uuid::new_v4().simple()));
+        let store = Arc::new(Store::default());
+        let mut o = S3VfsOptions::new("app");
+        (o.sync_mode, o.write_lease, o.write_lease_ttl_ms, o.flush_interval_ms) = (SyncMode::Batched, true, 60_000, 0);
+        (o.disk_cache_dir, o.disk_cache_bytes) = (Some(dir.clone()), 8 << 20);
+        let db = S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap();
+        db.conn().execute_batch("CREATE TABLE t(v)").unwrap();
+        db.flush().unwrap();
+        leave_alone(&db.state.inner);
+        let cache = db.state.inner.lock().disk_cache.clone().unwrap();
+        let (is_well, now, most) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (well, writers, at_most, began) = (Arc::clone(&is_well), Arc::clone(&now), Arc::clone(&most), Instant::now());
+        *cache.before_disk.lock() = Some(Arc::new(move |op| {
+            if op == "write" {
+                at_most.fetch_max(writers.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                let waits = if hangs { Duration::from_secs(20).saturating_sub(began.elapsed()) } else { Duration::from_millis(200) };
+                let until = Instant::now() + waits;
+                while !well.load(Ordering::SeqCst) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                writers.fetch_sub(1, Ordering::SeqCst);
+            }
+        }));
+        for n in 1..=4 {
+            let before = store.uploads();
+            let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30) INSERT INTO t SELECT zeroblob(3500) FROM n";
+            db.conn().execute_batch(rows).unwrap();
+            assert!(db.flush().unwrap() && store.uploads() > before, "commit {n}, hangs: {hangs}");
+        }
+        assert!(began.elapsed() < Duration::from_secs(15), "they waited for the disk, hangs: {hangs}");
+        assert_eq!(most.load(Ordering::SeqCst), 1, "only one thread stays behind, hangs: {hangs}");
+        is_well.store(true, Ordering::SeqCst);
+        // The one that has waited is still written.
+        until("it writes again", || now.load(Ordering::SeqCst) == 0 && cache.len() > 20);
+        *cache.before_disk.lock() = None;
+        drop((db, cache));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Each connection has a state of its own here, as with `sync=strict`, but the disk cache is there for all of them. One has an open read while another one commits,
+/// and the cleanups after that delete the files of the old version. Its pages are only on the disk then.
+#[test]
+fn an_open_read_goes_on_after_another_connections_cleanups() {
+    let dir = std::env::temp_dir().join(format!("lb-open-read-{}", uuid::Uuid::new_v4().simple()));
+    let store = Arc::new(Store::default());
+    let open = |write_lease| {
+        let mut o = S3VfsOptions::new("app");
+        (o.sync_mode, o.write_lease, o.write_lease_ttl_ms, o.cache_pages, o.retain_txids) = (SyncMode::Strict, write_lease, 60_000, 4, 1);
+        (o.disk_cache_dir, o.disk_cache_bytes) = (Some(dir.clone()), 8 << 20);
+        S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap()
+    };
+    let writer = open(true);
+    let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO t SELECT zeroblob(3500) FROM n";
+    writer.conn().execute_batch(&format!("CREATE TABLE t(v); {rows}")).unwrap();
+    writer.compact_and_gc().unwrap();
+    let mut reader = open(false);
+    leave_alone(&reader.state.inner);
+    // Other databases have filled the cache before, so each new page pushes out an old one.
+    let cache = reader.state.inner.lock().disk_cache.clone().unwrap();
+    (0..cache.max_slots() as u64).for_each(|n| cache.insert("another", n, &[0; 4096]));
+    let read = |db: &S3SqliteDb| db.conn().query_row("SELECT count(*) FROM t WHERE length(v) > 0", [], |r| r.get::<_, i64>(0));
+    let files = || store.objects.lock().keys().filter(|key| key.starts_with("app/snapshots/")).cloned().collect::<Vec<_>>();
+    reader.conn().execute_batch("PRAGMA cache_size = 1").unwrap();
+    assert_eq!(read(&reader).unwrap(), 300);
+    reader.conn().execute_batch("BEGIN; SELECT * FROM t LIMIT 1").unwrap();
+    let before = files();
+    for round in 1..=3 {
+        assert!(insert(&writer, round));
+        writer.compact_and_gc().unwrap();
+    }
+    let now = files();
+    assert!(!before.is_empty() && before.iter().all(|file| !now.contains(file)), "the old files are still there: {before:?}, {now:?}");
+    assert_eq!(read(&reader).unwrap(), 300);
+    reader.conn().execute_batch("COMMIT").unwrap();
+    reader.catch_up().unwrap();
+    assert_eq!(read(&reader).unwrap(), 303);
+    assert_eq!(cache.len(), cache.max_slots());
+    drop((writer, reader, cache));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same if the pages have come only while the cleanup was running, whoever has fetched them. The cleanup still knows them by the same names. They are also needed by a read
+/// that begins right after it, if its connection hasn't looked for a newer version yet.
+#[test]
+fn what_another_connection_needs_stays_on_the_disk_after_a_cleanup() {
+    for (begins_after_it, somebody_else_fetches) in [(false, false), (true, false), (false, true)] {
+        let dir = std::env::temp_dir().join(format!("lb-fetched-meanwhile-{}", uuid::Uuid::new_v4().simple()));
+        let store = Arc::new(Store::default());
+        let open = |write_lease| {
+            let mut o = S3VfsOptions::new("app");
+            (o.sync_mode, o.write_lease, o.write_lease_ttl_ms, o.cache_pages, o.retain_txids) = (SyncMode::Strict, write_lease, 60_000, 4, 1);
+            (o.disk_cache_dir, o.disk_cache_bytes) = (Some(dir.clone()), 8 << 20);
+            S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap()
+        };
+        let writer = open(true);
+        let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO t SELECT zeroblob(3500) FROM n";
+        writer.conn().execute_batch(&format!("CREATE TABLE t(v); {rows}")).unwrap();
+        writer.compact_and_gc().unwrap();
+        let (reader, third) = (open(false), open(false));
+        let cache = reader.state.inner.lock().disk_cache.clone().unwrap();
+        cache.forget_all();
+        // Other databases have filled the cache before.
+        (0..cache.max_slots() as u64).for_each(|n| cache.insert("another", n, &[0; 4096]));
+        let conn = reader.open_pooled_conn().unwrap();
+        conn.execute_batch("PRAGMA cache_size = 1").unwrap();
+        let another = somebody_else_fetches.then(|| third.open_pooled_conn().unwrap());
+        let begin = "BEGIN; SELECT * FROM t LIMIT 1";
+        if !begins_after_it {
+            conn.execute_batch(begin).unwrap();
+        }
+        let read = |conn: &Connection| conn.query_row("SELECT count(*) FROM t WHERE length(v) > 0", [], |r| r.get::<_, i64>(0));
+        let files = || store.objects.lock().keys().filter(|key| key.starts_with("app/snapshots/")).cloned().collect::<Vec<_>>();
+        let before = files();
+        assert!(insert(&writer, 1));
+        let (tells, seen) = std::sync::mpsc::channel();
+        let mut once = Some(conn);
+        *store.hook.lock() = Some(("put app/snapshots/", Box::new(move |_| once.take().into_iter().for_each(|conn| tells.send((read(another.as_ref().unwrap_or(&conn)), conn)).unwrap()))));
+        writer.compact_and_gc().unwrap();
+        let (rows, conn) = seen.try_recv().expect("the cleanup has uploaded nothing");
+        assert_eq!(rows.unwrap(), 300);
+        if begins_after_it {
+            conn.execute_batch(begin).unwrap();
+        }
+        for round in 2..=3 {
+            assert!(insert(&writer, round));
+            writer.compact_and_gc().unwrap();
+        }
+        let now = files();
+        assert!(!before.is_empty() && before.iter().all(|file| !now.contains(file)), "the old files are still there: {before:?}, {now:?}");
+        assert_eq!(read(&conn), Ok(300), "the read begins after the cleanup: {begins_after_it}, somebody else has fetched the pages: {somebody_else_fetches}");
+        conn.execute_batch("COMMIT").unwrap();
+        drop((conn, writer, reader, third, cache));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// This server only follows. What it learns along with the other one's commits is worth a place on the disk, too: its memory is small, and once the other one has cleaned
+/// up, an open read gets these pages from nowhere else. But nobody waits for the disk there: that can be the thread that renews leases.
+#[test]
+fn what_a_refresh_brings_goes_to_the_disk_and_nobody_waits_for_that() {
+    let dir = std::env::temp_dir().join(format!("lb-follows-{}", uuid::Uuid::new_v4().simple()));
+    let store = Arc::new(Store::default());
+    let open = |follows: bool| {
+        let mut o = S3VfsOptions::new("app");
+        (o.sync_mode, o.cache_pages, o.retain_txids) = (SyncMode::Strict, 4, 1);
+        if follows {
+            (o.disk_cache_dir, o.disk_cache_bytes) = (Some(dir.clone()), 8 << 20);
+        }
+        S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap()
+    };
+    let writer = open(false);
+    let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO t SELECT i, zeroblob(3500) FROM n";
+    writer.conn().execute_batch(&format!("CREATE TABLE t(id INTEGER PRIMARY KEY, v); {rows}")).unwrap();
+    writer.compact_and_gc().unwrap();
+    let mut follower = open(true);
+    let read = |db: &S3SqliteDb| db.conn().query_row("SELECT count(*) FROM t WHERE length(v) > 0", [], |r| r.get::<_, i64>(0));
+    follower.conn().execute_batch("PRAGMA cache_size = 1").unwrap();
+    assert_eq!(read(&follower).unwrap(), 300);
+    let cache = follower.state.inner.lock().disk_cache.clone().unwrap();
+    let before = cache.len();
+    // One right after the other, so the disk isn't through with the last one yet.
+    for id in 1..=40 {
+        writer.conn().execute("UPDATE t SET v = zeroblob(3400) WHERE id = ?1", [id * 7]).unwrap();
+        follower.catch_up().unwrap();
+    }
+    let began = Instant::now();
+    while cache.len() < before + 80 && began.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5)); // each has two pages: this one, and the first one of the database
+    }
+    follower.conn().execute_batch("BEGIN; SELECT * FROM t LIMIT 1").unwrap();
+    for id in 1..=2 {
+        writer.conn().execute("UPDATE t SET v = zeroblob(3300) WHERE id = ?1", [id]).unwrap();
+        writer.compact_and_gc().unwrap();
+    }
+    assert_eq!(read(&follower), Ok(300));
+    follower.conn().execute_batch("COMMIT").unwrap();
+    // Now the disk hangs.
+    let (hangs, writes) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)));
+    let (still, counts) = (Arc::clone(&hangs), Arc::clone(&writes));
+    *cache.before_disk.lock() = Some(Arc::new(move |op| {
+        if op == "write" {
+            counts.fetch_add(1, Ordering::SeqCst);
+            until("the disk is well", || !still.load(Ordering::SeqCst));
+        }
+    }));
+    let began = Instant::now();
+    for id in 1..=20 {
+        writer.conn().execute("UPDATE t SET v = zeroblob(3200) WHERE id = ?1", [id]).unwrap();
+        follower.catch_up().unwrap();
+    }
+    assert!(began.elapsed() < Duration::from_secs(10), "it waited for the disk: {:?}", began.elapsed());
+    until("a write has begun", || writes.load(Ordering::SeqCst) > 0);
+    assert_eq!(writes.load(Ordering::SeqCst), 1, "only one thread stays behind");
+    hangs.store(false, Ordering::SeqCst);
+    *cache.before_disk.lock() = None;
+    assert_eq!(read(&follower).unwrap(), 300);
+    drop((writer, follower, cache));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Some databases with one disk cache for all of them, and what a test sends there.
+fn with_a_disk_cache(dir: &std::path::Path, names: &[&str]) -> (Vec<S3SqliteDb>, Arc<DiskPageCache>) {
+    let store = Arc::new(Store::default());
+    let open = |name: &&str| {
+        let mut o = S3VfsOptions::new(*name);
+        (o.sync_mode, o.flush_interval_ms, o.cache_pages) = (SyncMode::Batched, 0, 4);
+        (o.disk_cache_dir, o.disk_cache_bytes) = (Some(dir.to_path_buf()), 64 << 20);
+        let db = S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap();
+        db.conn().execute_batch("CREATE TABLE t(n, v)").unwrap();
+        db.flush().unwrap();
+        db
+    };
+    let dbs: Vec<_> = names.iter().map(open).collect();
+    let cache = dbs[0].state.inner.lock().disk_cache.clone().unwrap();
+    until("the first pages are there", || cache.on_their_way() == 0);
+    (dbs, cache)
+}
+
+fn one_page(db: &S3SqliteDb, name: &str) -> ForDiskCache {
+    let mut file = db.state.inner.lock().for_disk_cache(name.into()).unwrap();
+    file.pages.push((0, vec![7; 4096]));
+    file
+}
+
+/// Each database has a line of its own for the disk, and a process can have a hundred of them. While the disk hangs, all these lines together may not fill the memory.
+#[test]
+fn while_the_disk_hangs_all_databases_together_keep_16_mb() {
+    let dir = std::env::temp_dir().join(format!("lb-all-together-{}", uuid::Uuid::new_v4().simple()));
+    let (dbs, cache) = with_a_disk_cache(&dir, &["a", "b", "c", "d"]);
+    let (is_well, stuck) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let (well, counts) = (Arc::clone(&is_well), Arc::clone(&stuck));
+    *cache.before_disk.lock() = Some(Arc::new(move |op| {
+        if op == "write" && !well.load(Ordering::SeqCst) {
+            counts.fetch_add(1, Ordering::SeqCst);
+            until("the disk is well", || well.load(Ordering::SeqCst));
+        }
+    }));
+    let began = Instant::now();
+    dbs.iter().for_each(|db| assert!(ForDiskCache::hand_over(vec![one_page(db, "stuck")]).is_ok()));
+    // In the first second, a read would write what it has fetched as well, and get stuck.
+    until("each has a write that is stuck, and the others know it", || stuck.load(Ordering::SeqCst) == 4 && cache.hangs());
+    let mut most = 0;
+    // About 1.6 MB each, so 6 MB from each database, and 26 MB from all of them.
+    for n in 1..=4 {
+        for db in &dbs {
+            let rows = format!("WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM i WHERE i < 400) INSERT INTO t SELECT {n}, zeroblob(3500) FROM i");
+            db.conn().execute_batch(&rows).unwrap();
+            db.flush().unwrap(); // if the COMMIT hasn't uploaded it already, because it's large
+            most = most.max(cache.on_their_way());
+        }
+    }
+    assert!(began.elapsed() < Duration::from_secs(15), "they waited for the disk");
+    assert!((12 << 20..=16 << 20).contains(&most), "they kept {most} bytes");
+    is_well.store(true, Ordering::SeqCst);
+    until("all of it is written", || cache.on_their_way() == 0);
+    *cache.before_disk.lock() = None;
+    for db in &dbs {
+        let rows: String = db.conn().query_row("SELECT group_concat(n || ':' || c) FROM (SELECT n, count(*) c FROM t WHERE v = zeroblob(3500) GROUP BY n ORDER BY n)", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, "1:400,2:400,3:400,4:400");
+        assert_eq!(db.conn().query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+        insert_one_more(db, &cache);
+    }
+    drop((dbs, cache));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn insert_one_more(db: &S3SqliteDb, cache: &DiskPageCache) {
+    let before = cache.len();
+    db.conn().execute_batch("INSERT INTO t VALUES (9, zeroblob(3500))").unwrap();
+    assert!(db.flush().unwrap());
+    until("the disk gets it", || cache.len() > before);
+}
+
+/// The disk is well, and only has a lot to do for another database. An open read can need these pages, so an upload waits for a place. A refresh doesn't: it can be on
+/// the thread that renews leases.
+#[test]
+fn an_upload_waits_for_room_while_the_disk_is_busy() {
+    let dir = std::env::temp_dir().join(format!("lb-busy-disk-{}", uuid::Uuid::new_v4().simple()));
+    let (dbs, cache) = with_a_disk_cache(&dir, &["app"]);
+    let slow = Mutex::new(Some(()));
+    *cache.before_disk.lock() = Some(Arc::new(move |op| {
+        if op == "write" && slow.lock().take().is_some() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }));
+    let anothers = cache.makes_room(crate::disk_cache::AT_MOST_ON_THEIR_WAY, false);
+    assert!(ForDiskCache::hand_over(vec![one_page(&dbs[0], "first")]).is_ok_and(|is_done| is_done.is_some()), "nobody is before it");
+    assert!(ForDiskCache::hand_over(vec![one_page(&dbs[0], "refresh")]).is_err());
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(anothers);
+        });
+        one_page(&dbs[0], "upload").write();
+    });
+    until("all of it is written", || cache.on_their_way() == 0);
+    assert_eq!(["first", "refresh", "upload"].map(|name| cache.get(name, 0).is_some()), [true, false, true]);
+    drop((dbs, cache));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whatever goes wrong with one of them: those behind it are written, those of other databases as well, and nothing stays taken.
+#[test]
+fn a_write_to_the_disk_that_panics_gives_everything_back() {
+    let dir = std::env::temp_dir().join(format!("lb-panics-{}", uuid::Uuid::new_v4().simple()));
+    let (dbs, cache) = with_a_disk_cache(&dir, &["app", "other"]);
+    let ((go_on, may_go), first) = (std::sync::mpsc::channel::<()>(), Mutex::new(true));
+    let may_go = Mutex::new(may_go);
+    *cache.before_disk.lock() = Some(Arc::new(move |op| {
+        if op == "write" && std::mem::take(&mut *first.lock()) {
+            let _ = may_go.lock().recv_timeout(Duration::from_secs(20));
+            panic!("on purpose");
+        }
+    }));
+    for name in ["panics", "behind it"] {
+        assert!(ForDiskCache::hand_over(vec![one_page(&dbs[0], name)]).is_ok());
+    }
+    go_on.send(()).unwrap();
+    until("nothing is on its way", || cache.on_their_way() == 0);
+    assert_eq!(["panics", "behind it"].map(|name| cache.get(name, 0).is_some()), [false, true]);
+    // A slot that nobody gives back looks like a write that takes this long.
+    std::thread::sleep(crate::disk_cache::HANGS);
+    dbs.iter().rev().for_each(|db| insert_one_more(db, &cache));
+    drop((dbs, cache));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The parent's disk hangs, and all the room is taken. A forked child has none of the parent's threads, so nobody would ever give it back there.
+#[cfg(unix)]
+#[test]
+#[ignore = "forks, so it must run alone"]
+fn a_forked_child_has_its_own_room_for_the_disk() {
+    let dir = std::env::temp_dir().join(format!("lb-forked-{}", uuid::Uuid::new_v4().simple()));
+    let (dbs, cache) = with_a_disk_cache(&dir, &["app"]);
+    let all = cache.makes_room(crate::disk_cache::AT_MOST_ON_THEIR_WAY, false);
+    // SAFETY: the child uses nothing of its parent's, and exits without unwinding or running exit handlers.
+    let status = unsafe {
+        let pid = libc::fork();
+        if pid == 0 {
+            libc::alarm(60); // ends the child if it hangs
+            // After a panic, its only thread would end, and the process would say that all is well.
+            let ok = std::panic::catch_unwind(|| {
+                let (dbs, cache) = with_a_disk_cache(&dir, &["app"]);
+                *cache.before_disk.lock() = Some(Arc::new(|_| std::thread::sleep(Duration::from_millis(100))));
+                let has_room = ["first", "behind it"].map(|name| ForDiskCache::hand_over(vec![one_page(&dbs[0], name)]).is_ok());
+                until("both are written", || cache.on_their_way() == 0);
+                has_room == [true; 2] && ["first", "behind it"].iter().all(|name| cache.get(name, 0).is_some())
+            });
+            libc::_exit(if matches!(ok, Ok(true)) { 0 } else { 1 });
+        }
+        let mut status = 0;
+        assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+        status
+    };
+    assert!(!libc::WIFSIGNALED(status), "the child hangs or crashes: signal {}", libc::WTERMSIG(status));
+    assert_eq!(libc::WEXITSTATUS(status), 0);
+    drop((all, dbs, cache));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Reads go on during a cleanup. What they fetch has its old name, and nobody asks for that any more afterwards. It must not push out pages that are needed.
+#[test]
+fn what_is_fetched_during_a_cleanup_doesnt_stay_on_the_disk() {
+    let dir = std::env::temp_dir().join(format!("lb-old-names-{}", uuid::Uuid::new_v4().simple()));
+    let store = Arc::new(Store::default());
+    let mut o = S3VfsOptions::new("app");
+    (o.cache_pages, o.disk_cache_dir, o.disk_cache_bytes) = (4, Some(dir.clone()), 8 << 20);
+    let db = S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap();
+    let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO t SELECT zeroblob(3500) FROM n";
+    db.conn().execute_batch(&format!("CREATE TABLE t(v); {rows}")).unwrap();
+    assert!(insert(&db, 1)); // or there is nothing to clean up
+    let cache = db.state.inner.lock().disk_cache.clone().unwrap();
+    let reader = db.open_pooled_conn().unwrap();
+    let its_cache = Arc::downgrade(&cache);
+    let mut once = Some(move || {
+        let cache = its_cache.upgrade().unwrap();
+        cache.forget_all(); // so all of them come from the bucket now
+        let rows = reader.query_row("SELECT count(*) FROM t WHERE length(v) > 0", [], |r| r.get::<_, i64>(0)).unwrap();
+        (rows, cache.len())
+    });
+    let (tells, seen) = std::sync::mpsc::channel();
+    *store.hook.lock() = Some(("put app/snapshots/", Box::new(move |_| once.take().into_iter().for_each(|reads| tells.send(reads()).unwrap()))));
+    db.compact_and_gc().unwrap();
+    let (rows, fetched) = seen.try_recv().expect("the cleanup has uploaded nothing");
+    assert!(rows == 301 && fetched >= 300, "{rows} rows, {fetched} pages");
+    // Only the new ones, and a few that weren't in this cleanup.
+    let (there, pages) = (cache.len(), db.stats().commit_pages as usize);
+    assert!((pages..pages + 10).contains(&there), "{there} pages on the disk, and the database has {pages}");
+    drop((db, cache));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A page can leave the disk cache between the look into its index and the read. Then it comes from the bucket, and SQLite notices nothing.
+#[test]
+fn a_page_that_has_just_left_the_disk_comes_from_the_bucket() {
+    let dir = std::env::temp_dir().join(format!("lb-just-left-{}", uuid::Uuid::new_v4().simple()));
+    let mut o = S3VfsOptions::new("app");
+    (o.cache_pages, o.disk_cache_dir, o.disk_cache_bytes) = (4, Some(dir.clone()), 8 << 20);
+    let db = S3SqliteDb::open_with_store(Arc::new(Store::default()) as Arc<dyn BlockingObjectStore>, o).unwrap();
+    let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO t SELECT zeroblob(3500) FROM n";
+    db.conn().execute_batch(&format!("CREATE TABLE t(v); {rows}; PRAGMA cache_size = 1")).unwrap();
+    let read = || db.conn().query_row("SELECT count(*) FROM t WHERE length(v) > 0", [], |r| r.get::<_, i64>(0));
+    assert_eq!(read().unwrap(), 300);
+    let cache = db.state.inner.lock().disk_cache.clone().unwrap();
+    let (its_cache, times) = (Arc::downgrade(&cache), Arc::new(AtomicUsize::new(0)));
+    let counts = Arc::clone(&times);
+    *cache.before_disk.lock() = Some(Arc::new(move |op| {
+        if op == "read" {
+            its_cache.upgrade().unwrap().forget_all();
+            counts.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    assert_eq!(read().unwrap(), 300);
+    assert!(times.load(Ordering::SeqCst) > 0, "no page came from the disk");
+    *cache.before_disk.lock() = None;
+    drop((db, cache));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// While one connection reads a page from the disk, another one finds a file gone from the bucket, and loads the newer version. The page from the disk is an old one
+/// then, and must not get into the memory cache.
+#[test]
+fn a_page_that_was_replaced_while_it_was_read_is_not_kept() {
+    let dir = std::env::temp_dir().join(format!("lb-replaced-page-{}", uuid::Uuid::new_v4().simple()));
+    let store = Arc::new(Store::default());
+    let open = |write_lease| {
+        let mut o = S3VfsOptions::new("app");
+        (o.sync_mode, o.write_lease, o.write_lease_ttl_ms, o.cache_pages) = (SyncMode::Strict, write_lease, 60_000, 64);
+        (o.disk_cache_dir, o.disk_cache_bytes) = (Some(dir.clone()), 8 << 20);
+        S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap()
+    };
+    let mut writer = open(true);
+    let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO t SELECT i, 1, zeroblob(3500) FROM n";
+    writer.conn().execute_batch(&format!("CREATE TABLE t(id INTEGER PRIMARY KEY, v, pad); {rows}")).unwrap();
+    let reader = open(false);
+    leave_alone(&reader.state.inner);
+    let read = |sql: &str| {
+        reader.conn().execute_batch("PRAGMA shrink_memory").unwrap(); // SQLite's own copies
+        reader.conn().query_row(sql, [], |r| r.get::<_, i64>(0))
+    };
+    assert_eq!(read("SELECT sum(v) FROM t WHERE length(pad) > 0").unwrap(), 300);
+    let cache = reader.state.inner.lock().disk_cache.clone().unwrap();
+    let ((reads, is_reading), (go_on, may_go)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+    let first = Mutex::new(Some((reads, may_go)));
+    *cache.before_disk.lock() = Some(Arc::new(move |op| {
+        let first = (op == "read").then(|| first.lock().take()).flatten();
+        if let Some((reads, may_go)) = first {
+            reads.send(()).unwrap();
+            may_go.recv_timeout(Duration::from_secs(20)).unwrap();
+        }
+    }));
+    let (inner, writer) = (Arc::clone(&reader.state.inner), &mut writer);
+    std::thread::scope(|threads| {
+        threads.spawn(move || {
+            is_reading.recv_timeout(Duration::from_secs(10)).expect("the page isn't on the disk");
+            writer.conn().execute("UPDATE t SET v = 2", []).unwrap();
+            inner.lock().load_initial_index().unwrap();
+            go_on.send(()).unwrap();
+        });
+        // It can fail: its transaction began with the old version.
+        let _ = read("SELECT v FROM t WHERE id = 150");
+    });
+    *cache.before_disk.lock() = None;
+    assert_eq!(read("SELECT v FROM t WHERE id = 150").unwrap(), 2);
+    assert_eq!(read("SELECT sum(v) FROM t WHERE length(pad) > 0").unwrap(), 600);
+    drop((reader, cache));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The disk hangs, once at each place where a database writes there or reads from it. Another one in the same process uploads and renews its lease
+/// meanwhile, and the first one could renew its own.
+#[test]
+fn a_disk_that_hangs_costs_no_lease() {
+    let dir = std::env::temp_dir().join(format!("lb-hanging-disk-{}", uuid::Uuid::new_v4().simple()));
+    let (store, memory) = (Arc::new(Store::default()), SharedRamCache::new(256 << 10));
+    let open = |prefix: &str, sync_mode| {
+        let mut o = S3VfsOptions::new(prefix);
+        (o.sync_mode, o.write_lease, o.write_lease_ttl_ms, o.flush_interval_ms) = (sync_mode, true, 60_000, 0);
+        (o.shared_ram_cache, o.disk_cache_dir, o.disk_cache_bytes) = (Some(memory.clone()), Some(dir.clone()), 8 << 20);
+        let db = S3SqliteDb::open_with_store(Arc::clone(&store) as Arc<dyn BlockingObjectStore>, o).unwrap();
+        leave_alone(&db.state.inner);
+        db
+    };
+    let new = |prefix: &str, sync_mode, rows: usize| {
+        let db = open(prefix, sync_mode);
+        let rows = format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) INSERT INTO t SELECT zeroblob(1000) FROM n");
+        db.conn().execute_batch(&format!("CREATE TABLE t(v); {rows}")).unwrap();
+        db.flush().unwrap();
+        db
+    };
+    drop(new("later", SyncMode::Strict, 1)); // small, so opening it loads all of it
+    let (batched, strict, mut other) = (new("app", SyncMode::Batched, 400), new("strict", SyncMode::Strict, 1), new("other", SyncMode::Batched, 1));
+    let cache = other.state.inner.lock().disk_cache.clone().unwrap();
+    // SQLite forgets its own pages first. Our memory cache holds only a part of them.
+    let read = |db: &S3SqliteDb| {
+        db.conn().execute_batch("PRAGMA shrink_memory").unwrap();
+        db.conn().query_row("SELECT count(*) FROM t WHERE length(v) > 0", [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    // What happens, how it touches the disk, and whose lease it is.
+    type Step<'a> = (&'static str, &'static str, &'a S3SqliteDb, &'a dyn Fn());
+    let steps: [Step; 5] = [
+        ("an upload", "write", &batched, &|| assert!(insert(&batched, 1) && batched.flush().is_ok())),
+        ("a COMMIT that uploads itself", "write", &strict, &|| assert!(insert(&strict, 1))),
+        ("a page from the disk", "read", &batched, &|| assert!(read(&batched) > 400)),
+        ("a database that is opened", "write", &strict, &|| {
+            cache.forget_all();
+            drop(open("later", SyncMode::Strict));
+        }),
+        ("a page from the bucket", "write", &batched, &|| {
+            cache.forget_all();
+            assert!(read(&batched) > 400);
+        }),
+    ];
+    let mut held_up = Vec::new();
+    for (what, hangs, own, step) in steps {
+        let ((hung, is_hanging), (go_on, may_go)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let (first, still_hangs) = (Mutex::new(Some((hung, may_go))), Arc::new(AtomicBool::new(true)));
+        let hangs_for_long = Arc::clone(&still_hangs);
+        *cache.before_disk.lock() = Some(Arc::new(move |op| {
+            let first = (op == hangs).then(|| first.lock().take()).flatten();
+            if let Some((hung, may_go)) = first {
+                hung.send(()).unwrap();
+                hangs_for_long.store(may_go.recv_timeout(Duration::from_secs(20)).is_ok(), Ordering::SeqCst);
+            }
+        }));
+        let (other, own) = (&mut other, Arc::clone(&own.state.inner));
+        let went_on = std::thread::scope(|threads| {
+            let goes_on = threads.spawn(move || {
+                is_hanging.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("the disk wasn't touched: {what}"));
+                // An upload waits for the disk only for `HANGS`. A database that isn't free before that has waited along.
+                let own_is_free = own.try_lock_until(Instant::now() + crate::disk_cache::HANGS / 2).is_some();
+                assert!(insert(other, 2) && other.flush().is_ok());
+                other.poll_write_lease_once();
+                // All of that while the disk still hangs. How long it takes on a slow machine doesn't matter.
+                own_is_free && still_hangs.load(Ordering::SeqCst) && go_on.send(()).is_ok()
+            });
+            step();
+            goes_on.join().unwrap()
+        });
+        *cache.before_disk.lock() = None;
+        if !went_on {
+            held_up.push(what);
+        }
+    }
+    assert!(held_up.is_empty(), "held up a lease while the disk was hanging: {held_up:?}");
+    drop((batched, strict, other));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The last connection is closed while something in the background still has a request under way. The next process can write at once,
 /// and what comes back later harms nobody.
 #[test]

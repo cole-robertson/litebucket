@@ -144,7 +144,7 @@ fn write_again(ours: &S3SqliteDb) {
         g.paused_bg.store(false, Ordering::SeqCst);
     }
     let db = Arc::downgrade(&ours.state.inner);
-    open_dbs().lock().push(OpenDb { prefix: "app".into(), db }); // the uploader goes through this list
+    open_dbs().lock().push(OpenDb { prefix: "app".into(), disk_cache: None, db }); // the uploader goes through this list
     ours.conn().execute_batch(ADD_ONE).unwrap();
 }
 

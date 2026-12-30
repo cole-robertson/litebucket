@@ -964,7 +964,6 @@ fn an_old_disk_cache_brings_no_wrong_page() {
     let dir = std::env::temp_dir().join(format!("litebucket-old-cache-{}", std::process::id()));
     {
         let cache = DiskPageCache::open_shared(&dir, 4096, 16 << 20, true, false).unwrap();
-        let mut cache = cache.lock();
         for (key, (body, _)) in bucket.objects.lock().unwrap().iter().filter(|(key, _)| key.contains("/ltx/")) {
             let header = LtxHeader::decode(body).unwrap();
             for page in 0..header.page_count {

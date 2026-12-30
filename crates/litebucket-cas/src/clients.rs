@@ -149,7 +149,7 @@ impl Uploader {
     }
 
     /// The version of HTTP, and the status, the headers and the body of the answer. If the body breaks off, that's its end.
-    pub(crate) fn put(&self, url: String, headers: &[(&str, String)], body: Vec<u8>, timeout: Duration) -> Result<(Version, (u16, HeaderMap, Bytes)), S3Error> {
+    pub(crate) fn put(&self, url: String, headers: &[(&str, String)], body: Bytes, timeout: Duration) -> Result<(Version, (u16, HeaderMap, Bytes)), S3Error> {
         let request = headers.iter().fold(self.client.put(url), |request, (name, value)| request.header(*name, value));
         let (tell, said) = channel();
         self.runtime.spawn(async move {

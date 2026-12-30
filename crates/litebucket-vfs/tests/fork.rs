@@ -2,8 +2,12 @@
 //! server in `python/litebucket/tests/test_fork.py`.
 #![cfg(unix)]
 
+mod common;
+
+use common::Bucket;
 use litebucket_cas::{BlockingS3Client, S3Config};
-use litebucket_vfs::{SharedRamCache, set_global_ram_cache_mb};
+use litebucket_vfs::{DiskPageCache, S3SqliteDb, S3VfsOptions, SharedRamCache, SyncMode, set_global_ram_cache_mb};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Runs `check` in a forked child, which must not return to the test harness.
 fn passes_in_child(check: impl FnOnce() -> bool) -> bool {
@@ -11,6 +15,7 @@ fn passes_in_child(check: impl FnOnce() -> bool) -> bool {
     unsafe {
         let pid = libc::fork();
         if pid == 0 {
+            libc::alarm(30); // a child that hangs doesn't pass, either
             let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check));
             libc::_exit(if matches!(ok, Ok(true)) { 0 } else { 1 });
         }
@@ -63,4 +68,44 @@ fn a_child_keeps_the_ram_budget_but_not_the_pages() {
         ram.max_bytes() == 7 * 1024 * 1024 && ram.total_pages() == 0
     }));
     assert_eq!(SharedRamCache::global().total_pages(), 1);
+}
+
+/// Puma and Solid Queue fork, and just then, somebody in the parent can be in the middle of a write to the disk cache. That one never ends in the child.
+#[test]
+fn a_child_doesnt_need_its_parents_disk_cache() {
+    const SIZE: usize = 64 * 4096;
+    let (dir, bucket) = (std::env::temp_dir().join(format!("lb-fork-{}", uuid::Uuid::new_v4().simple())), Bucket::new());
+    let open = |prefix: &str| {
+        let mut o = S3VfsOptions::new(prefix);
+        (o.sync_mode, o.disk_cache_dir, o.disk_cache_bytes) = (SyncMode::Strict, Some(dir.clone()), SIZE);
+        let db = S3SqliteDb::open_with_store(bucket.clone(), o).unwrap();
+        db.conn().execute_batch("CREATE TABLE t(v); INSERT INTO t VALUES(1)").unwrap();
+        (db, DiskPageCache::open_shared(&dir, 4096, SIZE, false, false).unwrap())
+    };
+    let (parent, cache) = open("parent");
+    let (is_over, written) = (AtomicBool::new(false), AtomicU64::new(0));
+    std::thread::scope(|threads| {
+        for _ in 0..2 {
+            threads.spawn(|| {
+                while !is_over.load(Ordering::Relaxed) {
+                    cache.insert("file", written.fetch_add(1, Ordering::Relaxed), &[1; 4096]);
+                }
+            });
+        }
+        while written.load(Ordering::Relaxed) < 100 {
+            std::thread::yield_now();
+        }
+        let passed = (0..20).filter(|_| {
+            passes_in_child(|| {
+                let (child, own) = open("child");
+                !own.is_empty() && own.path() != cache.path() && child.conn().query_row("SELECT v FROM t", [], |r| r.get::<_, i64>(0)) == Ok(1)
+            })
+        });
+        let passed = passed.count();
+        is_over.store(true, Ordering::Relaxed);
+        assert_eq!(passed, 20);
+    });
+    assert!(cache.path().exists(), "a child has deleted it");
+    drop((parent, cache));
+    let _ = std::fs::remove_dir_all(&dir);
 }

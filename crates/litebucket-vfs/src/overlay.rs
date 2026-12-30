@@ -250,10 +250,10 @@ fn remote_base(
         .unwrap_or(512)
         .saturating_mul(1024 * 1024);
     if bytes > 0 {
-        b.disk_cache = Some(Arc::new(Mutex::new(
+        b.disk_cache = Some(Arc::new(
             DiskPageCache::for_overlays(&cache_dir()?, b.encryption_key.is_some(), bytes)
                 .map_err(invalid)?,
-        )));
+        ));
         b.seed_l2_and_collect_skip_pages();
     }
     let checksum = b.pinned_checksum()?;
@@ -708,7 +708,7 @@ mod tests {
     fn encrypted_shared_cache_verifies_slots_across_independent_handles() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let open = || DiskPageCache::for_overlays(&dir, true, 4096).unwrap();
-        let (mut a, mut b) = (open(), open());
+        let (a, b) = (open(), open());
         let key = EncryptionKey::generate_random();
         let other = EncryptionKey::generate_random();
         let page = vec![0x55; 4096];
