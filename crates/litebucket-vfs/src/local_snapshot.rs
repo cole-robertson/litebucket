@@ -76,8 +76,8 @@ pub(crate) struct LocalSnapshot {
     /// How far into the WAL this snapshot reaches.
     pub(crate) wal: Option<SnapshotWal>,
     overlay: BTreeMap<u32, Vec<u8>>,
-    /// Without a WAL: what `open` has read.
-    first_pages: Vec<(u32, Vec<u8>)>,
+    /// Without a WAL: what `open` has read, until an upload takes it.
+    first_pages: Mutex<Vec<(u32, Vec<u8>)>>,
     pub(crate) schema_root_pages: HashSet<u32>,
     refused: AtomicBool,
 }
@@ -159,19 +159,19 @@ impl LocalSnapshot {
             stamp_of,
             wal,
             overlay,
-            first_pages: Vec::new(),
+            first_pages: Mutex::new(Vec::new()),
             schema_root_pages,
             refused: AtomicBool::new(false),
         };
         if !wal_mode {
-            snapshot.first_pages = snapshot.read_pages(1, at_once.min(commit_pages))?;
+            snapshot.first_pages = Mutex::new(snapshot.read_pages(1, at_once.min(commit_pages))?);
         }
         Ok(snapshot)
     }
 
     /// Pages `first..=last` as of this snapshot, ready to be encoded.
     pub(crate) fn read_pages(&self, first: u32, last: u32) -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
-        if let Some(pages) = self.first_pages.get(first as usize - 1..last as usize) {
+        if let Some(pages) = self.first_pages.lock().get(first as usize - 1..last as usize) {
             return Ok(pages.to_vec());
         }
         let count = (last - first + 1) as usize;
@@ -223,6 +223,16 @@ impl LocalSnapshot {
             pages[(pgno - first) as usize].1.clone_from(page);
         }
         Ok(pages)
+    }
+
+    /// The same for an upload, which needs them only once. So what `open` has read isn't in memory twice.
+    pub(crate) fn take_pages(&self, first: u32, last: u32) -> Result<Vec<(u32, Vec<u8>)>, VfsError> {
+        let mut read = self.first_pages.lock();
+        if first == 1 && read.len() == last as usize {
+            return Ok(std::mem::take(&mut read));
+        }
+        drop(read);
+        self.read_pages(first, last)
     }
 
     /// Lets go of the database once the last page has been read. Returns the `(mtime, length)` of

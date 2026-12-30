@@ -9416,7 +9416,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
     // S3's 5 GB PUT cap! A forced push always goes that way: only a manifest replaces a database that
     // may have another page size or key.
     let (uploaded_len, boot_pack_key) = if commit_pages <= chunk_pages && !force {
-        let entries = snapshot.read_pages(1, commit_pages)?;
+        let entries = snapshot.take_pages(1, commit_pages)?;
         snapshot.finish()?;
         let ltx_bytes = encode_ltx_entries_with_key(
             LTX_FLAG_INCREMENTAL,
@@ -9477,7 +9477,7 @@ pub(crate) fn push_sqlite_file_with_store_chunk_pages_opts(
             let start_pg = cidx * chunk_pages + 1;
             let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
             let count = (end_pg - start_pg + 1) as usize;
-            let entries = snapshot.read_pages(start_pg, end_pg)?;
+            let entries = snapshot.take_pages(start_pg, end_pg)?;
             let mut structural = Vec::new();
             let mut priority_bp: Vec<(u32, Vec<u8>)> = Vec::new();
             let mut struct_bp: Vec<(u32, Vec<u8>)> = Vec::new();
