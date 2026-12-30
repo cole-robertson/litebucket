@@ -17,7 +17,9 @@ pub(super) struct Store {
     count: AtomicU64,
     asked: Mutex<Vec<String>>,
     /// Commits get a 503, and are not stored.
-    uploads_fail: AtomicBool,
+    pub(super) uploads_fail: AtomicBool,
+    /// The first of them, which can still arrive.
+    pub(super) late: Mutex<Option<(String, Vec<u8>)>>,
     /// So many writes of the lease's file get a 503, and are not stored.
     lease_fails: AtomicUsize,
     lists_fail: AtomicBool,
@@ -59,6 +61,11 @@ impl Store {
     }
     pub(super) fn lease(&self) -> WriteLockRecord {
         serde_json::from_slice(&self.objects.lock()[LOCK].0).unwrap()
+    }
+    /// Whether it still found its place.
+    pub(super) fn the_late_one_arrives(&self) -> bool {
+        let (key, body) = self.late.lock().take().expect("nothing is on its way");
+        self.put(&key, body, |there| there.is_none()).is_ok()
     }
     fn may(&self, what: &str, key: &str) -> Result<(), S3Error> {
         let (refused, status) = *self.refuses.lock();
@@ -102,6 +109,7 @@ impl BlockingObjectStore for Store {
         self.asks(format!("put {key}"));
         self.may("put", key)?;
         if key.contains("/ltx/") && self.uploads_fail.load(Ordering::SeqCst) {
+            self.late.lock().get_or_insert_with(|| (key.into(), body));
             return Err(S3Error::Status { status: 503, key: key.into(), body: "try later".into() });
         }
         self.put(key, body, |there| there.is_none())

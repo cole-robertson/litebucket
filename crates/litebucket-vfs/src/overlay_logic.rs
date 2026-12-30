@@ -514,7 +514,9 @@ pub fn apply_overlay_changeset_with_store(
     let ps = format!("{prefix}/");
     let result = crate::vfs::with_kept_lease(&target, &ps, "apply", |lease| {
         lease.covers(&db);
-        apply_to_connection(db.conn_mut(), artifact, Some(&|| lease.is_still_ours(&[])))
+        let done = apply_to_connection(db.conn_mut(), artifact, Some(&|| lease.is_still_ours(&[])))?;
+        lease.has_landed();
+        Ok(done)
     });
     invalidate_prefetched_prefix(prefix);
     result

@@ -36,6 +36,9 @@ pub(crate) struct KeptLease {
     had_an_owner: AtomicBool,
     /// By a signal.
     stopped: AtomicBool,
+    /// An upload may still arrive, and take the number of the next commit. Each commit under the lease sets it, and only its success clears it. So
+    /// whoever takes over hears of it, whatever the command makes of an error.
+    in_doubt: AtomicBool,
     /// What we have written into its file. Whoever locks this and `until` locks this one first.
     pub(super) written: Mutex<Option<(WriteLockRecord, String)>>,
     /// Until when we may use it. `None`: we don't have it.
@@ -81,6 +84,7 @@ pub(crate) fn with_kept_lease<T>(
         asks: AtomicBool::new(false),
         had_an_owner: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
+        in_doubt: AtomicBool::new(false),
         written: Mutex::new(None),
         until: Mutex::new(None),
         changed: Condvar::new(),
@@ -125,7 +129,8 @@ impl KeptLease {
             let claimant = Claimant { node_id: &self.node_id, advertise_addr: None, ttl_ms: TTL_MS, last_epoch: 0, insist, stuck: false, watch: watch_it };
             self.asks.store(true, Ordering::SeqCst);
             let asked = self.asked.swap(true, Ordering::SeqCst);
-            let claim = try_claim_or_request_yield(&self.s3, lock_key, claimant, |_| {});
+            // Then the last upload of its owner may still arrive.
+            let claim = try_claim_or_request_yield(&self.s3, lock_key, claimant, |_| self.in_doubt.store(true, Ordering::SeqCst));
             self.asks.store(false, Ordering::SeqCst);
             let why = match claim {
                 LeaseClaim::Claimed { written, shared, epoch } => {
@@ -205,10 +210,12 @@ impl KeptLease {
         db.state.inner.lock().look_for_lease = false;
     }
 
-    /// Before each commit. Whoever has the lease now may have written already. `uploaded`: what goes if there is no commit.
+    /// Before each commit, and [`Self::has_landed`] after it. Whoever has the lease now may have written already. `uploaded`: what goes if there is
+    /// no commit.
     pub(crate) fn is_still_ours(&self, uploaded: &[String]) -> Result<(), VfsError> {
         // If its time is over, nobody else may have taken it yet. Its file says so.
         if self.has_time_left() || self.renew() {
+            self.in_doubt.store(true, Ordering::SeqCst);
             return Ok(());
         }
         for key in uploaded {
@@ -219,6 +226,11 @@ impl KeptLease {
             "the write lease of '{}' ran out, because the bucket didn't answer for too long. Nothing was changed. Run it again",
             self.db
         )))
+    }
+
+    /// The commit is in the bucket. An earlier one without an answer had the same number, so it can't land any more either.
+    pub(crate) fn has_landed(&self) {
+        self.in_doubt.store(false, Ordering::SeqCst);
     }
 
     /// Whether we may use it after that.
@@ -259,6 +271,7 @@ impl KeptLease {
     }
 
     fn give_back(&self, in_doubt: bool) {
+        let in_doubt = in_doubt || self.in_doubt.load(Ordering::SeqCst);
         if self.until.lock().take().is_some() {
             self.changed.notify_all();
             give_lease_back(self.s3.as_ref(), &self.lock_key, &self.node_id, self.epoch.load(Ordering::SeqCst), in_doubt);

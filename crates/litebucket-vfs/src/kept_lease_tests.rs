@@ -124,7 +124,7 @@ fn an_open_transaction_does_not_keep_a_command_out() {
     let mut app = app;
     app.catch_up().unwrap();
     let there: i64 = app.conn().query_row("SELECT count(*) FROM t WHERE v = 3", [], |r| r.get(0)).unwrap();
-    assert_eq!(there == 1, committed, "it was told the wrong thing");
+    assert_eq!((there, committed), (0, false), "its transaction began before the command has written");
 }
 
 /// A key for the bucket that may not read or write the lease's file. Waiting doesn't help, and nobody else is to blame.
@@ -319,6 +319,7 @@ fn a_lease_that_nobody_has_taken_is_still_ours() {
             store.change(|lease| lease.yield_to = wish.map(Into::into));
             store.later.fetch_add(10_000, Ordering::SeqCst);
             lease.is_still_ours(&[])?;
+            lease.has_landed();
         }
         Ok(())
     })
@@ -408,6 +409,163 @@ fn a_merge_that_loses_the_lease_halfway_raises_no_numbers() {
         let app = open(&store, "app", None);
         let number: i64 = app.conn().query_row("SELECT seq FROM sqlite_sequence", [], |r| r.get(0)).unwrap();
         assert_eq!(number, if loses_it { 2 } else { 5 });
+    }
+}
+
+/// The answer to a command's upload is lost, and it arrives after the app's next COMMIT has said OK. Whatever the command says, the app has to know
+/// that its number can be taken. Without a fault, it may say OK at once, as always.
+#[test]
+fn an_upload_of_a_command_that_arrives_late_takes_no_commit_away() {
+    let small = "INSERT INTO t VALUES(6)";
+    // `restore` goes back by one commit, and has a path of its own for such a large state.
+    let large = "CREATE TABLE big(v); INSERT INTO big VALUES(randomblob(17500000)); PRAGMA litebucket_flush; INSERT INTO t VALUES(6)";
+    // How many of its uploads get through first, and whether it says OK all the same.
+    for (name, sql, first, says_ok) in [
+        ("restore", small, 0, false),
+        ("restore", large, 0, false),
+        ("rekey", small, 0, false),
+        ("promote", small, 0, false),
+        ("merge", small, 0, false),
+        ("apply", small, 0, false),
+        ("merge, numbers", "", 1, true),
+        ("merge, once more", "", 0, true),
+    ] {
+        for fails in [false, true] {
+            let (old, new) = (EncryptionKey::from_bytes([1; 32]), EncryptionKey::from_bytes([2; 32]));
+            let key = (name == "rekey").then(|| old.clone().with_previous(new.clone()));
+            let store = Arc::new(Store::default());
+            let app = open(&store, "app", key.clone());
+            app.conn().busy_timeout(Duration::from_secs(8)).unwrap();
+            app.conn().execute_batch("CREATE TABLE t(v INTEGER PRIMARY KEY AUTOINCREMENT); INSERT INTO t VALUES(5); PRAGMA litebucket_flush").unwrap();
+            let base = app.current_txid();
+            crate::clone_sqlite_prefix_with_store(bucket(&store), "app", "branch", None, None, false, key.clone()).unwrap();
+            let branch = open(&store, "branch", key.clone());
+            branch.conn().execute_batch("BEGIN; DELETE FROM t; UPDATE sqlite_sequence SET seq = 1; INSERT INTO t VALUES(2); COMMIT; PRAGMA litebucket_flush").unwrap();
+            drop(branch);
+            let changes = (name == "apply").then(|| {
+                let file = std::env::temp_dir().join(format!("{}.lbo", uuid::Uuid::new_v4()));
+                let options = crate::OverlayOptions { source: "litebucket://app".into(), ..Default::default() };
+                let sandbox = crate::OverlaySession::create_with_store(&file, options, bucket(&store), None).unwrap();
+                sandbox.conn().execute_batch("INSERT INTO t VALUES(50)").unwrap();
+                let changes = crate::freeze_overlay(&sandbox, &[]).unwrap();
+                drop(sandbox);
+                let _ = std::fs::remove_file(file);
+                changes
+            });
+            app.conn().execute_batch(&format!("{sql}; PRAGMA litebucket_flush")).unwrap();
+            let head = app.current_txid();
+            let is_large = app.commit_pages_count() > DEFAULT_SNAPSHOT_CHUNK_PAGES;
+            assert_eq!(is_large, sql == large, "restore has a path of its own for them");
+            // One that has just had the lease uploads each commit before it says OK, for 10 s. That would hide the loss.
+            drop(app);
+            let app = open(&store, "app", key.clone());
+            app.conn().busy_timeout(Duration::from_secs(8)).unwrap();
+            let uploads = AtomicUsize::new(0);
+            // `merge` makes a fast one first, and none of its tries gets through. Then it makes an ordinary one, which does.
+            let last = if name == "merge, once more" { COMMIT_PUT_MAX_ATTEMPTS as usize } else { usize::MAX };
+            *store.hook.lock() = Some(("put app/ltx/", Box::new(move |store| {
+                let n = uploads.fetch_add(1, Ordering::SeqCst);
+                store.uploads_fail.store(fails && (first..last).contains(&n), Ordering::SeqCst);
+            })));
+            let merge = || merge_branch_with_store(bucket(&store), "branch", "app", Some(base), MergeConflictPolicy::Fail, false, None, None);
+            let done = match name {
+                "restore" => restore_in_place_with_store(bucket(&store), "app", head - 1, None).map(drop),
+                "rekey" => rekey_prefix_with_store(bucket(&store), "app", new.clone(), Some(old.clone())).map(drop),
+                "promote" => promote_branch_with_store(bucket(&store), "branch", "app", None, true, None, None).map(drop),
+                "apply" => crate::apply_overlay_changeset_with_store(bucket(&store), "app", None, changes.as_ref().unwrap()).map(drop),
+                _ => merge().map(|done| assert!(done.applied && (done.mode == "three_way") == (name == "merge" || fails && name == "merge, once more"), "{name}: {done:?}")),
+            };
+            *store.hook.lock() = None;
+            store.uploads_fail.store(false, Ordering::SeqCst);
+            if name == "restore" {
+                let late = store.late.lock().as_ref().map(|(_, body)| body.clone());
+                let commit = late.unwrap_or_else(|| store.get_object(&format!("app/ltx/{:016x}.ltx", head + 1)).unwrap().body.to_vec());
+                assert_eq!(LtxHeader::decode(&commit).unwrap().is_chunk_commit(), is_large, "it took the other path");
+            }
+            assert_eq!(done.is_ok(), says_ok || !fails, "{name}, large: {is_large}, fails: {fails}: {done:?}");
+
+            // Without a fault, or if the bucket has a commit with that number by now, nobody has to be careful.
+            let is_clean = !fails || name == "merge, once more";
+            assert_eq!(store.lease().owner.is_empty(), is_clean, "{name}, large: {is_large}, fails: {fails}: {:?}", store.lease());
+            assert!(insert(&app, 300), "{name}, fails: {fails}");
+            if fails {
+                assert!(!store.the_late_one_arrives(), "{name}, large: {is_large}: it took the number of the app's commit");
+            } else {
+                assert!(app.state.inner.lock().has_staged(), "{name}, large: {is_large}: the app is slower than it has to be");
+            }
+            assert!(insert(&app, 301));
+            app.flush().unwrap_or_else(|e| panic!("{name}, large: {is_large}, fails: {fails}: {e}"));
+            drop(app);
+            let mut o = S3VfsOptions::new("app");
+            o.encryption_key = (name == "rekey").then(|| new.with_previous(old));
+            let db = S3SqliteDb::open_with_store(bucket(&store), o).unwrap();
+            let there: i64 = db.conn().query_row("SELECT count(*) FROM t WHERE v >= 300", [], |r| r.get(0)).unwrap();
+            assert_eq!(there, 2, "{name}, large: {is_large}, fails: {fails}");
+        }
+    }
+}
+
+/// A server was killed while its upload was on its way. `merge` takes its lease, and finds that there is nothing left to write. Nobody has seen
+/// since whether that upload arrives, so the next one has to hear of it.
+#[test]
+fn a_command_that_writes_nothing_hands_the_doubt_on() {
+    let (store, app) = app_with_a_branch(None);
+    drop(app);
+    let has_moved = AtomicBool::new(false);
+    *store.hook.lock() = Some(("get app/write_lock.json", Box::new(move |store| {
+        if !has_moved.swap(true, Ordering::SeqCst) {
+            let mut o = S3VfsOptions::new("app");
+            o.sync_mode = SyncMode::Strict;
+            let shared = store.copy();
+            let db = S3SqliteDb::open_with_store(bucket(&shared), o).unwrap();
+            assert!(insert(&db, 50));
+            store.take_from(&shared);
+            assert!(insert(&db, 7));
+            let late = format!("app/ltx/{:016x}.ltx", db.current_txid());
+            *store.late.lock() = Some((late.clone(), shared.get_object(&late).unwrap().body.to_vec()));
+            store.change(|lease| (lease.owner, lease.epoch, lease.expires_at_ms) = ("app 1".into(), lease.epoch + 2, 0));
+        }
+    })));
+    let done = merge(&store, false).unwrap();
+    *store.hook.lock() = None;
+    assert_eq!(done.mode, "noop", "{done:?}");
+    let app = open(&store, "app", None);
+    assert!(insert(&app, 300) && !store.the_late_one_arrives(), "it took the number of the app's commit");
+    app.flush().unwrap();
+}
+
+/// A command that makes nothing of an error, returns early, or panics. Whoever writes the next one can't get it wrong: only a commit that is in the
+/// bucket makes it clean.
+#[test]
+fn only_a_commit_that_has_landed_gives_the_lease_back_in_good_order() {
+    type Command = fn(&KeptLease);
+    let commands: [(&str, bool, Command); 5] = [
+        ("writes nothing", true, |_| ()),
+        ("landed", true, |lease| {
+            lease.is_still_ours(&[]).unwrap();
+            lease.has_landed();
+        }),
+        ("makes nothing of an error", false, |lease| lease.is_still_ours(&[]).unwrap()),
+        ("its second one has no answer", false, |lease| {
+            lease.is_still_ours(&[]).unwrap();
+            lease.has_landed();
+            lease.is_still_ours(&[]).unwrap();
+        }),
+        ("panics", false, |lease| {
+            lease.is_still_ours(&[]).unwrap();
+            panic!("on purpose");
+        }),
+    ];
+    for (name, is_clean, command) in commands {
+        let store = Arc::new(Store::default());
+        let run = || {
+            with_kept_lease(&bucket(&store), "app/", "test", |lease| {
+                command(lease);
+                Ok(())
+            })
+        };
+        assert_eq!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err(), name == "panics");
+        assert_eq!((store.lease().owner.is_empty(), store.lease().expires_at_ms), (is_clean, 0), "{name}: {:?}", store.lease());
     }
 }
 
