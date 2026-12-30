@@ -216,7 +216,9 @@ async fn with_threads() -> ExitCode {
     let mut wrong = if beside_an_overlay && !is_sql { Vec::new() } else { options::what_is_wrong(&args) };
     let is_overlay = beside_an_overlay || is_sql && args.iter().any(|arg| workflows::litebucket_scheme(arg.strip_prefix("--db=").unwrap_or(arg)));
     if wrong.is_empty() && !is_overlay {
-        wrong = options::what_is_passed_over(&args, local_db(&args[0], &args[1..]).is_some());
+        let is_local = local_db(&args[0], &args[1..]).is_some();
+        wrong = options::what_is_passed_over(&args, is_local);
+        wrong.extend(options::what_is_left_over(&args, is_local, looks_like_local_db_path));
     }
     if options::is_service(&args[0]) {
         for wrong in wrong {

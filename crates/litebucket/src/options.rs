@@ -52,6 +52,17 @@ const OPTIONS: &[(&str, &str)] = &[
 ];
 const BRANCH: &str = "--at= --copy --db= --dst-tenant-key-id= --force --from= --materialize --prefix= --redact= --rev= --src-tenant-key-id= --tenant-key-id= --to= --ttl= --txid#";
 
+/// What stands in a command without the name of an option: which ones it takes, and what they are called in an error. All others take none. A word that nobody
+/// uses was passed over: `promote app.db --from work --to main` replaced `main` in the bucket, and `compact other/db` worked on another database.
+const WORDS: [(&str, &str, &str); 6] = [
+    ("audit branch branches checkpoint diff gc-branches init log merge prune recover restore revert shred ttl verify", "<database>", "one database file"),
+    ("changeset pr", "<what> <database>", "what to do, and one database file"),
+    ("compare", "<file> <file>", "two files"),
+    ("push", "<file>", "one file"),
+    ("replicate", "<folder>", "one folder"),
+    ("sql", "<database> <statement>", "one database file and one statement"),
+];
+
 /// These work on a local file, or else on a database in the bucket, whose name can come from the environment. What only a file has, and what only the bucket has:
 /// passed over without a word, `shred --prefix p --branch work` deleted all of `p`. Both have the other options, or do what they ask for anyway: a check of a
 /// file is always a complete one, and a branch of a file always a complete copy.
@@ -158,7 +169,7 @@ pub fn taken_apart<'a>(command: &str, args: &'a [String]) -> (Vec<(&'a str, &'a 
 /// What this command would pass over without a word, because it's for a local file (`is_local`) and only the bucket has it, or the other way round.
 pub fn what_is_passed_over(args: &[String], is_local: bool) -> Vec<String> {
     let Some((command, of_a_file, of_the_bucket)) = args.first().and_then(|command| EITHER.iter().find(|(known, ..)| command == known)) else { return Vec::new() };
-    let (given, mut words) = taken_apart(command, &args[1..]);
+    let (given, _) = taken_apart(command, &args[1..]);
     let value_of = |option: &str| given.iter().find(|(name, _)| *name == option).map(|(_, value)| *value);
     let has = |option: &str| value_of(option).is_some();
     let mut wrong = Vec::new();
@@ -197,18 +208,49 @@ pub fn what_is_passed_over(args: &[String], is_local: bool) -> Vec<String> {
     if has("--ttl") && (*command == "clone" || ["--copy", "--materialize", "--redact"].iter().any(|option| has(option))) {
         wrong.push(format!("`{command}` makes a complete copy here, and that never runs out. Only a branch does, without --copy, --materialize and --redact. So leave out --ttl"));
     }
-    // The statement can stand there without an option.
-    if *command == "sql" && !has("--sql") && !has("--sql-file") {
-        words.pop();
-    }
-    for word in words {
-        if never_local {
-            wrong.push(format!("`{command}` {why}, and doesn't know what '{word}' is for. For a local file, it's `litebucket branch`"));
-            continue;
-        }
-        wrong.push(format!("`{command}` finds no database file '{word}' here. If that's its name all the same, write --db in front of it. A database in the bucket needs --prefix"));
-    }
     wrong
+}
+
+/// The words that nobody uses. `is_database`: whether the program takes this word for a local database.
+pub fn what_is_left_over(args: &[String], is_local: bool, is_database: impl Fn(&str) -> bool) -> Vec<String> {
+    let Some(command) = args.first().filter(|command| OPTIONS.iter().any(|(known, _)| known == command)) else { return Vec::new() };
+    // What is behind `--` is the app of `replicate`.
+    let ends = args.iter().position(|arg| command == "replicate" && arg == "--").unwrap_or(args.len());
+    let (given, mut words) = taken_apart(command, &args[1..ends]);
+    let has = |options: &[&str]| given.iter().any(|(name, _)| options.contains(name));
+    let (takes, in_words) = WORDS.iter().find(|(commands, ..)| commands.split(' ').any(|known| known == command)).map_or(("", ""), |(_, takes, in_words)| (*takes, *in_words));
+    for what in takes.split_whitespace() {
+        let at = match what {
+            "<database>" if has(&["--db"]) => None,
+            "<database>" => words.iter().position(|word| is_database(word)),
+            "<file>" if has(&["--from"]) => None,
+            "<statement>" if has(&["--sql", "--sql-file"]) => None,
+            "<statement>" => words.len().checked_sub(1),
+            _ => (!words.is_empty()).then_some(0),
+        };
+        at.map(|at| words.remove(at));
+    }
+    let values = with_a_value(command);
+    let say = |word: &&str| {
+        if NEVER_LOCAL.contains(&command.as_str()) {
+            return format!("`{command}` is only for databases in the bucket, and doesn't know what '{word}' is for. For a local file, it's `litebucket branch`");
+        }
+        if takes.contains("<database>") && !is_local {
+            let or = if values.contains(&"--prefix") { ". A database in the bucket needs --prefix" } else { "" };
+            return format!("`{command}` finds no database file '{word}' here. If that's its name all the same, write --db in front of it{or}");
+        }
+        let way = if !takes.is_empty() {
+            format!("It takes {in_words}")
+        } else if values.contains(&"--prefix") {
+            format!("A database in the bucket is named with an option: --prefix {}", litebucket_vfs::in_quotes(word))
+        } else if values.contains(&"--from") {
+            "It's only for databases in the bucket, and --from and --to name them".into()
+        } else {
+            "It takes only options".into()
+        };
+        format!("`{command}` has no use for '{word}'. {way}")
+    };
+    words.iter().map(say).collect()
 }
 
 #[cfg(test)]
@@ -302,9 +344,60 @@ mod tests {
         ] {
             assert_eq!(passed_over(line, is_local), [""; 0], "{line}");
         }
-        assert_eq!(passed_over("sql data/app --rw --sql q", false).len(), 1);
-        assert_eq!(passed_over("sql data/app --rw q", false).len(), 1);
         assert_eq!(passed_over("branch --from p --to b --copy --ttl 1h", false).len(), 1);
+    }
+
+    /// As a shell does it, as far as our texts need it.
+    fn split(line: &str) -> Vec<String> {
+        let (mut words, mut word, mut quote) = (Vec::new(), None::<String>, None);
+        for c in line.chars() {
+            match quote {
+                Some(q) if c == q => quote = None,
+                None if c == '"' || c == '\'' => (quote, word) = (Some(c), Some(word.unwrap_or_default())),
+                None if c.is_whitespace() => words.extend(word.take()),
+                _ => word.get_or_insert_default().push(c),
+            }
+        }
+        words.extend(word);
+        words
+    }
+
+    fn left_over(line: &str) -> Vec<String> {
+        let args = split(line);
+        let is_database = |word: &str| word.ends_with(".db") || word.ends_with(".sqlite3") || word.ends_with(".sqlite");
+        let has_file = args.iter().any(|arg| is_database(arg) || arg == "--db");
+        assert_eq!(what_is_wrong(&args), [""; 0], "{line}");
+        what_is_left_over(&args, has_file && !NEVER_LOCAL.contains(&args[0].as_str()), is_database)
+    }
+
+    #[test]
+    fn a_word_that_nobody_uses_is_named() {
+        for (line, says) in [
+            ("promote app.db --from work --to main", "`promote` has no use for 'app.db'. It's only for databases in the bucket, and --from and --to name them"),
+            ("compact other/db", "`compact` has no use for 'other/db'. A database in the bucket is named with an option: --prefix 'other/db'"),
+            ("compact help", "`compact` has no use for 'help'. "),
+            ("push work.db app.db --force", "`push` has no use for 'app.db'. It takes one file"),
+            ("push --from work.db app.db", "`push` has no use for 'app.db'. It takes one file"),
+            ("push work.db --force true", "`push` has no use for 'true'. "),
+            ("clone app.db --from work --to main", "`clone` is only for databases in the bucket, and doesn't know what 'app.db' is for. For a local file, it's `litebucket branch`"),
+            ("log a.db b.db", "`log` has no use for 'b.db'. It takes one database file"),
+            ("log --db a.db b.db", "`log` has no use for 'b.db'. It takes one database file"),
+            ("log data/app", "`log` finds no database file 'data/app' here. If that's its name all the same, write --db in front of it"),
+            ("verify data/app", "`verify` finds no database file 'data/app' here. If that's its name all the same, write --db in front of it. A database in the bucket needs --prefix"),
+            ("changeset list data/app", "`changeset` finds no database file 'data/app' here. "),
+            ("changeset apply a.db cs-1 --id cs-2", "`changeset` has no use for 'cs-1'. It takes what to do, and one database file"),
+            ("sql a.db SELECT 1", "`sql` has no use for 'SELECT'. It takes one database file and one statement"),
+            ("sql --prefix p --sql q r", "`sql` finds no database file 'r' here. "),
+            ("compare a.db b.db c.db", "`compare` has no use for 'c.db'. It takes two files"),
+            ("replicate /data /other -- app --x y", "`replicate` has no use for '/other'. It takes one folder"),
+            ("doctor bucket", "`doctor` has no use for 'bucket'. It takes only options"),
+        ] {
+            let left = left_over(line);
+            assert!(left.len() == 1 && left[0].starts_with(says) && (says.ends_with(' ') || left[0] == says), "{line}: {left:?}");
+        }
+        for line in ["replicate /data -- bin/rails server", "replicate -- app", "sql a.db 'SELECT 1'", "sql a.db --sql q", "sql --prefix p 'SELECT 1'", "sql --db data/app q", "push --prefix p app", "push --from app", "compare a b --rows", "changeset create a.db --from b", "pr list --db a.db", "compact --prefix other/db", "promote --from a --to b", "safe-copy x y"] {
+            assert_eq!(left_over(line), [""; 0], "{line}");
+        }
     }
 
     const PROGRAM: &str = include_str!("bin/litebucket.rs");
@@ -408,6 +501,86 @@ mod tests {
             }
         }
         assert_eq!(commands.len(), EITHER.len(), "{commands:?}");
+    }
+
+    /// The commands that read a word are those in `WORDS`. One that doesn't read any would pass it over.
+    #[test]
+    fn the_table_of_words_is_what_the_program_reads() {
+        let (program, _) = PROGRAM.split_once("\nmod tests {").unwrap();
+        let mut functions: BTreeMap<&str, String> = BTreeMap::new();
+        let mut name = "";
+        for line in program.lines().filter(|line| !line.trim_start().starts_with("//")) {
+            name = name_of(line).unwrap_or(name);
+            functions.entry(name).or_default().extend([line, "\n"]);
+        }
+        let mut seen = 0;
+        for line in functions["with_threads"].lines() {
+            let Some((command, call)) = line.trim().strip_prefix('"').and_then(|line| line.split_once("\" => ")) else { continue };
+            let Some((function, _)) = call.split_once('(').filter(|(function, _)| function.starts_with("cmd_")) else { continue };
+            if ["run", "safe-copy"].contains(&command) {
+                continue;
+            }
+            // `replicate` is a function beside its command.
+            let body = functions[function].clone() + if command == "replicate" { &functions["replicate"] } else { "" };
+            let reads = |what: &[&str]| what.iter().any(|what| body.contains(what));
+            let words = [
+                (reads(&["args[0]"]), "<what>"), (reads(&["extract_local_db_path(", "local_db("]) && !NEVER_LOCAL.contains(&command), "<database>"), (reads(&["positionals.len() != 2"]), "<file> <file>"),
+                (reads(&["parse_push_args("]), "<file>"), (reads(&["find_replicate_positional_dir("]), "<folder>"), (reads(&["given_statement("]), "<statement>"),
+            ];
+            let words: Vec<_> = words.iter().filter(|(reads, _)| *reads).map(|(_, word)| *word).collect();
+            let table = WORDS.iter().find(|(commands, ..)| commands.split(' ').any(|known| known == command)).map_or("", |(_, takes, _)| takes);
+            assert_eq!(words.join(" "), table, "{command}: what it reads, and what is in the table");
+            seen += 1;
+        }
+        let in_the_table: usize = OPTIONS.len();
+        assert!(seen + 1 >= in_the_table, "{seen} of {in_the_table} commands");
+        assert!(WORDS.iter().flat_map(|(commands, ..)| commands.split(' ')).all(|command| OPTIONS.iter().any(|(known, _)| *known == command)));
+    }
+
+    /// Whoever types a line from our texts gets what it says, and no error about a word.
+    #[test]
+    fn our_texts_have_no_word_that_nobody_uses() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (mut folders, mut texts) = (["docs", "skills", "python", "ruby", "node", "crates/litebucket", "laravel-rust-pkg"].map(|name| root.join(name)).to_vec(), vec![root.join("README.md")]);
+        while let Some(folder) = folders.pop() {
+            for path in std::fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().path()) {
+                let skip = path.file_name().is_some_and(|name| ["node_modules", "target", "vendor"].iter().any(|skipped| name == *skipped));
+                if path.is_dir() && !skip {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|end| end == "md") {
+                    texts.push(path);
+                }
+            }
+        }
+        let mut seen = 0;
+        for path in &texts {
+            let (text, mut in_a_block) = (std::fs::read_to_string(path).unwrap().replace("\\\n", " "), false);
+            // The warning in the README quotes the lines that went wrong.
+            for line in text.lines().filter(|line| !line.contains("passed over them without a word")) {
+                if line.trim_start().starts_with("```") {
+                    in_a_block = !in_a_block;
+                    continue;
+                }
+                for (i, _) in line.match_indices("litebucket ") {
+                    let in_backticks = line[..i].matches('`').count() % 2 == 1;
+                    // A sentence can have the word, too.
+                    if !in_backticks && !(in_a_block && !line.trim_start().starts_with('#')) {
+                        continue;
+                    }
+                    let command = line[i + 11..].split('`').next().unwrap();
+                    let ends = ["&&", "||", "|", "#", ";", ">", "2>"];
+                    let words: Vec<_> = split(command).into_iter().take_while(|word| !ends.contains(&word.as_str())).collect();
+                    if words.is_empty() || words[0] == "replicate" || !OPTIONS.iter().any(|(known, _)| *known == words[0]) || command.contains(['<', '[', '{', '…', '$', '/']) && command.contains(['<', '[', '{', '…']) {
+                        continue;
+                    }
+                    let is_database = |word: &str| word.ends_with(".db") || word.ends_with(".sqlite3") || word.ends_with(".sqlite");
+                    let has_file = words.iter().any(|word| is_database(word)) && !NEVER_LOCAL.contains(&words[0].as_str());
+                    assert_eq!(what_is_left_over(&words, has_file, is_database), [""; 0], "{}: {command}", path.display());
+                    seen += usize::from(!taken_apart(&words[0], &words[1..]).1.is_empty());
+                }
+            }
+        }
+        assert!(seen > 40, "only {seen} lines with a word found in {} texts", texts.len());
     }
 
     /// Nobody may read about an option that ends with an error.

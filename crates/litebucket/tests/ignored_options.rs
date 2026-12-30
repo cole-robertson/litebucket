@@ -152,6 +152,45 @@ fn nothing_happens_to_a_local_file_if_an_option_is_for_the_bucket() {
     }
 }
 
+/// `promote app.db --from work --to main` replaced `main`, and `compact other/db` worked on the database that the environment names.
+#[test]
+fn a_word_that_nobody_uses_is_an_error() {
+    let shell = Shell::new();
+    for args in [&["push", "--prefix", "work", "app.sqlite3"][..], &["compact", "--prefix", "work"]] {
+        assert_eq!(shell.run(args, &[]).0, Some(0));
+    }
+    let live = [("LITEBUCKET_PREFIX", "p")];
+    let instead = "is named with an option: --prefix 'other/db'";
+    for (args, why) in [
+        (&["promote", "app.sqlite3", "--from", "work", "--to", "p"][..], "has no use for 'app.sqlite3'"),
+        (&["promote", "app.sqlite3", "--from", "work", "--to", "p", "--force"], "--from and --to name them"),
+        (&["push", "app.sqlite3", "data/app", "--force"], "has no use for 'data/app'. It takes one file"),
+        (&["compact", "other/db"], instead),
+        (&["repair", "other/db"], instead),
+        (&["rekey", "other/db"], instead),
+        (&["history", "other/db"], instead),
+        (&["inspect", "other/db"], instead),
+        (&["pull", "other/db", "-o", "new.sqlite3"], instead),
+        (&["pitr", "other/db", "--txid", "1"], instead),
+        (&["bench", "other/db"], instead),
+        (&["restore", "app.sqlite3", "p", "--rev", "r"], "has no use for 'p'. It takes one database file"),
+        (&["log", "app.sqlite3", "data/app"], "has no use for 'data/app'. It takes one database file"),
+        (&["log", "data/app"], "finds no database file 'data/app' here"),
+        (&["init", "data/app"], "finds no database file 'data/app' here"),
+    ] {
+        shell.refuses(args, &live, why);
+    }
+    assert!(!shell.dir.join("new.sqlite3").exists());
+    assert_eq!(shell.rows("p"), "1,2,3");
+    // A service may have run like this for months. It says so, and goes on.
+    let (code, _, stderr) = shell.run(&["replicate", "data", "more", "--once"], &[]);
+    let line = "[litebucket] `replicate` has no use for 'more'. It takes one folder. It goes on without it\n";
+    assert!(code == Some(0) && stderr.matches(line).count() == 1, "{code:?} {stderr}");
+    // What stands behind `--` belongs to the app.
+    let (code, stdout, stderr) = shell.run(&["replicate", "data", "--", "echo", "one", "two"], &[]);
+    assert!(code == Some(0) && stdout.contains("one two") && !stderr.contains("has no use for"), "{code:?} {stdout} {stderr}");
+}
+
 /// What the advice says, word for word, and everything that isn't a mistake.
 #[test]
 fn what_makes_sense_goes_on_working() {
