@@ -122,6 +122,16 @@ fn nothing_happens_to_a_database_in_the_bucket_if_an_option_is_for_a_file() {
     ] {
         shell.refuses(args, &[("LITEBUCKET_PREFIX", "p")], why);
     }
+    // It's never for a file, also if one is there.
+    assert_eq!(shell.run(&["push", "--prefix", "work", "app.sqlite3"], &[]).0, Some(0));
+    for file in [&["app.sqlite3"][..], &["--db", "app.sqlite3"], &["--db=app.sqlite3"], &["data/app"]] {
+        for rest in [&["--from", "work", "--to", "p", "--force"][..], &["--from", "work", "--to", "q"], &["--from", "p", "--to", "q", "--txid", "1"]] {
+            let args = [&["clone"], file, rest].concat();
+            shell.refuses(&args, &[], "`clone` is only for databases in the bucket, and ");
+            shell.refuses(&args, &[("LITEBUCKET_PREFIX", "p")], "For a local file, it's `litebucket branch`\n");
+        }
+    }
+    shell.refuses(&["clone", "--from", "p", "--to", "q", "--rev", "r"], &[], "has no --rev for that. For a local file, it's `litebucket branch`");
     assert_eq!(shell.rows("p"), "1,2,3");
 }
 
@@ -164,8 +174,8 @@ fn what_makes_sense_goes_on_working() {
 
     // A prefix can look like a file.
     runs(&["push", "--prefix", "shop.sqlite3", "app.sqlite3"], &[]);
-    for args in [&["verify", "--prefix", "shop.sqlite3"][..], &["shred", "--prefix", "shop.sqlite3", "--yes"]] {
-        assert!(runs(args, &[]).contains("\"prefix\": \"shop.sqlite3\""), "{args:?}");
+    for args in [&["verify", "--prefix", "shop.sqlite3"][..], &["restore", "--prefix", "shop.sqlite3", "--txid", "1"], &["shred", "--prefix", "shop.sqlite3", "--yes"]] {
+        assert!(runs(args, &[]).contains("prefix\": \"shop.sqlite3\""), "{args:?}");
     }
 
     // The environment names a database, and the command a file. A file that is there is one, whatever its name is. With an ending such as `.db`, it can be a new one.

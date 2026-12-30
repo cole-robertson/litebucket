@@ -68,6 +68,9 @@ const EITHER: [(&str, &str, &str); 10] = [
     ("verify", "--db --target", "--prefix --tenant-key-id"),
 ];
 
+/// It shares its options with `branch`, but it turns to the bucket even if a local file is named: `clone app.db --from work --to main --force` replaced `main` there.
+pub const NEVER_LOCAL: [&str; 1] = ["clone"];
+
 /// They name a database, a branch or a state of it. An empty one comes from an empty variable, and isn't the same as none.
 const NAMES: [&str; 15] = ["--at", "--base-rev", "--branch", "--db", "--expect-head", "--from", "--from-rev", "--id", "--out", "--prefix", "--rev", "--target", "--to", "--to-rev", "-o"];
 
@@ -170,8 +173,11 @@ pub fn what_is_passed_over(args: &[String], is_local: bool) -> Vec<String> {
         }
         return wrong;
     }
+    let never_local = NEVER_LOCAL.contains(command);
+    let why = if never_local { "is only for databases in the bucket" } else { "names no local file, so it's for a database in the bucket" };
     for option in of_a_file.split(' ').filter(|option| has(option)) {
         let way = match (*command, option) {
+            (_, _) if never_local => "For a local file, it's `litebucket branch`".into(),
             ("restore", "--to") => {
                 let quoted = |name| value_of(name).map(litebucket_vfs::in_quotes);
                 let when = ["--txid", "--at"].iter().find_map(|name| Some(format!("{name} {}", quoted(name)?))).unwrap_or("--txid <N>".into());
@@ -186,7 +192,7 @@ pub fn what_is_passed_over(args: &[String], is_local: bool) -> Vec<String> {
             }
             _ => "`litebucket history` shows its last commits".to_string(),
         };
-        wrong.push(format!("`{command}` names no local file, so it's for a database in the bucket, and has no {option} for that. {way}"));
+        wrong.push(format!("`{command}` {why}, and has no {option} for that. {way}"));
     }
     if has("--ttl") && (*command == "clone" || ["--copy", "--materialize", "--redact"].iter().any(|option| has(option))) {
         wrong.push(format!("`{command}` makes a complete copy here, and that never runs out. Only a branch does, without --copy, --materialize and --redact. So leave out --ttl"));
@@ -196,6 +202,10 @@ pub fn what_is_passed_over(args: &[String], is_local: bool) -> Vec<String> {
         words.pop();
     }
     for word in words {
+        if never_local {
+            wrong.push(format!("`{command}` {why}, and doesn't know what '{word}' is for. For a local file, it's `litebucket branch`"));
+            continue;
+        }
         wrong.push(format!("`{command}` finds no database file '{word}' here. If that's its name all the same, write --db in front of it. A database in the bucket needs --prefix"));
     }
     wrong
@@ -363,6 +373,9 @@ mod tests {
             }
             found
         };
+        // Two commands can share a function. One that never asks for a file turns to the bucket whatever stands there.
+        let never: Vec<_> = EITHER.iter().map(|(command, ..)| *command).filter(|command| !program.contains(&format!("local_db(\"{command}\""))).collect();
+        assert_eq!(never, NEVER_LOCAL, "in `EITHER`, but the program never asks whether there is a file");
         let mut commands = BTreeSet::new();
         for (function, body) in functions.iter().filter(|(name, _)| name.starts_with("cmd_")) {
             let asks = body.match_indices("local_db(\"").next();

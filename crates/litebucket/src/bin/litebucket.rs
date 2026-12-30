@@ -370,6 +370,9 @@ fn extract_local_db_path(args: &[String], value_flags: &[&str]) -> Option<PathBu
 
 /// The local file that `command` is for. `None`: it's for a database in the bucket. What the one has and the other hasn't is in `options.rs`.
 fn local_db(command: &str, args: &[String]) -> Option<PathBuf> {
+    if options::NEVER_LOCAL.contains(&command) {
+        return None;
+    }
     extract_local_db_path(args, &options::with_a_value(command))
 }
 
