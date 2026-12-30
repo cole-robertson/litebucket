@@ -18,6 +18,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_litebucket import PKG_ROOT, MockS3Process, litebucket  # noqa: E402
@@ -373,6 +374,78 @@ class TestWorker(unittest.TestCase):
                 self.assertEqual(cloud.execute("SELECT count(*) FROM t").fetchone(), (1,))
                 cloud.close()
 
+    def test_an_old_error_does_not_stay_in_the_status(self) -> None:
+        """After one failed request, an app that logs its status said for hours that its backup is broken."""
+        mock_s3 = MockS3Process()
+        self.addCleanup(mock_s3.close)
+        code = HEAD + textwrap.dedent("""
+            def outage():  # it begins, or it ends
+                os.kill(int(os.environ["MOCK_S3_PID"]), signal.SIGUSR2)
+            def database(path, rows):
+                new = sqlite3.connect(path, isolation_level=None)
+                new.execute("PRAGMA journal_mode = WAL")
+                new.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+                new.executemany("INSERT INTO t (v) VALUES (?)", [("x" * 3000,)] * rows)
+                return new
+            def says(what, rep, wanted):  # the last thing it says within 15 s, if it isn't that
+                end = time.time() + 15
+                while not wanted(said := rep.status()["last_error"]) and time.time() < end:
+                    time.sleep(0.02)
+                print(what, "|", said, flush=True)
+            def backs_up(rep, n=1):
+                while rep.status()["total_syncs"] < n:
+                    time.sleep(0.02)
+                return rep
+            backs_up(rep)
+            outage()
+            app.execute("INSERT INTO t DEFAULT VALUES")
+            says("in the outage", rep, lambda said: said)
+            outage()
+            says("after it", rep, lambda said: not said)
+            end = rep.stop()
+            print("at the end |", end["last_error"], end["total_errors"] > 0, flush=True)
+
+            # One tenant is refused for good: there is a larger backup in its place. The other one only has the outage.
+            tenants = db + "-tenants/"
+            os.mkdir(tenants)
+            large = database(db + "-large", 100)
+            backs_up(litebucket.start_replicator({"dbs": [{"path": db + "-large", "prefix": prefix + "/t/refused"}]})).stop()
+            good, _ = database(tenants + "good.sqlite3", 1), database(tenants + "refused.sqlite3", 0)
+            rep = backs_up(litebucket.start_replicator({"tenants_dir": tenants, "prefix_root": prefix + "/t", "interval_ms": 50}))
+            says("one is refused", rep, lambda said: said)
+            outage()
+            good.execute("INSERT INTO t DEFAULT VALUES")
+            says("both fail", rep, lambda said: "503" in said)
+            outage()
+            says("one is still refused", rep, lambda said: "503" not in said)
+            for end in ("", "-wal", "-shm"):
+                os.remove(tenants + "refused.sqlite3" + end)
+            says("that one is gone", rep, lambda said: not said)
+            rep.stop()
+
+            # Another replicator has written there. Nobody tries this one again, so it stays.
+            shut_out = database(db + "-shut-out", 1)
+            rep = backs_up(litebucket.start_replicator({"dbs": [{"path": db + "-shut-out", "prefix": prefix + "/s"}], "interval_ms": 50}))
+            shut_out.execute("VACUUM INTO ?", (db + "-copy",))
+            sqlite3.connect(db + "-copy").execute("PRAGMA journal_mode = WAL")
+            backs_up(litebucket.start_replicator({"dbs": [{"path": db + "-copy", "prefix": prefix + "/s"}], "interval_ms": 50})).stop()
+            shut_out.execute("INSERT INTO t DEFAULT VALUES")
+            wait_for(lambda s: s["fenced_prefixes"])
+            time.sleep(0.5)
+            says("shut out", rep, lambda said: said)
+            rep.stop()
+        """)
+        env = os.environ | {"AWS_ENDPOINT_URL": mock_s3.endpoint, "MOCK_S3_PID": str(mock_s3.proc.pid), "LITEBUCKET_WORKER_PATH": str(self.worker)}
+        app = subprocess.run([sys.executable, "-c", code, str(PKG_ROOT), str(self.db), self.prefix], capture_output=True, text=True, env=env, timeout=280)
+        self.assertEqual(app.returncode, 0, app.stderr)
+        said = dict(line.split(" | ") for line in app.stdout.splitlines())
+        wanted = {
+            "in the outage": "503", "after it": "^None$", "at the end": "^None True$",
+            "one is refused": "t/refused: .*refusing to overwrite", "both fail": "503", "one is still refused": "t/refused: .*refusing to overwrite", "that one is gone": "^None$",
+            "shut out": "/s: ",
+        }
+        self.assertEqual({what: pattern for what, pattern in wanted.items() if not re.search(pattern, said.get(what, "nothing"))}, {}, app.stdout)
+
     def test_it_says_why_nothing_is_uploaded_without_the_right_key(self) -> None:
         """Whoever starts it with another key than the backup has would never hear of it otherwise."""
         keys = [{"LITEBUCKET_ENCRYPTION_KEY": key * 32} for key in ("11", "22")]
@@ -547,6 +620,8 @@ class TestWorker(unittest.TestCase):
                 sys.stdin.readline()
                 s = rep.status()
                 assert s["running"] and s["total_syncs"] >= before["total_syncs"], (before, s)
+                wait_for(lambda s: not s["last_error"])
+                s = rep.status()
                 print(s["worker_restarts"], s["total_errors"], s["last_error"], flush=True)
                 os.kill(os.getpid(), signal.SIGKILL)
             """, stderr=stderr, stdin=subprocess.PIPE)
@@ -564,11 +639,40 @@ class TestWorker(unittest.TestCase):
             written = int(app.stdout.readline())
             # The app still hasn't asked, and is alive.
             self.wait_until(lambda: len(self.rows()[1]) == written, "acknowledged rows are not in the backup")
-            self.assertEqual(app.communicate("status\n", timeout=120)[0], "3 3 litebucket-worker died and was started again\n")
+            self.assertEqual(app.communicate("status\n", timeout=120)[0], "3 3 None\n")
         self.assertEqual(log.read_text().count("litebucket-worker ended: signal: 9"), 3, log.read_text())
         self.assert_no_worker_is_left()
         local, cloud = self.rows()
         self.assertEqual(local, cloud)
+
+    def test_a_worker_that_was_started_again_is_an_error_until_its_first_good_pass(self) -> None:
+        mock_s3 = MockS3Process()
+        self.addCleanup(mock_s3.close)
+        self.addCleanup(mock_s3.proc.send_signal, signal.SIGCONT)
+        with mock.patch.dict(os.environ, AWS_ENDPOINT_URL=mock_s3.endpoint):
+            app = self.app("""
+                wait_for(lambda s: s["total_syncs"] >= 1)
+                print("ready", flush=True)
+                sys.stdin.readline()
+                wait_for(lambda s: s["worker_restarts"] == 1 and s["running"])
+                print(rep.status()["last_error"], flush=True)
+                sys.stdin.readline()
+                wait_for(lambda s: not s["last_error"])
+                s = rep.status()
+                print(s["worker_restarts"], s["total_errors"], s["last_error"], flush=True)
+                rep.stop()
+            """, stdin=subprocess.PIPE)
+        self.addCleanup(app.kill)
+        assert app.stdout is not None and app.stdin is not None
+        self.assertEqual(app.stdout.readline(), "ready\n")
+        [pid] = self.workers()
+        mock_s3.proc.send_signal(signal.SIGSTOP)  # the bucket falls silent
+        os.kill(pid, signal.SIGKILL)
+        app.stdin.write("ask\n")
+        app.stdin.flush()
+        self.assertEqual(app.stdout.readline(), "litebucket-worker died and was started again\n")
+        mock_s3.proc.send_signal(signal.SIGCONT)
+        self.assertEqual(app.communicate("ask again\n", timeout=120)[0], "1 1 None\n")
 
     def test_stopped_while_the_worker_is_dead_it_still_uploads_the_last_commit(self) -> None:
         for n in range(1, 6):
