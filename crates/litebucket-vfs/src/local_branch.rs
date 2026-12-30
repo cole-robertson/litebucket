@@ -32,12 +32,10 @@ use crate::logical::{
     LogicalMergeOptions, LogicalMergePlan, MergeConflict, MergeRowOp, PageMerkleIndex,
     PageMerkleStats, SqliteSandboxMode, SqliteTableAccessPolicy, TableDiffEntry, TableRowDiff,
     apply_merge_plan_body_and_validate,
-    NO_SIDE, build_logical_changeset, check_virtual_table_changes, compute_dirty_scope_from_modified_pages, refuse_schema_changes, schema_left,
+    NO_SIDE, both_scopes, build_logical_changeset, changed_places, check_virtual_table_changes, refuse_schema_changes, schema_left,
     diff_connections_scoped, diff_open_sqlite_files, install_query_budget,
     install_sqlite_authorizer, install_sqlite_authorizer_with_policy, invert_logical_changeset,
-    merge_dirty_scopes, only_write_the_plan, plan_changeset_since, plan_three_way_merge,
-    plan_three_way_merge_inner, quote_sql_ident, read_full_or_eof, read_sqlite_file_page, read_sqlite_header,
-    widen_non_rowid_pk_scopes,
+    only_write_the_plan, plan_changeset_since, plan_three_way_merge_inner, quote_sql_ident, read_full_or_eof, read_sqlite_file_page, read_into_the_cache, read_sqlite_header, read_what_differs,
 };
 use crate::local_snapshot::{borrow_main_file, committed_wal_frames, main_file_len, read_into_memory};
 use crate::ops::{format_ts_iso, in_quotes};
@@ -1512,21 +1510,31 @@ impl LocalBranchRepo {
             false
         };
 
-        let copy_if_needed = |path: &Path| -> Result<Option<WipCopy>, VfsError> {
+        // A file that has all of one state, and stays like that until the last row is read. The app can commit at any moment, and half of its transaction would look
+        // like a change of the branch.
+        let one_state_of = |path: &Path| -> Result<(Option<WipCopy>, Connection), VfsError> {
             if is_wal_empty(path, self.is_private_branch_path(path)) {
-                return Ok(None);
+                AT_PLACE_FOR_TEST.get()("the WAL was empty");
+                let conn = open_existing(path)?;
+                read_one_state(&conn)?;
+                if wal_is_empty(path) {
+                    return Ok((None, conn));
+                }
             }
             let copy = wip_copy_in(&self.revisions_dir())?;
             self.capture_branch_snapshot(path, copy.path(), false)?;
-            Ok(Some(copy))
+            let conn = open_existing(copy.path())?;
+            Ok((Some(copy), conn))
         };
-        let (base_copy, branch_copy) = (copy_if_needed(&base_path)?, copy_if_needed(&branch_path)?);
-
-        let c_base = open_existing(base_copy.as_ref().map_or(&base_path, |copy| copy.path()))?;
-        let c_branch = open_existing(branch_copy.as_ref().map_or(&branch_path, |copy| copy.path()))?;
+        // While we read one state, the app can have to wait: always without a WAL, and with one if somebody truncates it meanwhile. So the pages are read once
+        // before that, and come from memory then.
+        let _ = compute_changed_pages_scope(&open_existing(&base_path)?, &open_existing(&branch_path)?);
+        let (_base_copy, c_base) = one_state_of(&base_path)?;
+        let (_branch_copy, c_branch) = one_state_of(&branch_path)?;
 
         let dirty_scope: Option<DirtyScopeHint> =
             compute_changed_pages_scope(&c_base, &c_branch);
+        AT_PLACE_FOR_TEST.get()("pages compared");
 
         let logical = diff_connections_scoped(
             Some(&c_base),
@@ -1726,8 +1734,7 @@ impl LocalBranchRepo {
         // `source_snap_path` can be the live branch file. Read one state of it from here on: a commit
         // between the page comparison and the row reads could otherwise be merged in part. While this
         // transaction is open and the WAL is empty, nothing changes the file itself.
-        c_branch.execute_batch("BEGIN;")?;
-        let _: i64 = c_branch.query_row("SELECT COUNT(*) FROM sqlite_master;", [], |r| r.get(0))?;
+        read_one_state(&c_branch)?;
         let branch_file_is_current = wal_is_empty(source_snap_path);
 
         let policy_str = opts.policy.as_str().to_string();
@@ -1769,7 +1776,7 @@ impl LocalBranchRepo {
             let mut plan_opts = opts.clone();
             if plan_opts.dirty_tables_hint.is_none()
                 && branch_file_is_current
-                && let Some(scope) = compute_local_two_way_dirty_scope(&c_base, &c_branch)
+                && let Some(scope) = compute_changed_pages_scope(&c_base, &c_branch)
             {
                 plan_opts.dirty_tables_hint = Some(scope.dirty_tables);
                 plan_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
@@ -1778,9 +1785,8 @@ impl LocalBranchRepo {
             let c_target = open_existing(&target_path)?;
             c_target.busy_timeout(Duration::from_secs(10))?;
             c_target.execute_batch("BEGIN DEFERRED;")?;
-            let plan_res = widen_scopes_for_target(&c_target, &mut plan_opts).and_then(|()| {
-                plan_three_way_merge_inner(&c_base, &c_target, &c_branch, &plan_opts, false)
-            });
+            let plan_res = read_what_differs(&c_base, &c_branch, plan_opts.dirty_tables_hint.as_ref(), plan_opts.dirty_row_scopes_hint.as_ref())
+                .and_then(|both_sides| plan_three_way_merge_inner(&c_base, &c_target, &c_branch, &plan_opts, false, Some(both_sides)));
             let _ = c_target.execute_batch("ROLLBACK;");
             let plan = plan_res?;
             let mode = if plan.has_schema_conflict || plan.has_unresolved_conflict {
@@ -1866,13 +1872,19 @@ impl LocalBranchRepo {
         } else {
             if plan_opts.dirty_tables_hint.is_none()
                 && branch_file_is_current
-                && let Some(scope) = compute_local_two_way_dirty_scope(&c_base, &c_branch)
+                && let Some(scope) = compute_changed_pages_scope(&c_base, &c_branch)
             {
                 plan_opts.dirty_tables_hint = Some(scope.dirty_tables);
                 plan_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
             }
             None
         };
+        // Neither side can change any more. So they are read before anybody has to wait for us. The rows that will be written can change, but with the lock we
+        // want to find them in memory.
+        let both_sides = read_what_differs(&c_base, &c_branch, plan_opts.dirty_tables_hint.as_ref(), plan_opts.dirty_row_scopes_hint.as_ref())?;
+        if plan_opts.dirty_row_scopes_hint.is_some() {
+            read_into_the_cache(&target_conn, &both_sides);
+        }
         check_source()?;
 
         if let Some(cb) = hooks.on_after_target_snapshot_before_lock {
@@ -1899,11 +1911,9 @@ impl LocalBranchRepo {
 
         // 4. P0-02 fence verification inside BEGIN IMMEDIATE:
         //    - Exact mode: ANY commit (`data_version` or `schema_version`) fails closed.
-        //    - Reconcile mode: `dirty_tables_hint` + rowid-PK `dirty_row_scopes_hint` are derived
-        //      strictly from immutable `base -> branch`, so unrelated concurrent writes on `target`
-        //      NEVER force a full-DB scan inside `BEGIN IMMEDIATE`! Only a concurrent DDL change
-        //      (`schema_version` bump) widens `dirty_row_scopes_hint` to full scan of the dirty
-        //      tables (keeping `dirty_tables_hint` intact).
+        //    - Reconcile mode: which rows are asked for only depends on base and branch. So no write on
+        //      `target` ever forces a full scan inside `BEGIN IMMEDIATE`. Only a table that has another key
+        //      by now, or none any more, is read as a whole.
         let live_data_ver: i64 =
             target_conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
         let live_schema_ver: i64 =
@@ -1929,16 +1939,9 @@ impl LocalBranchRepo {
                     "target branch '{target_branch}' advanced since exact changeset review (expected target sha {expected_tgt_sha}, got {actual_tgt_sha}, fence_intact={fence_intact}); renewed approval required"
                 ))));
             }
-        } else if live_schema_ver != pre_schema_ver {
-            // Concurrent DDL landed on live target: drop row-range narrowing on dirty tables so
-            // any altered PK/table layout is scanned completely (while untouched tables remain
-            // skipped in O(1)).
-            plan_opts.dirty_row_scopes_hint = None;
         }
 
-        let planned = widen_scopes_for_target(&target_conn, &mut plan_opts).and_then(|()| {
-            plan_three_way_merge_inner(&c_base, &target_conn, &c_branch, &plan_opts, false)
-        });
+        let planned = plan_three_way_merge_inner(&c_base, &target_conn, &c_branch, &plan_opts, false, Some(both_sides));
         let plan =
             match planned {
                 Ok(p) => p,
@@ -2681,7 +2684,7 @@ impl LocalBranchRepo {
         let c_src = Connection::open_with_flags(&source_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         if !pr {
             let target = open_existing(&self.branch_path(target_branch)?)?;
-            target.busy_timeout(Duration::from_secs(10))?;
+            read_one_state(&target)?;
             refuse_schema_changes(&c_base, &target, &c_src)?;
         }
         let dirty_scope = compute_changed_pages_scope(&c_base, &c_src);
@@ -3192,13 +3195,13 @@ impl LocalBranchRepo {
         let c_sim = open_existing(sim_target.path())?;
         let mut val_opts = opts.clone();
         if val_opts.dirty_tables_hint.is_none()
-            && let Some(scope) = compute_local_two_way_dirty_scope(&c_base, &c_src)
+            && let Some(scope) = compute_changed_pages_scope(&c_base, &c_src)
         {
             val_opts.dirty_tables_hint = Some(scope.dirty_tables);
             val_opts.dirty_row_scopes_hint = Some(scope.row_scopes);
         }
-        widen_scopes_for_target(&c_sim, &mut val_opts)?;
-        let plan = plan_three_way_merge(&c_base, &c_sim, &c_src, &val_opts)?;
+        let both_sides = read_what_differs(&c_base, &c_src, val_opts.dirty_tables_hint.as_ref(), val_opts.dirty_row_scopes_hint.as_ref())?;
+        let plan = plan_three_way_merge_inner(&c_base, &c_sim, &c_src, &val_opts, true, Some(both_sides))?;
         if plan.has_schema_conflict || plan.has_unresolved_conflict {
             return Ok(ChangesetValidationReport {
                 changeset_id: rec.id,
@@ -3452,7 +3455,7 @@ impl LocalBranchRepo {
         let base_rev = self.get_revision(&rec.base_rev_id)?;
         let read = |path: &str| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY);
         let target = open_existing(&self.branch_path(&rec.target_branch)?)?;
-        target.busy_timeout(Duration::from_secs(10))?;
+        read_one_state(&target)?;
         refuse_schema_changes(&read(&base_rev.snapshot_path)?, &target, &read(&source_rev.snapshot_path)?)?;
         drop(target);
 
@@ -3507,9 +3510,10 @@ impl LocalBranchRepo {
         author: &str,
         bound_opts: &LogicalMergeOptions,
     ) -> Result<DataPullRequest, VfsError> {
+        // Only for show. First, so that nothing is left behind if it fails.
+        let diff = self.diff(target_branch, branch_name, true, true, 50)?;
         let cs_rec =
             self.create_changeset_for(branch_name, target_branch, None, ChangesetApplyMode::Reconcile, bound_opts, None, true)?;
-        let diff = self.diff(target_branch, branch_name, true, true, 50)?;
         let id = format!("pr-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let now_ms = Utc::now().timestamp_millis();
         let summary_val = serde_json::to_value(&diff).unwrap_or_else(|_| serde_json::json!({}));
@@ -4379,6 +4383,7 @@ impl LocalBranchRepo {
             Ok::<_, VfsError>(plan)
         };
         if opts.dry_run {
+            read_one_state(&target_conn)?;
             let plan = plan_it(&target_conn)?;
             let mode = if plan.has_schema_conflict || plan.has_unresolved_conflict {
                 "conflict"
@@ -4414,6 +4419,9 @@ impl LocalBranchRepo {
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
             .unwrap_or(0);
         only_write_the_plan(&target_conn)?;
+        // Once without the lock: then the rows are in memory, and nobody waits while the disk reads them.
+        let _ = plan_it(&target_conn);
+        AT_PLACE_FOR_TEST.get()("planned without the lock");
         target_conn.execute_batch("BEGIN IMMEDIATE;")?;
         let plan = match plan_it(&target_conn) {
             Ok(p) => p,
@@ -5167,40 +5175,20 @@ fn remove_sqlite_and_sidecars(path: &Path) -> std::io::Result<()> {
 fn compute_changed_pages_scope(c_base: &Connection, c_other: &Connection) -> Option<DirtyScopeHint> {
     let (f_base, f_other) = (borrow_main_file(c_base)?, borrow_main_file(c_other)?);
     let (pages, _) = diff_open_sqlite_files(&f_base, &f_other)?;
-    compute_dirty_scope_from_modified_pages(
-        c_base,
-        c_other,
-        &pages,
-        |pg| read_sqlite_file_page(&f_base, pg),
-        |pg| read_sqlite_file_page(&f_other, pg),
-    )
+    changed_places(c_base, c_other, &pages, |pg| read_sqlite_file_page(&f_base, pg), |pg| read_sqlite_file_page(&f_other, pg), |_, _, _| false)
 }
 
-/// The row ranges are rowids of base and branch. They only fit the target where its key is the rowid too.
-/// `id INTEGER PRIMARY KEY` is, `id INT PRIMARY KEY` is not, and the target's table may have been rebuilt
-/// from one to the other.
-fn widen_scopes_for_target(target: &Connection, opts: &mut LogicalMergeOptions) -> Result<(), VfsError> {
-    if let (Some(tables), Some(ranges)) = (&opts.dirty_tables_hint, opts.dirty_row_scopes_hint.take()) {
-        let mut scope = DirtyScopeHint { dirty_tables: tables.clone(), row_scopes: ranges };
-        widen_non_rowid_pk_scopes(target, &mut scope)?;
-        opts.dirty_row_scopes_hint = Some(scope.row_scopes);
-    }
+/// From here on, this connection reads one and the same state of its database. In WAL mode, only a checkpoint waits for that. Otherwise writers wait until it's closed.
+fn read_one_state(conn: &Connection) -> Result<(), VfsError> {
+    conn.busy_timeout(Duration::from_secs(10))?;
+    conn.execute_batch("BEGIN;")?;
+    let _: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master;", [], |r| r.get(0))?;
     Ok(())
 }
 
 /// True when every committed page of `db` is in the database file itself.
 fn wal_is_empty(db: &Path) -> bool {
     fs::metadata(wal_path_for(db)).map_or(true, |m| m.len() == 0)
-}
-
-fn compute_local_two_way_dirty_scope(
-    c_base: &Connection,
-    c_branch: &Connection,
-) -> Option<DirtyScopeHint> {
-    let mut scope = compute_changed_pages_scope(c_base, c_branch)?;
-    widen_non_rowid_pk_scopes(c_base, &mut scope).ok()?;
-    widen_non_rowid_pk_scopes(c_branch, &mut scope).ok()?;
-    Some(scope)
 }
 
 fn compute_local_three_way_dirty_scope(
@@ -5210,7 +5198,7 @@ fn compute_local_three_way_dirty_scope(
 ) -> Option<DirtyScopeHint> {
     let s1 = compute_changed_pages_scope(c_base, c_target)?;
     let s2 = compute_changed_pages_scope(c_base, c_branch)?;
-    Some(merge_dirty_scopes(s1, s2))
+    Some(both_scopes(s1, s2))
 }
 
 /// Stream-hash any file on disk using a fixed 64 KiB buffer (P1-05 — O(1) RAM regardless of
