@@ -3540,7 +3540,7 @@ impl WalReplicator {
         let mut built_hashes: Option<Vec<[u8; 16]>> = precomputed_hashes;
         let pre_upload_stamp;
         let (bytes_uploaded, sent) = if commit_pages <= chunk_pages && self.begin_anew_after.is_none() {
-            let entries = snapshot.read_pages(1, commit_pages)?;
+            let entries = snapshot.take_pages(1, commit_pages)?;
             if compute_hashes_in_full_path {
                 built_hashes = Some(
                     entries
@@ -3633,7 +3633,7 @@ impl WalReplicator {
                 let start_pg = cidx * chunk_pages + 1;
                 let end_pg = ((cidx + 1) * chunk_pages).min(commit_pages);
                 let count = end_pg - start_pg + 1;
-                let entries = snapshot.read_pages(start_pg, end_pg)?;
+                let entries = snapshot.take_pages(start_pg, end_pg)?;
                 let mut structural = Vec::new();
                 let mut priority_bp: Vec<(u32, Vec<u8>)> = Vec::new();
                 let mut struct_bp: Vec<(u32, Vec<u8>)> = Vec::new();

@@ -231,13 +231,21 @@ fn without_a_wal_the_app_can_write_during_every_request() {
 #[test]
 fn without_a_wal_a_small_database_gets_through_beside_an_app_that_never_stops() {
     const ALL: &str = "UPDATE t SET k = k + 1;";
-    for (what, write) in [("a few pages", WRITE), ("too many of them", ALL)] {
+    for (what, rows, write, mode) in [
+        ("a few pages", 1_000, WRITE, "wal_reset_delta"),
+        // After the comparison, all of them go up, and they have to be those that were compared.
+        ("too many of them", 1_000, ALL, "wal_reset_sync"),
+        ("too many, compared in one step", 200, ALL, "wal_reset_sync"),
+    ] {
         for passive in [false, true] {
             let dir = Scratch::new("busy");
             let db = dir.file("app.sqlite3");
-            make_db_with(&db, "DELETE", 1_000);
+            make_db_with(&db, "DELETE", rows);
             let (hooks, store) = hook_store();
             let mut rep = replicator(&store, &db, passive);
+            rep.sync_once().unwrap();
+            // The third one has something to compare with.
+            other_process(&db, WRITE).unwrap();
             rep.sync_once().unwrap();
             let (path, newest) = (db.clone(), || assert_one_version(&store, "live/db", &dir.file("copy.sqlite3")));
             hooks.at_each_request(move |_| other_process(&path, WRITE).unwrap());
@@ -247,7 +255,7 @@ fn without_a_wal_a_small_database_gets_through_beside_an_app_that_never_stops() 
                 other_process(&db, write).unwrap();
                 let there = newest();
                 let pass = rep.sync_once();
-                assert!(pass.is_ok() && newest() > there, "{what}, passive: {passive}, round {round}: {pass:?}");
+                assert!(pass.as_ref().is_ok_and(|p| p.mode == mode) && newest() > there, "{what}, passive: {passive}, round {round}: {pass:?}");
             }
         }
     }
