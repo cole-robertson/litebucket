@@ -278,11 +278,10 @@ pub fn parse_pitr_timestamp(spec: &str, now_ms: i64) -> Result<i64, String> {
     ))
 }
 
-/// What the bucket calls `typed`. The client leaves out empty parts, so `x//y` is `x/y` there. A name that it refuses stays as
-/// it is: the client says why.
-pub(crate) fn name_in_bucket(typed: &str) -> String {
-    S3Config::validate_and_normalize_prefix(typed).unwrap_or_else(|_| typed.to_string())
-}
+pub(crate) use crate::namespace::{
+    canonical_prefix_slash, database_of, is_marker, keep_files, list_own_files,
+    list_own_files_after, name_in_bucket, names_in_json, own_files_and_others,
+};
 
 /// For whoever wanted to read `name`, and nothing is there: most likely it has a typo.
 pub fn no_such_database(store: &dyn BlockingObjectStore, name: &str) -> String {
@@ -372,36 +371,6 @@ fn another_name(typed: &str, real: &str) -> Option<String> {
 /// A name in a command that somebody can copy.
 pub fn in_quotes(name: &str) -> String {
     format!("'{}'", name.replace('\'', "'\\''"))
-}
-
-/// For names in JSON. Up to v0.8.1, they are in there as somebody typed them.
-pub(crate) mod names_in_json {
-    use serde::{Deserialize, Deserializer};
-
-    pub(crate) fn one<'de, D: Deserializer<'de>>(json: D) -> Result<String, D::Error> {
-        String::deserialize(json).map(|name| super::name_in_bucket(&name))
-    }
-    pub(crate) fn maybe<'de, D: Deserializer<'de>>(json: D) -> Result<Option<String>, D::Error> {
-        Option::<String>::deserialize(json).map(|name| name.map(|name| super::name_in_bucket(&name)))
-    }
-    pub(crate) fn many<'de, D: Deserializer<'de>>(json: D) -> Result<Vec<String>, D::Error> {
-        Vec::<String>::deserialize(json).map(|names| names.iter().map(|name| super::name_in_bucket(name)).collect())
-    }
-}
-
-pub(crate) fn canonical_prefix_slash(prefix: &str, allow_empty: bool) -> Result<String, VfsError> {
-    let norm = S3Config::validate_and_normalize_prefix(prefix).map_err(VfsError::S3)?;
-    let clean = norm.trim_matches('/');
-    if clean.is_empty() {
-        if !allow_empty {
-            return Err(VfsError::S3(S3Error::Config(format!(
-                "refusing empty or root prefix {prefix:?}"
-            ))));
-        }
-        Ok(String::new())
-    } else {
-        Ok(format!("{clean}/"))
-    }
 }
 
 /// CAS-advance `{ps}write_lock.json` epoch with an expired fence sentinel (`"__ops_fence__"`)
@@ -2606,10 +2575,6 @@ fn rewrap_dek(
     dst_kek.wrap_dek(&dek, to_prefix, wrapped.kek_id.clone()).map(Some).map_err(crypto)
 }
 
-/// `{prefix}/shredding.json`: the files of the branches that `shred` is deleting, each with its ETag. It comes before the first
-/// deletion and goes last. The manifests go first, and without them nothing else says that these are branches.
-const SHREDDING: &str = "shredding.json";
-
 /// First the databases below `ps` that aren't its branches, or branches of those. Only a database's own manifest says that, never
 /// its name. A small one has no manifest yet, so it counts as another one. Then those that came from somewhere and need nothing of
 /// it any more: a `clone` of a branch looks the same as such a branch.
@@ -2696,13 +2661,14 @@ enum Shred {
 
 fn shred(store: &Arc<dyn BlockingObjectStore>, prefix: &str, what: Shred) -> Result<ShredReport, VfsError> {
     let only_this_one = what == Shred::OnlyThisOne;
-    let ps = canonical_prefix_slash(prefix, false)?;
+    let ns = crate::namespace::DbNamespace::new(prefix, false)?;
+    let ps = ns.prefix_slash().to_string();
     // The pins in `branches/` are none of its files: those of dead branches are gone by now, and one that comes later is
     // somebody's.
     let meant = |o: &ListedObject| {
         if only_this_one { database_of(&o.key) == Some(ps.as_str()) } else { of_the_one_above(&o.key, &ps).is_none() }
     };
-    let note = format!("{ps}{SHREDDING}");
+    let note = ns.shredding_key();
     // The note first: if it isn't there any more, neither is what it names.
     let look = || -> Result<_, VfsError> {
         let going: BTreeMap<String, String> = match store.get_object(&note) {
@@ -2821,82 +2787,11 @@ fn of_the_one_above<'k>(key: &'k str, ps: &str) -> Option<(&'k str, bool)> {
     Some((owner, ours && crate::vfs::txid_in_name(key).is_some()))
 }
 
-/// The prefix, with a slash, of the database that a file belongs to. `None`: it is no file of one.
-///
-/// `lease.json` is what `litebucket run` writes.
-pub(crate) fn database_of(key: &str) -> Option<&str> {
-    for name in ["manifest.json", "write_lock.json", "lease.json", SHREDDING] {
-        if let Some(ps) = key.strip_suffix(name).filter(|ps| ps.ends_with('/')) {
-            return Some(ps);
-        }
-    }
-    if is_marker(key) {
-        return None;
-    }
-    let end = ["/ltx/", "/snapshots/"].iter().filter_map(|dir| key.rfind(dir)).max()?;
-    Some(&key[..=end])
-}
-
-/// `{prefix}/branches/{16 hex digits}.json`: another database, a branch, still needs files of `prefix`. A database can be called
-/// `a/branches/b`, too.
-pub(crate) fn is_marker(key: &str) -> bool {
-    key.rsplit_once('/').is_some_and(|(folder, name)| {
-        let id = name.strip_suffix(".json").unwrap_or_default();
-        folder.ends_with("/branches") && id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
-    })
-}
-
-/// Lists `folder`, the `ltx/` or `snapshots/` of a database, without the files of other databases below it, such as
-/// `a/snapshots/b` below `a`. Whoever reads or deletes what a listing finds has to use this one.
-pub(crate) fn list_own_files(store: &dyn BlockingObjectStore, folder: &str) -> Result<Vec<ListedObject>, S3Error> {
-    own_files(folder, store.list_prefix(folder)?)
-}
-
-/// [`list_own_files`], only what comes after `start_after`.
-pub(crate) fn list_own_files_after(
-    store: &dyn BlockingObjectStore,
-    folder: &str,
-    start_after: Option<&str>,
-) -> Result<Vec<ListedObject>, S3Error> {
-    own_files(folder, store.list_prefix_after(folder, start_after.map(name_in_bucket).as_deref())?)
-}
-
-fn own_files(folder: &str, files: Vec<ListedObject>) -> Result<Vec<ListedObject>, S3Error> {
-    own_files_and_others(folder, files).map(|(own, _)| own)
-}
-
-pub(crate) fn own_files_and_others(folder: &str, files: Vec<ListedObject>) -> Result<(Vec<ListedObject>, Vec<ListedObject>), S3Error> {
-    let folder = name_in_bucket(folder);
-    let owner = database_of(&folder);
-    let files = keep_files(&folder, files, |_| true)?;
-    Ok(files.into_iter().partition(|file| database_of(&name_in_bucket(&file.key)) == owner))
-}
-
 /// For whoever copies `prefix` without opening it: opening refuses what v0.8.1 or older has mixed with a database below.
 fn refuse_a_mix(store: &Arc<dyn BlockingObjectStore>, prefix: &str, key: &Option<EncryptionKey>) -> Result<(), VfsError> {
     let mut opts = S3VfsOptions::new(prefix);
     opts.encryption_key = key.clone();
     S3SqliteDb::open_with_store(Arc::clone(store), opts).map(drop)
-}
-
-/// The files in a listing of `folder` whose name `wanted` takes. A file from somewhere else is an error: otherwise a listing
-/// that doesn't fit would make a full database look like an empty one, or a branch like one that nobody has.
-pub(crate) fn keep_files(
-    folder: &str,
-    files: Vec<ListedObject>,
-    wanted: impl Fn(&str) -> bool,
-) -> Result<Vec<ListedObject>, S3Error> {
-    let mut kept = Vec::with_capacity(files.len());
-    for file in files {
-        let name = name_in_bucket(&file.key);
-        if !name.starts_with(folder) {
-            return Err(S3Error::Config(format!("asked for the files in '{folder}', and the bucket answered with '{}'", file.key)));
-        }
-        if wanted(&name) {
-            kept.push(file);
-        }
-    }
-    Ok(kept)
 }
 
 /// Reap expired ephemeral CoW branches (`litebucket branch --ttl ...` -> `litebucket gc-branches`).

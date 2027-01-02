@@ -12,6 +12,37 @@ pub fn yes_or_no(text: &str) -> Option<bool> {
     }
 }
 
+/// Trimmed non-empty environment variable value.
+///
+/// Only call from the caller's thread during startup/open — never from a background worker
+/// thread while the host runtime (e.g. Python) may mutate its environment.
+pub fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Parse a trimmed non-empty environment variable into `T`.
+pub fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
+    env_non_empty(name).and_then(|s| s.parse::<T>().ok())
+}
+
+/// Parse a boolean environment variable via [`yes_or_no`].
+pub fn env_bool(name: &str) -> Option<bool> {
+    env_non_empty(name).and_then(|s| yes_or_no(&s))
+}
+
+/// True iff `name` is set to a truthy value recognized by [`yes_or_no`].
+pub fn env_flag(name: &str) -> bool {
+    env_bool(name) == Some(true)
+}
+
+/// True iff `name` is present in the environment but blank/whitespace-only.
+pub fn env_is_empty(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v.trim().is_empty())
+}
+
 enum Takes {
     YesOrNo,
     Number,
