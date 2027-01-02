@@ -1150,6 +1150,7 @@ impl LocalBranchRepo {
         if let Err(e) = res {
             let _ = cat.execute("ROLLBACK", []);
             let _ = fs::remove_file(&snap_path);
+            let _ = fs::remove_file(snap_path.with_extension("merkle.json"));
             return Err(e);
         }
         cat.execute("COMMIT", [])?;
@@ -4683,8 +4684,13 @@ impl LocalBranchRepo {
         // 6. The revision after it, still under the lock. The database is what `src_rev` was now, and the file of a revision never changes. So this one
         //    is a second name for it: nothing is read or written, and the app doesn't wait for a whole copy. Not every disk can do that.
         let label = format!("restore:{rev_id}");
+        let src_merkle = self.revisions_dir().join(format!("{rev_id}.merkle.json"));
         let link = |snap_path: &Path| {
             fs::hard_link(&src_rev.snapshot_path, snap_path).map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            if src_merkle.exists() {
+                fs::hard_link(&src_merkle, snap_path.with_extension("merkle.json"))
+                    .map_err(|e| VfsError::S3(S3Error::Config(e.to_string())))?;
+            }
             sync_parent_dir(snap_path)
         };
         // The header also says whether a database is in WAL mode, and SQLite keeps that of the target. Only the counters in it may be different.

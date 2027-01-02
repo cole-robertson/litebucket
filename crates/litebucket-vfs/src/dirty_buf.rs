@@ -548,4 +548,70 @@ mod tests {
         drop(live_file);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn property_dirty_buffer_ram_and_spill_match_reference_map() {
+        // Stateful model-checking property: DirtyPageBuffer (both plaintext and AES-256-GCM
+        // encrypted) crossing its spill threshold behaves identically to BTreeMap<u32, Vec<u8>>
+        // across insert, overwrite, get, copy_slice_into, retain_up_to, and clear.
+        let key = EncryptionKey::from_bytes([0x33; 32]);
+        for seed in 1..=10u64 {
+            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11
+            };
+            let encrypted = seed.is_multiple_of(2);
+            let ps = 512usize;
+            let mut buf = DirtyPageBuffer::new_with_key(ps, 16, encrypted.then(|| key.clone()));
+            let mut oracle: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+
+            for step in 0..80 {
+                match next() % 10 {
+                    0..=6 => {
+                        let pg = 1 + (next() % 32) as u32;
+                        let fill = (next() & 0xFF) as u8;
+                        let mut page = vec![fill; ps];
+                        page[0..4].copy_from_slice(&pg.to_be_bytes());
+                        page[4..8].copy_from_slice(&(step as u32).to_be_bytes());
+                        buf.insert(pg, page.clone()).unwrap();
+                        oracle.insert(pg, page);
+                    }
+                    7 => {
+                        let max_pg = (next() % 34) as u32;
+                        buf.retain_up_to(max_pg);
+                        oracle.retain(|&p, _| p <= max_pg);
+                    }
+                    8 => {
+                        let pg = 1 + (next() % 32) as u32;
+                        let off = (next() % (ps as u64 - 16)) as usize;
+                        let mut slice = [0u8; 16];
+                        let found = buf.copy_slice_into(pg, off, &mut slice).unwrap();
+                        match oracle.get(&pg) {
+                            Some(expected) => {
+                                assert!(found, "seed={seed} step={step} pg={pg}");
+                                assert_eq!(&slice[..], &expected[off..off + 16]);
+                            }
+                            None => assert!(!found, "seed={seed} step={step} pg={pg}"),
+                        }
+                    }
+                    _ => {
+                        if step == 75 {
+                            buf.clear();
+                            oracle.clear();
+                        }
+                    }
+                }
+                assert_eq!(buf.len(), oracle.len(), "seed={seed} step={step}: len mismatch");
+                assert_eq!(buf.is_empty(), oracle.is_empty());
+                assert_eq!(buf.dirty_pgnos(), oracle.keys().copied().collect::<Vec<_>>());
+                assert_eq!(buf.max_pgno(), oracle.keys().next_back().copied());
+                for (&pg, expected) in &oracle {
+                    assert_eq!(buf.get(pg).unwrap().as_ref(), Some(expected), "seed={seed} step={step} pg={pg}");
+                }
+            }
+        }
+    }
 }

@@ -2544,7 +2544,7 @@ fn in_words(value: &SqlVal) -> String {
 
 /// What a row has in this column if nobody has written there. `Err` is the default itself if that's something else each time, or if only the app
 /// can say it, because of a function of its own.
-fn default_of(conn: &Connection, table: &str, column: &str) -> Result<Result<SqlVal, String>, VfsError> {
+pub(crate) fn default_of(conn: &Connection, table: &str, column: &str) -> Result<Result<SqlVal, String>, VfsError> {
     let about = "SELECT type, dflt_value, EXISTS (SELECT 1 FROM pragma_table_list(?1) WHERE strict) FROM pragma_table_info(?1) WHERE name = ?2";
     let (kind, default, strict): (String, Option<String>, bool) = conn.query_row(about, [table, column], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     let Some(default) = default else { return Ok(Ok(SqlVal::Null)) };
@@ -5020,6 +5020,29 @@ pub(crate) fn plan_changeset_since(
 
     for tc in &cs.table_changes {
         let there = target_snaps.get(&tc.table);
+        if there.is_none()
+            && !tables_to_create.iter().any(|(t, _)| t == &tc.table)
+            && (!tc.inserts.is_empty() || !tc.updates.is_empty() || !tc.deletes.is_empty())
+        {
+            has_schema_conflict = true;
+            has_unresolved_conflict = true;
+            conflicts.push(MergeConflict {
+                table: tc.table.clone(),
+                kind: "schema_conflict".into(),
+                pk: None,
+                conflict_key: Some(format!("{}:__schema__", tc.table)),
+                conflicting_columns: Vec::new(),
+                base_row: None,
+                target_row: None,
+                branch_row: None,
+                detail: Some(format!(
+                    "target dropped table '{}', which was modified by changeset",
+                    tc.table
+                )),
+                resolution: "unresolved".into(),
+            });
+            continue;
+        }
         let (mut t_snap, mut later, known) = (there, LaterColumns(Vec::new()), &tc.columns);
         let known_part;
         if let Some(t) = there
@@ -5148,6 +5171,7 @@ pub(crate) fn plan_changeset_since(
                     // Target modified this row too — try column-level 3-way merge!
                     let mut merged = t_vals.clone();
                     let mut conflicting_cols = Vec::new();
+                    let mut took_branch_col = false;
                     for (i, col) in tc.columns.iter().enumerate() {
                         let b = &before_vals[i];
                         let t = &t_vals[i];
@@ -5155,22 +5179,25 @@ pub(crate) fn plan_changeset_since(
                         if br != b {
                             if t == b {
                                 merged[i] = br.clone();
+                                took_branch_col = true;
                             } else if t != br {
                                 conflicting_cols.push(col.clone());
                             }
                         }
                     }
                     if opts.granularity == MergeGranularity::Column && conflicting_cols.is_empty() {
-                        columns_merged += 1;
-                        rows_updated += 1;
-                        ops.push(MergeRowOp::Update {
-                            table: tc.table.clone(),
-                            columns: tc.columns.clone(),
-                            pk_columns: tc.pk_columns.clone(),
-                            uses_rowid: tc.uses_rowid,
-                            pk_values: pk_vals,
-                            values: merged,
-                        });
+                        if took_branch_col {
+                            columns_merged += 1;
+                            rows_updated += 1;
+                            ops.push(MergeRowOp::Update {
+                                table: tc.table.clone(),
+                                columns: tc.columns.clone(),
+                                pk_columns: tc.pk_columns.clone(),
+                                uses_rowid: tc.uses_rowid,
+                                pk_values: pk_vals,
+                                values: merged,
+                            });
+                        }
                     } else {
                         let pk_map = pk_to_json_map(&tc.pk_columns, &pk_vals);
                         let ckey = make_conflict_key(&tc.table, &pk_map);
@@ -5180,7 +5207,21 @@ pub(crate) fn plan_changeset_since(
                                 has_unresolved_conflict = true;
                                 "unresolved"
                             }
-                            MergeConflictPolicy::TargetWins => "target_wins",
+                            MergeConflictPolicy::TargetWins => {
+                                if opts.granularity == MergeGranularity::Column && took_branch_col {
+                                    columns_merged += 1;
+                                    rows_updated += 1;
+                                    ops.push(MergeRowOp::Update {
+                                        table: tc.table.clone(),
+                                        columns: tc.columns.clone(),
+                                        pk_columns: tc.pk_columns.clone(),
+                                        uses_rowid: tc.uses_rowid,
+                                        pk_values: pk_vals,
+                                        values: merged,
+                                    });
+                                }
+                                "target_wins"
+                            }
                             MergeConflictPolicy::BranchWins => {
                                 for (i, col) in tc.columns.iter().enumerate() {
                                     if conflicting_cols.contains(col) {
@@ -5817,5 +5858,58 @@ mod tests {
             .query_row("SELECT budget FROM tasks WHERE id = 3", [], |r| r.get(0))
             .unwrap();
         assert_eq!(b3, 75);
+    }
+
+    #[test]
+    fn property_sqlval_json_roundtrip_is_lossless_and_total_order_holds() {
+        let samples = vec![
+            SqlVal::Null,
+            SqlVal::Integer(0),
+            SqlVal::Integer(1),
+            SqlVal::Integer(-1),
+            SqlVal::Integer(i64::MIN),
+            SqlVal::Integer(i64::MAX),
+            SqlVal::Real(0.0),
+            SqlVal::Real(-0.0),
+            SqlVal::Real(1.0),
+            SqlVal::Real(-42.125),
+            SqlVal::Real(f64::MIN_POSITIVE),
+            SqlVal::Real(f64::MAX),
+            SqlVal::Real(f64::INFINITY),
+            SqlVal::Real(f64::NEG_INFINITY),
+            SqlVal::Text(String::new()),
+            SqlVal::Text("hello".into()),
+            SqlVal::Text("{\"$blob_b64\":\"AAAA\"}".into()),
+            SqlVal::Text("{\"$real_bits\":0}".into()),
+            SqlVal::Text("line1\nline2\0nul".into()),
+            SqlVal::Blob(vec![]),
+            SqlVal::Blob(vec![0, 1, 2, 0xFE, 0xFF]),
+        ];
+
+        for v in &samples {
+            // Direct JSON value round-trip
+            let jv = v.to_json();
+            let back = SqlVal::from_json(&jv).unwrap();
+            assert_eq!(&back, v, "direct JSON round-trip failed for {v:?} -> {jv:?} -> {back:?}");
+
+            // Serialized JSON string round-trip (as persisted in catalog / .lbcs)
+            let wire = serde_json::to_string(&jv).unwrap();
+            let reparsed: serde_json::Value = serde_json::from_str(&wire).unwrap();
+            let back2 = SqlVal::from_json(&reparsed).unwrap();
+            assert_eq!(&back2, v, "wire JSON round-trip failed for {v:?} -> {wire} -> {back2:?}");
+        }
+
+        // Verify antisymmetry & transitivity of Ord on SqlVal
+        for a in &samples {
+            assert_eq!(a.cmp(a), std::cmp::Ordering::Equal);
+            for b in &samples {
+                assert_eq!(a.cmp(b), b.cmp(a).reverse());
+                for c in &samples {
+                    if a <= b && b <= c {
+                        assert!(a <= c);
+                    }
+                }
+            }
+        }
     }
 }

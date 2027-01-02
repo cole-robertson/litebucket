@@ -213,8 +213,16 @@ pub(super) fn local_base(
                 .find(|r| r.created_at_ms <= ts)
                 .ok_or_else(|| invalid("no local checkpoint before timestamp"))?;
             let path = PathBuf::from(&rev.snapshot_path);
-            if !rev.sha256.is_empty() && rev.sha256 != crate::stream_sha256_file(&path)? {
-                return Err(invalid("local checkpoint checksum mismatch"));
+            if !rev.sha256.is_empty() {
+                let merkle_sidecar = path.with_extension("merkle.json");
+                let actual = if merkle_sidecar.exists() {
+                    crate::PageMerkleIndex::compute_full(&path)?.0.root_sha256
+                } else {
+                    crate::stream_sha256_file(&path)?
+                };
+                if rev.sha256 != actual {
+                    return Err(invalid("local checkpoint checksum mismatch"));
+                }
             }
             opts.metadata.insert("revision".into(), rev.rev_id);
             path
