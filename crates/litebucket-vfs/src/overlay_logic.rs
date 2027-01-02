@@ -4,7 +4,7 @@
 
 use crate::local_branch::record_applied_changeset_marker;
 use crate::logical::{
-    SqlVal, TableSnapshot, changeset_from_snapshots, check_virtual_table_changes,
+    TableSnapshot, changeset_from_snapshots, check_virtual_table_changes, default_of,
     diff_table_snapshots, is_internal_engine_table, plan_changeset_against_target, quote_sql_ident,
     read_table_snapshots_from_conn_scoped, validate_invariants,
 };
@@ -323,15 +323,8 @@ fn project_add_column(
         return Ok(false);
     }
     let last = next.columns.last().expect("one new column");
-    let default: Option<String> = conn.query_row(
-        "SELECT dflt_value FROM pragma_table_info(?1) WHERE name=?2",
-        [&delta.table, last],
-        |row| row.get(0),
-    )?;
-    let value = if let Some(expr) = default {
-        SqlVal::from_rusqlite(conn.query_row(&format!("SELECT ({expr})"), [], |r| r.get(0))?)
-    } else {
-        SqlVal::Null
+    let Ok(value) = default_of(conn, &delta.table, last)? else {
+        return Ok(false);
     };
     for row in base.rows.values_mut() {
         row.push(value.clone());

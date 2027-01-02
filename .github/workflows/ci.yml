@@ -113,6 +113,7 @@ jobs:
           --test fork
           --test gc_spares_new_database
           --test given_up_uploads
+          --test invariant_property_suite
           --test killed_mid_commit
           --test killed_shred
           --test late_flush

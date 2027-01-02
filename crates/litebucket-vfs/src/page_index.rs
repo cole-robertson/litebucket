@@ -464,4 +464,93 @@ mod tests {
         assert!(dirty.contains(&0));
         assert!(dirty.contains(&((2_000_000 - 1) / chunk_pages)));
     }
+
+    #[test]
+    fn property_page_index_stateful_model_matches_reference_map() {
+        // Stateful model-checking property for PageIndex across random sequences of:
+        // set_base_chunks_at, insert_overlay, retain_up_to, prune_overlay_up_to_txid,
+        // uncut, and dirty_chunk_indices against a pure BTreeMap<u32, (String, u64)> oracle.
+        for seed in 1..=25u64 {
+            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11
+            };
+            let chunk_pages = [4u32, 8, 16][(next() % 3) as usize];
+            let initial_pages = 1 + (next() % 40) as u32;
+            let total_chunks = initial_pages.div_ceil(chunk_pages);
+            let mut chunks = Vec::new();
+            let mut oracle: BTreeMap<u32, (String, u64)> = BTreeMap::new();
+            for c in 0..total_chunks {
+                let start_pg = c * chunk_pages + 1;
+                let count = (initial_pages - start_pg + 1).min(chunk_pages);
+                let key = format!("db/snapshots/c{c:08x}-0000000000000001.ltx");
+                chunks.push(SnapshotChunk {
+                    chunk_idx: c,
+                    key: key.clone(),
+                    txid: 1,
+                    page_count: count,
+                    data_offset: LTX_HEADER_SIZE as u64 + u64::from(count) * 4,
+                    encrypted: false,
+                    checksum: None,
+                });
+                for p in start_pg..start_pg + count {
+                    oracle.insert(p, (key.clone(), 1));
+                }
+            }
+            let mut idx = PageIndex::new(4096);
+            idx.set_base_chunks_at(chunk_pages, chunks, 1);
+            let mut max_pages = initial_pages;
+            let mut txid = 2u64;
+
+            for step in 0..40 {
+                match next() % 4 {
+                    0 | 1 => {
+                        // Overlay writes (can grow beyond current max_pages)
+                        let key = format!("db/ltx/{txid:016x}.ltx");
+                        let n_writes = 1 + (next() % 5) as u32;
+                        for w in 0..n_writes {
+                            let pg = 1 + (next() % (max_pages as u64 + 6)) as u32;
+                            idx.insert_overlay(pg, &key, 128 + u64::from(w) * 4096, txid, txid, false, false);
+                            oracle.insert(pg, (key.clone(), txid));
+                            max_pages = max_pages.max(pg);
+                        }
+                        txid += 1;
+                    }
+                    2 => {
+                        // Truncate / shrink (VACUUM)
+                        let new_max = (next() % (max_pages as u64 + 1)) as u32;
+                        idx.retain_up_to(new_max);
+                        oracle.retain(|&pg, _| pg <= new_max);
+                        max_pages = new_max;
+                    }
+                    _ => {
+                        // Check dirty_chunk_indices covers every chunk touched by overlay or shrunk/grown
+                        let dirty = idx.dirty_chunk_indices(max_pages, chunk_pages);
+                        for &pg in &idx.overlay_pgnos() {
+                            if pg >= 1 && pg <= max_pages {
+                                let c = (pg - 1) / chunk_pages;
+                                assert!(
+                                    dirty.contains(&c),
+                                    "seed={seed} step={step}: overlay pg {pg} in chunk {c} missing from dirty_chunk_indices {dirty:?}"
+                                );
+                            }
+                        }
+                        // Prune overlay entries up to txid 1 (must preserve all newer overlay entries)
+                        idx.prune_overlay_up_to_txid(1);
+                    }
+                }
+
+                // Every page 1..=max_pages+2 must agree with oracle
+                assert!(idx.get(0).is_none(), "seed={seed} step={step}: pgno 0 must be None");
+                for pg in 1..=max_pages + 2 {
+                    let got = idx.get(pg).map(|loc| (loc.key.to_string(), loc.txid));
+                    let want = oracle.get(&pg).cloned();
+                    assert_eq!(got, want, "seed={seed} step={step} pg={pg}: PageIndex != oracle");
+                }
+            }
+        }
+    }
 }

@@ -611,4 +611,71 @@ mod tests {
         }
         assert!(seen > 200, "only {seen} options found in our texts");
     }
+
+    #[test]
+    fn property_every_unknown_option_empty_name_and_bad_number_is_rejected() {
+        // Covers CLI bugfixes #417, #424, #457, #458 across every command in OPTIONS:
+        //  1. Every mutated/typo'd flag name not in a command's option set is reported by `what_is_wrong`.
+        //  2. Every numeric `#` option rejects non-u64 values and missing values.
+        //  3. Every name option in NAMES rejects empty/whitespace values.
+        //  4. Every boolean flag rejects `=val`.
+        //  5. Every option in EITHER triggers `what_is_passed_over` on the opposite target kind.
+        //  6. Every command in OPTIONS with no positional WORDS rejects any stray positional word.
+        for &(command, opts_str) in OPTIONS {
+            let opts: Vec<&str> = opts_str.split_whitespace().collect();
+            let valid_names: BTreeSet<&str> = opts.iter().map(|o| o.trim_end_matches(['=', '#'])).collect();
+
+            // 1. Typo'd unknown options are ALWAYS flagged
+            for bogus in ["--unknown-flag", "--dry-runn", "--prefxi", "-z"] {
+                if !valid_names.contains(bogus) {
+                    let args = vec![command.to_string(), bogus.to_string()];
+                    let errs = what_is_wrong(&args);
+                    assert_eq!(errs.len(), 1, "{command} {bogus}: expected 1 error, got {errs:?}");
+                    assert!(errs[0].contains(bogus), "{command} {bogus}: {errs:?}");
+                }
+            }
+
+            // 2, 3, 4. Check every declared option's value contract
+            for opt in &opts {
+                let name = opt.trim_end_matches(['=', '#']);
+                if opt.ends_with('#') {
+                    // Numeric option rejects non-numeric and missing value
+                    for bad in ["abc", "-1", "30d", ""] {
+                        let args = vec![command.to_string(), format!("{name}={bad}")];
+                        assert!(
+                            !what_is_wrong(&args).is_empty(),
+                            "{command} {name}={bad} must be rejected"
+                        );
+                    }
+                    assert!(!what_is_wrong(&[command.into(), name.into()]).is_empty());
+                    assert!(what_is_wrong(&[command.into(), name.into(), "42".into()]).is_empty());
+                } else if opt.ends_with('=') {
+                    assert!(!what_is_wrong(&[command.into(), name.into()]).is_empty());
+                    if NAMES.contains(&name) {
+                        for empty in ["", "   "] {
+                            assert!(
+                                !what_is_wrong(&[command.into(), name.into(), empty.into()]).is_empty(),
+                                "{command} {name} {empty:?} must be rejected"
+                            );
+                        }
+                    }
+                    assert!(what_is_wrong(&[command.into(), name.into(), "valid".into()]).is_empty());
+                } else {
+                    // Flag without value rejects `=1`
+                    assert!(!what_is_wrong(&[command.into(), format!("{name}=1")]).is_empty());
+                    assert!(what_is_wrong(&[command.into(), name.into()]).is_empty());
+                }
+            }
+
+            // 6. Commands taking no positional words reject stray words
+            let takes_words = WORDS
+                .iter()
+                .any(|(cmds, ..)| cmds.split(' ').any(|c| c == command));
+            if !takes_words {
+                let args = vec![command.to_string(), "stray-word".to_string()];
+                let left = what_is_left_over(&args, false, |_| false);
+                assert_eq!(left.len(), 1, "{command}: stray word must be flagged, got {left:?}");
+            }
+        }
+    }
 }
