@@ -263,10 +263,12 @@ fn batched_commits_are_reported_if_somebody_else_has_won() {
 }
 
 /// A framework tries again after "database is locked", and not after "disk I/O error". That one means that nobody knows what has become of it.
+///
+/// Once a try has heard a 503, a conflict can be about that one, and it uses up none of the four.
 #[test]
 fn a_strict_commit_is_locked_out_by_a_long_conflict() {
     let (locked, io) = (Some(ErrorCode::DatabaseBusy), Some(ErrorCode::SystemIoFailure));
-    for (statuses, hears) in [(vec![412], locked), (vec![409; 4], locked), (vec![409], None), (vec![409, 503, 409, 409], io), (vec![503; 4], io)] {
+    for (statuses, hears) in [(vec![412], locked), (vec![409; 4], locked), (vec![409], None), (vec![409, 503, 409, 409], None), (vec![409, 503, 503, 503], io), (vec![503; 4], io)] {
         let bucket = Bucket::new();
         let db = open(&bucket, SyncMode::Strict);
         db.conn().execute_batch("CREATE TABLE t (n)").unwrap();

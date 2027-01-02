@@ -8,6 +8,8 @@ use std::thread::{Builder, Result, Scope, ScopedJoinHandle};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
+use crate::patience::carried;
+
 /// Work that runs beside its caller, or that is done already.
 pub struct Work<'scope, T> {
     runs: Option<ScopedJoinHandle<'scope, T>>,
@@ -44,7 +46,7 @@ impl<T> Drop for Work<'_, T> {
 /// Several workers that take one job after the other from the same list are fine: the first one that gets no thread does what is left, together with those that have one.
 pub fn beside<'scope, T: Send + 'scope>(scope: &'scope Scope<'scope, '_>, work: impl FnOnce() -> T + Send + 'scope) -> Work<'scope, T> {
     // If there is no thread, the closure that it should have got is gone.
-    let ours = Arc::new(Mutex::new(Some(work)));
+    let ours = Arc::new(Mutex::new(Some(carried(work))));
     let take = |from: &Mutex<Option<_>>| from.lock().unwrap_or_else(PoisonError::into_inner).take().expect("only one of the two does it");
     let theirs = Arc::clone(&ours);
     match Builder::new().spawn_scoped(scope, move || take(&theirs)()) {

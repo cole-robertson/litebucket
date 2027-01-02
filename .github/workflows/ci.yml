@@ -109,6 +109,7 @@ jobs:
           --test failed_query
           --test open_write_transaction
           --test reads_in_a_silent_outage
+          --test write_in_a_silence
           --test failed_reload
           --test fork
           --test gc_spares_new_database
@@ -167,6 +168,7 @@ jobs:
           --test status_never_waits
           --test stderr_lines
           --test stray_upload
+          --test strict_commit
           --test synchronous_off
           --test tables_after_a_replacement
           --test takeover

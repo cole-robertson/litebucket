@@ -19,6 +19,8 @@ enum Fault {
     Stored,
     /// The one before it was still on its way, and arrives first.
     Overtaken,
+    /// The bucket says no.
+    Refused,
 }
 
 /// One process's way to the bucket.
@@ -28,6 +30,13 @@ struct Node {
     fault: Mutex<Option<Fault>>,
     /// Everything that was sent as a commit.
     sent: Mutex<Vec<Vec<u8>>>,
+    /// Whoever asks who has the write lease gets no answer.
+    hides_the_lease: AtomicBool,
+    asked_for_the_lease: AtomicUsize,
+    /// Neither to an upload of a commit nor to a question about it.
+    says_nothing: AtomicBool,
+    /// With HTTP/2, a question goes out as every other request.
+    asks_once: AtomicBool,
 }
 
 impl Node {
@@ -56,6 +65,26 @@ impl BlockingObjectStore for Node {
         let end = (end_inclusive as usize + 1).min(body.len());
         Ok(body.slice((start as usize).min(end)..end))
     }
+    fn asks_beside(&self) -> bool {
+        !self.asks_once.load(Ordering::SeqCst)
+    }
+    fn ask(&self, key: &str, range: Option<(u64, u64)>, _: Option<&str>, until: Option<Instant>) -> Result<Option<ObjectData>, S3Error> {
+        if self.says_nothing.load(Ordering::SeqCst) {
+            return Err(S3Error::TooSlow("no answer".into()));
+        }
+        if key.ends_with("/write_lock.json") {
+            self.asked_for_the_lease.fetch_add(1, Ordering::SeqCst);
+            if self.hides_the_lease.load(Ordering::SeqCst) {
+                sleep(until.map_or(Duration::from_secs(5), |until| until.saturating_duration_since(Instant::now())).min(Duration::from_secs(5)));
+                return Err(S3Error::TooSlow("no answer".into()));
+            }
+        }
+        let mut found = self.get_object(key)?;
+        if let Some((start, end)) = range {
+            found.body = self.get_range(key, start, end)?;
+        }
+        Ok(Some(found))
+    }
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, S3Error> {
         self.put(key, body, |_| true)
     }
@@ -64,6 +93,9 @@ impl BlockingObjectStore for Node {
             return self.put(key, body, |there| there.is_none());
         }
         self.sent.lock().push(body.clone());
+        if self.says_nothing.load(Ordering::SeqCst) {
+            return Err(S3Error::TooSlow("no answer".into()));
+        }
         let fault = self.fault.lock().take();
         match fault {
             None => return self.put(key, body, |there| there.is_none()),
@@ -74,6 +106,7 @@ impl BlockingObjectStore for Node {
                 self.put(key, earlier, |there| there.is_none())?;
                 return self.put(key, body, |there| there.is_none());
             }
+            Some(Fault::Refused) => return Err(S3Error::Status { status: 403, key: key.into(), body: "no".into() }),
         }
         Err(S3Error::Status { status: 503, key: key.into(), body: "no answer".into() })
     }
@@ -381,4 +414,87 @@ fn an_upload_is_sent_no_further_than_until_the_last_look() {
     let found = find_own_upload(&Node::default(), "app/manifest.json", "app/ltx/0000000000000002.ltx", &ltx, &mut None, &mut on_the_way);
     assert!(found.is_none());
     assert_eq!((has_ended_at_first.join().unwrap(), ended.load(Ordering::SeqCst)), (false, true));
+}
+
+/// The first `COMMIT` of a process asks whether somebody else uses the write lease. That's only for a warning. So it doesn't wait for a silent bucket, and
+/// the next one asks again.
+#[test]
+fn nobody_waits_long_for_the_warning_about_the_lease() {
+    let node = Arc::new(Node::default());
+    // Each name is asked for once per process.
+    let mut o = S3VfsOptions::new("asks-for-the-lease");
+    o.sync_mode = SyncMode::Strict;
+    let db = S3SqliteDb::open_with_store(Arc::clone(&node) as _, o).unwrap();
+    // As for a database that an app opens by its address.
+    db.state.inner.lock().look_for_lease = true;
+    node.hides_the_lease.store(true, Ordering::SeqCst);
+    let began = Instant::now();
+    db.conn().execute_batch("CREATE TABLE c (n); INSERT INTO c VALUES (1)").unwrap();
+    // Two of them.
+    assert!((4..6).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
+    assert_eq!(node.asked_for_the_lease.load(Ordering::SeqCst), 2);
+    node.hides_the_lease.store(false, Ordering::SeqCst);
+    db.conn().execute_batch(&format!("{ADD_ONE}; {ADD_ONE}")).unwrap();
+    assert_eq!(node.asked_for_the_lease.load(Ordering::SeqCst), 3, "it has its answer now");
+}
+
+/// It's always so slow then, and each `COMMIT` would wait two seconds more, for good.
+#[test]
+fn a_bucket_that_never_says_who_has_the_lease_is_asked_three_times() {
+    let node = Arc::new(Node::default());
+    let mut o = S3VfsOptions::new("never-says-who-has-the-lease");
+    o.sync_mode = SyncMode::Strict;
+    let db = S3SqliteDb::open_with_store(Arc::clone(&node) as _, o).unwrap();
+    db.state.inner.lock().look_for_lease = true;
+    node.hides_the_lease.store(true, Ordering::SeqCst);
+    *node.fault.lock() = Some(Fault::Refused);
+    db.conn().execute_batch("CREATE TABLE c (n)").unwrap_err();
+    assert_eq!(node.asked_for_the_lease.load(Ordering::SeqCst), 1, "a `COMMIT` that fails asks once, too");
+    db.conn().execute_batch(&format!("CREATE TABLE c (n); INSERT INTO c VALUES (1); {}", format!("{ADD_ONE}; ").repeat(4))).unwrap();
+    assert_eq!(node.asked_for_the_lease.load(Ordering::SeqCst), 3);
+    // And if somebody else opens the database here.
+    db.state.inner.lock().look_for_lease = true;
+    db.conn().execute_batch(ADD_ONE).unwrap();
+    assert_eq!(node.asked_for_the_lease.load(Ordering::SeqCst), 3);
+}
+
+/// Each answer takes a second, and somebody waits for it with a limit of 0.3 s. But whether our upload is part of the history decides something for good:
+/// after a no, its commits are given up. So this question waits until it knows.
+#[test]
+fn a_slow_answer_does_not_mean_that_our_upload_is_lost() {
+    use std::io::{Read, Write};
+    let ltx = crate::ltx::encode_ltx(0, 4096, 1, 5, 5, 1, &BTreeMap::from([(1, vec![7; 4096])])).unwrap();
+    let flush = AmbiguousFlush { txid: 5, hdr: LtxHeader::decode(&ltx).unwrap(), ltx: Arc::new(ltx.clone()), on_the_way: Arc::default() };
+    let bucket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = S3Config::local_dev();
+    config.endpoint = format!("http://{}", bucket.local_addr().unwrap());
+    spawn(move || {
+        for mut stream in bucket.incoming().map_while(Result::ok) {
+            let ltx = ltx.clone();
+            spawn(move || {
+                let mut head = [0; 4096];
+                let n = stream.read(&mut head).unwrap();
+                sleep(Duration::from_secs(1));
+                let (status, body) = if String::from_utf8_lossy(&head[..n]).contains(".ltx") { (206, &ltx[..4096]) } else { (404, &[][..]) };
+                let range = if status == 206 { format!("content-range: bytes 0-4095/{}\r\n", ltx.len()) } else { String::new() };
+                let _ = stream.write_all(format!("HTTP/1.1 {status} X\r\nconnection: close\r\netag: \"v\"\r\n{range}content-length: {}\r\n\r\n", body.len()).as_bytes());
+                let _ = stream.write_all(body);
+            });
+        }
+    });
+    let s3 = BlockingS3Client::new(config).unwrap();
+    let limited = Patience::of(Duration::from_millis(300), &Arc::default());
+    assert!(flush.landed(&s3, "app/manifest.json", "app/ltx/0000000000000005.ltx"));
+    assert!(!limited.got_no_answer());
+}
+
+/// If the question got no answer for 30 s, although it went out again and again, that's the end. If it only goes out as every other one, as with HTTP/2, it isn't:
+/// then a commit has its four tries, as always.
+#[test]
+fn only_a_question_that_was_repeated_ends_a_commit() {
+    for (asks_once, tries) in [(false, 1), (true, 4)] {
+        let node = Node { says_nothing: AtomicBool::new(true), asks_once: AtomicBool::new(asks_once), ..Node::default() };
+        let e = put_commit(&node, "app", "app/ltx/0000000000000002.ltx", vec![7; 100]).unwrap_err();
+        assert!(e.is_retryable() && node.sent.lock().len() == tries, "{e}: {} uploads", node.sent.lock().len());
+    }
 }
