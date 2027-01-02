@@ -621,9 +621,7 @@ impl SharedRamCache {
             if set != usize::MAX {
                 return Self::new(set);
             }
-            let bytes = std::env::var("LITEBUCKET_RAM_CACHE_MB")
-                .ok()
-                .and_then(|s| s.trim().parse::<usize>().ok())
+            let bytes = litebucket_cas::settings::env_parse::<usize>("LITEBUCKET_RAM_CACHE_MB")
                 .map(|mb| mb.saturating_mul(1024 * 1024))
                 .unwrap_or(DEFAULT_SHARED_RAM_CACHE_BYTES);
             Self::new(bytes)

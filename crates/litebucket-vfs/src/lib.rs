@@ -10,6 +10,7 @@ pub mod local_branch;
 mod local_snapshot;
 pub mod logical;
 pub mod ltx;
+pub(crate) mod namespace;
 #[doc(hidden)]
 pub mod malloc;
 #[doc(hidden)]

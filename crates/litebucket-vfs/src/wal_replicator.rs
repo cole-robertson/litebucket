@@ -54,7 +54,7 @@ use crate::vfs::{
     DEFAULT_HOTLIST_MAX_PAGES, FirstCommit, GrowingBucket, S3SqliteDb, S3VfsOptions, SnapshotManifest, VfsError,
     build_and_upload_boot_pack, encode_hot_page_ranges, first_commit_counts, hotlist_enabled_from_env,
     is_sqlite_btree_structural_page, open_existing_local_sqlite, open_local_sqlite_ro, open_own_sqlite,
-    is_truthy_flag, key_is_empty, parse_txid_from_key_pub, push_first_backup, restore_sqlite_file, say_soon, say_that_it_is_in_clear_text,
+    parse_txid_from_key_pub, push_first_backup, restore_sqlite_file, say_soon, say_that_it_is_in_clear_text,
 };
 
 /// How much of an older commit a start fetches at first.
@@ -1278,6 +1278,11 @@ pub struct WalReplicator {
     /// `current_txid`. With them, a database whose WAL is gone needs no whole upload. Only in memory, except in `passive_shadow` mode,
     /// and only until we have a place in a WAL again.
     synced_page_hashes: Option<SyncedPageHashes>,
+    /// Environment-backed settings snapshotted once on the caller's thread in `with_config`,
+    /// so background replicator passes never call `getenv` while a host app mutates its env.
+    default_chunk_pages_env: u32,
+    encryption_envelope_env: bool,
+    encryption_key_empty_env: bool,
     warned_non_wal: bool,
     mutants: WalReplicatorMutantHooks,
 }
@@ -1413,6 +1418,14 @@ impl WalReplicator {
         if config.passive_shadow {
             config.checkpoint_threshold_pages = 0;
         }
+        let default_chunk_pages_env =
+            litebucket_cas::settings::env_parse::<u32>("LITEBUCKET_SNAPSHOT_CHUNK_PAGES")
+                .filter(|&n| n >= 4)
+                .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_PAGES);
+        let encryption_envelope_env =
+            litebucket_cas::settings::env_flag("LITEBUCKET_ENCRYPTION_ENVELOPE");
+        let encryption_key_empty_env =
+            litebucket_cas::settings::env_is_empty("LITEBUCKET_ENCRYPTION_KEY");
         let given_path = db_path.into();
         Self {
             store,
@@ -1478,6 +1491,9 @@ impl WalReplicator {
             resumed_from_position_count: 0,
             checkpoint_tail_flushes: 0,
             synced_page_hashes: None,
+            default_chunk_pages_env,
+            encryption_envelope_env,
+            encryption_key_empty_env,
             warned_non_wal: false,
             mutants: WalReplicatorMutantHooks::default(),
         }
@@ -2041,16 +2057,16 @@ impl WalReplicator {
         self.marked = self.place().filter(|_| self.read_mark_active);
     }
 
+    fn namespace(&self) -> crate::namespace::DbNamespace {
+        crate::namespace::DbNamespace::from_raw_prefix(&self.prefix)
+    }
+
     /// A database with more pages goes up in pieces.
     fn chunk_pages(&self) -> u32 {
         if self.config.snapshot_chunk_pages >= 4 {
             self.config.snapshot_chunk_pages
         } else {
-            std::env::var("LITEBUCKET_SNAPSHOT_CHUNK_PAGES")
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .filter(|&n| n >= 4)
-                .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_PAGES)
+            self.default_chunk_pages_env
         }
     }
 
@@ -2445,7 +2461,7 @@ impl WalReplicator {
         if self.unanswered_puts.is_empty() {
             return Ok(NextTransaction::Missing);
         }
-        let key = format!("{}ltx/{next_txid:016x}.ltx", prefix_slash(&self.prefix));
+        let key = self.namespace().ltx_key(next_txid);
         let header = match self.store.get_range(&key, 0, (LTX_HEADER_SIZE - 1) as u64) {
             Ok(bytes) => LtxHeader::decode(&bytes)?,
             Err(S3Error::NotFound(_)) => {
@@ -2748,9 +2764,15 @@ impl WalReplicator {
                 continue;
             }
             if self.encryption_key.is_none() && result.as_ref().is_ok_and(|done| done.bytes_uploaded > 0) {
-                let envelope = std::env::var("LITEBUCKET_ENCRYPTION_ENVELOPE").is_ok_and(|on| is_truthy_flag(&on));
                 let bucket = self.store.bucket_scope().unwrap_or_default();
-                say_that_it_is_in_clear_text(&bucket, &self.prefix, self.tenant_key_id.as_deref(), envelope, key_is_empty(), false);
+                say_that_it_is_in_clear_text(
+                    &bucket,
+                    &self.prefix,
+                    self.tenant_key_id.as_deref(),
+                    self.encryption_envelope_env,
+                    self.encryption_key_empty_env,
+                    false,
+                );
             }
             return result;
         }
@@ -3114,7 +3136,7 @@ impl WalReplicator {
             self.encryption_key.as_ref(),
         )?;
         let sent = self.mark_as_ours(&mut ltx_bytes)?;
-        let key = format!("{}ltx/{:016x}.ltx", prefix_slash(&self.prefix), next_txid);
+        let key = self.namespace().ltx_key(next_txid);
         let bytes_uploaded = ltx_bytes.len();
         if let Err(e) = self.upload_commit(&key, ltx_bytes) {
             if !matches!(e, S3Error::PreconditionFailed(_)) {
@@ -3248,7 +3270,7 @@ impl WalReplicator {
     }
 
     fn last_commits(&self) -> LastCommits {
-        LastCommits { store: Arc::clone(&self.store), folder: format!("{}ltx/", prefix_slash(&self.prefix)), txid: self.current_txid, first_piece: self.first_piece.clone(), key: self.encryption_key.clone() }
+        LastCommits { store: Arc::clone(&self.store), folder: self.namespace().ltx_prefix(), txid: self.current_txid, first_piece: self.first_piece.clone(), key: self.encryption_key.clone() }
     }
 
     /// The same for a file that `replicate` doesn't know: it has no position, and can be a restored copy of this backup or another database. That isn't
@@ -3296,7 +3318,7 @@ impl WalReplicator {
             self.release_read_mark();
             let pre_upload_stamp = self.settled_stamp();
             let change_counter = read_change_counter(&self.db_path);
-            self.end_others_than(&format!("{}ltx/{target_txid:016x}.ltx", prefix_slash(&self.prefix)));
+            self.end_others_than(&self.namespace().ltx_key(target_txid));
             let mut first = FirstCommit { on_the_way: std::mem::take(&mut self.on_the_way.1), sent: None };
             let pushed = push_first_backup(Arc::clone(&self.store), &self.prefix, &self.db_path, self.encryption_key.clone(), &mut first);
             self.on_the_way.1 = first.on_the_way;

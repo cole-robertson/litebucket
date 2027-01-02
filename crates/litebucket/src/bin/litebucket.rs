@@ -19,6 +19,8 @@ mod mcp;
 mod options;
 #[path = "../playground.rs"]
 mod playground;
+#[path = "../supervisor.rs"]
+mod supervisor;
 #[path = "../workflows.rs"]
 mod workflows;
 
@@ -28,7 +30,14 @@ use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use litebucket_cas::settings::yes_or_no;
-use litebucket_cas::{BlockingS3Client, FencedLease, LeaseSnapshot, LeaseState, S3Client, S3Config, S3Error};
+use litebucket_cas::{BlockingS3Client, FencedLease, S3Client, S3Config};
+#[cfg(unix)]
+use supervisor::pass_on;
+use supervisor::{
+    DRAINS_FOR, ENDS_WITHIN, LEASE_JSON_TTL_MS, Over, Phase, Signals, Stop, Turn,
+    exit_status_to_code, stopped, take_our_turn, wait_for_termination_signal,
+    wait_until_the_old_app_cannot_write,
+};
 use litebucket_vfs::{
     EncryptionKey, GivenFiles, LocalBranchRepo, LogicalMergeOptions, MergeConflictPolicy, MergeGranularity,
     PushIntegrityCheck, PushOptions, ReplicateDbTarget, ReplicatePoolConfig, S3SqliteDb,
@@ -1079,6 +1088,39 @@ async fn cmd_bench(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
     Ok(if report["ok"].as_bool().unwrap_or(false) { 0 } else { 1 })
 }
 
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
+fn parse_opt_flag<T: std::str::FromStr>(args: &[String], name: &str) -> Result<Option<T>, String> {
+    match flag_val(args, name) {
+        Some(v) => v
+            .trim()
+            .parse::<T>()
+            .map(Some)
+            .map_err(|_| format!("invalid {name} '{v}'")),
+        None => Ok(None),
+    }
+}
+
+/// Run a blocking S3 operation on Tokio's blocking pool with a fresh `BlockingS3Client`.
+async fn run_blocking_s3<T, F>(
+    s3_cfg: S3Config,
+    f: F,
+) -> Result<T, Box<dyn std::error::Error + Send + Sync>>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<dyn litebucket_cas::BlockingObjectStore>) -> Result<T, String> + Send + 'static,
+{
+    let out = tokio::task::spawn_blocking(move || -> Result<T, String> {
+        let store: Arc<dyn litebucket_cas::BlockingObjectStore> =
+            Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+        f(store)
+    })
+    .await??;
+    Ok(out)
+}
+
 fn flag_val(args: &[String], name: &str) -> Option<String> {
     let eq_prefix = format!("{name}=");
     let mut i = 0;
@@ -1094,12 +1136,7 @@ fn flag_val(args: &[String], name: &str) -> Option<String> {
     None
 }
 
-fn env_non_empty(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
+use litebucket_cas::settings::env_non_empty;
 
 /// `None`: nothing names the database.
 fn resolve_explicit_prefix_from<F>(args: &[String], get: F) -> Result<Option<String>, String>
@@ -2384,188 +2421,6 @@ async fn cmd_run(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     Ok(exit_code)
 }
 
-const LEASE_JSON_TTL_MS: i64 = 2_500;
-/// Docker kills everything 10 s after SIGTERM.
-const ENDS_WITHIN: Duration = Duration::from_millis(9_500);
-/// With 2 s per request, the last upload of an app needs up to 9 s: it looks after the one before, and whether the write lease is still its own.
-const DRAINS_FOR: Duration = Duration::from_secs(9);
-/// If the old app can still renew the write lease of its database, its `run` hears of us within 6 s, also if a request hangs, and ends it
-/// within [`DRAINS_FOR`]. Whoever renews it later is somebody else.
-const THE_OLD_APP_HAS_ENDED: Duration = Duration::from_secs(15);
-/// A renewal is two requests. If the old server is only slow, or its answers come late, the next one comes this much after the lease is over.
-/// If our app began in between, commits that said OK there would be lost, or ours would give up at its start.
-const RENEWS_TOO_LATE_BY: i64 = 2_000;
-/// Usually, the lease of a killed app is over after 4 s. Somebody may have set more, or the clock of the old server is ahead.
-const WAITS_FOR_THE_OLD_APP: Duration = Duration::from_secs(30);
-
-/// `lease.json` only decides whose turn it is in a deploy. A task of its own renews it, so that a request without an answer holds up
-/// nobody. If a renewal fails, the app goes on: its database has a lease of its own, and without that one nobody can write.
-struct Turn {
-    phase: watch::Sender<Phase>,
-    over: watch::Receiver<Option<Over>>,
-    renews: tokio::task::JoinHandle<()>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Phase {
-    Keep,
-    Drain,
-    GiveBack,
-}
-
-#[derive(Clone)]
-enum Over {
-    Asked(String),
-    Taken,
-}
-
-impl Turn {
-    fn keep(lease: FencedLease, snap: LeaseSnapshot) -> Self {
-        let ((phase, phases), (say, over)) = (watch::channel(Phase::Keep), watch::channel(None));
-        Self { phase, over, renews: tokio::spawn(renew_our_turn(lease, snap, phases, say)) }
-    }
-
-    /// Waits for good if there is no `lease.json`.
-    async fn over(turn: &mut Option<Self>) -> Over {
-        if let Some(turn) = turn
-            && let Ok(over) = turn.over.wait_for(Option::is_some).await
-            && let Some(over) = over.clone()
-        {
-            return over;
-        }
-        std::future::pending().await
-    }
-
-    /// If the bucket doesn't answer in time, it runs out by itself.
-    async fn give_back(turn: Option<Self>, most: Duration) {
-        if let Some(turn) = turn {
-            turn.phase.send_replace(Phase::GiveBack);
-            let _ = tokio::time::timeout(most.min(Duration::from_millis(LEASE_JSON_TTL_MS as u64)), turn.renews).await;
-        }
-    }
-}
-
-async fn renew_our_turn(lease: FencedLease, mut ours: LeaseSnapshot, mut phases: watch::Receiver<Phase>, say: watch::Sender<Option<Over>>) {
-    let node = ours.record.holder_id.clone();
-    let mut tick = tokio::time::interval(Duration::from_millis(LEASE_JSON_TTL_MS as u64 / 4));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut fails = false;
-    loop {
-        tokio::select! {
-            _ = tick.tick() => {}
-            _ = phases.changed() => {}
-        }
-        let phase = *phases.borrow_and_update();
-        let mut answer = match phase {
-            Phase::Keep => lease.renew(&ours).await,
-            Phase::Drain => lease.mark_draining(&ours).await,
-            Phase::GiveBack => lease.release(&ours, None).await,
-        };
-        // Somebody has written a wish into it, an answer got lost, or it isn't ours any more
-        if let Err(S3Error::PreconditionFailed(_)) = answer {
-            answer = match lease.read().await {
-                Ok(Some(now)) if now.record.holder_id == node && now.record.epoch == ours.record.epoch => Ok(now),
-                Ok(Some(_)) => {
-                    say.send_replace(Some(Over::Taken));
-                    return;
-                }
-                Ok(None) => lease.try_acquire_fresh(&node).await,
-                Err(e) => Err(e),
-            };
-        } else if phase == Phase::GiveBack && answer.is_ok() {
-            info!(%node, "released S3/R2 fenced lease cleanly");
-            return;
-        }
-        match answer {
-            Ok(now) => {
-                if std::mem::take(&mut fails) {
-                    info!(%node, "the bucket answers again, and it's still our turn");
-                }
-                if let Some(requester) = &now.record.yield_requested_by {
-                    say.send_replace(Some(Over::Asked(requester.clone())));
-                }
-                ours = now;
-            }
-            Err(error) if phase == Phase::Keep && !std::mem::replace(&mut fails, true) => {
-                warn!(%node, %error, "can't renew `lease.json`. The app goes on. If another server begins meanwhile, this one can't write any more");
-            }
-            Err(_) => {}
-        }
-    }
-}
-
-/// Our turn, and whether the server before us has given it back, so that its app has ended.
-async fn take_our_turn(lease: &FencedLease, node_id: &str) -> Result<(LeaseSnapshot, bool), Box<dyn std::error::Error + Send + Sync>> {
-    let deadline = Instant::now() + Duration::from_secs(25);
-    let mut requested_yield = false;
-    loop {
-        let (ours, given_back) = match lease.read().await? {
-            None => (lease.try_acquire_fresh(node_id).await, true),
-            Some(snap) if snap.record.can_be_claimed(FencedLease::now_ms()) => {
-                (lease.try_promote(&snap, node_id).await, snap.record.state == LeaseState::Released)
-            }
-            Some(snap) => {
-                if !requested_yield && snap.record.state == LeaseState::Active && snap.record.holder_id != node_id {
-                    info!(
-                        node = %node_id,
-                        holder = %snap.record.holder_id,
-                        epoch = snap.record.epoch,
-                        "requesting graceful yield from current primary"
-                    );
-                    requested_yield = lease.request_yield(&snap, node_id).await.is_ok();
-                }
-                (Err(S3Error::PreconditionFailed(lease.key().to_string())), false)
-            }
-        };
-        match ours {
-            Ok(ours) => {
-                info!(node = %node_id, epoch = ours.record.epoch, given_back, "acquired S3/R2 fenced lease (cloud VFS mode)");
-                return Ok((ours, given_back));
-            }
-            Err(S3Error::PreconditionFailed(_)) => {}
-            Err(e) => return Err(e.into()),
-        }
-        if Instant::now() >= deadline {
-            return Err("timed out waiting to acquire S3/R2 lease".into());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-/// The app before ours may have been killed, or its server can't reach the bucket and it still runs. Nobody can write without the
-/// database's own lease. So wait until that one is over. Otherwise our app could give up at its start, and MIGRATE_CMD could change the
-/// tables under an old app that still writes. `it_has_ended`, or [`THE_OLD_APP_HAS_ENDED`]: then whoever renews the lease is somebody else,
-/// such as a worker, and hands it over when our app asks.
-async fn wait_until_the_old_app_cannot_write(s3: &S3Client, prefix: &str, it_has_ended: bool) {
-    let lock = format!("{prefix}/write_lock.json");
-    let (began, mut seen) = (Instant::now(), None::<(String, i64)>);
-    while began.elapsed() < WAITS_FOR_THE_OLD_APP {
-        // No file, or no answer: then our app finds out by itself.
-        let Ok(Ok(file)) = tokio::time::timeout(WAITS_FOR_THE_OLD_APP, s3.get_object(&lock)).await else { return };
-        let held: serde_json::Value = serde_json::from_slice(&file.body).unwrap_or_default();
-        let (owner, until) = (held["owner"].as_str().unwrap_or_default(), held["expires_at_ms"].as_i64().unwrap_or_default());
-        let now = FencedLease::now_ms();
-        let left = until + if it_has_ended { 0 } else { RENEWS_TOO_LATE_BY } - now;
-        if owner.is_empty() || left <= 0 {
-            return;
-        }
-        if seen.is_none() {
-            info!(%owner, "somebody still has the write lease of the database. Waiting until it is given back, or over in {} s", left / 1_000 + 1);
-        }
-        if let Some((before, was_until)) = seen.replace((owner.to_string(), until))
-            && was_until < until
-        {
-            // It was over, and a worker, for example, has taken it. Whoever takes an expired one says OK only after an upload.
-            let taken_over = before != owner && was_until < now;
-            if it_has_ended || taken_over || began.elapsed() > THE_OLD_APP_HAS_ENDED {
-                return;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(left.clamp(50, 500) as u64)).await;
-    }
-    warn!("another process still has the write lease of '{prefix}'. This server begins now, beside it");
-}
-
 fn default_prefix(args: &[String]) -> Result<String, String> {
     resolve_prefix_from(args, |k| std::env::var(k).ok()).map_err(litebucket_vfs::nothing_was_done)
 }
@@ -2594,11 +2449,10 @@ fn prefix_for_an_app(args: &[String]) -> String {
 async fn cmd_inspect(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
     let prefix = that_is_there(&s3_cfg, default_prefix(args)?).await?;
-    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let client = Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
-        inspect_prefix_with_store(client, &prefix).map_err(|e| e.to_string())
+    let report = run_blocking_s3(s3_cfg, move |store| {
+        inspect_prefix_with_store(store, &prefix).map_err(|e| e.to_string())
     })
-    .await??;
+    .await?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(0)
 }
@@ -2645,9 +2499,7 @@ async fn cmd_gc_branches(args: &[String]) -> Result<u8, Box<dyn std::error::Erro
     let parent_prefix = flag_val(args, "--prefix")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
-            Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+    let report = run_blocking_s3(s3_cfg, move |client| {
         litebucket_vfs::gc_expired_branches_with_store(
             client,
             parent_prefix.as_deref(),
@@ -2656,18 +2508,15 @@ async fn cmd_gc_branches(args: &[String]) -> Result<u8, Box<dyn std::error::Erro
         )
         .map_err(|e| e.to_string())
     })
-    .await??;
+    .await?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(0)
 }
 
 async fn cmd_diff(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
-    let include_tables = args.iter().any(|a| a == "--tables");
-    let include_rows = args.iter().any(|a| a == "--rows");
-    let limit = match flag_val(args, "--limit") {
-        Some(v) => v.parse::<usize>().map_err(|_| format!("invalid --limit '{v}'"))?,
-        None => 200,
-    };
+    let include_tables = has_flag(args, "--tables");
+    let include_rows = has_flag(args, "--rows");
+    let limit = parse_opt_flag::<usize>(args, "--limit")?.unwrap_or(200);
     if let Some(db_path) = local_db("diff", args) {
         let from = flag_val(args, "--from").unwrap_or_else(|| "main".into());
         let to = flag_val(args, "--to").ok_or(
@@ -2691,9 +2540,7 @@ async fn cmd_diff(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
         .ok_or("usage: litebucket diff --from <base> --to <branch> [--tables] [--rows] [--limit <N>] [--tenant-key-id <id>]")?;
     let (from, to) = (that_is_there(&s3_cfg, from).await?, that_is_there(&s3_cfg, to).await?);
     let key = resolve_encryption_key(args)?;
-    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
-            Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+    let report = run_blocking_s3(s3_cfg, move |client| {
         litebucket_vfs::diff_prefixes_with_store_opts(
             client,
             &from,
@@ -2706,7 +2553,7 @@ async fn cmd_diff(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Sen
         )
         .map_err(|e| e.to_string())
     })
-    .await??;
+    .await?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(0)
 }
@@ -2733,18 +2580,10 @@ async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
     let to = flag_val(args, "--to").ok_or(
         "usage: litebucket merge --from <branch> --to <target> [--base-txid <N>] [--expect-branch-txid <N>] [--tenant-key-id <id>] [--granularity column|row] [--on-conflict fail|branch-wins|target-wins] [--resolve <k>=<p>]... [--validate-sql \"<SQL>\"]... [--dry-run]",
     )?;
-    let base_txid = match flag_val(args, "--base-txid") {
-        Some(v) => Some(v.parse::<u64>().map_err(|_| format!("invalid --base-txid '{v}'"))?),
-        None => None,
-    };
-    let expect_branch_txid = match flag_val(args, "--expect-branch-txid") {
-        Some(v) => Some(v.parse::<u64>().map_err(|_| format!("invalid --expect-branch-txid '{v}'"))?),
-        None => None,
-    };
+    let base_txid = parse_opt_flag::<u64>(args, "--base-txid")?;
+    let expect_branch_txid = parse_opt_flag::<u64>(args, "--expect-branch-txid")?;
     let key = resolve_encryption_key(args)?;
-    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
-            Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+    let report = run_blocking_s3(s3_cfg, move |client| {
         litebucket_vfs::merge_branch_with_store_opts(
             client,
             &from,
@@ -2757,7 +2596,7 @@ async fn cmd_merge(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Se
         )
         .map_err(|e| e.to_string())
     })
-    .await??;
+    .await?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     say_how_to_decide(&report.conflicts, "merge", None);
     say_what_goes_along(&report.gone_with_tables, &report.tables_dropped, report.applied);
@@ -2774,15 +2613,10 @@ async fn cmd_promote(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
         .ok_or("usage: litebucket promote --from <branch> --to <target> [--expect-txid <N>] [--force] [--tenant-key-id <id>]")?;
     let to = flag_val(args, "--to")
         .ok_or("usage: litebucket promote --from <branch> --to <target> [--expect-txid <N>] [--force] [--tenant-key-id <id>]")?;
-    let expect_txid = match flag_val(args, "--expect-txid") {
-        Some(v) => Some(v.parse::<u64>().map_err(|_| format!("invalid --expect-txid '{v}'"))?),
-        None => None,
-    };
-    let force = args.iter().any(|a| a == "--force");
+    let expect_txid = parse_opt_flag::<u64>(args, "--expect-txid")?;
+    let force = has_flag(args, "--force");
     let key = resolve_encryption_key(args)?;
-    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
-            Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+    let report = run_blocking_s3(s3_cfg, move |client| {
         litebucket_vfs::promote_branch_with_store(
             client,
             &from,
@@ -2794,13 +2628,13 @@ async fn cmd_promote(args: &[String]) -> Result<u8, Box<dyn std::error::Error + 
         )
         .map_err(|e| e.to_string())
     })
-    .await??;
+    .await?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(0)
 }
 
 async fn cmd_ttl(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
-    let clear = args.iter().any(|a| a == "--clear" || a == "--persist");
+    let clear = has_flag(args, "--clear") || has_flag(args, "--persist");
     let ttl_secs = if clear {
         None
     } else {
@@ -2819,13 +2653,11 @@ async fn cmd_ttl(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
     }
     let s3_cfg = S3Config::from_env()?;
     let prefix = default_prefix(args)?;
-    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let client: Arc<dyn litebucket_cas::BlockingObjectStore> =
-            Arc::new(BlockingS3Client::new(s3_cfg).map_err(|e| e.to_string())?);
+    let report = run_blocking_s3(s3_cfg, move |client| {
         litebucket_vfs::set_branch_ttl_with_store(client, &prefix, ttl_secs)
             .map_err(|e| e.to_string())
     })
-    .await??;
+    .await?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(0)
 }
@@ -2833,33 +2665,24 @@ async fn cmd_ttl(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send
 async fn cmd_rekey(args: &[String]) -> Result<u8, Box<dyn std::error::Error + Send + Sync>> {
     let s3_cfg = S3Config::from_env()?;
     let prefix = default_prefix(args)?;
-    let envelope = args.iter().any(|a| a == "--envelope");
+    let envelope = has_flag(args, "--envelope");
     let kek_id = flag_val(args, "--kek-id")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let new_raw = std::env::var("LITEBUCKET_ENCRYPTION_KEY")
-        .map_err(|_| "LITEBUCKET_ENCRYPTION_KEY must be set to the NEW target encryption key")?;
-    let tenant_key_id = flag_val(args, "--tenant-key-id")
-        .or_else(|| std::env::var("LITEBUCKET_TENANT_KEY_ID").ok())
-        .filter(|s| !s.trim().is_empty());
-    let base_new = EncryptionKey::parse(&new_raw)?;
-    let new_key = match &tenant_key_id {
-        Some(tid) => base_new.derive_for_tenant(tid)?,
-        None => base_new,
-    };
-    let prev_key = match std::env::var("LITEBUCKET_PREVIOUS_ENCRYPTION_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-    {
-        Some(raw) => {
-            let base_prev = EncryptionKey::parse(&raw)?;
-            Some(match &tenant_key_id {
-                Some(tid) => base_prev.derive_for_tenant(tid)?,
-                None => base_prev,
-            })
+    let new_raw = env_non_empty("LITEBUCKET_ENCRYPTION_KEY")
+        .ok_or("LITEBUCKET_ENCRYPTION_KEY must be set to the NEW target encryption key")?;
+    let tenant_key_id = resolve_tenant_key_id(args);
+    let derive = |raw: &str| -> Result<EncryptionKey, String> {
+        let base = EncryptionKey::parse(raw)?;
+        match &tenant_key_id {
+            Some(tid) => base.derive_for_tenant(tid),
+            None => Ok(base),
         }
-        None => None,
     };
+    let new_key = derive(&new_raw)?;
+    let prev_key = env_non_empty("LITEBUCKET_PREVIOUS_ENCRYPTION_KEY")
+        .map(|raw| derive(&raw))
+        .transpose()?;
     if envelope {
         let current_kek = prev_key.ok_or(
             "rekey --envelope requires LITEBUCKET_PREVIOUS_ENCRYPTION_KEY set to the CURRENT KEK",
@@ -3487,89 +3310,11 @@ fn spawn_replicate_child(
     Ok(None)
 }
 
-/// SIGTERM, Ctrl-C and SIGQUIT. It listens from `new` on, and what comes between two calls of `next` isn't lost.
-struct Signals {
-    #[cfg(unix)]
-    all: [Option<tokio::signal::unix::Signal>; 3],
-}
-
-impl Signals {
-    fn new() -> Self {
-        #[cfg(unix)]
-        use tokio::signal::unix::{SignalKind, signal};
-        Self {
-            #[cfg(unix)]
-            all: [SignalKind::terminate(), SignalKind::interrupt(), SignalKind::quit()].map(|kind| signal(kind).ok()),
-        }
-    }
-
-    /// Returns the signal that the app gets for it. The images of php-fpm and nginx stop with SIGQUIT, and at that one these finish their requests
-    /// first. SIGTERM cuts them off.
-    async fn next(&mut self) -> i32 {
-        #[cfg(unix)]
-        {
-            async fn came(signal: &mut Option<tokio::signal::unix::Signal>) {
-                match signal {
-                    Some(signal) => drop(signal.recv().await),
-                    None => std::future::pending().await,
-                }
-            }
-            let [term, ctrl_c, quit] = &mut self.all;
-            tokio::select! {
-                _ = came(term) => libc::SIGTERM,
-                _ = came(ctrl_c) => libc::SIGTERM,
-                _ = came(quit) => libc::SIGQUIT,
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-            libc::SIGTERM
-        }
-    }
-}
-
-/// The first one. It listens from the call on, not only from the first `await`.
-fn wait_for_termination_signal() -> impl Future<Output = i32> {
-    let mut signals = Signals::new();
-    async move { signals.next().await }
-}
-
 /// The app of `replicate` once it runs, and who was our child right before that. Locked while it's being started.
 type App = std::sync::Mutex<Option<(u32, BTreeSet<i32>)>>;
 
 fn locked(app: &App) -> std::sync::MutexGuard<'_, Option<(u32, BTreeSet<i32>)>> {
     app.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// To the app's group. Once somebody has asked how the app has ended, its number is free, and the signal could reach a stranger.
-#[cfg(unix)]
-fn pass_on(signal: i32, app: u32) {
-    // SAFETY: `waitid` only writes to `how`, for which zeros are valid. With `WNOWAIT`, the app can still be asked for by its owner.
-    unsafe {
-        let mut how: libc::siginfo_t = std::mem::zeroed();
-        if libc::waitid(libc::P_PID, app, &mut how, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 {
-            libc::kill(-(app as libc::pid_t), signal);
-        }
-    }
-}
-
-/// Whether a stop has come.
-type Stop = watch::Receiver<bool>;
-
-/// Also if it's a while ago, and as often as somebody asks.
-async fn stopped(stop: &mut Stop) {
-    if stop.wait_for(|came| *came).await.is_err() {
-        std::future::pending().await
-    }
-}
-
-fn exit_status_to_code(status: std::process::ExitStatus) -> u8 {
-    match status.code() {
-        Some(c) if (0..=255).contains(&c) => c as u8,
-        Some(_) => 1,
-        None => 143,
-    }
 }
 
 /// Each database once as a whole, under a new name, while everything keeps running. It is a command of its own and no option of
